@@ -82,8 +82,9 @@ file that still needs the swap, one crate at a time.
 The bridge presses a binding command from its own `webbridge/synth.rs`, over the `World` lent into
 the call (`ui_script::safe_world`), so `bindings.rs` carries nothing of ours. A system of ours runs
 in a slot of upstream's `game_loop.rs`, by set only: an order across slots, or a slot configured
-outside that file, fails its tests. `web_writer_pump` is ahead of the loop (`PreUpdate`), because a
-UI load in flight holds the loop's network poll and the page has no write thread to go on without it.
+outside that file, fails its tests. `web_writer_pump` runs outside the loop, ahead of it (`PreUpdate`)
+and behind it (`Last`), because a UI load in flight holds the loop's network poll and the page has no
+write thread to go on without it; the second run sends a command in the frame that issued it.
 
 The recurring ones and the rule for each:
 
@@ -100,6 +101,7 @@ The recurring ones and the rule for each:
 | `benilla-app/src/ui_movie/player.rs`, `ui_script/lifecycle.rs` (`boot_screen`) | no movies in the browser: no movie host is seated on wasm32 and the page boots to `"login"` | take upstream's, re-add the two early returns and the `cfg` around the decode thread |
 | `benilla-app/src/ui_script/glue_mgr.rs` | `join_only_realm`: the page joins a server's only realm without the realm wizard or list | take upstream's, re-add the call in the realm list news |
 | `benilla-ui/src/script/{addon,saved,model}.rs` | `set_saved_file_reader`: an on-demand addon's saved variables read through `local_state::read` | take upstream's, re-add the reader |
+| `benilla-app/src/entities/spell_fx/mod.rs` | `mod web_ahead`: the known spells' effect models loaded ahead, registered in `lib.rs`'s page block | take upstream's, re-add the line |
 | `benilla-app/src/cursor.rs` | four small hooks into our `cursor_web.rs`: preload, `mode_key`, `icon`, and `other::drive` in the cursor drain | take upstream's, re-add the hooks |
 | `benilla-app/src/ui_chat/{frames,feed}.rs` | `ChatWindows::{observe, routed, copy_to_observer}`, called after a line's raise | take upstream's, re-add the calls |
 | `benilla-app/src/loading_screen.rs`, `pipe_warm/mod.rs` | the bar's share for files arriving; a smaller reveal slice on wasm32 | keep ours beside upstream's |

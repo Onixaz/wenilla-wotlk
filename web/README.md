@@ -170,7 +170,9 @@ public deployment belongs behind a login (`wenilla-realm`), not this host.
   bytes a file's loader reads after it — a WMO's groups, an M2's skin and `.anim` files, an ADT's
   layers, models and buildings — are fetched the moment the file lands
   (`benilla-formats::web_deps`), and the terrain streamer fetches the tiles ahead of the viewer's
-  motion (`terrain_stream/ahead.rs`). `boot-manifest.json` and `world-manifest.json` seed a
+  motion (`terrain_stream/ahead.rs`). In the world the effects of the player's own spells load
+  ahead, one model at a time (`entities/spell_fx/web_ahead.rs`); another unit's load as they
+  play. `boot-manifest.json` and `world-manifest.json` seed a
   first visit; regenerate them from a `?boottrace=1` run when the read set drifts.
 - **Performance** — the client is CPU-bound on its single wasm thread (Bevy's task pools are
   single-threaded on `wasm32`): ~11 ms/frame in an outdoor scene on a laptop iGPU, scaling
