@@ -207,6 +207,7 @@ fn read_move_set_speed(kind: SpeedKind, r: &mut impl Read) -> io::Result<ServerP
         guid,
         kind,
         flags: info.flags,
+        flags2: info.flags2,
         position: info.position,
         orientation: info.orientation,
         pitch: info.pitch,
@@ -214,6 +215,7 @@ fn read_move_set_speed(kind: SpeedKind, r: &mut impl Read) -> io::Result<ServerP
         fall_time: info.fall_time,
         jump: info.jump,
         transport: info.transport,
+        spline_elevation: info.spline_elevation,
         speed: read_f32_le(r)?,
     })
 }
@@ -226,6 +228,7 @@ fn read_move_set_collision_height(r: &mut impl Read) -> io::Result<ServerPacket>
     Ok(ServerPacket::MoveCollisionHeight {
         guid,
         flags: info.flags,
+        flags2: info.flags2,
         position: info.position,
         orientation: info.orientation,
         pitch: info.pitch,
@@ -233,6 +236,7 @@ fn read_move_set_collision_height(r: &mut impl Read) -> io::Result<ServerPacket>
         fall_time: info.fall_time,
         jump: info.jump,
         transport: info.transport,
+        spline_elevation: info.spline_elevation,
         height: read_f32_le(r)?,
     })
 }
@@ -264,6 +268,7 @@ fn read_move_knock_back(r: &mut impl Read) -> io::Result<ServerPacket> {
             xy_speed,
         }),
         transport: info.transport,
+        spline_elevation: info.spline_elevation,
     })
 }
 
@@ -335,30 +340,59 @@ const fn is_movement_relay(o: u16) -> bool {
 /// a `u32` revision (`0x5f7a02`-`0x5f7a2d`), then a `u8` URL flag and with it a cstring URL
 /// (`0x5f7a60`); then a `u32` banned count and its entries (`0x5f7b95`). A record cut short ends the
 /// walk with the statuses so far and no banned list.
-fn read_addon_info(r: &mut &[u8], listed: usize) -> (Vec<u8>, Vec<super::BannedAddon>) {
+fn read_addon_info(
+    r: &mut &[u8],
+    listed: usize,
+) -> (
+    Vec<u8>,
+    Vec<super::AddonInfoRecord>,
+    Vec<super::BannedAddon>,
+) {
     let mut statuses = Vec::new();
+    let mut records = Vec::new();
     for _ in 0..listed {
-        let Some(status) = read_addon_record(r) else {
-            return (statuses, Vec::new());
+        let Some(rec) = read_addon_record(r) else {
+            return (statuses, records, Vec::new());
         };
-        statuses.push(status);
+        statuses.push(rec.status);
+        records.push(rec);
     }
     let banned = read_banned_addons(r).unwrap_or_default();
-    (statuses, banned)
+    (statuses, records, banned)
 }
 
-fn read_addon_record(r: &mut &[u8]) -> Option<u8> {
+fn read_addon_record(r: &mut &[u8]) -> Option<super::AddonInfoRecord> {
     let status = read_u8(r).ok()?;
-    if read_u8(r).ok()? != 0 {
-        if read_u8(r).ok()? != 0 {
-            skip(r, 256)?;
-        }
-        read_u32_le(r).ok()?;
-    }
-    if read_u8(r).ok()? != 0 {
-        read_cstring(r).ok()?;
-    }
-    Some(status)
+    let info_provided = read_u8(r).ok()?;
+    let (public_key, revision) = if info_provided != 0 {
+        let key = if read_u8(r).ok()? != 0 {
+            if r.len() < 256 {
+                return None;
+            }
+            let mut buf = [0u8; 256];
+            buf.copy_from_slice(&r[..256]);
+            *r = &r[256..];
+            Some(buf)
+        } else {
+            None
+        };
+        let rev = read_u32_le(r).ok()?;
+        (key, Some(rev))
+    } else {
+        (None, None)
+    };
+    let url = if read_u8(r).ok()? != 0 {
+        Some(read_cstring(r).ok()?)
+    } else {
+        None
+    };
+    Some(super::AddonInfoRecord {
+        status,
+        info_provided,
+        public_key,
+        revision,
+        url,
+    })
 }
 
 /// The banned list: per entry a `u32` id, two 16-byte hashes, a `u32` timestamp and a `u32`
@@ -456,11 +490,7 @@ fn read_name_query_response_wotlk(r: &mut &[u8]) -> io::Result<ServerPacket> {
     let race = u32::from(read_u8(r)?);
     let gender = u32::from(read_u8(r)?);
     let class = u32::from(read_u8(r)?);
-    if read_u8(r)? != 0 {
-        for _ in 0..5 {
-            let _declined = read_cstring(r)?;
-        }
-    }
+    let declensions = pet::read_declensions(r)?;
     Ok(ServerPacket::NameQueryResponse {
         guid,
         name,
@@ -468,6 +498,7 @@ fn read_name_query_response_wotlk(r: &mut &[u8]) -> io::Result<ServerPacket> {
         race,
         gender,
         class,
+        declensions,
     })
 }
 
@@ -2061,7 +2092,7 @@ fn parse_server_body(
                 let creature_type = read_u32_le(&mut r)?;
                 let pet_family = read_u32_le(&mut r)?;
                 let rank = read_u32_le(&mut r)?;
-                let _kill_credits = [read_u32_le(&mut r)?, read_u32_le(&mut r)?];
+                let kill_credits = [read_u32_le(&mut r)?, read_u32_le(&mut r)?];
                 let display_id = read_u32_le(&mut r)?;
                 let _other_display_ids = [
                     read_u32_le(&mut r)?,
@@ -2071,10 +2102,11 @@ fn parse_server_body(
                 let health_modifier = read_f32_le(&mut r)?;
                 let power_modifier = read_f32_le(&mut r)?;
                 let racial_leader = read_u8(&mut r)? != 0;
-                for _ in 0..6 {
-                    let _quest_item = read_u32_le(&mut r)?;
+                let mut quest_items = [0u32; 6];
+                for item in &mut quest_items {
+                    *item = read_u32_le(&mut r)?;
                 }
-                let _movement_id = read_u32_le(&mut r)?;
+                let movement_id = read_u32_le(&mut r)?;
                 ServerPacket::CreatureQueryResponse {
                     entry,
                     info: Some(CreatureQueryInfo {
@@ -2091,13 +2123,20 @@ fn parse_server_body(
                         // The 3.3.5a record has no civilian byte.
                         civilian: false,
                         racial_leader,
+                        kill_credits,
+                        quest_items,
+                        movement_id,
                     }),
                 }
             }
         }
         opcode::SMSG_PET_NAME_QUERY_RESPONSE => {
-            let (pet_number, name) = pet::read_pet_name_query_response(&mut r)?;
-            ServerPacket::PetNameQueryResponse { pet_number, name }
+            let (pet_number, name, declensions) = pet::read_pet_name_query_response(&mut r)?;
+            ServerPacket::PetNameQueryResponse {
+                pet_number,
+                name,
+                declensions,
+            }
         }
         opcode::SMSG_GAMEOBJECT_QUERY_RESPONSE => {
             let (entry, info) = gameobject::read_gameobject_query_response(&mut r)?;
@@ -2631,12 +2670,17 @@ fn parse_server_body(
                 fall_time: info.fall_time,
                 jump: info.jump,
                 transport: info.transport,
+                spline_elevation: info.spline_elevation,
             }
         }
         opcode::SMSG_ADDON_INFO => {
-            let (statuses, banned) =
+            let (statuses, records, banned) =
                 read_addon_info(&mut r, super::STOCK_SECURE_ADDONS_WOTLK.len());
-            ServerPacket::AddonInfo { statuses, banned }
+            ServerPacket::AddonInfo {
+                statuses,
+                records,
+                banned,
+            }
         }
         other => ServerPacket::Other { opcode: other },
     };
@@ -2689,6 +2733,11 @@ mod tests {
                 .expect("an empty update object decodes");
         assert!(matches!(packet, ServerPacket::UpdateObject { ref objects } if objects.is_empty()));
         assert_eq!(tail, 0, "the zlib bytes are consumed, not reported");
+        // Every update closes with its end, where its revived objects re-enable (`0x4d7202`).
+        assert!(matches!(
+            crate::events::decode(packet).as_slice(),
+            [crate::SessionEvent::ObjectUpdateEnd]
+        ));
 
         let mut longer = empty.to_vec();
         longer.push(0xEE);

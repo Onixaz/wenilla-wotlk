@@ -5,24 +5,32 @@ use crate::framexml::Element;
 use super::{children_named, Loader};
 
 impl Loader<'_> {
-    /// `<Scripts>`: `SetScript` for each handler. Returns the `OnLoad`, which the caller fires
+    /// `<Scripts>`: `SetScript` for each handler under its authoring template/file's taint
+    /// (`0x48f400`, `0x48fef0`). Returns the `OnLoad` and its taint, which the caller fires
     /// bottom-up.
     pub(super) fn apply_scripts(
         &mut self,
         el: &Element,
         wrapper: &Table,
         dbg: &str,
-    ) -> Option<Function> {
+    ) -> Option<(Function, u8)> {
         let mut onload = None;
+        let mut scripts_iter = children_named(el, "Scripts").peekable();
+        scripts_iter.peek()?;
+        let Ok(h) = crate::script::object::frame_handle_of(self.lua(), wrapper) else {
+            return None;
+        };
         // The owner's name only words the unknown-function warning; the chunk is `*:<Handler>`.
-        for scripts in children_named(el, "Scripts") {
-            let owner = wrapper
-                .call_method::<Option<String>>("GetName", ())
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| "<unnamed>".to_string());
+        let owner = self
+            .model()
+            .arena
+            .frame(h)
+            .and_then(|f| f.name.clone())
+            .unwrap_or_else(|| "<unnamed>".to_string());
+        for scripts in scripts_iter {
             for handler in &scripts.children {
                 let name = handler.tag.clone();
+                let handler_taint = handler.taint;
                 // An empty body clears the handler to nil, but a whitespace one is an empty
                 // function: `SetScript` tests only NULL and the first byte, and nothing trims the
                 // body. The stock blanks (`BuffFrame.xml:101`) are whitespace, so their `GetScript`
@@ -33,13 +41,35 @@ impl Loader<'_> {
                 } else if cleared {
                     None
                 } else {
-                    match self.compile_handler(handler, &name, dbg) {
+                    match crate::script::taint::run_as(handler_taint, || {
+                        self.compile_handler(handler, &name, dbg)
+                    }) {
                         Some(f) => Some(f),
                         None => continue,
                     }
                 };
-                if let Err(e) = wrapper.call_method::<()>("SetScript", (name.clone(), func.clone()))
-                {
+                let kind = match crate::script::object::events_regions::script_kind_or_raise(
+                    self.lua(),
+                    wrapper,
+                    &name,
+                ) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        self.warn_once(
+                            &format!("script:{name}"),
+                            format!("{dbg}: SetScript(\"{name}\") unsupported in v1: {e}"),
+                        );
+                        continue;
+                    }
+                };
+                if let Err(e) = crate::script::taint::run_as(handler_taint, || {
+                    crate::script::object::events_regions::set_script(
+                        self.lua(),
+                        wrapper,
+                        kind,
+                        func.clone(),
+                    )
+                }) {
                     self.warn_once(
                         &format!("script:{name}"),
                         format!("{dbg}: SetScript(\"{name}\") unsupported in v1: {e}"),
@@ -57,20 +87,32 @@ impl Loader<'_> {
                     "OnDragStart",
                 ];
                 if MOUSE_KIND.iter().any(|k| name.eq_ignore_ascii_case(k)) {
-                    self.call(wrapper, "EnableMouse", true, dbg);
+                    match crate::script::taint::gate(self.lua(), wrapper) {
+                        Ok(true) => crate::script::event::set_mouse_enabled(self.lua(), h, true),
+                        Ok(false) => {}
+                        Err(e) => self.report_error(format!("{dbg}: EnableMouse: {e}"), &e),
+                    }
                 }
                 if name.eq_ignore_ascii_case("OnMouseWheel") {
-                    self.call(wrapper, "EnableMouseWheel", true, dbg);
+                    match crate::script::taint::gate(self.lua(), wrapper) {
+                        Ok(true) => self.model().arena.set_mouse_wheel_enabled(h, true),
+                        Ok(false) => {}
+                        Err(e) => self.report_error(format!("{dbg}: EnableMouseWheel: {e}"), &e),
+                    }
                 }
                 // The key handlers, the same rule (`OnChar` kind 0, `OnKeyDown`/`OnKeyUp` kind 1);
                 // here any of them sets the one flag both key walks read.
                 const KEY_KIND: [&str; 3] = ["OnChar", "OnKeyDown", "OnKeyUp"];
                 if KEY_KIND.iter().any(|k| name.eq_ignore_ascii_case(k)) {
-                    self.call(wrapper, "EnableKeyboard", true, dbg);
+                    match crate::script::taint::gate(self.lua(), wrapper) {
+                        Ok(true) => self.model().arena.set_keyboard_enabled(h, true),
+                        Ok(false) => {}
+                        Err(e) => self.report_error(format!("{dbg}: EnableKeyboard: {e}"), &e),
+                    }
                 }
                 if name.eq_ignore_ascii_case("OnLoad") {
                     // A cleared `OnLoad` also unsets a template's, or the caller would fire it.
-                    onload = func;
+                    onload = func.map(|f| (f, handler_taint));
                 }
             }
         }
@@ -124,7 +166,7 @@ impl Loader<'_> {
             return None;
         }
         let cache = self.handler_cache();
-        let key = format!("{name}\0{body}");
+        let key = format!("{}\0{name}\0{body}", handler.taint);
         if let Some(f) = cache
             .as_ref()
             .and_then(|c| c.raw_get::<Option<Function>>(key.as_str()).ok().flatten())
@@ -168,11 +210,11 @@ impl Loader<'_> {
         Some(t)
     }
 
-    /// Fire a captured `OnLoad` under the event path's convention, `this` set and restored; an
-    /// error is recorded, never propagated.
-    pub(super) fn fire_onload(&mut self, wrapper: &Table, func: &Function, dbg: &str) {
-        if let Err(e) = self.invoke_handler(wrapper, func) {
-            self.report_error(format!("{dbg}: OnLoad: {e}"), &e);
+    /// Fire a captured `OnLoad` under its authoring taint and the event path's convention (`this`
+    /// set and restored); an error is recorded, never propagated.
+    pub(super) fn fire_onload(&mut self, wrapper: &Table, func: &Function, taint: u8, dbg: &str) {
+        if let Err(e) = crate::script::taint::run_as(taint, || self.invoke_handler(wrapper, func)) {
+            self.report_dispatched_error(format!("{dbg}: OnLoad: {e}"));
         }
     }
 
@@ -189,7 +231,7 @@ impl Loader<'_> {
         if let Err(e) =
             crate::script::event::fire_widget_handler(self.lua(), id, "OnShow", Vec::new())
         {
-            self.report_error(format!("{dbg}: OnShow: {e}"), &e);
+            self.report_dispatched_error(format!("{dbg}: OnShow: {e}"));
         }
     }
 

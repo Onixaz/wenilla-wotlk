@@ -237,6 +237,8 @@ impl Reaction {
 /// `ChrRaces.dbc` race's template.
 pub struct FactionCatalog {
     templates: HashMap<u32, FactionTemplate>,
+    /// Template id to its `Flags` column (field 2), only the non-zero ones.
+    template_flags: HashMap<u32, u32>,
     /// Race id to `ChrRaces.dbc` column 2, `FactionID`, a template id: what a corpse's reaction and
     /// a unit's PvP team read for a race.
     race_templates: HashMap<u8, u32>,
@@ -263,6 +265,7 @@ impl FactionCatalog {
     ) -> Self {
         Self {
             templates,
+            template_flags: HashMap::new(),
             race_templates,
             factions: HashMap::new(),
             group_names: HashMap::new(),
@@ -273,10 +276,46 @@ impl FactionCatalog {
         }
     }
 
+    /// This catalog with a blank `Faction.dbc` row `id` added, named `name` (`None` for an empty
+    /// name). Fixture builder for tests, as [`Self::from_rows`].
+    pub fn with_faction(mut self, id: u32, name: Option<&str>) -> Self {
+        self.factions.insert(
+            id,
+            FactionInfo {
+                rep_index: -1,
+                team: 0,
+                race_masks: [0; 4],
+                class_masks: [0; 4],
+                base: [0; 4],
+                flags: [0; 4],
+                spillover_rate_in: 0.0,
+                spillover_rate_out: 0.0,
+                spillover_max_rank_in: 0,
+                spillover_rank: 0,
+            },
+        );
+        if let Some(name) = name {
+            self.names.insert(id, name.to_string());
+        }
+        self
+    }
+
     /// The factions whose parent (field 18) is `faction_id`, in table order: the reward walk's
     /// child list (`0x5d2680`).
     pub fn children_of(&self, faction_id: u32) -> &[u32] {
         self.children.get(&faction_id).map_or(&[], Vec::as_slice)
+    }
+
+    /// A template's `Flags` column, 0 for none or no row: bit `0x1000` makes a contested-PvP
+    /// player hostile to it (`0x71f7f7`).
+    pub fn template_flags(&self, id: u32) -> u32 {
+        self.template_flags.get(&id).copied().unwrap_or(0)
+    }
+
+    /// This catalog with template `id`'s `Flags` column set. Fixture builder for tests.
+    pub fn with_template_flags(mut self, id: u32, flags: u32) -> Self {
+        self.template_flags.insert(id, flags);
+        self
     }
 
     /// The template row for a `UNIT_FIELD_FACTIONTEMPLATE` id.
@@ -310,6 +349,13 @@ impl FactionCatalog {
     /// The localized name of a `Faction.dbc` id.
     pub fn faction_name(&self, faction_id: u32) -> Option<&str> {
         self.names.get(&faction_id).map(String::as_str)
+    }
+
+    /// The localized name of a `Faction.dbc` row, empty when the row's name is: the quest
+    /// leaderboard needs only the row and formats its name as stored (`0x5e1d82`, `0x5e1e82`).
+    pub fn faction_name_or_empty(&self, faction_id: u32) -> Option<&str> {
+        self.factions.get(&faction_id)?;
+        Some(self.names.get(&faction_id).map_or("", String::as_str))
     }
 
     /// The localized description of a `Faction.dbc` id, the reputation pane's detail paragraph.
@@ -439,9 +485,13 @@ pub fn load_faction_catalog(chain: &mut Chain) -> Result<FactionCatalog> {
         .with_context(|| format!("reading {FACTION_TEMPLATE}"))?;
     let rs = parse(&bytes, faction_template_schema(), "FactionTemplate")?;
     let mut templates = HashMap::with_capacity(rs.records().len());
+    let mut template_flags = HashMap::new();
     for r in rs.records() {
         if let Some(id) = u32_at(r, 0) {
             let at = |i| u32_at(r, i).unwrap_or(0);
+            if at(2) != 0 {
+                template_flags.insert(id, at(2));
+            }
             templates.insert(
                 id,
                 FactionTemplate {
@@ -528,6 +578,7 @@ pub fn load_faction_catalog(chain: &mut Chain) -> Result<FactionCatalog> {
 
     Ok(FactionCatalog {
         templates,
+        template_flags,
         race_templates,
         factions,
         group_names,
@@ -717,6 +768,22 @@ mod tests {
         assert_eq!(Reaction::from_rank(3), Reaction::Neutral);
         assert_eq!(Reaction::from_rank(4), Reaction::Friendly);
         assert_eq!(Reaction::from_rank(7), Reaction::Friendly);
+    }
+
+    #[test]
+    fn faction_name_or_empty_distinguishes_empty_and_missing_rows() {
+        let cat = FactionCatalog::from_rows(HashMap::new(), HashMap::new())
+            .with_faction(6, Some("Darnassus"))
+            .with_faction(7, None);
+
+        assert_eq!(cat.faction_name_or_empty(6), Some("Darnassus"));
+        assert_eq!(cat.faction_name_or_empty(7), Some(""));
+        assert_eq!(
+            cat.faction_name(7),
+            None,
+            "the plain lookup keeps answering no name"
+        );
+        assert_eq!(cat.faction_name_or_empty(8), None);
     }
 
     #[test]

@@ -90,7 +90,7 @@ impl MaterialExtension for SkyExt {
 
 /// Marker for the sky-dome entity.
 #[derive(Component)]
-struct Sky;
+pub(crate) struct Sky;
 
 /// The sky dome: spawned at startup, pinned to the camera and fed the `Light.dbc` colours each
 /// frame.
@@ -106,16 +106,19 @@ impl Plugin for SkyPlugin {
                     // Reads the resolved atmosphere: unordered, it would paint last frame's
                     // palette, the underwater one on a surfacing frame.
                     update_sky_colors.in_set(crate::lighting::LightingConsumeSet),
-                    // The skybox and submersion gates must read their settled resolves.
+                    // The skybox gate reads its settled resolve; the submersion gate the last
+                    // render's viewer liquid (`0x780620`).
                     apply_sky_visibility
                         .after(crate::skybox::SkyboxResolve)
-                        .after(crate::liquid::SubmersionVerdict),
+                        .before(crate::liquid::SubmersionVerdict)
+                        // Day and night (`0x7816f0` at `0x783394`): the sky's parts, shown off its resolve.
+                        .in_set(crate::lighting::LightingConsumeSet),
                 ),
             )
             // After propagation (`BillboardPlace`), from the camera's same-frame pose.
             .add_systems(
                 PostUpdate,
-                follow_camera.in_set(crate::billboard::BillboardPlace),
+                follow_camera.in_set(crate::schedule::SkyDraw::Dome),
             );
     }
 }
@@ -204,7 +207,7 @@ fn setup_sky(
 #[allow(clippy::type_complexity)]
 fn follow_camera(
     cam: Query<(&GlobalTransform, &Projection), With<WorldCamera>>,
-    mut dome: Query<(&mut Transform, &mut GlobalTransform), (With<Sky>, Without<WorldCamera>)>,
+    mut dome: Query<(&mut Transform, &mut GlobalTransform), (With<Sky>, crate::view::SceneObject)>,
 ) {
     let Some((cam_gt, proj)) = cam.iter().next() else {
         return;
@@ -223,15 +226,16 @@ fn follow_camera(
     *gt = GlobalTransform::from(*tf);
 }
 
-/// Hide the dome for the debug toggle, under a WMO skybox (its MOSB model replaces the gradient)
-/// and while submerged: the reference's submerged test skips the sky render whole. The skybox gate
-/// is its weight: below 0.99 the dome still draws under the crossfading skybox
-/// ([`crate::skybox::SkyboxWeight`]).
+/// Hide the dome for the debug toggle, under a full-weight skybox (a zone, WMO or ghost sky model
+/// replaces the gradient) and while submerged: the reference's submerged test skips the sky render
+/// whole. The skybox gate is its weight: below 0.99, or for a sky that combines (the auroras), the
+/// dome still draws under it ([`crate::skybox::SkyboxWeight`]).
 fn apply_sky_visibility(
     debug: Res<DebugState>,
     skybox: Res<crate::skybox::SkyboxWeight>,
     underwater: Res<crate::liquid::Underwater>,
-    mut dome: Query<&mut Visibility, With<Sky>>,
+    // The dome alone, never a sun, moon or star sprite, whose gates run beside it.
+    mut dome: Query<&mut Visibility, (With<Sky>, crate::sun::NotCelestial)>,
 ) {
     let Ok(mut vis) = dome.single_mut() else {
         return;

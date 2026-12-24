@@ -1,8 +1,10 @@
 //! The event argument-shape gate: every fire site with a literal name against
 //! `reference/3.3.5a-events.tsv`, since an event name is a plain string at both ends.
 //!
-//! Only `exact` rows gate: an `advisory` row's site declares more varargs than its caller pushes,
-//! and a `none` row has no producer in the census, which does not mean it has none. Only a
+//! The table's `conf` is `advisory` (a producer is attributed and its shapes are real, but another
+//! computed-id path may add one) or `none` (no producer was proved, which does not mean there is
+//! none). So only an `advisory` row gates, and only one whose every alternative is a resolved
+//! format: a `?` alternative is a literal-id site whose format pointer was not proven. Only a
 //! `ScriptValue::` element's kind is asserted; any other argument counts toward the arity alone.
 use std::collections::BTreeMap;
 
@@ -11,7 +13,25 @@ struct Row {
     /// The alternatives, each a per-slot kind list. `%s` -> `s`, `%d`/`%u`/`%f` -> `n`.
     shapes: Vec<Vec<char>>,
     producers: String,
+    /// Every alternative is a resolved format, so a fire site the shapes do not fit disagrees with
+    /// a proven producer.
+    resolved: bool,
 }
+
+/// Computed-id producers the table does not attribute, each a shape the reference's own code
+/// pushes: (event, its extra alternative, the site). Each only adds an alternative to a gated row.
+const COMPUTED_SHAPES: &[(&str, &str, &str)] = &[
+    (
+        "UPDATE_FACTION",
+        "s",
+        "the watched faction's mirror watch (0x6e56e0 registers 0x6cddd0 for event 0x16a), which pushes \"player\" (0x6cdde1)",
+    ),
+    (
+        "UPDATE_EXHAUSTION",
+        "s",
+        "the rested pool's mirror watch (0x6e54fb registers 0x6cddd0), which pushes \"player\" (0x6cdde1)",
+    ),
+];
 
 fn table() -> BTreeMap<String, Row> {
     let tsv = concat!(
@@ -26,11 +46,13 @@ fn table() -> BTreeMap<String, Row> {
         }
         let f: Vec<&str> = line.split('\t').collect();
         // name ids producers arg_formats conf note
-        if f.len() < 5 || f[4] != "exact" {
+        if f.len() < 5 || f[4] != "advisory" {
             continue;
         }
+        let resolved = !f[3].split('|').any(|alt| alt.contains('?'));
         let shapes = f[3]
             .split('|')
+            .filter(|alt| !alt.contains('?'))
             .map(|alt| {
                 if alt == "()" {
                     return Vec::new();
@@ -44,11 +66,18 @@ fn table() -> BTreeMap<String, Row> {
                     .collect()
             })
             .collect();
+        let mut shapes: Vec<Vec<char>> = shapes;
+        for (name, extra, _) in COMPUTED_SHAPES {
+            if *name == f[0] {
+                shapes.push(extra.chars().collect());
+            }
+        }
         out.insert(
             f[0].to_string(),
             Row {
                 shapes,
                 producers: f[2].to_string(),
+                resolved,
             },
         );
     }
@@ -148,7 +177,13 @@ fn fire_sites() -> Vec<(String, Vec<char>, String)> {
             for call in [
                 concat!("fire_event", "("),
                 concat!("fire_event_into", "("),
-                concat!("pending_events.push", "(("),
+                concat!(".raise", "("),
+                // An event a packet handler fires after its changes apply.
+                concat!(".fire", "("),
+                // A unique signal, which fires with no arguments at the frame's flush.
+                concat!(".unique_signal", "("),
+                // A verb's unique signal, queued through the model.
+                concat!("live::unique_signal", "("),
             ] {
                 let mut from = 0;
                 while let Some(i) = text[from..].find(call) {
@@ -156,11 +191,19 @@ fn fire_sites() -> Vec<(String, Vec<char>, String)> {
                     from = at;
                     let rest = text[at..].trim_start();
                     let rest = rest.strip_prefix("lua,").map_or(rest, str::trim_start);
+                    let rest = ["&mut model,", "model,"]
+                        .iter()
+                        .find_map(|p| rest.strip_prefix(p))
+                        .map_or(rest, str::trim_start);
                     let Some(body) = rest.strip_prefix('"') else {
                         continue;
                     };
                     let Some(end) = body.find('"') else { continue };
                     let (name, after) = (&body[..end], &body[end + 1..]);
+                    if call.contains("unique_signal") && after.trim_start().starts_with(')') {
+                        out.push((name.to_string(), Vec::new(), p.display().to_string()));
+                        continue;
+                    }
                     let Some(args) = after.trim_start().strip_prefix(',') else {
                         continue;
                     };
@@ -191,19 +234,63 @@ fn fire_sites() -> Vec<(String, Vec<char>, String)> {
                     out.push((name.to_string(), kinds, p.display().to_string()));
                 }
             }
+            // A per-token unit signal (`0x60bf10`): the guid, then the literal name; the token
+            // goes first among the arguments the listener sees.
+            for call in [concat!(".unit_signal", "(")] {
+                let mut from = 0;
+                while let Some(i) = text[from..].find(call) {
+                    let at = from + i + call.len();
+                    from = at;
+                    let Some(comma) = text[at..].find(',') else {
+                        continue;
+                    };
+                    let rest = text[at + comma + 1..].trim_start();
+                    let Some(body) = rest.strip_prefix('"') else {
+                        continue;
+                    };
+                    let Some(end) = body.find('"') else { continue };
+                    let (name, after) = (&body[..end], &body[end + 1..]);
+                    let Some(args) = after.trim_start().strip_prefix(',') else {
+                        continue;
+                    };
+                    let args = args.trim_start();
+                    let mut kinds = vec!['s'];
+                    if let Some(v) = args.strip_prefix("vec![") {
+                        let close = v.find(']').unwrap_or(v.len());
+                        kinds.extend(elements(&v[..close]).iter().map(|e| kind_of(e)));
+                    } else if !args.starts_with("Vec::new()") {
+                        continue;
+                    }
+                    out.push((name.to_string(), kinds, p.display().to_string()));
+                }
+            }
+            // The unit script watch's event table (`0x614190`): each slot's event goes to the
+            // unit's tokens with the token alone (`0x60c240` -> `0x60bf10`).
+            let watch_table = concat!("fn unit_watch", "_event(");
+            if let Some(i) = text.find(watch_table) {
+                let body = &text[i..];
+                let body = &body[..body.find("\n}").unwrap_or(body.len())];
+                for line in body.lines() {
+                    let Some(q) = line.find("\"UNIT_") else {
+                        continue;
+                    };
+                    let lit = &line[q + 1..];
+                    let Some(end) = lit.find('"') else { continue };
+                    out.push((lit[..end].to_string(), vec!['s'], p.display().to_string()));
+                }
+            }
         }
     }
     out
 }
 
 #[test]
-#[ignore = "1.12.1's gate rules; port them to the 3.3.5a tables (#54)"]
 fn every_event_we_fire_carries_the_reference_s_arguments() {
     let table = table();
+    let gateable = table.values().filter(|r| r.resolved).count();
     assert!(
-        table.len() > 250,
-        "the events table gave only {} gateable rows — it stopped being read",
-        table.len()
+        gateable > 300,
+        "the events table gave only {gateable} gateable rows — it stopped being read"
     );
     let sites = fire_sites();
     assert!(
@@ -216,7 +303,9 @@ fn every_event_we_fire_carries_the_reference_s_arguments() {
     let mut checked = 0usize;
     let mut wrong: Vec<String> = Vec::new();
     for (name, kinds, at) in &sites {
-        let Some(row) = table.get(name) else { continue };
+        let Some(row) = table.get(name).filter(|r| r.resolved) else {
+            continue;
+        };
         checked += 1;
         let fits = row.shapes.iter().any(|want| {
             want.len() == kinds.len()
@@ -240,7 +329,7 @@ fn every_event_we_fire_carries_the_reference_s_arguments() {
         }
     }
     assert!(
-        checked >= 175,
+        checked >= 195,
         "only {checked} fires were measurable against the table — coverage collapsed"
     );
     wrong.sort();
@@ -254,20 +343,13 @@ fn every_event_we_fire_carries_the_reference_s_arguments() {
     );
 }
 
-/// The reference registers one watch per named unit-window field, so each of the 25 named event
-/// ids below `0xb6` comes from that bridge with the unit token, and each needs a producer here.
+/// The reference registers one watch per named unit-window field, so each event the table
+/// attributes to that bridge comes with the unit token, and each needs a producer here.
 #[test]
-#[ignore = "1.12.1's gate rules; port them to the 3.3.5a tables (#54)"]
 fn every_unit_field_bridge_event_has_a_producer() {
-    /// Bridge events nothing here produces, each with its reason; an entry that gains a producer
-    /// fails the gate.
-    const UNPRODUCED: &[(&str, &str)] = &[(
-        "UNIT_LOYALTY",
-        "field 138, the hunter pet's loyalty level. benilla's pet-stat feed (`ui_pet_stats`) \
-         reads happiness and training points off `PET_BYTES` but never the loyalty field, and no \
-         window it feeds shows a loyalty line — `PetPaperDollFrame` does not register it either. \
-         Unbuilt, not wrong: the day the pet page grows the line, this entry goes with it",
-    )];
+    /// Bridge events nothing here produces, each with its reason; an entry that gains a producer,
+    /// or that is no bridge event, fails the gate.
+    const UNPRODUCED: &[(&str, &str)] = &[];
 
     let table = table();
     let bridge: Vec<&String> = table
@@ -276,9 +358,18 @@ fn every_unit_field_bridge_event_has_a_producer() {
         .map(|(n, _)| n)
         .collect();
     assert!(
-        bridge.len() >= 25,
+        bridge.len() >= 29,
         "only {} bridge events in the table — it stopped being read",
         bridge.len()
+    );
+    let strays: Vec<&str> = UNPRODUCED
+        .iter()
+        .map(|(e, _)| *e)
+        .filter(|e| !bridge.iter().any(|b| b == e))
+        .collect();
+    assert!(
+        strays.is_empty(),
+        "not a bridge event of the 3.3.5a table: {strays:?}"
     );
     let fired: std::collections::HashSet<String> = fire_sites()
         .into_iter()

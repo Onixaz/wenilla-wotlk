@@ -3,6 +3,7 @@ use benilla_ui::script::{
     SoundRequest, UiScript,
 };
 
+use super::test_live::{LootVerbsExt, VerbWritesExt};
 use super::test_ui::stock_ui;
 
 /// The rect of the `QuadContent::Frame` quad sized `w` by `h`: every frame emits one.
@@ -42,6 +43,7 @@ fn text_color(quads: &[ExtractedQuad], t: &str) -> Option<[f32; 4]> {
 
 fn coin_and_two_items() -> LootState {
     LootState {
+        coin_slot: false,
         source_unit: false,
         source_level: 0,
         fishing: false,
@@ -49,11 +51,12 @@ fn coin_and_two_items() -> LootState {
         rows: vec![
             Some(LootRow {
                 item_id: 0,
-                name: Some("1g 23s 45c".into()),
+                name: None,
                 texture: Some("Interface\\Icons\\INV_Misc_Coin_01".into()),
                 quantity: 1,
                 quality: Some(1),
                 is_coin: true,
+                coins: 12_345,
                 link: None,
                 random_property_id: 0,
                 locked: false,
@@ -65,6 +68,7 @@ fn coin_and_two_items() -> LootState {
                 quantity: 3,
                 quality: Some(2), // uncommon → green text
                 is_coin: false,
+                coins: 0,
                 link: None,
                 random_property_id: 0,
                 locked: false,
@@ -76,6 +80,7 @@ fn coin_and_two_items() -> LootState {
                 quantity: 1,
                 quality: Some(1), // common → white text
                 is_coin: false,
+                coins: 0,
                 link: None,
                 random_property_id: 0,
                 locked: false,
@@ -157,7 +162,11 @@ fn shipped_loot_frame_drives_end_to_end() {
             .iter()
             .any(|q| matches!(&q.content, QuadContent::Text { text: Some(x), .. } if x == t))
     };
-    assert!(has_text("1g 23s 45c"), "coin row shows the money amount");
+    // The coin row's text is each denomination's global string, joined by a newline (`0x588430`).
+    assert!(
+        has_text("1 Gold\n23 Silver\n45 Copper"),
+        "coin row shows the money amount"
+    );
     assert!(has_text("Wool Cloth"), "item row shows the name");
     let green = text_color(&quads, "Wool Cloth").expect("Wool Cloth colour");
     assert!(
@@ -255,6 +264,7 @@ fn the_empty_open_sound_reads_the_previous_windows_count() {
     benilla_formats::wow_data_or_skip!();
     let mut s = stock_ui(1024.0, 768.0);
     let empty = || LootState {
+        coin_slot: false,
         source_unit: false,
         source_level: 0,
         fishing: false,
@@ -347,6 +357,7 @@ fn shipped_loot_frame_pages_five_items() {
                 quantity: 1,
                 quality: Some(1),
                 is_coin: false,
+                coins: 0,
                 link: None,
                 random_property_id: 0,
                 locked: false,
@@ -354,6 +365,7 @@ fn shipped_loot_frame_pages_five_items() {
         })
         .collect();
     s.set_loot(Some(LootState {
+        coin_slot: false,
         source_unit: false,
         source_level: 0,
         fishing: false,
@@ -395,6 +407,7 @@ fn shipped_loot_frame_pages_five_items() {
     cleared[1] = None;
     cleared[2] = None;
     s.set_loot(Some(LootState {
+        coin_slot: false,
         source_unit: false,
         source_level: 0,
         fishing: false,
@@ -522,6 +535,7 @@ fn ctrl_and_shift_on_a_loot_row_preview_and_post_without_looting() {
     let mut s = stock_ui(1024.0, 768.0);
 
     s.set_loot(Some(LootState {
+        coin_slot: false,
         source_unit: false,
         source_level: 0,
         fishing: false,
@@ -529,11 +543,12 @@ fn ctrl_and_shift_on_a_loot_row_preview_and_post_without_looting() {
         rows: vec![
             Some(LootRow {
                 item_id: 0,
-                name: Some("1g 23s 45c".into()),
+                name: None,
                 texture: Some("Interface\\Icons\\INV_Misc_Coin_01".into()),
                 quantity: 1,
                 quality: Some(1),
                 is_coin: true,
+                coins: 12_345,
                 link: None, // synthesized row, no item behind it
                 random_property_id: 0,
                 locked: false,
@@ -545,6 +560,7 @@ fn ctrl_and_shift_on_a_loot_row_preview_and_post_without_looting() {
                 quantity: 3,
                 quality: Some(1),
                 is_coin: false,
+                coins: 0,
                 link: Some(WOOL_LINK.into()),
                 random_property_id: 0,
                 locked: false,
@@ -620,56 +636,61 @@ fn ctrl_and_shift_on_a_loot_row_preview_and_post_without_looting() {
         s.mouse_button(x, y, "LeftButton", false);
         s.set_modifiers(false, false, false);
     };
-    ctrl_click(&mut s, (x, y));
-    assert!(s.take_dressup_intents().is_empty(), "cloth is not worn");
-    assert!(
-        s.take_loot_picks().is_empty(),
-        "a ctrl-click must not also loot the row"
-    );
+    let mut writes_v = crate::ui_script::test_live::View;
+    crate::ui_script::test_live::lending(&mut writes_v, || {
+        ctrl_click(&mut s, (x, y));
+        assert!(s.take_dressup_edits().is_empty(), "cloth is not worn");
+        assert!(
+            s.take_loot_picks().is_empty(),
+            "a ctrl-click must not also loot the row"
+        );
 
-    // Ctrl on gloves: the dressing room wearing them, and no loot.
-    const GLOVES_LINK: &str = "|cffffffff|Hitem:2582:0:0:0:0:0:0:0:0|h[Thin Cloth Gloves]|h|r";
-    s.set_item_template(
-        2582,
-        benilla_ui::script::ItemTemplateView {
-            name: "Thin Cloth Gloves".into(),
-            quality: 1,
-            inventory_type: 10,
-            ..Default::default()
-        },
-    );
-    s.fire_event("LOOT_CLOSED", vec![]);
-    s.set_loot(Some(LootState {
-        source_unit: false,
-        source_level: 0,
-        fishing: false,
-        master_candidates: Vec::new(),
-        rows: vec![Some(LootRow {
-            item_id: 2582,
-            name: Some("Thin Cloth Gloves".into()),
-            texture: Some("Interface\\Icons\\INV_Gauntlets_17".into()),
-            quantity: 1,
-            quality: Some(1),
-            is_coin: false,
-            link: Some(GLOVES_LINK.into()),
-            random_property_id: 0,
-            locked: false,
-        })],
-    }));
-    s.fire_event("LOOT_OPENED", vec![]);
-    s.resolve();
-    let gloves = icon_center(&s.extract(), "INV_Gauntlets_17");
-    ctrl_click(&mut s, gloves);
-    assert_eq!(
-        s.take_dressup_intents(),
-        vec![DressUpIntent::Dress, DressUpIntent::TryOn(2582, [0; 4])],
-        "re-dress first, then try the looted item on"
-    );
-    assert!(
-        s.take_loot_picks().is_empty(),
-        "a ctrl-click must not also loot the row"
-    );
-    assert!(s.errors().is_empty(), "script errors: {:?}", s.errors());
+        // Ctrl on gloves: the dressing room wearing them, and no loot.
+        const GLOVES_LINK: &str = "|cffffffff|Hitem:2582:0:0:0:0:0:0:0:0|h[Thin Cloth Gloves]|h|r";
+        s.set_item_template(
+            2582,
+            benilla_ui::script::ItemTemplateView {
+                name: "Thin Cloth Gloves".into(),
+                quality: 1,
+                inventory_type: 10,
+                ..Default::default()
+            },
+        );
+        s.fire_event("LOOT_CLOSED", vec![]);
+        s.set_loot(Some(LootState {
+            coin_slot: false,
+            source_unit: false,
+            source_level: 0,
+            fishing: false,
+            master_candidates: Vec::new(),
+            rows: vec![Some(LootRow {
+                item_id: 2582,
+                name: Some("Thin Cloth Gloves".into()),
+                texture: Some("Interface\\Icons\\INV_Gauntlets_17".into()),
+                quantity: 1,
+                quality: Some(1),
+                is_coin: false,
+                coins: 0,
+                link: Some(GLOVES_LINK.into()),
+                random_property_id: 0,
+                locked: false,
+            })],
+        }));
+        s.fire_event("LOOT_OPENED", vec![]);
+        s.resolve();
+        let gloves = icon_center(&s.extract(), "INV_Gauntlets_17");
+        ctrl_click(&mut s, gloves);
+        assert_eq!(
+            s.take_dressup_edits(),
+            vec![DressUpIntent::Dress, DressUpIntent::TryOn(2582, [0; 4])],
+            "re-dress first, then try the looted item on"
+        );
+        assert!(
+            s.take_loot_picks().is_empty(),
+            "a ctrl-click must not also loot the row"
+        );
+        assert!(s.errors().is_empty(), "script errors: {:?}", s.errors());
+    });
 }
 
 /// Master loot: an item at or above `MASTER_LOOT_THREHOLD` (4, epic; the misspelling is the
@@ -687,12 +708,14 @@ fn shipped_loot_frame_hands_a_master_row_to_a_candidate() {
             quantity: 1,
             quality: Some(quality),
             is_coin: false,
+            coins: 0,
             link: None,
             random_property_id: 0,
             locked: false,
         })
     };
     s.set_loot(Some(LootState {
+        coin_slot: false,
         source_unit: false,
         source_level: 0,
         fishing: false,
@@ -828,6 +851,7 @@ fn the_master_loot_menu_groups_raid_candidates_by_subgroup() {
     candidates[1] = Some("Cairne".to_string());
     candidates[10] = Some("Sylvanas".to_string());
     s.set_loot(Some(LootState {
+        coin_slot: false,
         source_unit: false,
         source_level: 0,
         fishing: false,
@@ -839,6 +863,7 @@ fn the_master_loot_menu_groups_raid_candidates_by_subgroup() {
             quantity: 1,
             quality: Some(2),
             is_coin: false,
+            coins: 0,
             link: None,
             random_property_id: 0,
             locked: false,
@@ -991,6 +1016,7 @@ fn loot_row_awaiting_its_template_opens_clean() {
 
     // One row in flight: the wire gives the icon (by display id) and the count, nothing else.
     s.set_loot(Some(LootState {
+        coin_slot: false,
         source_unit: false,
         source_level: 0,
         fishing: false,
@@ -1002,6 +1028,7 @@ fn loot_row_awaiting_its_template_opens_clean() {
             quantity: 1,
             quality: None,
             is_coin: false,
+            coins: 0,
             link: None,
             random_property_id: 0,
             locked: false,
@@ -1054,6 +1081,7 @@ fn loot_row_awaiting_its_template_opens_clean() {
     // `LOOT_OPENED` as the pending count falls to zero.
     s.fire_event("LOOT_CLOSED", vec![]);
     s.set_loot(Some(LootState {
+        coin_slot: false,
         source_unit: false,
         source_level: 0,
         fishing: false,
@@ -1065,6 +1093,7 @@ fn loot_row_awaiting_its_template_opens_clean() {
             quantity: 1,
             quality: Some(1),
             is_coin: false,
+            coins: 0,
             link: None,
             random_property_id: 0,
             locked: false,

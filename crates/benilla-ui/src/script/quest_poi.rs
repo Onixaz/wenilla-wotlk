@@ -4,8 +4,6 @@
 //! and the POI leaderboard and drop lines the map's tooltips read (`0x5e6650`, `0x5e4260`,
 //! `0x5e60d0`), which the app builds per quest ([`QuestPoiLines`]).
 
-use std::collections::HashMap;
-
 use mlua::{Lua, MultiValue, Value};
 
 use super::binding_abi::{coerced_number, flag, number_arg};
@@ -32,7 +30,7 @@ pub(crate) struct PoiIcon {
     y: i32,
 }
 
-/// The per-quest lines the POI verbs read, built by the app beside the leaderboard.
+/// The per-quest lines the POI verbs read, built at the call beside the leaderboard.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct QuestPoiLines {
     /// `GetQuestPOILeaderBoard`'s lines by index (`0x5e58c0`): 0-3 the objectives, 4-9 the
@@ -51,7 +49,6 @@ pub struct QuestPoiLines {
 /// The POI verbs' state beside the POI store.
 #[derive(Debug)]
 pub(crate) struct QuestPoiState {
-    pub(crate) lines: HashMap<u32, QuestPoiLines>,
     overlap: f32,
     /// Kept as the reference keeps it, which reads it nowhere else.
     #[allow(dead_code)]
@@ -61,27 +58,24 @@ pub(crate) struct QuestPoiState {
 impl Default for QuestPoiState {
     fn default() -> Self {
         Self {
-            lines: HashMap::new(),
             overlap: OVERLAP_DISTANCE,
             push: OVERLAP_PUSH_DISTANCE,
         }
     }
 }
 
-impl super::UiScript {
-    /// Push each logged quest's POI lines, replaced only when they moved.
-    pub fn set_quest_poi_lines(&mut self, lines: HashMap<u32, QuestPoiLines>) {
-        if self.model_ref().quest_poi.lines != lines {
-            self.model_mut().quest_poi.lines = lines;
-        }
-    }
+/// One quest's POI lines read at the call; none where no view lends them.
+fn poi_lines(quest_id: u32, get: &dyn Fn(&str) -> Option<String>) -> Option<QuestPoiLines> {
+    super::read_live(|l| l.quest_poi_lines(quest_id, get))
+        .flatten()
+        .flatten()
 }
 
 /// The quest at a 1-based log row, 0 for a header or no row.
 fn quest_at_row(model: &Model, row: i64) -> u32 {
     usize::try_from(row - 1)
         .ok()
-        .and_then(|i| model.quest_log.entries.get(i))
+        .and_then(|i| model.quest_log.get(i))
         .filter(|e| !e.is_header)
         .map_or(0, |e| e.quest_id)
 }
@@ -148,12 +142,8 @@ fn update_icons(model: &mut Model) {
             x: r.center.0,
             y: r.center.1,
         }));
-        let done = model
-            .quest_log
-            .entries
-            .iter()
-            .find(|e| !e.is_header && e.quest_id == slot.quest_id)
-            .is_some_and(|e| e.complete == 1);
+        let done =
+            super::quest_log::quest_numbers(model, slot.quest_id).is_some_and(|e| e.complete == 1);
         if done {
             complete.push(i);
         } else {
@@ -334,11 +324,7 @@ fn quest_area(model: &Model, quest_id: u32) -> (u32, i32) {
             return found;
         }
     }
-    let top = model
-        .quest_poi
-        .lines
-        .get(&quest_id)
-        .map_or(0, |l| l.top_area);
+    let top = poi_lines(quest_id, &|_| None).map_or(0, |l| l.top_area);
     if top == 0 {
         return (0, 0);
     }
@@ -394,6 +380,29 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
+    // `QuestPOIGetQuestIDByIndex(index)` (`0x5dfa80`): 1-based into the 25-slot POI array
+    // (`[0xc23b00]`), answering the slot's quest id, 0 for a slot never filled (the array starts
+    // zeroed and `0x5e7020` fills it in order), or zero values out of bounds.
+    g.set(
+        "QuestPOIGetQuestIDByIndex",
+        lua.create_function(|lua, index: Value| {
+            let index = number_arg(lua, index, "Usage: QuestPOIGetQuestIDByIndex(index)")?;
+            let Some(slot) = usize::try_from(index - 1).ok().filter(|&i| i < 25) else {
+                return Ok(MultiValue::new());
+            };
+            let quest_id = lua
+                .app_data_ref::<crate::script::ModelCell>()
+                .expect("model app_data")
+                .quest_watch
+                .pois
+                .get(slot)
+                .map_or(0, |p| p.quest_id);
+            Ok(MultiValue::from_vec(vec![Value::Number(f64::from(
+                quest_id,
+            ))]))
+        })?,
+    )?;
+
     // `GetQuestWorldMapAreaID(questID)` (`0x5e56c0`): `areaID, floor`, after moving the map to
     // the player's zone, whose setter fires `WORLD_MAP_UPDATE` before the verb returns.
     g.set(
@@ -434,14 +443,11 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             if quest == 0 {
                 quest = selected_quest(&model);
             }
-            let line = usize::try_from(index).ok().and_then(|i| {
-                model
-                    .quest_poi
-                    .lines
-                    .get(&quest)
-                    .and_then(|l| l.board.get(i))
-                    .and_then(Option::as_ref)
-            });
+            let get = |key: &str| crate::strings::global(lua, key);
+            let lines = poi_lines(quest, &get);
+            let line = usize::try_from(index)
+                .ok()
+                .and_then(|i| lines.as_ref()?.board.get(i)?.as_ref());
             line_values(lua, line)
         })?,
     )?;
@@ -457,12 +463,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 Some(n) => quest_at_row(&model, n as i64),
                 None => selected_quest(&model),
             };
+            let get = |key: &str| crate::strings::global(lua, key);
             Ok(i64::from(
-                model
-                    .quest_poi
-                    .lines
-                    .get(&quest)
-                    .map_or(0, |l| l.drops_needed),
+                poi_lines(quest, &get).map_or(0, |l| l.drops_needed),
             ))
         })?,
     )?;
@@ -480,13 +483,11 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             if quest == 0 {
                 quest = selected_quest(&model);
             }
-            let line = usize::try_from(index - 1).ok().and_then(|i| {
-                model
-                    .quest_poi
-                    .lines
-                    .get(&quest)
-                    .and_then(|l| l.drops.get(i))
-            });
+            let get = |key: &str| crate::strings::global(lua, key);
+            let lines = poi_lines(quest, &get);
+            let line = usize::try_from(index - 1)
+                .ok()
+                .and_then(|i| lines.as_ref()?.drops.get(i));
             line_values(lua, line)
         })?,
     )?;
@@ -566,11 +567,10 @@ mod tests {
         assert_eq!(icons[1].unwrap().x, 1, "POIShiftComplete 0 leaves them");
     }
 
-    fn with_lines() -> UiScript {
+    fn with_lines() -> (UiScript, crate::script::live::TestView) {
         use crate::script::{QuestLogEntryView, QuestLogState};
         let mut s = UiScript::new().unwrap();
-        s.set_quest_log(QuestLogState {
-            num_quests: 1,
+        s.seed_quest_log(QuestLogState {
             entries: vec![
                 QuestLogEntryView {
                     title: "Elwynn Forest".into(),
@@ -593,8 +593,8 @@ mod tests {
         let mut board = vec![None; 18];
         board[4] = Some(line("Diseased Wolf Pelt: 3/8", "item", false));
         board[16] = Some(line("Return to Eagan.", "event", true));
-        s.set_quest_poi_lines(
-            [(
+        let view = crate::script::live::TestView {
+            poi_lines: [(
                 33,
                 QuestPoiLines {
                     board,
@@ -604,72 +604,75 @@ mod tests {
                 },
             )]
             .into(),
-        );
-        s
+            ..Default::default()
+        };
+        (s, view)
     }
 
     /// `0x5e6650` reads `index` as is; `0x5e60d0` minus one; both fall back to the selection.
     #[test]
     fn the_poi_lines_answer_by_row_or_selection() {
-        let s = with_lines();
-        assert_eq!(
-            s.eval::<(String, String, Option<i64>)>("return GetQuestPOILeaderBoard(4, 2)")
-                .unwrap(),
-            ("Diseased Wolf Pelt: 3/8".into(), "item".into(), None)
-        );
-        assert_eq!(
-            s.eval::<(String, String, i64)>("return GetQuestPOILeaderBoard(16, 2)")
-                .unwrap(),
-            ("Return to Eagan.".into(), "event".into(), 1)
-        );
-        assert_eq!(
-            s.eval::<i64>("return select('#', GetQuestPOILeaderBoard(0, 2))")
-                .unwrap(),
-            3
-        );
-        assert!(
-            s.eval::<bool>("return GetQuestPOILeaderBoard(4) == nil")
-                .unwrap(),
-            "no selection"
-        );
-        s.run("SelectQuestLogEntry(2)").unwrap();
-        assert_eq!(
-            s.eval::<String>("return (GetQuestPOILeaderBoard(4))")
-                .unwrap(),
-            "Diseased Wolf Pelt: 3/8"
-        );
-        assert_eq!(s.eval::<i64>("return GetNumQuestItemDrops()").unwrap(), 1);
-        assert_eq!(
-            s.eval::<i64>("return GetNumQuestItemDrops(1)").unwrap(),
-            0,
-            "a header row"
-        );
-        assert_eq!(
-            s.eval::<String>("return (GetQuestLogItemDrop(1, 2))")
-                .unwrap(),
-            "Venom Sac: 0/1"
-        );
-        assert!(s
-            .run("GetQuestLogItemDrop()")
-            .unwrap_err()
-            .to_string()
-            .contains("Usage: GetQuestLogItemDrop(index)"));
-        assert!(s
-            .run("GetQuestPOILeaderBoard()")
-            .unwrap_err()
-            .to_string()
-            .contains("Usage: GetQuestLogLeaderBoard(index)"));
-        assert!(s
-            .run("QuestPOIGetIconInfo()")
-            .unwrap_err()
-            .to_string()
-            .contains("Usage: QuestPOIGetIconInfo(questID)"));
-        assert_eq!(
-            s.eval::<i64>("return select('#', QuestPOIGetIconInfo(33))")
-                .unwrap(),
-            0,
-            "no POI slot"
-        );
+        let (s, mut lines_v) = with_lines();
+        crate::script::live::lending(&mut lines_v, || {
+            assert_eq!(
+                s.eval::<(String, String, Option<i64>)>("return GetQuestPOILeaderBoard(4, 2)")
+                    .unwrap(),
+                ("Diseased Wolf Pelt: 3/8".into(), "item".into(), None)
+            );
+            assert_eq!(
+                s.eval::<(String, String, i64)>("return GetQuestPOILeaderBoard(16, 2)")
+                    .unwrap(),
+                ("Return to Eagan.".into(), "event".into(), 1)
+            );
+            assert_eq!(
+                s.eval::<i64>("return select('#', GetQuestPOILeaderBoard(0, 2))")
+                    .unwrap(),
+                3
+            );
+            assert!(
+                s.eval::<bool>("return GetQuestPOILeaderBoard(4) == nil")
+                    .unwrap(),
+                "no selection"
+            );
+            s.run("SelectQuestLogEntry(2)").unwrap();
+            assert_eq!(
+                s.eval::<String>("return (GetQuestPOILeaderBoard(4))")
+                    .unwrap(),
+                "Diseased Wolf Pelt: 3/8"
+            );
+            assert_eq!(s.eval::<i64>("return GetNumQuestItemDrops()").unwrap(), 1);
+            assert_eq!(
+                s.eval::<i64>("return GetNumQuestItemDrops(1)").unwrap(),
+                0,
+                "a header row"
+            );
+            assert_eq!(
+                s.eval::<String>("return (GetQuestLogItemDrop(1, 2))")
+                    .unwrap(),
+                "Venom Sac: 0/1"
+            );
+            assert!(s
+                .run("GetQuestLogItemDrop()")
+                .unwrap_err()
+                .to_string()
+                .contains("Usage: GetQuestLogItemDrop(index)"));
+            assert!(s
+                .run("GetQuestPOILeaderBoard()")
+                .unwrap_err()
+                .to_string()
+                .contains("Usage: GetQuestLogLeaderBoard(index)"));
+            assert!(s
+                .run("QuestPOIGetIconInfo()")
+                .unwrap_err()
+                .to_string()
+                .contains("Usage: QuestPOIGetIconInfo(questID)"));
+            assert_eq!(
+                s.eval::<i64>("return select('#', QuestPOIGetIconInfo(33))")
+                    .unwrap(),
+                0,
+                "no POI slot"
+            );
+        });
     }
 
     /// The push distance only takes values at or above the overlap distance (`0x5dfb40`).

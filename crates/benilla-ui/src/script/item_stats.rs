@@ -77,9 +77,9 @@ pub struct ItemTemplateView {
     pub required_skill_name: Option<String>,
     pub required_spell: u32,
     pub required_spell_name: Option<String>,
-    /// No tooltip line in 1.12; only the usable gate reads it.
+    /// The lifetime honor rank required, named by the player's `PVP_RANK_<rank>_<team>`.
     pub required_honor_rank: u32,
-    /// Usable gate only; nonzero always fails, as the `PVP_MEDALS` bits it tests are never set.
+    /// The PvP medal required, `PVP_MEDAL<n>`, held as bit `n - 1` of the medal field.
     pub required_city_rank: u32,
     /// "Requires <Faction> - <Standing>", app-resolved; the raw faction and rank drive its red.
     pub required_rep_line: Option<String>,
@@ -100,9 +100,11 @@ pub struct ItemTemplateView {
     /// `GetItemInfo`'s `itemTexture`, the `Interface\Icons\…` path through `ItemDisplayInfo.dbc`;
     /// `None` for a display row with no icon.
     pub icon: Option<String>,
-    /// `RandomProperty` (template `+0x1b8`): the item can roll a suffix, so a template tooltip
+    /// `RandomProperty` (template `+0x19c`): the item can roll a suffix, so a template tooltip
     /// prints `<Random enchantment>`.
     pub random_property: u32,
+    /// `RandomSuffix` (template `+0x1a0`): nonzero also prints `<Random enchantment>` (`0x62a872`).
+    pub random_suffix: u32,
     /// The item's five spell blocks, `spell != 0`, whatever their trigger.
     pub item_spells: Vec<ItemSpellView>,
     /// The bag family mask, `GetItemFamily`'s.
@@ -122,12 +124,15 @@ pub struct ItemTemplateView {
     /// The item a recipe teaches to make: a learn-spell (36) trigger whose taught spell creates
     /// (24) an item; 0 for none. `IsDressableItem` dresses a pattern as its product.
     pub recipe_creates: u32,
+    /// A learn item's taught spell and whether the pet learns it, `None` unless block 0's spell
+    /// learns; a known one draws the red `ITEM_SPELL_KNOWN`.
+    pub taught: Option<(u32, bool)>,
     /// `SocketColor` per socket, a mask (1 meta, 2 red, 4 yellow, 8 blue); 0 for no socket.
     pub socket_colors: [u32; 3],
     /// The socket bonus's `SpellItemEnchantment` row, 0 for none, and its name.
     pub socket_bonus: u32,
     pub socket_bonus_name: Option<String>,
-    /// `GemProperties` (template `+0x1e8`), nonzero on a gem; a socket takes only such an item.
+    /// `GemProperties` (template `+0x1dc`), nonzero on a gem; a socket takes only such an item.
     pub gem_properties: u32,
     /// The gem's `GemProperties.dbc` row: its colour mask (`Type`), its socket enchant
     /// (`EnchantID`) and that enchant's name, the gem tooltip's line and a socket's once filled.
@@ -176,9 +181,171 @@ pub struct PlayerReqState {
     pub can_dual_wield: bool,
     /// The highest lifetime honor rank (`PLAYER_FIELD_BYTES` byte 3).
     pub honor_rank: u8,
+    /// `PLAYER_FIELD_PVP_MEDALS`: bit `n - 1` holds medal `n`.
+    pub pvp_medals: u32,
     /// `ChrClasses.dbc` flags of the class (`row + 0x24`): `0x10` lets a scaling mail item read as
     /// leather, `0x20` a scaling plate item as mail or leather (`0x6288f5`).
     pub class_flags: u32,
+}
+
+/// The fields of the active player a requirement gate reads in one go: none of them walks a table.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlayerFields {
+    pub level: u32,
+    pub class_id: u32,
+    pub race_id: u32,
+    pub honor_rank: u8,
+    pub pvp_medals: u32,
+    pub class_flags: u32,
+}
+
+/// What a requirement gate tests of the player, one field per read, as 12340's gates read the player object (`0x6dc3f0`).
+pub trait ReqFields {
+    fn level(&self) -> u32;
+    fn class_id(&self) -> u32;
+    fn race_id(&self) -> u32;
+    /// The value plus the permanent bonus in `skill`, `None` for a skill not held.
+    fn skill(&self, skill: u32) -> Option<u32>;
+    /// `SMSG_SET_PROFICIENCY`'s subclass mask for item class `class`, `None` for a class never sent.
+    fn proficiency(&self, class: u32) -> Option<u32>;
+    /// The reputation rank with `faction`, 0 hated … 7 exalted; 0 for an unknown faction.
+    fn rep_rank(&self, faction: u32) -> u8;
+    fn can_dual_wield(&self) -> bool;
+    fn honor_rank(&self) -> u8;
+    fn pvp_medals(&self) -> u32;
+    fn class_flags(&self) -> u32;
+}
+
+impl ReqFields for PlayerReqState {
+    fn level(&self) -> u32 {
+        self.level
+    }
+    fn class_id(&self) -> u32 {
+        self.class_id
+    }
+    fn race_id(&self) -> u32 {
+        self.race_id
+    }
+    fn skill(&self, skill: u32) -> Option<u32> {
+        self.skills.get(&skill).copied()
+    }
+    fn proficiency(&self, class: u32) -> Option<u32> {
+        self.proficiency.get(&class).copied()
+    }
+    fn rep_rank(&self, faction: u32) -> u8 {
+        self.rep_ranks.get(&faction).copied().unwrap_or(0)
+    }
+    fn can_dual_wield(&self) -> bool {
+        self.can_dual_wield
+    }
+    fn honor_rank(&self) -> u8 {
+        self.honor_rank
+    }
+    fn pvp_medals(&self) -> u32 {
+        self.pvp_medals
+    }
+    fn class_flags(&self) -> u32 {
+        self.class_flags
+    }
+}
+
+#[cfg(any(test, feature = "fixtures"))]
+thread_local! {
+    /// The player `set_player_req_state` stands in with no active player: a test's or a capture fixture's, compiled out of the player build.
+    static FIXTURE_PLAYER: std::cell::RefCell<Option<PlayerReqState>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A new VM drops the stand-in an earlier one on this thread set.
+pub(crate) fn clear_fixture_player() {
+    #[cfg(any(test, feature = "fixtures"))]
+    FIXTURE_PLAYER.with(|f| *f.borrow_mut() = None);
+}
+
+/// `f` over the fixture's player, `None` with none set or in the player build.
+fn fixture<R>(f: impl FnOnce(&PlayerReqState) -> R) -> Option<R> {
+    #[cfg(any(test, feature = "fixtures"))]
+    return FIXTURE_PLAYER.with(|p| p.borrow().as_ref().map(f));
+    #[cfg(not(any(test, feature = "fixtures")))]
+    {
+        let _ = f;
+        None
+    }
+}
+
+/// The active player's requirement fields, each read live at the call; with no active player, the fixture's player or the default.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LiveReq;
+
+/// The active player's requirement fields through the lent view.
+pub(crate) fn player_req() -> LiveReq {
+    LiveReq
+}
+
+impl LiveReq {
+    fn read<R>(
+        live: impl FnOnce(&dyn super::LiveState) -> Option<R>,
+        stand_in: impl FnOnce(&PlayerReqState) -> R,
+    ) -> Option<R> {
+        super::read_live(live)
+            .flatten()
+            .or_else(|| fixture(stand_in))
+    }
+
+    fn fields(self) -> PlayerFields {
+        Self::read(
+            |l| l.player_fields(),
+            |r| PlayerFields {
+                level: r.level,
+                class_id: r.class_id,
+                race_id: r.race_id,
+                honor_rank: r.honor_rank,
+                pvp_medals: r.pvp_medals,
+                class_flags: r.class_flags,
+            },
+        )
+        .unwrap_or_default()
+    }
+}
+
+impl ReqFields for LiveReq {
+    fn level(&self) -> u32 {
+        player_level()
+    }
+    fn class_id(&self) -> u32 {
+        self.fields().class_id
+    }
+    fn race_id(&self) -> u32 {
+        self.fields().race_id
+    }
+    fn skill(&self, skill: u32) -> Option<u32> {
+        Self::read(|l| l.player_skill(skill), |r| r.skill(skill)).flatten()
+    }
+    fn proficiency(&self, class: u32) -> Option<u32> {
+        Self::read(|l| l.player_proficiency(class), |r| r.proficiency(class)).flatten()
+    }
+    fn rep_rank(&self, faction: u32) -> u8 {
+        Self::read(|l| l.player_rep_rank(faction), |r| r.rep_rank(faction)).unwrap_or(0)
+    }
+    fn can_dual_wield(&self) -> bool {
+        Self::read(|l| l.player_can_dual_wield(), |r| r.can_dual_wield).unwrap_or(false)
+    }
+    fn honor_rank(&self) -> u8 {
+        self.fields().honor_rank
+    }
+    fn pvp_medals(&self) -> u32 {
+        self.fields().pvp_medals
+    }
+    fn class_flags(&self) -> u32 {
+        self.fields().class_flags
+    }
+}
+
+/// The active player's level (`UNIT_FIELD_LEVEL`), read at the call.
+pub(crate) fn player_level() -> u32 {
+    super::world_loan::read_player_level()
+        .flatten()
+        .or_else(|| fixture(|r| r.level))
+        .unwrap_or(0)
 }
 
 /// [`item_usable`] by item entry: entry 0 and a template not yet answered are usable, as the
@@ -187,14 +354,20 @@ pub(super) fn item_usable_by_id(model: &super::Model, item_id: u32) -> bool {
     item_use_refusal_by_id(model, item_id).is_none()
 }
 
+/// Medal `rank` is held: bit `rank - 1` of the medal field (`0x61dcb0`); a shift past the word
+/// wraps as the x86 `shl` does.
+pub(super) fn has_medal(req: &impl ReqFields, rank: u32) -> bool {
+    req.pvp_medals() & 1u32.wrapping_shl(rank.wrapping_sub(1)) != 0
+}
+
 /// [`item_use_refusal`] by item entry: entry 0 and a template not yet answered are refused nothing.
 pub(super) fn item_use_refusal_by_id(model: &super::Model, item_id: u32) -> Option<&'static str> {
     if item_id == 0 {
         return None;
     }
-    let v = model.item_templates.get(&item_id)?;
-    item_use_refusal(v, &model.player_req, |id| {
-        model.known_spells.known_or_higher(id)
+    let v = item_record(model, item_id)?;
+    item_use_refusal(&v, &player_req(), |id| {
+        super::read_live(|l| l.spell_known_or_higher(id)).unwrap_or(false)
     })
 }
 
@@ -207,7 +380,7 @@ pub(super) fn quest_item_quality_usable(
     quality: u32,
     usable: bool,
 ) -> (i64, bool) {
-    let quality = match model.item_templates.get(&item_id) {
+    let quality = match item_record(model, item_id) {
         Some(v) if v.inventory_type == 0 => -1,
         _ => i64::from(quality),
     };
@@ -221,7 +394,7 @@ pub(super) fn quest_item_quality_usable(
 /// An unpushed state (level 0) declines to judge, answering usable.
 pub fn item_usable(
     v: &ItemTemplateView,
-    req: &PlayerReqState,
+    req: &impl ReqFields,
     knows_spell: impl Fn(u32) -> bool,
 ) -> bool {
     item_use_refusal(v, req, knows_spell).is_none()
@@ -231,23 +404,26 @@ pub fn item_usable(
 /// for the proficiency leg, `ERR_CANT_USE_ITEM` (`0xa9`) for every other.
 pub fn item_use_refusal(
     v: &ItemTemplateView,
-    req: &PlayerReqState,
+    req: &impl ReqFields,
     knows_spell: impl Fn(u32) -> bool,
 ) -> Option<&'static str> {
     const CANT_USE: Option<&str> = Some("ERR_CANT_USE_ITEM");
-    if req.level == 0 {
+    let level = req.level();
+    if level == 0 {
         return None;
     }
-    if v.required_level > req.level {
+    if v.required_level > level {
         return CANT_USE;
     }
-    if req.class_id == 0 || v.allowable_class as u32 & (1 << (req.class_id - 1)) == 0 {
+    let class_id = req.class_id();
+    if class_id == 0 || v.allowable_class as u32 & (1 << (class_id - 1)) == 0 {
         return CANT_USE;
     }
-    if req.race_id == 0 || v.allowable_race as u32 & (1 << (req.race_id - 1)) == 0 {
+    let race_id = req.race_id();
+    if race_id == 0 || v.allowable_race as u32 & (1 << (race_id - 1)) == 0 {
         return CANT_USE;
     }
-    if let Some(&mask) = req.proficiency.get(&v.class) {
+    if let Some(mask) = req.proficiency(v.class) {
         if v.class < 17 && mask != 0 && mask & (1 << v.subclass) == 0 {
             return Some("ERR_PROFICIENCY_NEEDED");
         }
@@ -256,9 +432,8 @@ pub fn item_use_refusal(
     if v.required_skill != 0
         && v.flags & 0x2004_0000 == 0
         && req
-            .skills
-            .get(&v.required_skill)
-            .is_none_or(|&val| val < v.required_skill_rank)
+            .skill(v.required_skill)
+            .is_none_or(|val| val < v.required_skill_rank)
     {
         return CANT_USE;
     }
@@ -266,21 +441,16 @@ pub fn item_use_refusal(
     if v.required_spell != 0 && !knows_spell(v.required_spell) {
         return CANT_USE;
     }
-    if v.required_honor_rank != 0 && u32::from(req.honor_rank) < v.required_honor_rank {
+    if v.required_honor_rank != 0 && u32::from(req.honor_rank()) < v.required_honor_rank {
         return CANT_USE;
     }
-    if v.required_city_rank != 0 {
+    if v.required_city_rank != 0 && !has_medal(req, v.required_city_rank) {
         return CANT_USE;
     }
-    if v.required_rep_faction != 0 {
-        let rank = req
-            .rep_ranks
-            .get(&v.required_rep_faction)
-            .copied()
-            .unwrap_or(0);
-        if u32::from(rank) < v.required_rep_rank {
-            return CANT_USE;
-        }
+    if v.required_rep_faction != 0
+        && u32::from(req.rep_rank(v.required_rep_faction)) < v.required_rep_rank
+    {
+        return CANT_USE;
     }
     None
 }
@@ -299,6 +469,20 @@ pub struct ItemSetView {
     pub required_skill: u32,
     pub required_skill_rank: u32,
     pub required_skill_name: Option<String>,
+    /// The members whose name is still asked, which the tooltip's item callback waits on (`0x62ba29`).
+    pub pending: Vec<u32>,
+}
+
+/// The set block for `set_id` read at the call through the lent view; with none lent, a test's or a capture fixture's.
+pub(crate) fn item_set(lua: &mlua::Lua, model: &super::Model, set_id: u32) -> Option<ItemSetView> {
+    let global = |key: &str| crate::strings::global(lua, key);
+    let live = super::read_live(|l| l.item_set(set_id, &global));
+    #[cfg(any(test, feature = "fixtures"))]
+    if live.is_none() {
+        return model.item_sets.get(&set_id).cloned();
+    }
+    let _ = model;
+    live.flatten()
 }
 
 /// One `ItemSet.dbc` member: its id, and its name and slot type once its template is cached.
@@ -321,78 +505,283 @@ impl ItemSetMember {
     }
 }
 
+/// Item `id`'s record read from the item cache at the call through the lent view (`0x67ca30`), without the tooltip's lines and without an ask; a record the cache misses is a test's or a capture fixture's.
+pub(crate) fn item_record(model: &super::Model, id: u32) -> Option<ItemTemplateView> {
+    read_record(model, id, None)
+}
+
+/// [`item_record`] with the lines only the tooltip prints, built with the VM's strings: the trigger spells' `$`-text and the reputation requirement.
+pub(crate) fn item_tooltip_record(
+    lua: &mlua::Lua,
+    model: &super::Model,
+    id: u32,
+) -> Option<ItemTemplateView> {
+    let global = |key: &str| crate::strings::global(lua, key);
+    read_record(model, id, Some(&global))
+}
+
+/// Whether item `id`'s record is cached at the call.
+pub(crate) fn item_record_cached(model: &super::Model, id: u32) -> bool {
+    item_record(model, id).is_some()
+}
+
+fn read_record(
+    model: &super::Model,
+    id: u32,
+    tooltip: Option<super::GlobalStrings<'_>>,
+) -> Option<ItemTemplateView> {
+    if id == 0 {
+        return None;
+    }
+    let live = super::read_live(|l| l.item_record(id, tooltip))
+        .flatten()
+        .flatten();
+    #[cfg(any(test, feature = "fixtures"))]
+    if live.is_none() {
+        return model.item_templates.get(&id).cloned();
+    }
+    let _ = model;
+    live
+}
+
+/// The cache read's query of a missed record (`0x67ca30`), through the lent view; with none lent, a test's ask list.
+pub(crate) fn ask_item_record(model: &mut super::Model, id: u32) {
+    if id == 0 {
+        return;
+    }
+    let lent = super::read_live(|l| l.ask_item_record(id)).is_some();
+    #[cfg(any(test, feature = "fixtures"))]
+    if !lent {
+        model.item_stat_asks.insert(id);
+    }
+    let _ = (model, lent);
+}
+
+/// A callback the UI leaves on an item record it asked for, run in ask order with every other subsystem's when the record lands (`0x67ca30`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemRecordWait {
+    /// The currency list build's, once per record (`0x5b01d7`).
+    Currency,
+    /// The socket window's existing gem, one per ask (`0x5c5236`, `0x5c5402`).
+    Socket,
+    /// An item tooltip's, once per tooltip and record (`0x6278e5`).
+    Tooltip(crate::widget::FrameHandle),
+    /// A random dungeon reward's, one per ask (`0x557c8d`).
+    LfgReward,
+    /// A quest panel row's, one per `GetQuestItemInfo` or `SetQuestItem` ask (`0x58d26d`).
+    QuestItem,
+    /// A quest tooltip's, one per build (`0x622984`).
+    QuestTooltip(crate::widget::FrameHandle),
+    /// `AutoEquipCursorItem`'s, which equips the held item again if it is still that item (`0x6dfd99` -> `0x6dbbe0`).
+    AutoEquip,
+    /// An item swap kept for the record of the item it equips, one per swap (`0x6dfa1d`).
+    Swap(super::container::ContainerMove),
+    /// A trade slot's read, one per `GetTradeTargetItemInfo` or `GetTradePlayerItemInfo` miss (`0x587ce4`, `0x587fe0`).
+    Trade,
+    /// The ammo slot's texture or quality read, one per miss (`0x5e9c69`, `0x5ea0ca`).
+    Inventory,
+}
+
+impl ItemRecordWait {
+    /// Whether a second ask with this callback and argument adds none (`0x67cae8`).
+    pub fn once(self) -> bool {
+        matches!(self, Self::Currency | Self::Tooltip(_))
+    }
+}
+
+/// Leave `wait` on item `id`'s record, through the lent view; with none lent, on a test's list.
+pub(crate) fn wait_item_record(model: &mut super::Model, id: u32, wait: ItemRecordWait) {
+    if id == 0 {
+        return;
+    }
+    let lent = super::write_live(|l| l.wait_item_record(id, wait)).unwrap_or(false);
+    #[cfg(any(test, feature = "fixtures"))]
+    if !lent && !(wait.once() && model.item_record_waits.contains(&(id, wait))) {
+        model.item_record_waits.push((id, wait));
+    }
+    let _ = (model, lent);
+}
+
 impl super::UiScript {
-    /// Stores or replaces an item's template view, clearing its ask.
+    /// One callback the UI left on item `item_id`'s record, answered or denied (`landed`): the currency list's rebuild and event (`0x5b0660`), the socket window's event (`0x5c44d0`), the tooltip's redraw (`0x626650`), the random dungeon panel's event (`0x552950`), the quest panel's (`0x58b8f0`) or the quest tooltip's rebuild (`0x61de20`); all but the currency list's run only on a found record (`0x5c44d3`, `0x552956`, `0x58b8f6`, `0x61de23`).
+    pub fn item_record_callback(&mut self, item_id: u32, landed: bool, wait: ItemRecordWait) {
+        match wait {
+            ItemRecordWait::Currency => {
+                if self.currency_record_landed(item_id) {
+                    self.fire_event("CURRENCY_DISPLAY_UPDATE", vec![]);
+                }
+            }
+            ItemRecordWait::Socket if landed => self.fire_event("SOCKET_INFO_UPDATE", vec![]),
+            ItemRecordWait::Tooltip(h) if landed => self.answer_item_wait(h, item_id),
+            ItemRecordWait::LfgReward if landed => {
+                self.fire_event("LFG_UPDATE_RANDOM_INFO", Vec::new())
+            }
+            ItemRecordWait::QuestItem if landed => self.fire_event("QUEST_ITEM_UPDATE", vec![]),
+            // `0x586080`: a found record signals `TRADE_UPDATE`.
+            ItemRecordWait::Trade if landed => self.fire_event("TRADE_UPDATE", vec![]),
+            // `0x5e7660`: a found record fires `UNIT_INVENTORY_CHANGED` with `"player"` (`0x5e7678`).
+            ItemRecordWait::Inventory if landed => self.fire_event(
+                "UNIT_INVENTORY_CHANGED",
+                vec![super::ScriptValue::Str("player".into())],
+            ),
+            ItemRecordWait::QuestTooltip(h) if landed => self.quest_tooltip_callback(h),
+            ItemRecordWait::Swap(mv) if landed => self.swap_record_landed(mv),
+            ItemRecordWait::AutoEquip if landed => {
+                let mut model = self.model_mut();
+                let held = matches!(&model.cursor, Some(super::cursor::CursorPayload::Item(i)) if i.item_id == item_id);
+                if held {
+                    super::cursor::doll::auto_equip_cursor_item(&mut model);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A test's or a capture fixture's item record, read where the cache misses it; then the record's landing callbacks.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn set_item_template(&mut self, item_id: u32, view: ItemTemplateView) {
         {
             let mut model = self.model_mut();
             model.item_stat_asks.remove(&item_id);
             model.item_templates.insert(item_id, view);
         }
-        super::socket::template_arrived(&mut self.model_mut(), item_id);
-        self.answer_item_waits(|m| m.items.contains(&item_id));
-        self.lfg_item_arrived(item_id);
+        self.item_record_landed(item_id);
     }
 
-    /// Asks for the templates of `ids` the store lacks, for the trade-skill list,
-    /// whose link verbs never query: the reference has them cached before the list shows.
-    pub fn ask_item_templates(&mut self, ids: impl IntoIterator<Item = u32>) {
-        let mut model = self.model_mut();
-        for id in ids {
-            if id != 0 && !model.item_templates.contains_key(&id) {
-                model.item_stat_asks.insert(id);
-            }
+    /// Item `item_id`'s record landed where no view is lent: the callbacks a test left on it run in ask order.
+    #[cfg(any(test, feature = "fixtures"))]
+    pub fn item_record_landed(&mut self, item_id: u32) {
+        let waits: Vec<ItemRecordWait> = {
+            let mut model = self.model_mut();
+            let mut taken = Vec::new();
+            model.item_record_waits.retain(|&(id, w)| {
+                if id == item_id {
+                    taken.push(w);
+                }
+                id != item_id
+            });
+            taken
+        };
+        for wait in waits {
+            self.item_record_callback(item_id, true, wait);
         }
     }
 
-    /// Drains the ids read or asked for that the store did not hold.
+    /// Drains a test's record asks, made where no view is lent.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn take_item_stat_asks(&mut self) -> Vec<u32> {
         drain_set!(self, item_stat_asks)
     }
 
-    /// Stores or replaces a set's view, re-pushed as member names resolve.
+    /// A test's or a capture fixture's set block, read where no view is lent.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn set_item_set(&mut self, set_id: u32, view: ItemSetView) {
-        {
-            let mut model = self.model_mut();
-            model.item_set_asks.remove(&set_id);
-            model.item_sets.insert(set_id, view);
-        }
-        self.answer_item_waits(|m| m.sets.contains(&set_id));
+        self.model_mut().item_sets.insert(set_id, view);
     }
 
-    /// Drains the set ids the renderer asked for that the store did not hold.
-    pub fn take_item_set_asks(&mut self) -> Vec<u32> {
-        drain_set!(self, item_set_asks)
+    /// An item name landed in the name cache (`SMSG_ITEM_NAME_QUERY_RESPONSE`): every tooltip whose set block waited on it renders again, as the set block's cache callback does (`0x62ba29`).
+    pub fn item_name_landed(&mut self, item_id: u32) {
+        self.answer_item_waits(|m| m.names.contains(&item_id));
     }
 
-    /// Pushes the whole `ItemRandomProperties` table once, at load: a clicked tooltip cannot
-    /// repaint on a late answer.
-    pub fn set_random_properties(
-        &mut self,
-        rows: std::collections::HashMap<u32, super::RandomPropertyView>,
-    ) {
-        set_field!(self, random_properties, rows);
-    }
-
-    /// Pushes the `ItemRandomSuffix` names once, at load.
-    pub fn set_random_suffixes(&mut self, rows: std::collections::HashMap<u32, RandomSuffixView>) {
-        set_field!(self, random_suffixes, rows);
-    }
-
-    /// Pushes the two scaling tables whole, once at load.
-    pub fn set_scaling_tables(&mut self, tables: super::ScalingTables) {
-        set_field!(self, scaling, tables);
-    }
-
-    /// Push `SpellItemEnchantment.dbc` whole: a link can name any row.
-    pub fn set_enchant_rows(&mut self, rows: std::collections::HashMap<u32, EnchantRowView>) {
-        set_field!(self, enchant_rows, rows);
-    }
-
-    /// Pushes the player state the red lines compare against.
+    /// The requirement state a call reads while the live view holds no active player: a test's or a capture fixture's player.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn set_player_req_state(&mut self, state: PlayerReqState) {
-        set_field!(self, player_req, state);
+        FIXTURE_PLAYER.with(|f| *f.borrow_mut() = Some(state));
     }
+}
+
+/// The client's loaded item tables, read in place at the call: `ItemRandomProperties`, `ItemRandomSuffix`, `SpellItemEnchantment` and the two scaling tables.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ItemTables {
+    pub random_properties: std::collections::HashMap<u32, super::RandomPropertyView>,
+    pub random_suffixes: std::collections::HashMap<u32, RandomSuffixView>,
+    pub rand_prop_points: std::collections::HashMap<u32, RandPropPointsView>,
+    pub enchant_rows: std::collections::HashMap<u32, EnchantRowView>,
+    pub scaling: super::ScalingTables,
+}
+
+/// One `RandPropPoints.dbc` row (`0x7075a0`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RandPropPointsView {
+    pub epic: [i32; 5],
+    pub superior: [i32; 5],
+    pub good: [i32; 5],
+}
+
+impl ItemTables {
+    /// The random-suffix point budget for an item object (`0x7075a0`, slot bucket `0x707500`):
+    /// looked up by item level, indexed by quality (4 epic, 3 superior, 2 good) and inventory-type
+    /// slot bucket (`0..=4`). Other qualities, unmapped inventory types and missing rows answer 0.
+    pub(super) fn rand_prop_points(
+        &self,
+        item_level: u32,
+        quality: u32,
+        inventory_type: u32,
+    ) -> i32 {
+        let slot = match inventory_type {
+            1 | 4 | 5 | 7 | 17 | 20 => 0,
+            3 | 6 | 8 | 10 | 12 => 1,
+            2 | 9 | 11 | 14 | 16 | 23 => 2,
+            13 | 21 | 22 => 3,
+            15 | 25 | 26 => 4,
+            _ => return 0,
+        };
+        let Some(row) = self.rand_prop_points.get(&item_level) else {
+            return 0;
+        };
+        match quality {
+            4 => row.epic[slot],
+            3 => row.superior[slot],
+            2 => row.good[slot],
+            _ => 0,
+        }
+    }
+}
+
+/// `f` over the item tables through the lent view; empty tables with none lent.
+pub(crate) fn with_item_tables<R>(f: impl FnOnce(&ItemTables) -> R) -> R {
+    let mut f = Some(f);
+    let lent = super::read_live(|l| l.item_tables().map(|t| f.take().map(|f| f(t))))
+        .flatten()
+        .flatten();
+    match (lent, f) {
+        (Some(r), _) => r,
+        (None, Some(f)) => f(&ItemTables::default()),
+        (None, None) => unreachable!("the tables call runs once"),
+    }
+}
+
+/// The item's name with its roll's suffix (`0x706d70`), through `ITEM_SUFFIX_TEMPLATE`.
+pub(crate) fn rolled_name(lua: &mlua::Lua, name: &str, roll: i32) -> String {
+    match (
+        roll_suffix(roll),
+        crate::strings::global(lua, "ITEM_SUFFIX_TEMPLATE"),
+    ) {
+        (Some(sfx), Some(t)) => crate::strings::fill(
+            &t,
+            &[crate::strings::Arg::S(name), crate::strings::Arg::S(&sfx)],
+        ),
+        _ => name.to_string(),
+    }
+}
+
+/// A roll's name suffix (`0x706d70`): a positive id's non-empty suffix, a negative id's `ItemRandomSuffix` name, empty for a missing row.
+pub(crate) fn roll_suffix(roll: i32) -> Option<String> {
+    with_item_tables(|t| match roll {
+        1.. => t
+            .random_properties
+            .get(&(roll as u32))
+            .map(|r| r.suffix.clone())
+            .filter(|s| !s.is_empty()),
+        0 => None,
+        _ => Some(
+            t.random_suffixes
+                .get(&roll.unsigned_abs())
+                .map(|r| r.name.clone())
+                .unwrap_or_default(),
+        ),
+    })
 }
 
 /// One `ItemRandomSuffix` row.
@@ -405,9 +794,11 @@ pub struct RandomSuffixView {
 }
 
 impl RandomSuffixView {
-    /// The amount of enchant `index` (`0x707650`): its share of the seed's low word, truncated.
-    pub(super) fn value(&self, index: usize, seed: i32) -> i32 {
-        (self.allocation[index] as f32 * 0.0001 * f32::from(seed as u16)) as i32
+    /// The amount of enchant `index` (`0x707650`): `fild` allocation, `fmul` the `f32` `0.0001` at
+    /// `0x9e8cd0`, `fimul` `points` in one 53-bit x87 expression (preserved by `D3DCREATE_FPU_PRESERVE`
+    /// in D3D device creation), `fst` to `f32` once, then truncate.
+    pub(super) fn value(&self, index: usize, points: i32) -> i32 {
+        ((self.allocation[index] as f64 * f64::from(0.0001_f32) * points as f64) as f32) as i32
     }
 }
 
@@ -503,12 +894,14 @@ fn parse_item_arg(v: &Value) -> mlua::Result<(i64, ItemLinkFields)> {
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     super::item_verbs::install(lua)?;
     // IsDressableItem(itemID | "name" | "link") (`0x517530`): 1 for a cached template with an
-    // InventoryType, or a recipe whose product has one; nil otherwise. Each cache miss, the
-    // product's too, asks and answers nil, so the next click finds it.
+    // InventoryType, or a recipe whose product has one; nil otherwise. A cache miss, the
+    // product's too, answers nil.
     lua.globals().set(
         "IsDressableItem",
         lua.create_function(|lua, arg: Value| {
-            let mut model = crate::script::model_mut_of(lua);
+            let model = lua
+                .app_data_ref::<crate::script::ModelCell>()
+                .expect("model app_data");
             let id = match &arg {
                 Value::Integer(i) => *i as u32,
                 Value::Number(n) => *n as i64 as u32,
@@ -517,26 +910,16 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 }
                 _ => 0,
             };
-            let Some((wearable, product)) = model
-                .item_templates
-                .get(&id)
-                .map(|v| (v.inventory_type != 0, v.recipe_creates))
+            // Both reads pass no callback (`0x517530`): a miss answers nil and asks nothing.
+            let Some((wearable, product)) =
+                item_record(&model, id).map(|v| (v.inventory_type != 0, v.recipe_creates))
             else {
-                if id != 0 {
-                    model.item_stat_asks.insert(id);
-                }
                 return Ok(super::binding_abi::flag(false));
             };
             if wearable || product == 0 {
                 return Ok(super::binding_abi::flag(wearable));
             }
-            let makes = model
-                .item_templates
-                .get(&product)
-                .map(|v| v.inventory_type != 0);
-            if makes.is_none() {
-                model.item_stat_asks.insert(product);
-            }
+            let makes = item_record(&model, product).map(|v| v.inventory_type != 0);
             Ok(super::binding_abi::flag(makes == Some(true)))
         })?,
     )?;
@@ -586,30 +969,15 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 return Ok(MultiValue::new()); // no record holds a negative or past-u32 id
             };
             let (view, suffix, level) = {
-                let mut model = crate::script::model_mut_of(lua);
-                let v = model.item_templates.get(&item_id).cloned();
-                if v.is_none() && item_id != 0 {
-                    model.item_stat_asks.insert(item_id);
-                }
+                let model = lua
+                    .app_data_ref::<crate::script::ModelCell>()
+                    .expect("model app_data");
+                // Read with no callback (`0x516cec`-`0x516d01`): a miss asks nothing.
+                let v = item_record(&model, item_id);
                 // The name takes the link's random property (`0x706d70`): a positive id's
                 // non-empty suffix, a negative id's `ItemRandomSuffix` name, empty for a missing row.
-                let rp = fields.random_property;
-                let suffix = match rp {
-                    1.. => model
-                        .random_properties
-                        .get(&(rp as u32))
-                        .map(|r| r.suffix.clone())
-                        .filter(|s| !s.is_empty()),
-                    0 => None,
-                    _ => Some(
-                        model
-                            .random_suffixes
-                            .get(&rp.unsigned_abs())
-                            .map(|r| r.name.clone())
-                            .unwrap_or_default(),
-                    ),
-                };
-                (v, suffix, model.player_req.level)
+                let suffix = roll_suffix(fields.random_property);
+                (v, suffix, player_level())
             };
             let Some(v) = view else {
                 return Ok(MultiValue::new());
@@ -654,6 +1022,56 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 mod tests {
     use super::{item_usable, ItemTemplateView, PlayerReqState};
     use crate::script::UiScript;
+
+    /// A record's UI callbacks keep their ask order; the socket window's, the random dungeon rewards' and the quest panel's add one per ask, the currency build's and a tooltip's one per record (`0x67cae8`), and the socket window's fires with the window closed (`0x5c44d0`).
+    #[test]
+    fn record_callbacks_keep_ask_order_and_once_flags() {
+        use super::{wait_item_record, ItemRecordWait as W};
+        let mut s = UiScript::new().unwrap();
+        s.run(
+            "LOG = {} local f = CreateFrame('Frame')              f:RegisterEvent('SOCKET_INFO_UPDATE') f:RegisterEvent('LFG_UPDATE_RANDOM_INFO') f:RegisterEvent('QUEST_ITEM_UPDATE') f:SetScript('OnEvent', function(_, e) LOG[#LOG + 1] = e end)",
+        )
+        .unwrap();
+        {
+            let mut model = s.model_mut();
+            let asks = [
+                W::Socket,
+                W::LfgReward,
+                W::QuestItem,
+                W::Socket,
+                W::Currency,
+                W::Currency,
+                W::QuestItem,
+            ];
+            for w in asks {
+                wait_item_record(&mut model, 7, w);
+            }
+            assert_eq!(
+                model.item_record_waits,
+                [
+                    (7, W::Socket),
+                    (7, W::LfgReward),
+                    (7, W::QuestItem),
+                    (7, W::Socket),
+                    (7, W::Currency),
+                    (7, W::QuestItem)
+                ]
+            );
+        }
+        s.set_item_template(7, ItemTemplateView::default());
+        let log: Vec<String> = s.eval("return LOG").unwrap();
+        assert_eq!(
+            log,
+            [
+                "SOCKET_INFO_UPDATE",
+                "LFG_UPDATE_RANDOM_INFO",
+                "QUEST_ITEM_UPDATE",
+                "SOCKET_INFO_UPDATE",
+                "QUEST_ITEM_UPDATE"
+            ]
+        );
+        assert!(s.model_ref().item_record_waits.is_empty());
+    }
 
     /// The proficiency leg writes message 8; every other leg writes `0xa9`.
     #[test]
@@ -704,35 +1122,37 @@ mod tests {
 
     #[test]
     fn a_known_higher_rank_of_the_required_spell_passes_the_gate() {
-        let mut s = UiScript::new().unwrap();
-        s.set_player_req_state(PlayerReqState {
-            level: 40,
-            class_id: 1,
-            race_id: 1,
-            ..Default::default()
-        });
-        s.set_item_template(
-            7,
-            ItemTemplateView {
-                allowable_class: -1,
-                allowable_race: -1,
-                required_spell: 100,
+        crate::script::live::lending(&mut crate::script::live::TestView::default(), || {
+            let mut s = UiScript::new().unwrap();
+            s.set_player_req_state(PlayerReqState {
+                level: 40,
+                class_id: 1,
+                race_id: 1,
                 ..Default::default()
-            },
-        );
-        // 100 → 101 → 102, with 500 outside the chain.
-        s.set_next_ranks(std::collections::HashMap::from([(100, 101), (101, 102)]));
-        s.set_known_spells([101]);
-        assert!(s.item_usable(7), "rank 2 known, rank 1 required");
-        s.set_known_spells([102]);
-        assert!(s.item_usable(7), "the walk runs past the unknown rank 2");
-        s.set_known_spells([100]);
-        assert!(s.item_usable(7), "the required rank itself");
-        s.set_known_spells([500]);
-        assert!(!s.item_usable(7), "no rank of the chain known");
-        s.set_next_ranks(std::collections::HashMap::new());
-        s.set_known_spells([101]);
-        assert!(!s.item_usable(7), "no chain, no higher rank");
+            });
+            s.set_item_template(
+                7,
+                ItemTemplateView {
+                    allowable_class: -1,
+                    allowable_race: -1,
+                    required_spell: 100,
+                    ..Default::default()
+                },
+            );
+            // 100 → 101 → 102, with 500 outside the chain.
+            s.set_next_ranks(std::collections::HashMap::from([(100, 101), (101, 102)]));
+            s.set_known_spells([101]);
+            assert!(s.item_usable(7), "rank 2 known, rank 1 required");
+            s.set_known_spells([102]);
+            assert!(s.item_usable(7), "the walk runs past the unknown rank 2");
+            s.set_known_spells([100]);
+            assert!(s.item_usable(7), "the required rank itself");
+            s.set_known_spells([500]);
+            assert!(!s.item_usable(7), "no rank of the chain known");
+            s.set_next_ranks(std::collections::HashMap::new());
+            s.set_known_spells([101]);
+            assert!(!s.item_usable(7), "no chain, no higher rank");
+        });
     }
 
     #[test]
@@ -838,9 +1258,15 @@ mod tests {
         req.honor_rank = 3;
         assert!(item_usable(&v, &req, knows_none));
 
+        // Medal 2 is bit 1 of the medal field (`0x6dc4f3`).
         let mut v = base_item.clone();
-        v.required_city_rank = 1;
+        v.required_city_rank = 2;
         assert!(!item_usable(&v, &base_req, knows_none));
+        let mut req = base_req.clone();
+        req.pvp_medals = 0b01;
+        assert!(!item_usable(&v, &req, knows_none));
+        req.pvp_medals = 0b10;
+        assert!(item_usable(&v, &req, knows_none));
 
         // An unknown faction is rank 0.
         let mut v = base_item.clone();
@@ -860,10 +1286,13 @@ mod tests {
     }
 
     #[test]
-    fn miss_records_ask_and_push_serves_the_stats() {
+    fn a_miss_asks_nothing_and_a_push_serves_the_stats() {
         let mut s = UiScript::new().unwrap();
         assert!(s.eval::<bool>("return GetItemInfo(25) == nil").unwrap());
-        assert_eq!(s.take_item_stat_asks(), vec![25]);
+        assert!(
+            s.take_item_stat_asks().is_empty(),
+            "read with no callback (`0x516d01`)"
+        );
 
         s.set_item_template(
             25,
@@ -882,7 +1311,6 @@ mod tests {
             .eval("local n, _, q = GetItemInfo(25) return n, q")
             .unwrap();
         assert_eq!((name.as_str(), quality), ("Worn Shortsword", 1));
-        assert!(s.take_item_stat_asks().is_empty(), "push cleared the ask");
         // Id 0 records no ask.
         assert!(s.eval::<bool>("return GetItemInfo(0) == nil").unwrap());
         assert!(s.take_item_stat_asks().is_empty());
@@ -1025,7 +1453,7 @@ mod get_item_info_tests {
     }
 
     #[test]
-    fn an_uncached_id_returns_nothing_and_records_the_ask() {
+    fn an_uncached_id_returns_nothing_and_asks_nothing() {
         let mut s = UiScript::new().unwrap();
         assert_eq!(
             s.arity("GetItemInfo(2589)").unwrap(),
@@ -1033,7 +1461,10 @@ mod get_item_info_tests {
             "an unseen template returns NO values"
         );
         assert!(s.eval::<bool>("return (GetItemInfo(2589)) == nil").unwrap());
-        assert_eq!(s.take_item_stat_asks(), vec![2589], "the ask was recorded");
+        assert!(
+            s.take_item_stat_asks().is_empty(),
+            "no callback, no query (`0x67ca5d`)"
+        );
 
         s.set_item_template(
             2589,
@@ -1048,7 +1479,6 @@ mod get_item_info_tests {
             "Linen Cloth",
             "the app's push answers the next read"
         );
-        assert!(s.take_item_stat_asks().is_empty(), "the push cleared it");
 
         // Id 0 and a negative id record no ask.
         assert_eq!(s.arity("GetItemInfo(0)").unwrap(), 0);

@@ -1,3 +1,4 @@
+use crate::messages::move_flags as mf;
 use anyhow::{anyhow, bail, Context, Result};
 use benilla_srp::vanilla_header::ProofSeed;
 use benilla_srp::wotlk_header::WotlkHeaderCrypto;
@@ -5,13 +6,14 @@ use benilla_srp::{NormalizedString, SESSION_KEY_LENGTH};
 
 use crate::messages::{self, opcode, Character, MoveMode, ServerPacket};
 use crate::transport::Conn;
+use crate::warden::{SharedWarden, WardenLink};
 use crate::SessionEvent;
 
 use super::cipher::Crypto;
-use super::movement::{client_uptime_ms, movement_info, MOVEMENT_FLAG_FORWARD};
+use super::movement::{client_uptime_ms, movement_info};
 use super::reader::WorldReader;
 use super::writer::WorldWriter;
-use super::{recv_packet, recv_raw, send_packet};
+use super::{recv_raw, send_packet};
 
 /// Read timeout through `player_login`, where each step awaits one reply.
 const HANDSHAKE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -19,12 +21,6 @@ const HANDSHAKE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 /// Read timeout in the login queue, where updates can be minutes apart. Deviation: the reference
 /// waits forever; a bound tells a server that died mid-queue from a long wait.
 const QUEUE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
-
-/// The server requires Warden. Deviation: benilla does not implement it; vmangos ships with it
-/// off (`Warden.WinEnabled`, `Warden.OSXEnabled`). vmangos kicks a client that leaves a Warden
-/// request unanswered for 30 s (`Warden.cpp`), so the connect refuses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WardenRequired;
 
 /// The world server refused the session. Its code is from `messages`' `AUTH_*` block, not
 /// [`crate::AuthReject`]'s, whose numbers overlap with unrelated meanings.
@@ -45,23 +41,14 @@ impl std::fmt::Display for WorldAuthReject {
 
 impl std::error::Error for WorldAuthReject {}
 
-impl std::fmt::Display for WardenRequired {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "this server requires the Warden anticheat, which benilla does not implement"
-        )
-    }
-}
-
-impl std::error::Error for WardenRequired {}
-
 /// The packets the glue acts on that can arrive on the link before the world stream starts: the
 /// server's cache version (sent after the authentication), which the `.wdb` files are checked
-/// against, and the account's account-data times and bytes, the realm split state and the paid
+/// against, the account's tutorial flags, whose handler the reference registers at client start
+/// (`0x404192`), and the account's account-data times and bytes, the realm split state and the paid
 /// character services' results, which the character screen asks for.
-const GLUE_KEPT: [u16; 8] = [
+const GLUE_KEPT: [u16; 9] = [
     opcode::SMSG_CLIENTCACHE_VERSION,
+    opcode::SMSG_TUTORIAL_FLAGS,
     opcode::SMSG_ACCOUNT_DATA_TIMES,
     opcode::SMSG_UPDATE_ACCOUNT_DATA,
     opcode::SMSG_REALM_SPLIT,
@@ -79,7 +66,7 @@ pub struct WorldSession {
     /// The language chat sends speak, the character's faction tongue: vmangos drops chat, even
     /// dot-commands, in a language the character does not know.
     chat_language: u32,
-    /// `SMSG_TUTORIAL_FLAGS` when it lands during the handshake rather than in the world stream.
+    /// `SMSG_TUTORIAL_FLAGS` when it lands before the world stream, for the world entry.
     tutorial_flags: Option<Vec<u8>>,
     /// What the glue acts on that arrived on the link outside the world stream ([`GLUE_KEPT`]),
     /// decoded, for [`Self::take_glue_events`].
@@ -89,6 +76,8 @@ pub struct WorldSession {
     /// The unit our movement packets name: the last `CMSG_SET_ACTIVE_MOVER`, handed on to the
     /// split writer. AzerothCore drops a move whose packed guid is not its mover.
     mover: u64,
+    /// The connection's Warden, shared with both halves of a split.
+    warden: SharedWarden,
 }
 
 /// What the connection learned that outlives one character's world session, carried by the read
@@ -109,6 +98,8 @@ pub(super) struct LinkFacts {
     /// applies it to add-on records that outlive the world session, so every login on the link
     /// reads it.
     addon_info: Option<Vec<u8>>,
+    /// Full `SMSG_ADDON_INFO` records (keys + URLs) for `.pub` / `.url` persistence (`0x5f79a0`).
+    addon_records: Option<Vec<messages::AddonInfoRecord>>,
 }
 
 /// The server seed of `SMSG_AUTH_CHALLENGE`, whose body is `u32 1`, the seed, then 32 bytes of
@@ -230,9 +221,11 @@ impl WorldSession {
             glue_events: Vec::new(),
             cast_counter: Default::default(),
             mover: 0,
+            warden: WardenLink::shared(&session_key),
         };
 
-        // AUTH_RESPONSE is not always first, so others are skipped; Warden data ends the connect.
+        // AUTH_RESPONSE is not always first, so others are skipped; Warden data is answered in
+        // place by the read.
         loop {
             let packet = session.recv_glue().await?;
             match packet {
@@ -272,9 +265,6 @@ impl WorldSession {
                 ServerPacket::AuthResponse { result, .. } => {
                     return Err(WorldAuthReject { code: result }.into())
                 }
-                ServerPacket::Other {
-                    opcode: opcode::SMSG_WARDEN_DATA,
-                } => return Err(WardenRequired.into()),
                 _ => continue,
             }
         }
@@ -298,12 +288,13 @@ impl WorldSession {
         self.link.expansion
     }
 
-    /// The tutorial bank captured during the login handshake, if any.
+    /// The tutorial flags read before the world stream since the last take, if any.
     pub fn take_tutorial_flags(&mut self) -> Option<Vec<u8>> {
         self.tutorial_flags.take()
     }
 
-    /// The [`GLUE_KEPT`] packets read since the last take, in arrival order.
+    /// The [`GLUE_KEPT`] packets read since the last take, in arrival order, but the tutorial flags
+    /// ([`Self::take_tutorial_flags`]).
     pub fn take_glue_events(&mut self) -> Vec<SessionEvent> {
         std::mem::take(&mut self.glue_events)
     }
@@ -314,6 +305,9 @@ impl WorldSession {
             ServerPacket::ClientCacheVersion { version } => {
                 self.glue_events
                     .push(SessionEvent::ClientCacheVersion { version: *version });
+            }
+            ServerPacket::TutorialFlags(flags) => {
+                self.tutorial_flags = Some(flags.bytes.clone());
             }
             ServerPacket::AccountDataTimes(t) => {
                 self.glue_events
@@ -433,20 +427,26 @@ impl WorldSession {
     }
 
     /// One packet of the handshake or the roster: the auth response and the character list parsed,
-    /// every other packet left as [`ServerPacket::Other`].
+    /// every other packet left as [`ServerPacket::Other`]. Warden data is answered here.
     async fn recv_glue(&mut self) -> Result<ServerPacket> {
         let (opcode, body) = recv_raw(&mut self.stream, Some(&mut self.crypto.decrypter)).await?;
         match opcode {
+            opcode::SMSG_WARDEN_DATA => {
+                self.on_warden(&body)?;
+                Ok(ServerPacket::Other { opcode })
+            }
             opcode::SMSG_AUTH_RESPONSE => messages::parse_auth_response_wotlk(&body)
                 .map_err(|e| anyhow!("parsing SMSG_AUTH_RESPONSE: {e}")),
             opcode::SMSG_CHAR_ENUM => messages::parse_server(opcode, &body)
                 .map_err(|e| anyhow!("parsing SMSG_CHAR_ENUM: {e}")),
             // Kept for every login on the link; a body that does not parse is skipped.
             opcode::SMSG_ADDON_INFO => {
-                if let Ok(ServerPacket::AddonInfo { statuses, .. }) =
-                    messages::parse_server(opcode, &body)
+                if let Ok(ServerPacket::AddonInfo {
+                    statuses, records, ..
+                }) = messages::parse_server(opcode, &body)
                 {
                     self.link.addon_info = Some(statuses);
+                    self.link.addon_records = Some(records);
                 }
                 Ok(ServerPacket::Other { opcode })
             }
@@ -460,20 +460,34 @@ impl WorldSession {
         }
     }
 
-    /// Read + decrypt + parse one server packet (blocking) — the native twin of
-    /// [`Self::recv_async`].
+    /// [`Self::recv_async`], blocking.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn recv(&mut self) -> Result<ServerPacket> {
         futures_lite::future::block_on(self.recv_async())
     }
 
-    /// Read + decrypt + parse one server packet.
+    /// Read + decrypt + parse one server packet, answering any Warden data on the way.
     pub async fn recv_async(&mut self) -> Result<ServerPacket> {
-        let packet = recv_packet(&mut self.stream, Some(&mut self.crypto.decrypter)).await?;
+        let packet = loop {
+            let (opcode, body) =
+                recv_raw(&mut self.stream, Some(&mut self.crypto.decrypter)).await?;
+            if opcode == opcode::SMSG_WARDEN_DATA {
+                self.on_warden(&body)?;
+                continue;
+            }
+            break messages::parse_server(opcode, &body).map_err(|e| super::Unparsed {
+                opcode,
+                reason: e.to_string(),
+            })?;
+        };
         self.keep_glue(&packet);
         // `SMSG_ADDON_INFO` can reach any of the handshake's read loops, so it is caught here.
-        if let ServerPacket::AddonInfo { statuses, .. } = &packet {
+        if let ServerPacket::AddonInfo {
+            statuses, records, ..
+        } = &packet
+        {
             self.link.addon_info = Some(statuses.clone());
+            self.link.addon_records = Some(records.clone());
         }
         Ok(packet)
     }
@@ -494,6 +508,41 @@ impl WorldSession {
     /// real, as vmangos stays silent when it rejects the addon block (`WorldSocket.cpp:447`).
     pub fn addon_info(&self) -> Option<&[u8]> {
         self.link.addon_info.as_deref()
+    }
+
+    /// Full `SMSG_ADDON_INFO` records received on this connection, for `.pub` / `.url` persistence.
+    pub fn addon_records(&self) -> Option<&[messages::AddonInfoRecord]> {
+        self.link.addon_records.as_deref()
+    }
+
+    /// One `SMSG_WARDEN_DATA` read in place: its scripts kept for the glue, its replies sent now. A
+    /// module or seed benilla cannot answer ends the session ([`crate::WardenRefused`]).
+    fn on_warden(&mut self, body: &[u8]) -> Result<()> {
+        let received = self
+            .warden
+            .lock()
+            .map_err(|_| anyhow!("Warden lock"))?
+            .receive(body)?;
+        self.glue_events.extend(
+            received
+                .scripts
+                .into_iter()
+                .map(|chunk| SessionEvent::WardenScript { chunk }),
+        );
+        self.flush_warden()
+    }
+
+    /// Every Warden reply waiting, sealed and sent in order.
+    fn flush_warden(&mut self) -> Result<()> {
+        let sealed = self
+            .warden
+            .lock()
+            .map_err(|_| anyhow!("Warden lock"))?
+            .seal_outgoing();
+        for body in sealed {
+            self.send(opcode::CMSG_WARDEN_DATA, &body)?;
+        }
+        Ok(())
     }
 
     /// Send a client packet (encrypted header + plaintext body).
@@ -521,15 +570,6 @@ impl WorldSession {
                 ServerPacket::CharEnum { characters } => {
                     self.link.roster_races = characters.iter().map(|c| (c.guid, c.race)).collect();
                     return Ok(characters);
-                }
-                // Warden can arm on either side of SMSG_AUTH_RESPONSE, so this step refuses it too.
-                ServerPacket::Other {
-                    opcode: opcode::SMSG_WARDEN_DATA,
-                } => return Err(WardenRequired.into()),
-                // Kept for the world entry when the server sends it this early.
-                ServerPacket::TutorialFlags(flags) => {
-                    self.tutorial_flags = Some(flags.bytes);
-                    continue;
                 }
                 // The server interleaves account-data / cache packets here; skip them.
                 _ => continue,
@@ -597,10 +637,7 @@ impl WorldSession {
     pub fn start_forward(&mut self, pos: [f32; 3], orientation: f32) -> Result<()> {
         self.send(
             opcode::MSG_MOVE_START_FORWARD,
-            &messages::movement(
-                self.mover,
-                &movement_info(pos, orientation, MOVEMENT_FLAG_FORWARD),
-            ),
+            &messages::movement(self.mover, &movement_info(pos, orientation, mf::FORWARD)),
         )
     }
 
@@ -608,10 +645,7 @@ impl WorldSession {
     pub fn heartbeat(&mut self, pos: [f32; 3], orientation: f32) -> Result<()> {
         self.send(
             opcode::MSG_MOVE_HEARTBEAT,
-            &messages::movement(
-                self.mover,
-                &movement_info(pos, orientation, MOVEMENT_FLAG_FORWARD),
-            ),
+            &messages::movement(self.mover, &movement_info(pos, orientation, mf::FORWARD)),
         )
     }
 
@@ -619,7 +653,7 @@ impl WorldSession {
     pub fn stop(&mut self, pos: [f32; 3], orientation: f32) -> Result<()> {
         self.send(
             opcode::MSG_MOVE_STOP,
-            &messages::movement(self.mover, &movement_info(pos, orientation, 0)),
+            &messages::movement(self.mover, &movement_info(pos, orientation, mf::NONE)),
         )
     }
 
@@ -635,7 +669,12 @@ impl WorldSession {
     ) -> Result<()> {
         self.send(
             kind.ack_opcode(),
-            &messages::force_speed_ack(guid, counter, &movement_info(pos, orientation, 0), speed),
+            &messages::force_speed_ack(
+                guid,
+                counter,
+                &movement_info(pos, orientation, mf::NONE),
+                speed,
+            ),
         )
     }
 
@@ -648,7 +687,11 @@ impl WorldSession {
     ) -> Result<()> {
         self.send(
             opcode::CMSG_MOVE_SPLINE_DONE,
-            &messages::move_spline_done(self.mover, &movement_info(pos, orientation, 0), spline_id),
+            &messages::move_spline_done(
+                self.mover,
+                &movement_info(pos, orientation, mf::NONE),
+                spline_id,
+            ),
         )
     }
 
@@ -1006,7 +1049,7 @@ impl WorldSession {
         counter: u32,
         mode: MoveMode,
         apply: bool,
-        flags: u32,
+        flags: crate::messages::MoveFlags,
         pose: ([f32; 3], f32),
     ) -> Result<()> {
         let info = movement_info(pose.0, pose.1, flags);
@@ -1019,7 +1062,7 @@ impl WorldSession {
 
     /// Release the spirit (`CMSG_REPOP_REQUEST`).
     pub fn repop_request(&mut self) -> Result<()> {
-        self.send(opcode::CMSG_REPOP_REQUEST, &messages::repop_request())
+        self.send(opcode::CMSG_REPOP_REQUEST, &messages::repop_request(false))
     }
 
     /// Ask where our corpse is (`MSG_CORPSE_QUERY`, empty body), answered on the same opcode.
@@ -1105,13 +1148,14 @@ impl WorldSession {
                 reader,
                 decrypter,
                 link: self.link,
+                warden: self.warden.clone(),
             },
             WorldWriter {
                 writer,
                 encrypter,
                 chat_language: self.chat_language,
-                cast_counter: self.cast_counter,
                 mover: self.mover,
+                warden: self.warden,
             },
         ))
     }
@@ -1128,8 +1172,9 @@ impl WorldSession {
             reader: read_half,
             decrypter,
             link,
+            ..
         } = reader;
-        let session = WorldSession {
+        let mut session = WorldSession {
             stream: Conn::rejoin(read_half, writer.writer),
             crypto: Crypto {
                 encrypter: writer.encrypter,
@@ -1139,12 +1184,15 @@ impl WorldSession {
             chat_language: writer.chat_language,
             tutorial_flags: None,
             glue_events: Vec::new(),
-            cast_counter: writer.cast_counter,
+            cast_counter: Default::default(),
             mover: writer.mover,
+            warden: writer.warden,
         };
         session
             .set_read_timeout(Some(HANDSHAKE_READ_TIMEOUT))
             .context("restoring the park's read timeout")?;
+        // A reply the world read queued after the writer was taken back still leaves, in order.
+        session.flush_warden()?;
         Ok(session)
     }
 

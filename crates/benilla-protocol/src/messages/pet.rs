@@ -124,7 +124,7 @@ pub struct PetSpellCooldown {
 pub struct PetSpells {
     /// The pet, possessed minion or charmed creature; zero means the bar is gone.
     pub pet_guid: u64,
-    /// The pet's `CreatureFamily.dbc` id, which picks its talent tabs (`0x5d6ab6`).
+    /// The pet's `CreatureFamily.dbc` id, which picks its talent tabs (`0x5d6aa0`).
     pub family: u16,
     /// The possess or charm aura's remaining ms; 0 for a real pet.
     pub duration_ms: u32,
@@ -253,38 +253,35 @@ pub(super) fn read_pet_name_invalid(
 ) -> io::Result<(u32, String, Option<[String; 5]>)> {
     let code = read_u32_le(r)?;
     let name = read_cstring(r)?;
-    let declensions = if read_u8(r)? != 0 {
-        let mut forms: [String; 5] = Default::default();
-        for form in &mut forms {
-            *form = read_cstring(r)?;
-        }
-        Some(forms)
-    } else {
-        None
-    };
+    let declensions = read_declensions(r)?;
     Ok((code, name, declensions))
 }
 
-/// The declension block the pet-name packets share: a `u8` flag and, when set, five declined
-/// forms of the name (`0x63532d`, `0x6e2fb1`).
-fn skip_declined_names(r: &mut impl Read) -> io::Result<()> {
-    if read_u8(r)? != 0 {
-        for _ in 0..5 {
-            read_cstring(r)?;
-        }
+/// The declension block the name packets share: a `u8` flag and, when set, five declined forms
+/// of the name (`0x63532d`, `0x6e2fb1`).
+pub(super) fn read_declensions(r: &mut impl Read) -> io::Result<Option<[String; 5]>> {
+    if read_u8(r)? == 0 {
+        return Ok(None);
     }
-    Ok(())
+    let mut forms: [String; 5] = Default::default();
+    for form in &mut forms {
+        *form = read_cstring(r)?;
+    }
+    Ok(Some(forms))
 }
 
 /// Read `SMSG_PET_NAME_QUERY_RESPONSE` as 12340's handler does (`0x6352c0`): `u32 petNumber`,
-/// the name, `u32 nameTimestamp`, then the declension block, read and dropped. An empty name is
-/// the negative answer (the cache's deny, `0x635365`); the timestamp only ages the disk cache.
-pub(super) fn read_pet_name_query_response(r: &mut impl Read) -> io::Result<(u32, String)> {
+/// the name, `u32 nameTimestamp`, then the declension block. An empty name is the negative answer
+/// (the cache's deny, `0x635365`); the timestamp only ages the disk cache.
+#[allow(clippy::type_complexity)]
+pub(super) fn read_pet_name_query_response(
+    r: &mut impl Read,
+) -> io::Result<(u32, String, Option<[String; 5]>)> {
     let pet_number = read_u32_le(r)?;
     let name = read_cstring(r)?;
     let _name_timestamp = read_u32_le(r)?;
-    skip_declined_names(r)?;
-    Ok((pet_number, name))
+    let declensions = read_declensions(r)?;
+    Ok((pet_number, name, declensions))
 }
 
 /// The `GlobalStrings.lua` key filling `ERR_TAME_FAILED`'s `%s`: the reference's table
@@ -400,6 +397,29 @@ pub fn pet_cast_trajectory(
     body
 }
 
+/// Body of `CMSG_UPDATE_MISSILE_TRAJECTORY` (`0x6fd6b0`): the caster's `u64` guid, the spell, the
+/// pitch and speed, the launch and the impact, then `u8` 1 and the mover's `MSG_MOVE_STOP` report
+/// (`0x71f060`).
+pub fn update_missile_trajectory(
+    caster: u64,
+    spell_id: u32,
+    shot: &TrajectoryShot,
+    stop: &crate::messages::MovementInfo,
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(96);
+    body.extend_from_slice(&caster.to_le_bytes());
+    body.extend_from_slice(&spell_id.to_le_bytes());
+    body.extend_from_slice(&shot.pitch.to_le_bytes());
+    body.extend_from_slice(&shot.speed.to_le_bytes());
+    for c in shot.source.into_iter().chain(shot.dest) {
+        body.extend_from_slice(&c.to_le_bytes());
+    }
+    body.push(1);
+    body.extend_from_slice(&u32::from(super::opcode::MSG_MOVE_STOP).to_le_bytes());
+    stop.write(caster, &mut body);
+    body
+}
+
 /// Body of `CMSG_PET_STOP_ATTACK` (opcode 746, `0x5d4665`): the pet guid, sent by the Attack
 /// button's second press.
 pub fn pet_stop_attack(pet_guid: u64) -> Vec<u8> {
@@ -459,6 +479,7 @@ pub fn pet_rename(pet_guid: u64, name: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::messages::move_flags as mf;
 
     /// 12340 reads `SMSG_CAST_FAILED`'s body here (`0x806c30`): count, spell, reason, args.
     #[test]
@@ -478,6 +499,7 @@ mod tests {
                 spell_id: 2649,
                 reason: 0x5e,
                 arg: Some(3),
+                arg2: None,
                 wire_reason: 0x66,
             }]
         ));
@@ -489,6 +511,7 @@ mod tests {
                 spell_id: 2649,
                 reason: 0x0a,
                 arg: None,
+                arg2: None,
                 wire_reason: 0x0c,
             }]
         ));
@@ -599,8 +622,9 @@ mod tests {
 
     /// A trajectory shot: flags 2, mask `0x60` with both points, pitch and speed, then the mover's
     /// stop report behind a 1.
+    /// The final aim: guid, spell, pitch, speed, the two points bare, then the stop report.
     #[test]
-    fn pet_cast_trajectory_body_golden() {
+    fn update_missile_trajectory_body_golden() {
         let shot = TrajectoryShot {
             source: [1.0, 2.0, 3.0],
             dest: [4.0, 5.0, 6.0],
@@ -608,7 +632,7 @@ mod tests {
             speed: 30.0,
         };
         let stop = crate::messages::MovementInfo {
-            flags: 0,
+            flags: mf::NONE,
             flags2: 0,
             timestamp: 9,
             position: Vector3d {
@@ -621,6 +645,45 @@ mod tests {
             pitch: 0.0,
             fall_time: 0,
             jump: None,
+            spline_elevation: 0.0,
+        };
+        let body = update_missile_trajectory(0xF150_0000_0000_0007, 47801, &shot, &stop);
+        let mut want = 0xF150_0000_0000_0007u64.to_le_bytes().to_vec();
+        want.extend_from_slice(&47801u32.to_le_bytes());
+        want.extend_from_slice(&0.5f32.to_le_bytes());
+        want.extend_from_slice(&30.0f32.to_le_bytes());
+        for c in [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0] {
+            want.extend_from_slice(&c.to_le_bytes());
+        }
+        want.push(1);
+        want.extend_from_slice(&0xB7u32.to_le_bytes());
+        stop.write(0xF150_0000_0000_0007, &mut want);
+        assert_eq!(body, want);
+    }
+
+    #[test]
+    fn pet_cast_trajectory_body_golden() {
+        let shot = TrajectoryShot {
+            source: [1.0, 2.0, 3.0],
+            dest: [4.0, 5.0, 6.0],
+            pitch: 0.5,
+            speed: 30.0,
+        };
+        let stop = crate::messages::MovementInfo {
+            flags: mf::NONE,
+            flags2: 0,
+            timestamp: 9,
+            position: Vector3d {
+                x: 7.0,
+                y: 8.0,
+                z: 9.0,
+            },
+            orientation: 1.0,
+            transport: None,
+            pitch: 0.0,
+            fall_time: 0,
+            jump: None,
+            spline_elevation: 0.0,
         };
         let body = pet_cast_trajectory(0xF150_0000_0000_0007, 3, 47801, &shot, &stop);
         let mut want = vec![0x07, 0, 0, 0, 0, 0, 0x50, 0xF1, 3];
@@ -758,15 +821,19 @@ mod tests {
             n
         };
 
-        assert_eq!(parse(&body(b"Rex", None)), (7, "Rex".into()));
+        assert_eq!(parse(&body(b"Rex", None)), (7, "Rex".into(), None));
         assert_eq!(
             parse(&body(
                 b"Rex",
                 Some([b"Rexa", b"Rexu", b"Rexe", b"Rexom", b"Rexy"])
             )),
-            (7, "Rex".into())
+            (
+                7,
+                "Rex".into(),
+                Some(["Rexa", "Rexu", "Rexe", "Rexom", "Rexy"].map(String::from))
+            )
         );
-        assert_eq!(parse(&body(b"", None)), (7, String::new()));
+        assert_eq!(parse(&body(b"", None)), (7, String::new(), None));
 
         // A body without the declension flag is an error rather than a silent success.
         let short = &body(b"Rex", None)[..12];

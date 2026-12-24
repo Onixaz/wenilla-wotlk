@@ -87,7 +87,6 @@ fn one_quest() -> benilla_ui::script::QuestLogState {
     };
     QuestLogState {
         entries: vec![header, quest],
-        num_quests: 1,
         daily_completed: 0,
     }
 }
@@ -102,7 +101,7 @@ fn the_quest_log_control_panel_buttons_take_their_clicks() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut s = loaded("clicks-questlog");
-    s.set_quest_log(one_quest());
+    s.seed_quest_log(one_quest());
     s.fire_event("QUEST_LOG_UPDATE", Vec::<ScriptValue>::new());
     s.run("ShowUIPanel(QuestLogFrame) QuestLog_SetSelection(2)")
         .unwrap();
@@ -188,11 +187,18 @@ fn the_stock_camera_release_asks_the_sticky_camera_click() {
         );
     }
 
+    // Nothing is lent, so the binding calls are recorded.
     let release = |s: &mut UiScript| {
-        let _ = s.take_binding_input();
+        let _ = s.take_script_calls();
         assert!(s.execute_binding("CAMERAORSELECTORMOVE", true).unwrap());
         assert!(s.execute_binding("CAMERAORSELECTORMOVE", false).unwrap());
-        s.take_binding_input()
+        s.take_script_calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                benilla_ui::script::ScriptCall::Binding(b) => Some(b),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
     };
     let stops = |sticky| {
         vec![

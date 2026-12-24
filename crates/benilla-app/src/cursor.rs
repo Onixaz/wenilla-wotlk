@@ -1,6 +1,6 @@
 //! The mouse cursor: the `Interface\Cursor\*.blp` set as a hardware cursor, as the reference shows
-//! it. The mode comes from the world classifier and FrameXML; a held payload's icon replaces it,
-//! composited to 32×32 and uploaded the same way.
+//! it. The mode comes from the world classifier and FrameXML; a held payload shows its icon under
+//! the `Item` cursor's arrow, composited to 32×32 and uploaded the same way.
 //!
 //! On macOS winit's cursor-rect route reverts to the arrow on every mouse move under a
 //! continuously redrawing Metal view, so this builds an `NSCursor` per mode, disables the window's
@@ -10,80 +10,72 @@
 use benilla_assets::AssetSet;
 use bevy::prelude::*;
 
-/// The held cursor payload's extensionless icon path. `covered` drops it: the reference's world
-/// transition resets the cursor before the loading screen goes up, the plain arrow with no overlay.
+/// The held cursor payload's icon path. `covered` drops it: the reference's world transition
+/// resets the cursor before the loading screen goes up, the plain arrow with no overlay.
 fn payload_icon(script: &benilla_ui::script::UiScript, covered: bool) -> Option<String> {
-    use benilla_ui::script::CursorPayload;
     if covered {
         return None;
     }
-    match script.cursor_payload()? {
-        CursorPayload::Item(i) => i.texture,
-        CursorPayload::Spell(s) => s.texture,
-        CursorPayload::Action(a) => a.texture,
-        CursorPayload::Macro(m) => m.texture,
-        CursorPayload::EquipmentSet(e) => e.texture,
-        CursorPayload::PetAction(p) => p.texture,
-        // Mode 10: the stabled pet's family icon; a non-empty path gates the grab.
-        CursorPayload::StablePet(p) => Some(p.texture),
-        // Mode 2: the coin bitmap by magnitude, `GetCoinIcon`'s table.
-        CursorPayload::Money(m) | CursorPayload::GuildBankMoney(m) => {
-            Some(benilla_ui::script::coin_icon(i64::from(m.copper)).to_string())
-        }
-        // Mode 11: the bank item's icon, from its display id as the reference's virtual-item grab
-        // does.
-        CursorPayload::GuildBankItem(g) => g.texture,
-        // Mode 5: the vendor row's icon, which the reference resolves from its `ItemDisplayInfo`
-        // id.
-        CursorPayload::Merchant(m) => m.texture,
-    }
+    script.cursor_payload()?.icon()
 }
 
-/// Box-downsample top-to-bottom RGBA8 to 32×32, each texel averaging a `(w/32)×(h/32)` block.
-fn box_downsample_32(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
-    const OUT: u32 = 32;
-    let mut out = vec![0u8; (OUT * OUT * 4) as usize];
-    if w == 0 || h == 0 {
-        return out;
-    }
-    for oy in 0..OUT {
-        let y0 = oy * h / OUT;
-        let y1 = ((oy + 1) * h / OUT).max(y0 + 1).min(h);
-        for ox in 0..OUT {
-            let x0 = ox * w / OUT;
-            let x1 = ((ox + 1) * w / OUT).max(x0 + 1).min(w);
-            let mut sum = [0u32; 4];
-            let mut n = 0u32;
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    let i = ((y * w + x) * 4) as usize;
-                    for (c, s) in sum.iter_mut().enumerate() {
-                        *s += u32::from(rgba[i + c]);
+/// The cursor's side in texels: every cursor image is 32×32 RGBA8.
+const CURSOR_SIDE: usize = 32;
+
+/// A file's texels as the client copies them into a cursor image (`0x6160b0`): a 32×32 file as is,
+/// a 64×64 one 2×2 box-filtered with rounding and alpha 0xFF, any other size all zero.
+fn cursor_image(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+    const LEN: usize = CURSOR_SIDE * CURSOR_SIDE * 4;
+    let mut out = vec![0u8; LEN];
+    match (w, h) {
+        (32, 32) if rgba.len() >= LEN => out.copy_from_slice(&rgba[..LEN]),
+        (64, 64) if rgba.len() >= 4 * LEN => {
+            let at = |x: usize, y: usize, c: usize| u32::from(rgba[(y * 64 + x) * 4 + c]);
+            for y in 0..CURSOR_SIDE {
+                for x in 0..CURSOR_SIDE {
+                    let o = (y * CURSOR_SIDE + x) * 4;
+                    for c in 0..3 {
+                        let sum = at(2 * x, 2 * y, c)
+                            + at(2 * x + 1, 2 * y, c)
+                            + at(2 * x, 2 * y + 1, c)
+                            + at(2 * x + 1, 2 * y + 1, c);
+                        out[o + c] = ((sum + 2) >> 2) as u8;
                     }
-                    n += 1;
+                    out[o + 3] = 0xFF;
                 }
             }
-            let o = ((oy * OUT + ox) * 4) as usize;
-            for (c, byte) in out[o..o + 4].iter_mut().enumerate() {
-                *byte = (sum[c] / n) as u8;
-            }
         }
+        _ => {}
     }
     out
 }
 
-/// Decode a payload icon to an opaque 32×32 RGBA8 cursor, as the client's drag bitmap does (2×2 box
-/// filter, alpha 0xFF).
+/// The cursor while it holds an item, money or a spell (`0x6162c0`): the `Item` cursor, the arrow,
+/// with the held icon showing through each of its texels at alpha 0.
+fn held_cursor(frame: &[u8], icon: &[u8]) -> Vec<u8> {
+    let (frame, icon) = (frame.as_chunks::<4>().0, icon.as_chunks::<4>().0);
+    frame
+        .iter()
+        .zip(icon)
+        .flat_map(|(f, i)| if f[3] == 0 { i } else { f })
+        .copied()
+        .collect()
+}
+
+/// A held payload's 32×32 cursor: its icon under the `Item` cursor (`0x616630`, `0x6164b0`,
+/// `0x6162c0`). `None` when the icon does not decode; a missing `Item.blp` leaves its image zero,
+/// so the icon shows alone (`0x6163b0`).
 fn decode_payload_cursor_rgba(
     assets: &mut benilla_assets::WorldAssets,
     path: &str,
 ) -> Option<Vec<u8>> {
     let (w, h, rgba) = assets.decode_rgba(path)?;
-    let mut out = box_downsample_32(w, h, &rgba);
-    for a in out.iter_mut().skip(3).step_by(4) {
-        *a = 0xFF;
-    }
-    Some(out)
+    let icon = cursor_image(w, h, &rgba);
+    let frame = assets.decode_rgba(&cursor_path("Item")).map_or_else(
+        || cursor_image(0, 0, &[]),
+        |(w, h, f)| cursor_image(w, h, &f),
+    );
+    Some(held_cursor(&frame, &icon))
 }
 
 /// Every stem [`crate::target::WorldCursor::stem`] can name, preloaded at startup.
@@ -158,144 +150,240 @@ fn named_stem(cursor: &DisplayedCursor) -> bool {
 #[derive(Resource, Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) struct DisplayedCursor(pub(crate) crate::target::WorldCursor);
 
-/// Resolve this frame's displayed cursor: one sticky mode with two writers, the world (only while
-/// it holds mouse focus) and FrameXML (`SetCursor`, `ResetCursor`, `ShowContainerSellCursor`,
-/// `ShowInspectCursor`). Between writes the last value stands, so a frame that calls no cursor
-/// function changes nothing.
-fn drive_displayed_cursor(
-    world: Res<crate::target::WorldCursor>,
-    over_ui: Res<crate::ui_script::PointerOverUi>,
-    targeting: Res<crate::spell::targeting::SpellTargeting>,
-    script: Option<bevy::ecs::system::NonSendMut<benilla_ui::script::UiScript>>,
-    // The base last restored on entering the UI; `None` over the world, so re-entry restores.
-    mut last: Local<crate::ui_script::VmMemo<Option<crate::target::WorldCursor>>>,
-    mut displayed: ResMut<DisplayedCursor>,
-    screen: Res<crate::loading_screen::LoadingScreen>,
-) {
+/// The base the cell was last restored to with the pointer over the UI; `None` over the world and
+/// with no VM. The world frame's exit resets in the focus change (`0x4f5c62`) and counts as that
+/// restore, as a cursor verb's write does; interim until the base is a held cell (#1757).
+#[derive(Resource, Default)]
+pub(crate) struct CursorRestore {
+    base: Option<crate::target::WorldCursor>,
+}
+
+/// The base mode cell (`[0xc25de4]`), which a reset restores: Repair while `ShowRepairCursor`
+/// holds, Cast while a spell awaits its click or a gift wrap is armed, else Point.
+fn base_mode(repair: bool, cast: bool) -> crate::target::WorldCursor {
     use crate::target::{CursorKind, WorldCursor};
-    use benilla_ui::script::UiCursorMode;
-
-    // This runs with no VM too (the character screen); `get_for` treats that as its own session,
-    // so the restore re-arms once on each side of the glue phase.
-    let last = last.get_for(script.as_deref());
-
-    // Under the loading cover the cursor is the plain arrow, ahead of every other arm: the
-    // reference parks index 1 unconditionally before raising the screen.
-    if screen.covering() {
-        displayed.0 = WorldCursor::default();
-        *last = None;
-        return;
-    }
-
-    // The base cell is mutable and `ResetCursor` restores its value, not Point. While a spell
-    // awaits its click it is Cast(2), so the UI reads blue whatever the hovered item: 1.12 has no
-    // hover-time validity verdict. `ShowContainerSellCursor` bails unless the base is Point.
-    let repair = script.as_ref().is_some_and(|s| s.repair_mode());
-    let base = if repair {
-        // `ShowRepairCursor` parks the base at Repair while it holds.
+    if repair {
         WorldCursor {
             kind: CursorKind::Repair,
             unable: false,
         }
-    } else if targeting.active()
-        || script
-            .as_ref()
-            .is_some_and(|s| s.gift_wrap_armed().is_some())
-    {
-        // An armed gift wrap sets both cells to Cast(2), the base mode and the mode alike, so its
-        // cursor survives the pointer crossing the world.
+    } else if cast {
         WorldCursor {
             kind: CursorKind::Cast,
             unable: false,
         }
     } else {
         WorldCursor::default()
-    };
-
-    if let Some(mut script) = script {
-        if let Some(write) = script.take_cursor_write() {
-            displayed.0 = match write {
-                Some(UiCursorMode::Buy) => WorldCursor {
-                    kind: CursorKind::Buy,
-                    unable: false,
-                },
-                Some(UiCursorMode::UnableBuy) => WorldCursor {
-                    kind: CursorKind::Buy,
-                    unable: true,
-                },
-                Some(UiCursorMode::Inspect) => WorldCursor {
-                    kind: CursorKind::Inspect,
-                    unable: false,
-                },
-                Some(UiCursorMode::Cast) => WorldCursor {
-                    kind: CursorKind::Cast,
-                    unable: false,
-                },
-                Some(UiCursorMode::CastError) => WorldCursor {
-                    kind: CursorKind::Cast,
-                    unable: true,
-                },
-                Some(UiCursorMode::Point) => WorldCursor::default(),
-                // `ResetCursor`: back to the base mode, Repair included.
-                None => base,
-            };
-            *last = Some(base);
-            return;
-        }
     }
+}
+
+/// The mode cell as a cursor verb writes it inside its call, and the device cursor's art that
+/// call rebuilds (`0x6162c0`), queued for the loan's end before the call returns.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct CursorLive<'w, 's> {
+    displayed: Option<ResMut<'w, DisplayedCursor>>,
+    restore: Option<ResMut<'w, CursorRestore>>,
+    /// The art refresh's queue; macOS rebuilds the cursor in its own drive instead.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    commands: Commands<'w, 's>,
+}
+
+impl CursorLive<'_, '_> {
+    /// A cursor verb's write: the mode set (`0x616800`: `SetCursor` at `0x510901`, the sell and
+    /// inspect cursors) or, with no mode, the reset to the base (`0x616920`: `ResetCursor`
+    /// `0x510920`, `SetCursor(nil)` `0x51086c`); the device cursor is rebuilt in the same call
+    /// (`0x616818`, `0x616937` -> `0x6162c0`). `targeting`: a spell awaits its click.
+    pub(crate) fn write(
+        &mut self,
+        write: benilla_ui::script::CursorWrite,
+        targeting: bool,
+    ) -> bool {
+        use crate::target::{CursorKind, WorldCursor};
+        use benilla_ui::script::UiCursorMode;
+        let base = base_mode(write.repair, targeting || write.wrap);
+        let mode = |kind, unable| WorldCursor { kind, unable };
+        let shown = match write.mode {
+            Some(UiCursorMode::Buy) => mode(CursorKind::Buy, false),
+            Some(UiCursorMode::UnableBuy) => mode(CursorKind::Buy, true),
+            Some(UiCursorMode::Inspect) => mode(CursorKind::Inspect, false),
+            Some(UiCursorMode::Cast) => mode(CursorKind::Cast, false),
+            Some(UiCursorMode::CastError) => mode(CursorKind::Cast, true),
+            Some(UiCursorMode::Point) => WorldCursor::default(),
+            None => base,
+        };
+        {
+            let (Some(displayed), Some(restore)) =
+                (self.displayed.as_deref_mut(), self.restore.as_deref_mut())
+            else {
+                return false;
+            };
+            displayed.0 = shown;
+            restore.base = Some(base);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let icon = write.payload_icon;
+            self.commands.queue(move |world: &mut World| {
+                other::refresh_cursor_art(world, shown, icon);
+            });
+        }
+        #[cfg(target_os = "macos")]
+        let _ = write.payload_icon;
+        true
+    }
+
+    /// The held payload changed inside its call: the device cursor is rebuilt from the mode cell
+    /// and the payload's icon (`0x6162c0`), as the setter's texture release (`0x6164b0` at
+    /// `0x616506`) and the clear's drop (`0x6167e0` at `0x6167f3`) do.
+    pub(crate) fn payload_changed(&mut self, icon: Option<String>) {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let Some(shown) = self.displayed.as_deref().map(|d| d.0) else {
+                return;
+            };
+            self.commands.queue(move |world: &mut World| {
+                other::refresh_cursor_art(world, shown, icon);
+            });
+        }
+        #[cfg(target_os = "macos")]
+        let _ = icon;
+    }
+}
+
+/// The world frame's cursor write, in its layer update after the hit test: with the pointer on
+/// the world it sets the mode of what the hit test found (`0x4fa283`, `0x4fa293`), or the
+/// targeting mode or the reset with nothing hit (`0x4fa314`, `0x4fa31e`). Over a frame that names
+/// a unit (`0x4fa21d`) the object track writes too: the targeting test's mode while a spell awaits
+/// its click (`0x4f81de`, `0x4f81ff`), else the reset, as its hit has no distance (`0x4f828a`,
+/// `0x4f8363`). Over any other frame it writes nothing (`0x4fa270`), and the cell keeps what a
+/// cursor verb wrote. The crossing's reset is the exit's own (`0x4f5c62`, in the focus change);
+/// the one restore kept here is a derived base moving over the UI, and an exit run with no
+/// `World` lent, both interim until the base is a held cell with its own writers (#1757).
+pub(crate) fn write_world_cursor(
+    world: Res<crate::target::WorldCursor>,
+    over_ui: Res<crate::ui_script::PointerOverUi>,
+    focus: Option<Res<crate::target::FocusFrameUnit>>,
+    script: Option<bevy::ecs::system::NonSend<benilla_ui::script::UiScript>>,
+    targeting: Option<Res<crate::spell::targeting::SpellTargeting>>,
+    mut restore: ResMut<CursorRestore>,
+    mut displayed: ResMut<DisplayedCursor>,
+) {
     if !over_ui.0 {
         displayed.0 = *world;
-        *last = None;
+        restore.base = None;
         return;
     }
-    // Over UI with no FrameXML write: crossing in, or a base change, restores the base once. This
-    // one edge stands for the `ResetCursor()` that ends nearly every reference hover handler and
-    // the classifier's no-hover restore.
-    if *last != Some(base) {
-        *last = Some(base);
+    let repair = script.as_ref().is_some_and(|s| s.repair_mode());
+    let aiming = targeting.as_deref().is_some_and(|t| t.active());
+    let cast = aiming
+        || script
+            .as_ref()
+            .is_some_and(|s| s.gift_wrap_armed().is_some());
+    let base = base_mode(repair, cast);
+    if focus.is_some_and(|f| f.0.is_some()) {
+        let mode = if aiming { *world } else { base };
+        if displayed.0 != mode {
+            displayed.0 = mode;
+        }
+        restore.base = Some(base);
+        return;
+    }
+    if restore.base != Some(base) {
+        restore.base = Some(base);
         displayed.0 = base;
     }
+}
+
+/// Under the loading cover, and with no VM (the glue screens), the cursor is parked on the plain
+/// arrow, mode 1, and the device cursor follows (`0x6162c0`): a drain where 12340 writes in
+/// calls (#1929).
+fn park_displayed_cursor(world: &mut World) {
+    let covering = world
+        .get_resource::<crate::loading_screen::LoadingScreen>()
+        .is_some_and(|s| s.covering());
+    if !covering && world.contains_non_send::<benilla_ui::script::UiScript>() {
+        return;
+    }
+    let arrow = crate::target::WorldCursor::default();
+    if let Some(mut displayed) = world.get_resource_mut::<DisplayedCursor>() {
+        if displayed.0 != arrow {
+            displayed.0 = arrow;
+        }
+    }
+    if let Some(mut restore) = world.get_resource_mut::<CursorRestore>() {
+        restore.base = None;
+    }
+    #[cfg(not(target_os = "macos"))]
+    other::refresh_cursor_art(world, arrow, None);
 }
 
 pub(crate) struct CursorPlugin;
 
 impl Plugin for CursorPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<DisplayedCursor>();
+        app.init_resource::<DisplayedCursor>()
+            .init_resource::<CursorRestore>()
+            // The world frame's layer update: its cursor write, on the hit test's verdict
+            // (`0x4fa314`, `0x4fa31e`) and ahead of the object track (`0x4fa329`).
+            .add_systems(
+                crate::game_loop::WorldFrameWork,
+                write_world_cursor
+                    .after(crate::target::WorldPick)
+                    .before(crate::ui_tooltip::MouseoverTrackSet),
+            );
         #[cfg(target_os = "macos")]
         app.add_systems(Startup, macos::setup.after(AssetSet::Open))
             .add_systems(
                 Update,
-                (drive_displayed_cursor, macos::drive)
-                    .chain()
-                    // After the tick: a FrameXML `SetCursor` made this frame is read here.
-                    .after(crate::ui_script::UiInput)
+                // The cursor slot of the layer drain, as on the other platforms: a handler's
+                // write after it stands at the frame's end.
+                park_displayed_cursor.in_set(crate::game_loop::LayerDrain::Cursor),
+            )
+            .add_systems(
+                PostUpdate,
+                macos::drive
+                    // After the tick, whose calls and world frame wrote the cell this frame.
+                    .in_set(crate::game_loop::RenderStep::Layers)
                     // After the controller's look grab and the loading cover, as the other
                     // platforms' software cursor: the frame's last word on the pointer.
-                    .after(benilla_world::schedule::WorldStage::Present),
+                    .after(crate::cinematic::FadeLayer),
             );
         #[cfg(not(target_os = "macos"))]
         app.init_resource::<other::PayloadCursorImages>()
-            .init_resource::<other::CursorUrls>()
+            .init_resource::<other::CursorApplied>()
             .add_systems(Startup, other::setup.after(AssetSet::Open))
+            // The world frame's update, after its hit test's mode write (`0x4fa314`, `0x4fa31e`)
+            // and ahead of the object track (`0x4fa329`), sets the cursor art in that call's slot.
+            .add_systems(
+                crate::game_loop::WorldFrameWork,
+                other::drive
+                    .after(write_world_cursor)
+                    .before(crate::ui_tooltip::MouseoverTrackSet)
+                    .run_if(resource_exists::<crate::video::VideoConfig>),
+            )
             .add_systems(
                 Update,
-                (
-                    (
-                        drive_displayed_cursor,
-                        other::drive.run_if(resource_exists::<crate::video::VideoConfig>),
-                    )
-                        .chain()
-                        // After the tick: a FrameXML `SetCursor` made this frame is read here.
-                        .after(crate::ui_script::UiInput),
-                    // After the controller's look grab and the loading cover: the frame's last
-                    // word on where the pointer is and whether it shows.
-                    other::place_software_cursor
-                        .run_if(resource_exists::<crate::video::VideoConfig>)
-                        .after(other::drive)
-                        .after(benilla_world::schedule::WorldStage::Present),
-                ),
+                park_displayed_cursor.in_set(crate::game_loop::LayerDrain::Cursor),
             );
+        // The page crops the cursor at the window's edge as the pointer moves, glue screens too.
+        #[cfg(target_arch = "wasm32")]
+        app.add_systems(
+            Update,
+            other::drive
+                .after(park_displayed_cursor)
+                .in_set(crate::game_loop::LayerDrain::Cursor),
+        );
+        #[cfg(not(target_os = "macos"))]
+        app.add_systems(
+            PostUpdate,
+            // The device's cursor draw, over every presented frame (`0x687a90`), last in the
+            // frame's paint: the cursor's quad is packed with the layers'.
+            other::place_software_cursor
+                .in_set(crate::screen_layer::LayerPaints)
+                .in_set(crate::game_loop::RenderStep::Layers)
+                .run_if(resource_exists::<crate::video::VideoConfig>)
+                .after(crate::cinematic::FadeLayer),
+        );
     }
 }
 
@@ -309,391 +397,378 @@ mod other {
     use benilla_assets::{cursor_texture, WorldAssets};
     use bevy::platform::collections::{HashMap, HashSet};
     use bevy::prelude::*;
-    use bevy::window::{CursorIcon, CursorOptions, CustomCursor, CustomCursorImage, PrimaryWindow};
+    use bevy::window::{CursorIcon, CustomCursor, CustomCursorImage, PrimaryWindow};
 
     /// Stem → decoded cursor image, preloaded at startup.
     #[derive(Resource, Default)]
-    pub(super) struct CursorImages(HashMap<String, Handle<Image>>);
+    pub(super) struct CursorImages(pub(super) HashMap<String, Handle<Image>>);
 
     /// Held-payload icon path → its 32×32 cursor, built on first use and cached.
     #[derive(Resource, Default)]
-    pub(super) struct PayloadCursorImages(HashMap<String, Handle<Image>>);
+    pub(super) struct PayloadCursorImages(pub(super) HashMap<String, Handle<Image>>);
 
-    /// Each cursor image's PNG as a URL the page has already decoded, to hand winit in its place
-    /// (`web` below). winit builds a custom image cursor on the page in four asynchronous steps the
-    /// first time it is shown (an `ImageBitmap`, a canvas, a PNG blob, an image decode), each
-    /// waiting for a free moment between frames, so the first hover over a mob or a corpse showed
-    /// the old cursor for several frames. Empty off the page.
-    #[derive(Resource, Default)]
-    pub(super) struct CursorUrls(HashMap<AssetId<Image>, String>);
-
-    impl CursorUrls {
-        /// Encode `handle`'s image and have the page decode it now; nothing off the page.
-        fn add(&mut self, handle: &Handle<Image>, images: &Assets<Image>) {
-            #[cfg(target_arch = "wasm32")]
-            if let Some(url) = images.get(handle).and_then(web::decoded_url) {
-                self.0.insert(handle.id(), url);
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            let _ = (handle, images);
-        }
-    }
-
-    /// The pointer and the window's size, in logical px, where the cursor is cropped at the
-    /// window's edge: on the page with `gxCursor` on, else `None`.
-    type Edge = Option<((f32, f32), (f32, f32))>;
-
-    /// The crop `edge` gives a 32×32 cursor, the cache key's part of it.
-    fn edge_key(edge: Edge) -> Option<(u32, u32)> {
-        #[cfg(target_arch = "wasm32")]
-        return edge.and_then(|(p, w)| crate::cursor_edge::edge_crop(Some(p), w, (32, 32)));
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let _ = edge;
-            None
-        }
-    }
-
-    /// The primary window as [`drive`] reads it: its entity, its canvas selector and whether its
-    /// cursor shows.
-    type CursorWindow = (Entity, &'static Window, &'static CursorOptions);
-
-    /// The in-frame cursor `gxCursor` off draws, and the transparent image the OS cursor shows
-    /// meanwhile.
-    #[derive(Component)]
-    pub(super) struct SoftwareCursor {
+    /// The in-frame cursor `gxCursor` off draws: the transparent OS cursor shown meanwhile, and
+    /// the image the quad pass paints over every layer (`0x687a90`).
+    #[derive(Resource)]
+    pub(crate) struct SoftwareCursor {
         blank: Handle<Image>,
+        image: Option<Handle<Image>>,
     }
 
-    pub(super) fn setup(
-        mut commands: Commands,
-        world_assets: Option<ResMut<WorldAssets>>,
-        mut images: ResMut<Assets<Image>>,
-        mut urls: ResMut<CursorUrls>,
-    ) {
-        let blank = images.add(cursor_texture(1, 1, vec![0; 4]));
-        urls.add(&blank, &images);
-        commands.spawn((
-            SoftwareCursor { blank },
-            ImageNode::default(),
-            Node {
-                position_type: PositionType::Absolute,
-                display: Display::None,
-                ..default()
-            },
-            // Above every other UI node, the loading cover included, as the device draws it last.
-            GlobalZIndex(i32::MAX),
-        ));
-        let Some(mut world_assets) = world_assets else {
+    impl SoftwareCursor {
+        /// The image the frame draws, for tests.
+        #[cfg(test)]
+        pub(super) fn image(&self) -> Option<&Handle<Image>> {
+            self.image.as_ref()
+        }
+    }
+
+    /// What the device cursor last showed and the payload icons that failed to decode: shared by
+    /// the world frame's drive and the in-call rebuilds so one cursor change reaches the window once.
+    #[derive(Resource, Default)]
+    pub(super) struct CursorApplied {
+        /// The key of the cursor last handed the window: OS state, so not a
+        /// [`crate::ui_script::VmMemo`].
+        last_set: Option<String>,
+        decode_failed: HashSet<String>,
+        /// `WOW_CURSOR_TRACE=1`: the hit test's verdict last printed.
+        last_pick: Option<crate::target::WorldCursor>,
+        /// The primary window entity last resolved, so a refresh does not query every frame.
+        window: Option<Entity>,
+    }
+
+    /// Load every mode cursor (`0x6163b0`): the transparent OS stand-in, the images, then the
+    /// device cursor set to the default mode (`0x616499`).
+    pub(super) fn setup(world: &mut World) {
+        let Some(blank) = world
+            .get_resource_mut::<Assets<Image>>()
+            .map(|mut images| images.add(cursor_texture(1, 1, vec![0; 4])))
+        else {
             return;
         };
-        let mut map = HashMap::default();
-        for stem in CURSOR_STEMS {
-            match world_assets.decode_cursor(&cursor_path(stem), &mut images) {
-                Some(handle) => {
-                    urls.add(&handle, &images);
-                    map.insert(stem.to_string(), handle);
+        world.insert_resource(SoftwareCursor { blank, image: None });
+        if world.contains_resource::<WorldAssets>() {
+            let mut map = HashMap::default();
+            world.resource_scope::<WorldAssets, ()>(|world, mut world_assets| {
+                let Some(mut images) = world.get_resource_mut::<Assets<Image>>() else {
+                    return;
+                };
+                for stem in CURSOR_STEMS {
+                    match world_assets.decode_cursor(&cursor_path(stem), &mut images) {
+                        Some(handle) => {
+                            map.insert(stem.to_string(), handle);
+                        }
+                        None => warn!("cursor {stem}.blp missing/undecodable — mode falls back"),
+                    }
                 }
-                None => warn!("cursor {stem}.blp missing/undecodable — mode falls back"),
-            }
+            });
+            #[cfg(target_arch = "wasm32")]
+            crate::cursor_web::preload(world, map.values().map(Handle::id));
+            world.insert_resource(CursorImages(map));
         }
-        commands.insert_resource(CursorImages(map));
+        drive(world);
     }
 
-    /// Show the held payload's icon when it resolves, else the displayed mode (then its base stem,
-    /// then Point).
-    pub(super) fn drive(
-        mut commands: Commands,
-        video: Res<crate::video::VideoConfig>,
-        mut sprite: Query<(&SoftwareCursor, &mut ImageNode)>,
-        cursor: Res<super::DisplayedCursor>,
-        cursors: Option<ResMut<CursorImages>>,
-        script: Option<NonSend<benilla_ui::script::UiScript>>,
-        mut world_assets: Option<ResMut<WorldAssets>>,
-        mut images: ResMut<Assets<Image>>,
-        mut payload_cursors: ResMut<PayloadCursorImages>,
-        mut urls: ResMut<CursorUrls>,
-        screen: Res<crate::loading_screen::LoadingScreen>,
-        window: Option<Single<CursorWindow, With<PrimaryWindow>>>,
-        // The key of the cursor last handed the window: OS state, so not a
-        // [`crate::ui_script::VmMemo`].
-        mut last_set: Local<Option<String>>,
-        mut decode_failed: Local<HashSet<String>>,
+    /// Set the device cursor to what `0x6162c0` builds: the held payload's `icon` over the `Item`
+    /// cursor, else the mode cell `cursor`'s image; `None` `icon` (or under the cover) shows the
+    /// mode alone. A repeat of what the window shows is skipped.
+    pub(crate) fn refresh_cursor_art(
+        world: &mut World,
+        cursor: crate::target::WorldCursor,
+        icon: Option<String>,
     ) {
+        let Some(hw_cursor) = world
+            .get_resource::<crate::video::VideoConfig>()
+            .map(|v| v.hw_cursor)
+        else {
+            return;
+        };
+        if !world.contains_resource::<CursorApplied>() {
+            return;
+        }
+        let window = {
+            let cached = world.resource::<CursorApplied>().window;
+            if let Some(entity) = cached.filter(|&e| world.get::<PrimaryWindow>(e).is_some()) {
+                Some(entity)
+            } else {
+                let found = {
+                    let mut windows = world.query_filtered::<Entity, With<PrimaryWindow>>();
+                    windows.single(world).ok()
+                };
+                if let Some(entity) = found {
+                    world.resource_mut::<CursorApplied>().window = Some(entity);
+                }
+                found
+            }
+        };
         let Some(window) = window else {
             return;
         };
-        let (window, win, options) = *window;
-        // The page's canvas (`Window::canvas`, `#benilla`) when the cursor shows.
-        let canvas = win.canvas.as_deref().filter(|_| options.visible);
-        // On the page, the hardware cursor's pointer and window, to crop it at the edge.
-        let edge: Edge = (cfg!(target_arch = "wasm32") && video.hw_cursor)
-            .then(|| win.cursor_position())
-            .flatten()
-            .map(|p| ((p.x, p.y), (win.width(), win.height())));
-        // A hardware/software flip, or a new crop, re-sends whatever is showing.
-        let mode = if video.hw_cursor { "hw" } else { "sw" };
-        let mode = match edge_key(edge) {
-            Some((w, h)) => format!("{mode}@{w}x{h}"),
-            None => mode.to_string(),
-        };
-        let mut show = |commands: &mut Commands,
-                        urls: &CursorUrls,
-                        images: &Assets<Image>,
-                        handle: Handle<Image>| {
-            let to = (window, canvas, urls);
-            match sprite.single_mut() {
-                Ok((sw, mut node)) if !video.hw_cursor => {
-                    set_custom_cursor(commands, to, images, sw.blank.clone(), None);
-                    node.image = handle;
-                }
-                _ => set_custom_cursor(commands, to, images, handle, edge),
+        let frame = world
+            .get_resource::<bevy::diagnostic::FrameCount>()
+            .map_or(0, |f| f.0);
+        let pick = world.get_resource::<crate::target::WorldCursor>().copied();
+        // `WOW_CURSOR_TRACE=1`: a line per change of the hit test's verdict and per cursor handed
+        // to the window, each with its frame, so a verdict and its cursor read in one frame.
+        let tracing = std::env::var_os("WOW_CURSOR_TRACE").is_some();
+        if let Some(pick) =
+            pick.filter(|p| tracing && world.resource::<CursorApplied>().last_pick != Some(*p))
+        {
+            let mut applied = world.resource_mut::<CursorApplied>();
+            eprintln!("[cursor-trace] frame {frame} pick {}", pick.stem());
+            applied.last_pick = Some(pick);
+        }
+        let traced = |key: &str| {
+            if tracing {
+                eprintln!("[cursor-trace] frame {frame} set {key}");
             }
         };
-        let held_icon = script
-            .as_ref()
-            .and_then(|s| payload_icon(s, screen.covering()));
-        if let Some(icon) = held_icon {
+        let covered = world
+            .get_resource::<crate::loading_screen::LoadingScreen>()
+            .is_some_and(|s| s.covering());
+        let icon = if covered { None } else { icon };
+        // A hardware/software flip re-sends whatever is showing.
+        let mode = if hw_cursor { "hw" } else { "sw" };
+        // On the page a new crop at the window's edge re-sends it too.
+        #[cfg(target_arch = "wasm32")]
+        let mode = crate::cursor_web::mode_key(world, window, mode);
+
+        if let Some(icon) = icon {
             let key = format!("{mode}:{icon}");
-            if last_set.as_deref() == Some(key.as_str()) {
+            let (skip, decode_failed) = {
+                let applied = world.resource::<CursorApplied>();
+                (
+                    applied.last_set.as_deref() == Some(key.as_str()),
+                    applied.decode_failed.contains(&icon),
+                )
+            };
+            if skip {
                 return; // already showing this icon
             }
-            if !payload_cursors.0.contains_key(&icon) && !decode_failed.contains(&icon) {
-                let built = world_assets.as_mut().and_then(|a| {
-                    let rgba = super::decode_payload_cursor_rgba(a, &icon)?;
-                    Some(images.add(cursor_texture(32, 32, rgba)))
-                });
-                match built {
-                    Some(handle) => {
-                        urls.add(&handle, &images);
-                        payload_cursors.0.insert(icon.clone(), handle);
-                    }
-                    None => {
-                        warn!("cursor payload icon {icon} missing/undecodable — mode cursor kept");
-                        decode_failed.insert(icon.clone());
+            let cached = world
+                .get_resource::<PayloadCursorImages>()
+                .and_then(|p| p.0.get(&icon).cloned());
+            let handle = match cached {
+                Some(handle) => Some(handle),
+                None if !decode_failed => {
+                    let rgba = world
+                        .get_resource_mut::<WorldAssets>()
+                        .and_then(|mut a| super::decode_payload_cursor_rgba(&mut a, &icon));
+                    let made = rgba.and_then(|rgba| {
+                        world
+                            .get_resource_mut::<Assets<Image>>()
+                            .map(|mut images| images.add(cursor_texture(32, 32, rgba)))
+                    });
+                    match made {
+                        Some(handle) => {
+                            if let Some(mut payload_cursors) =
+                                world.get_resource_mut::<PayloadCursorImages>()
+                            {
+                                payload_cursors.0.insert(icon.clone(), handle.clone());
+                            }
+                            Some(handle)
+                        }
+                        None => {
+                            warn!(
+                                "cursor payload icon {icon} missing/undecodable — mode cursor kept"
+                            );
+                            world
+                                .resource_mut::<CursorApplied>()
+                                .decode_failed
+                                .insert(icon.clone());
+                            None
+                        }
                     }
                 }
-            }
-            if let Some(handle) = payload_cursors.0.get(&icon) {
-                show(&mut commands, &urls, &images, handle.clone());
-                *last_set = Some(key);
+                None => None,
+            };
+            if let Some(handle) = handle {
+                show_cursor_in_world(world, window, hw_cursor, handle);
+                traced(&key);
+                world.resource_mut::<CursorApplied>().last_set = Some(key);
                 return;
             }
             // Decode failed: fall through to the mode cursor.
         }
 
-        let Some(mut cursors) = cursors else {
+        if !world.contains_resource::<CursorImages>() {
             return;
-        };
-        let stem = cursor.0.stem();
+        }
+        let stem = cursor.stem();
         let key = format!("{mode}:{stem}");
-        if last_set.as_deref() == Some(key.as_str()) {
+        if world.resource::<CursorApplied>().last_set.as_deref() == Some(key.as_str()) {
             return;
         }
-        if super::named_stem(&cursor) && !cursors.0.contains_key(&stem) {
-            let decoded = world_assets
-                .as_mut()
-                .and_then(|a| a.decode_cursor(&cursor_path(&stem), &mut images));
-            // 0x6168c8: a named file that does not load zeroes the cursor image, so the cursor
-            // shows nothing; cached, so the miss is tried once.
-            let handle = decoded.unwrap_or_else(|| {
-                warn!("cursor {stem}.blp missing/undecodable — the cursor is blank");
-                images.add(cursor_texture(1, 1, vec![0; 4]))
+        let handle =
+            world.resource_scope::<CursorImages, Option<Handle<Image>>>(|world, mut cursors| {
+                if super::named_stem(&super::DisplayedCursor(cursor))
+                    && !cursors.0.contains_key(&stem)
+                {
+                    let decoded = if world.contains_resource::<WorldAssets>() {
+                        world.resource_scope::<WorldAssets, Option<Handle<Image>>>(
+                            |world, mut assets| {
+                                world
+                                    .get_resource_mut::<Assets<Image>>()
+                                    .and_then(|mut images| {
+                                        assets.decode_cursor(&cursor_path(&stem), &mut images)
+                                    })
+                            },
+                        )
+                    } else {
+                        None
+                    };
+                    // 0x6168c8: a named file that does not load zeroes the cursor image, so the
+                    // cursor shows nothing; cached, so the miss is tried once.
+                    let handle = decoded.unwrap_or_else(|| {
+                        warn!("cursor {stem}.blp missing/undecodable — the cursor is blank");
+                        world
+                            .get_resource_mut::<Assets<Image>>()
+                            .map_or_else(Handle::default, |mut images| {
+                                images.add(cursor_texture(1, 1, vec![0; 4]))
+                            })
+                    });
+                    cursors.0.insert(stem.clone(), handle);
+                }
+                cursors
+                    .0
+                    .get(&stem)
+                    .or_else(|| cursors.0.get(stem.trim_start_matches("Unable")))
+                    .or_else(|| cursors.0.get("Point"))
+                    .cloned()
             });
-            urls.add(&handle, &images);
-            cursors.0.insert(stem.clone(), handle);
-        }
-        let handle = cursors
-            .0
-            .get(&stem)
-            .or_else(|| cursors.0.get(stem.trim_start_matches("Unable")))
-            .or_else(|| cursors.0.get("Point"));
         if let Some(handle) = handle {
-            show(&mut commands, &urls, &images, handle.clone());
+            show_cursor_in_world(world, window, hw_cursor, handle);
+            traced(&key);
         }
-        *last_set = Some(key);
+        world.resource_mut::<CursorApplied>().last_set = Some(key);
     }
 
-    /// Keep the in-frame cursor at the pointer, 32 physical px square with its tip at the top-left
-    /// as the OS cursor's hotspot `(0, 0)`, and shown only with `gxCursor` off, the pointer over
-    /// the window and the OS cursor not hidden by mouselook.
+    /// Show `handle` on the window: the OS cursor, or with `gxCursor` off its transparent stand-in
+    /// with `handle` kept for the in-frame quad.
+    fn show_cursor_in_world(
+        world: &mut World,
+        window: Entity,
+        hw_cursor: bool,
+        handle: Handle<Image>,
+    ) {
+        if !hw_cursor {
+            if let Some(blank) = world
+                .get_resource::<SoftwareCursor>()
+                .map(|sw| sw.blank.clone())
+            {
+                world
+                    .get_resource_mut::<SoftwareCursor>()
+                    .expect("present above")
+                    .image = Some(handle);
+                let icon = cursor_icon(world, window, hw_cursor, blank);
+                world.entity_mut(window).insert(icon);
+                return;
+            }
+        }
+        let icon = cursor_icon(world, window, hw_cursor, handle);
+        world.entity_mut(window).insert(icon);
+    }
+
+    /// A custom cursor with hotspot `(0, 0)`, the vanilla cursors' top-left tip; on the page, the
+    /// image's decoded URL where there is one ([`crate::cursor_web`]).
+    #[cfg_attr(not(target_arch = "wasm32"), allow(unused_variables))]
+    fn cursor_icon(
+        world: &World,
+        window: Entity,
+        hw_cursor: bool,
+        handle: Handle<Image>,
+    ) -> CursorIcon {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(icon) = crate::cursor_web::icon(world, window, hw_cursor, &handle) {
+            return icon;
+        }
+        CursorIcon::Custom(CustomCursor::Image(CustomCursorImage {
+            handle,
+            texture_atlas: None,
+            flip_x: false,
+            flip_y: false,
+            rect: None,
+            hotspot: (0, 0),
+        }))
+    }
+
+    /// Show the held payload's icon when it resolves, else the displayed mode (then its base stem,
+    /// then Point), with the art `0x6162c0` builds (`0x4fa314` in the world frame's update).
+    pub(super) fn drive(world: &mut World) {
+        if !world.contains_resource::<crate::video::VideoConfig>() {
+            return;
+        }
+        let cursor = world
+            .get_resource::<super::DisplayedCursor>()
+            .map_or_default(|d| d.0);
+        let covered = world
+            .get_resource::<crate::loading_screen::LoadingScreen>()
+            .is_some_and(|s| s.covering());
+        let icon = world
+            .get_non_send_resource::<benilla_ui::script::UiScript>()
+            .and_then(|s| payload_icon(s, covered));
+        refresh_cursor_art(world, cursor, icon);
+    }
+
+    /// The cursor's hot spot inside its 32×32 image, in physical px: `(0, 0)`, the top-left tip,
+    /// as the art rebuild hands it to the device (`0x6163a6`).
+    pub(super) const CURSOR_HOTSPOT: Vec2 = Vec2::ZERO;
+
+    /// The software cursor's quad: 32 physical px square, its hot spot at the pointer, the
+    /// texture's top-left at the pointer minus the hot spot (`0x687a90`).
+    pub(super) fn software_cursor_quad(
+        image: Handle<Image>,
+        pointer: Vec2,
+        scale: f32,
+    ) -> crate::ui_pass::UiQuad {
+        let side = super::CURSOR_SIDE as f32 / scale;
+        let min = pointer - CURSOR_HOTSPOT / scale;
+        crate::ui_pass::UiQuad {
+            rect: Rect::from_corners(min, min + Vec2::splat(side)),
+            layer: crate::screen_layer::ScreenLayer::Cursor,
+            texture: Some(image),
+            ..default()
+        }
+    }
+
+    /// Paint the in-frame cursor over every screen layer, the pointer read at the draw
+    /// (`0x687a90`), shown only with `gxCursor` off, the pointer inside the window and the OS
+    /// cursor not hidden by mouselook.
     pub(super) fn place_software_cursor(
         video: Res<crate::video::VideoConfig>,
+        cursor: Option<Res<SoftwareCursor>>,
+        covered: Option<Res<crate::loading_screen::input::CoveredPointer>>,
         window: Option<Single<(&Window, &bevy::window::CursorOptions), With<PrimaryWindow>>>,
-        mut sprite: Query<&mut Node, With<SoftwareCursor>>,
+        mut quads: ResMut<crate::ui_pass::UiQuads>,
     ) {
-        let Ok(mut node) = sprite.single_mut() else {
+        let Some(cursor) = cursor else {
             return;
         };
-        let at = window.as_ref().and_then(|w| {
-            let (window, options) = **w;
-            (options.visible && !video.hw_cursor)
-                .then(|| window.cursor_position())
-                .flatten()
-                .map(|p| (p, window.resolution.scale_factor()))
-        });
-        let Some((p, scale)) = at else {
-            if node.display != Display::None {
-                node.display = Display::None;
-            }
+        let Some(image) = cursor.image.clone() else {
             return;
         };
-        let side = Val::Px(32.0 / scale);
-        let (left, top) = (Val::Px(p.x), Val::Px(p.y));
-        if node.display != Display::Flex
-            || node.left != left
-            || node.top != top
-            || node.width != side
-        {
-            node.display = Display::Flex;
-            node.left = left;
-            node.top = top;
-            node.width = side;
-            node.height = side;
-        }
-    }
-
-    /// Insert a custom cursor with hotspot `(0, 0)`, the vanilla cursors' top-left tip, on
-    /// `window`: on the page, the image's decoded URL where [`CursorUrls`] has one, cropped to the
-    /// part inside the window at `edge`, also written in this frame to `canvas` (the window's
-    /// selector, `None` while the cursor is hidden).
-    fn set_custom_cursor(
-        commands: &mut Commands,
-        (window, canvas, urls): (Entity, Option<&str>, &CursorUrls),
-        images: &Assets<Image>,
-        handle: Handle<Image>,
-        edge: Edge,
-    ) {
-        // Always empty off the page.
-        let url = urls.0.get(&handle.id());
-        #[cfg(target_arch = "wasm32")]
-        let cropped = edge.and_then(|(pointer, size)| {
-            let image = images.get(&handle)?;
-            let (w, h) = crate::cursor_edge::edge_crop(
-                Some(pointer),
-                size,
-                (image.width(), image.height()),
-            )?;
-            web::cropped_url(handle.id(), image, w, h)
-        });
-        #[cfg(target_arch = "wasm32")]
-        if let Some(url) = cropped.as_ref().or(url) {
-            if let Some(canvas) = canvas {
-                web::show_now(canvas, url);
-            }
-            commands
-                .entity(window)
-                .insert(CursorIcon::Custom(CustomCursor::Url(
-                    bevy::window::CustomCursorUrl {
-                        url: url.clone(),
-                        hotspot: (0, 0),
-                    },
-                )));
+        if video.hw_cursor {
             return;
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = (canvas, url, images, edge);
-        commands
-            .entity(window)
-            .insert(CursorIcon::Custom(CustomCursor::Image(CustomCursorImage {
-                handle,
-                texture_atlas: None,
-                flip_x: false,
-                flip_y: false,
-                rect: None,
-                hotspot: (0, 0),
-            })));
-    }
-
-    /// The page's cursors: PNG blob URLs decoded ahead, and the canvas's own cursor style.
-    #[cfg(target_arch = "wasm32")]
-    mod web {
-        use std::cell::RefCell;
-        use std::collections::HashMap;
-
-        use bevy::prelude::{AssetId, Image};
-        use wasm_bindgen::JsCast;
-
-        /// The most cropped cursors kept; past it the cache is dropped and rebuilt as the pointer
-        /// moves, as a crop costs one 32×32 PNG.
-        const CROPPED_MAX: usize = 512;
-
-        thread_local! {
-            /// The decoded images, kept so the page keeps their pixels for the cursor style.
-            static DECODED: RefCell<Vec<web_sys::HtmlImageElement>> = const { RefCell::new(Vec::new()) };
-            /// Image, crop width and height → its cropped URL and decoded image.
-            static CROPPED: RefCell<HashMap<(AssetId<Image>, u32, u32), (String, web_sys::HtmlImageElement)>> =
-                RefCell::new(HashMap::new());
+        let Some((window, options)) = window.as_ref().map(|w| **w) else {
+            return;
+        };
+        if !options.visible {
+            return;
         }
-
-        /// `w`×`h` RGBA8 pixels as a PNG blob URL and its image, its decode started; `None` if any
-        /// step fails.
-        fn png_url(rgba: &[u8], w: u32, h: u32) -> Option<(String, web_sys::HtmlImageElement)> {
-            use ::image::ImageEncoder;
-            let mut png = Vec::new();
-            ::image::codecs::png::PngEncoder::new(&mut png)
-                .write_image(rgba, w, h, ::image::ExtendedColorType::Rgba8)
-                .ok()?;
-            let parts = js_sys::Array::of1(&js_sys::Uint8Array::from(png.as_slice()));
-            let opts = web_sys::BlobPropertyBag::new();
-            opts.set_type("image/png");
-            let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &opts).ok()?;
-            let url = web_sys::Url::create_object_url_with_blob(&blob).ok()?;
-            let img = web_sys::HtmlImageElement::new().ok()?;
-            img.set_src(&url);
-            let _ = img.decode();
-            Some((url, img))
+        let at = window
+            .cursor_position()
+            .or_else(|| covered.and_then(|c| c.position(window)));
+        let Some(p) = at else {
+            return;
+        };
+        // `0x687a90` draws nothing with the pointer off the client rect.
+        if p.x < 0.0 || p.y < 0.0 || p.x >= window.width() || p.y >= window.height() {
+            return;
         }
-
-        /// `image` (RGBA8) as a PNG blob URL, its decode started; `None` if any step fails.
-        pub(super) fn decoded_url(image: &Image) -> Option<String> {
-            let (url, img) = png_url(image.data.as_deref()?, image.width(), image.height())?;
-            DECODED.with_borrow_mut(|d| d.push(img));
-            Some(url)
-        }
-
-        /// The top-left `w`×`h` of `image` (RGBA8, `id`) as a decoded PNG blob URL, built once.
-        pub(super) fn cropped_url(
-            id: AssetId<Image>,
-            image: &Image,
-            w: u32,
-            h: u32,
-        ) -> Option<String> {
-            CROPPED.with_borrow_mut(|cropped| {
-                if let Some((url, _)) = cropped.get(&(id, w, h)) {
-                    return Some(url.clone());
-                }
-                let rgba = image.data.as_deref()?;
-                let stride = image.width() as usize * 4;
-                let row = w as usize * 4;
-                let pixels: Vec<u8> = (0..h as usize)
-                    .flat_map(|y| &rgba[y * stride..y * stride + row])
-                    .copied()
-                    .collect();
-                let (url, img) = png_url(&pixels, w, h)?;
-                if cropped.len() >= CROPPED_MAX {
-                    for (url, _) in cropped.drain().map(|(_, v)| v) {
-                        let _ = web_sys::Url::revoke_object_url(&url);
-                    }
-                }
-                cropped.insert((id, w, h), (url.clone(), img));
-                Some(url)
-            })
-        }
-
-        /// Write `url`'s cursor to the `selector` canvas now, in the style winit writes once its own
-        /// copy is ready, so the cursor changes with this frame.
-        pub(super) fn show_now(selector: &str, url: &str) {
-            let canvas = web_sys::window()
-                .and_then(|w| w.document())
-                .and_then(|d| d.query_selector(selector).ok().flatten())
-                .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok());
-            if let Some(canvas) = canvas {
-                let _ = canvas
-                    .style()
-                    .set_property("cursor", &format!("url({url}) 0 0, auto"));
-            }
-        }
+        quads
+            .overlays
+            .push(software_cursor_quad(image, p, window.scale_factor()));
     }
 }
 
@@ -762,6 +837,7 @@ mod macos {
         screen: Res<crate::loading_screen::LoadingScreen>,
         rig: Res<CameraControl>,
         cinematic: Option<Res<crate::cinematic::Cinematic>>,
+        movie: Option<Res<crate::ui_movie::MoviePlaying>>,
         mut focus: MessageReader<bevy::window::WindowFocused>,
         // The `Local`s below remember OS state, which outlives the VM, so none is a
         // [`crate::ui_script::VmMemo`].
@@ -801,9 +877,12 @@ mod macos {
                 }
             }
         }
-        // A cinematic hides the pointer too; `CursorOptions.visible` is inert here, so it joins the
-        // look's hide/unhide pair, keeping AppKit's hide counter balanced.
-        let looking = rig.holds_cursor() || cinematic.is_some_and(|c| c.is_playing());
+        // A cinematic or a movie hides the pointer too, through the one cursor bit (`0x528be5`,
+        // `0x523604`); `CursorOptions.visible` is inert here, so they join the look's hide/unhide
+        // pair, keeping AppKit's hide counter balanced.
+        let looking = rig.holds_cursor()
+            || cinematic.is_some_and(|c| c.is_playing())
+            || movie.is_some_and(|m| m.is_playing());
         let stem = mode.0.stem();
         if super::named_stem(&mode) && !cursors.0.contains_key(&stem) {
             let decoded = world_assets.as_mut().and_then(|wa| {
@@ -914,7 +993,7 @@ mod tests {
         unable: false,
     };
 
-    /// One frame of [`drive_displayed_cursor`] from `standing`; `lua` is what FrameXML did.
+    /// One frame from `standing`: `lua`, what a FrameXML hover handler did, with the `World` lent, then the world frame's write and the park.
     fn frame(standing: WorldCursor, world: WorldCursor, over_ui: bool, lua: &str) -> WorldCursor {
         frame_armed(standing, world, over_ui, lua, false)
     }
@@ -941,8 +1020,8 @@ mod tests {
     ) -> WorldCursor {
         let mut app = App::new();
         let script = benilla_ui::script::UiScript::new().unwrap();
-        script.run(lua).unwrap();
         app.insert_non_send_resource(script);
+        app.init_resource::<CursorRestore>();
         app.insert_resource(if covered {
             crate::loading_screen::LoadingScreen::test_covering()
         } else {
@@ -957,10 +1036,497 @@ mod tests {
             targeting.enter(6991, crate::spell::CastCommit::Spell, 0x0010);
         }
         app.insert_resource(targeting);
+        crate::ui_script::live::with_live_world(app.world_mut(), |s| s.run(lua))
+            .expect("a VM")
+            .unwrap();
+        settle(&mut app)
+    }
+
+    /// The frame's two steps after its calls: the world frame's write, then the park.
+    fn settle(app: &mut App) -> WorldCursor {
         app.world_mut()
-            .run_system_once(drive_displayed_cursor)
-            .expect("the displayed cursor drives");
+            .run_system_once(write_world_cursor)
+            .expect("the world frame writes");
+        app.world_mut()
+            .run_system_once(park_displayed_cursor)
+            .expect("the park runs");
         app.world().resource::<DisplayedCursor>().0
+    }
+
+    /// A cursor image keeps a 32×32 file's texels and alpha, 2×2-averages a 64×64 one with rounding
+    /// and alpha 0xFF, and is zero for any other size (`0x6160b0`).
+    #[test]
+    fn a_cursor_image_copies_32_filters_64_and_zeroes_the_rest() {
+        let mut small = vec![0u8; 32 * 32 * 4];
+        small[..4].copy_from_slice(&[10, 20, 30, 0]);
+        assert_eq!(cursor_image(32, 32, &small), small, "as is, alpha kept");
+
+        let mut big = vec![0u8; 64 * 64 * 4];
+        // The first output texel's 2×2 block: red 0,1,1,1 (sum 3) and green 0,0,1,1 (sum 2).
+        for (x, y, r, g) in [(0, 0, 0, 0), (1, 0, 1, 0), (0, 1, 1, 1), (1, 1, 1, 1)] {
+            big[(y * 64 + x) * 4..][..2].copy_from_slice(&[r, g]);
+        }
+        let out = cursor_image(64, 64, &big);
+        assert_eq!(
+            &out[..4],
+            &[1, 1, 0, 0xFF],
+            "(sum + 2) >> 2 per channel, opaque"
+        );
+
+        assert!(cursor_image(16, 16, &[0xFF; 16 * 16 * 4])
+            .iter()
+            .all(|&b| b == 0));
+    }
+
+    /// The software cursor's quad sorts over every screen layer and sits at the pointer minus its
+    /// hot spot, 32 physical px square (`0x687a90`).
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_software_cursor_quad_sorts_over_every_layer_at_the_pointer() {
+        use crate::screen_layer::ScreenLayer;
+        let pointer = Vec2::new(300.0, 220.0);
+        let q = other::software_cursor_quad(Handle::default(), pointer, 2.0);
+        assert_eq!(q.layer, ScreenLayer::Cursor);
+        let min = pointer - other::CURSOR_HOTSPOT / 2.0;
+        assert_eq!(q.rect.min, min, "the hot spot is at the pointer");
+        assert_eq!(q.rect.size(), Vec2::splat(16.0), "32 physical px at dpi 2");
+        let key = |layer: ScreenLayer, z: u64| (layer, z);
+        for layer in [
+            ScreenLayer::Ui,
+            ScreenLayer::LoadingScreen,
+            ScreenLayer::Fade,
+        ] {
+            assert!(
+                key(layer, u64::MAX) < key(q.layer, q.z_key),
+                "{layer:?}: the cursor draws over every layer (0x687a90)"
+            );
+        }
+    }
+
+    /// The world frame's update drives the cursor's art after its hit test's mode write
+    /// (`0x4fa314`): running the schedule alone hands the mode to the window cursor.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_world_frame_work_drives_the_cursor_after_its_hit_test() {
+        use crate::target::{CursorKind, WorldCursor};
+        use bevy::window::PrimaryWindow;
+        let attack = WorldCursor {
+            kind: CursorKind::Attack,
+            unable: false,
+        };
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.add_plugins(bevy::asset::AssetPlugin::default());
+        app.init_asset::<Image>();
+        app.init_resource::<bevy::diagnostic::FrameCount>();
+        app.init_resource::<crate::ui_pass::UiQuads>();
+        app.add_schedule(Schedule::new(crate::game_loop::WorldFrameWork));
+        app.insert_resource(crate::video::VideoConfig {
+            hw_cursor: false,
+            ..default()
+        });
+        app.insert_resource(attack);
+        app.insert_resource(crate::ui_script::PointerOverUi(false));
+        app.insert_resource(crate::loading_screen::LoadingScreen::default());
+        app.world_mut().spawn((Window::default(), PrimaryWindow));
+        app.add_plugins(CursorPlugin);
+        app.update();
+        let handle = Handle::<Image>::default();
+        app.insert_resource(other::CursorImages(
+            [("Attack".to_string(), handle.clone())]
+                .into_iter()
+                .collect(),
+        ));
+        assert!(
+            app.world()
+                .resource::<other::SoftwareCursor>()
+                .image()
+                .is_none(),
+            "no cursor driven before the world frame's update"
+        );
+        app.world_mut()
+            .run_schedule(crate::game_loop::WorldFrameWork);
+        assert_eq!(
+            app.world().resource::<DisplayedCursor>().0,
+            attack,
+            "the hit test's verdict is the mode"
+        );
+        assert_eq!(
+            app.world()
+                .resource::<other::SoftwareCursor>()
+                .image()
+                .cloned(),
+            Some(handle),
+            "the mode's cursor art is driven inside the world frame's update"
+        );
+    }
+
+    /// A client app with an OS cursor, a window and the cursor images, ready for a verb to run
+    /// with the `World` lent; the default arrow is already on the device cursor.
+    #[cfg(not(target_os = "macos"))]
+    fn cursor_app() -> App {
+        use bevy::window::PrimaryWindow;
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.add_plugins(bevy::asset::AssetPlugin::default());
+        app.init_asset::<Image>();
+        app.init_resource::<bevy::diagnostic::FrameCount>();
+        app.init_resource::<crate::ui_pass::UiQuads>();
+        app.insert_resource(crate::video::VideoConfig {
+            hw_cursor: false,
+            ..default()
+        });
+        app.insert_resource(crate::loading_screen::LoadingScreen::default());
+        app.world_mut().spawn((Window::default(), PrimaryWindow));
+        let point = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(benilla_assets::cursor_texture(1, 1, vec![0, 0, 0, 0xFF]));
+        let cast = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(benilla_assets::cursor_texture(1, 1, vec![0xFF, 0, 0, 0xFF]));
+        app.insert_resource(other::CursorImages(
+            [("Point".to_string(), point), ("Cast".to_string(), cast)]
+                .into_iter()
+                .collect(),
+        ));
+        app.add_plugins(CursorPlugin);
+        // No VM: the park runs once and sets the arrow on the device cursor.
+        app.update();
+        app
+    }
+
+    /// `SetCursor` and `ResetCursor` rebuild the device cursor inside their call (`0x616800` ->
+    /// `0x616818` -> `0x6162c0`, `0x616920` -> `0x616937` -> `0x6162c0`): no later frame pass is
+    /// needed for the art.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_cursor_verb_rebuilds_the_device_cursor_inside_its_call() {
+        let mut app = cursor_app();
+        let image = |app: &App| {
+            app.world()
+                .resource::<other::SoftwareCursor>()
+                .image()
+                .cloned()
+                .expect("the parked arrow drove the art")
+        };
+        let images = app.world().resource::<other::CursorImages>();
+        let point = images.0["Point"].clone();
+        let cast = images.0["Cast"].clone();
+        assert_eq!(image(&app), point, "startup set the default mode's arrow");
+        let script = benilla_ui::script::UiScript::new().unwrap();
+        let lua = script.lua().clone();
+        install_art_probe(&lua, "ArtIsCast", cast.clone());
+        install_art_probe(&lua, "ArtIsPoint", point.clone());
+        app.insert_non_send_resource(script);
+        let inside = crate::ui_script::live::with_live_world(app.world_mut(), |s| {
+            s.eval::<bool>(r#"SetCursor("CAST_CURSOR") return ArtIsCast()"#)
+        })
+        .expect("a VM")
+        .expect("the chunk runs");
+        assert!(
+            inside,
+            "the set's call rebuilt the cursor art before it returned (0x616818)"
+        );
+        assert_eq!(image(&app), cast);
+        let inside = crate::ui_script::live::with_live_world(app.world_mut(), |s| {
+            s.eval::<bool>("ResetCursor() return ArtIsPoint()")
+        })
+        .expect("a VM")
+        .expect("the chunk runs");
+        assert!(
+            inside,
+            "the reset's call rebuilt the cursor art before it returned (0x616937)"
+        );
+        assert_eq!(image(&app), point);
+        crate::ui_script::live::with_live_world(app.world_mut(), |s| {
+            s.run(r#"SetCursor("CAST_CURSOR")"#)
+        })
+        .expect("a VM")
+        .expect("the chunk runs");
+        assert_eq!(image(&app), cast);
+        app.world_mut()
+            .remove_non_send_resource::<benilla_ui::script::UiScript>();
+        app.world_mut()
+            .run_system_once(park_displayed_cursor)
+            .expect("the park runs");
+        assert_eq!(
+            image(&app),
+            point,
+            "with no VM the park drives the plain arrow (0x4f5c62 -> 0x616920)"
+        );
+    }
+
+    /// A vendor-row pickup rebuilds the device cursor to the row's icon inside its call
+    /// (`0x616720` at `0x520d93` -> `0x6164b0` at `0x6167cf` -> `0x6162c0` at `0x616506`).
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_vendor_pickup_rebuilds_the_device_cursor_inside_its_call() {
+        use benilla_ui::script::{MerchantItem, MerchantState};
+        let path = "Interface\\Icons\\INV_Drink_18";
+        let mut script = benilla_ui::script::UiScript::new().unwrap();
+        script.set_merchant(Some(MerchantState {
+            items: vec![MerchantItem {
+                name: Some("Refreshing Spring Water".into()),
+                texture: Some(path.to_string()),
+                price: 25,
+                quantity: 1,
+                num_available: -1,
+                item_id: 159,
+                max_stack: Some(1),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        let mut app = cursor_app();
+        app.insert_non_send_resource(script);
+        let held = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(benilla_assets::cursor_texture(1, 1, vec![0, 0, 0xFF, 0xFF]));
+        app.world_mut()
+            .resource_mut::<other::PayloadCursorImages>()
+            .0
+            .insert(path.to_string(), held.clone());
+        let point = app.world().resource::<other::CursorImages>().0["Point"].clone();
+        let lua = app
+            .world()
+            .non_send_resource::<benilla_ui::script::UiScript>()
+            .lua()
+            .clone();
+        install_art_probe(&lua, "ArtIsHeld", held.clone());
+        let inside = crate::ui_script::live::with_live_world(app.world_mut(), |s| {
+            s.eval::<bool>("PickupMerchantItem(1) return ArtIsHeld()")
+        })
+        .expect("a VM")
+        .expect("the chunk runs");
+        assert!(
+            inside,
+            "the vendor grab composed the row icon before it returned (0x6162c0)"
+        );
+        assert_eq!(
+            app.world()
+                .resource::<other::SoftwareCursor>()
+                .image()
+                .cloned(),
+            Some(held)
+        );
+        let inside = crate::ui_script::live::with_live_world(app.world_mut(), |s| {
+            s.eval::<bool>("PickupMerchantItem(1) return ArtIsHeld() == false")
+        })
+        .expect("a VM")
+        .expect("the chunk runs");
+        assert!(
+            inside,
+            "the toggle-off cleared the held art inside the call (0x519280 -> 0x6167e0)"
+        );
+        assert_eq!(
+            app.world()
+                .resource::<other::SoftwareCursor>()
+                .image()
+                .cloned(),
+            Some(point)
+        );
+    }
+
+    /// A stable-pet pickup rebuilds the device cursor to the pet's family icon inside its call
+    /// (`0x6165b0` at `0x520d1b` -> `0x6164b0` at `0x616620` -> `0x6162c0`).
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_stable_pickup_rebuilds_the_device_cursor_inside_its_call() {
+        use benilla_protocol::messages::StabledPet;
+        let data = benilla_formats::wow_data_or_skip!();
+        let mut chain = benilla_formats::open_chain(&data).expect("open chain");
+        let families =
+            benilla_formats::load_creature_families(&mut chain).expect("creature families");
+        let foods = benilla_formats::load_pet_food_names(&mut chain).expect("pet foods");
+        let icon = families.icon(1).expect("family 1's icon").to_string();
+        let mut names = crate::names::NameCache::default();
+        names.insert_creature(
+            299,
+            Some(crate::names::CreatureRecord {
+                name: "Wolf".into(),
+                pet_family: 1,
+                ..Default::default()
+            }),
+        );
+        let script = benilla_ui::script::UiScript::new().unwrap();
+        let mut app = cursor_app();
+        app.insert_resource(names);
+        app.insert_resource(crate::ui_pet_stats::PetFamilyTables { families, foods });
+        app.insert_resource(crate::ui_stable::StableOpen::default());
+        app.world_mut()
+            .resource_mut::<crate::ui_stable::StableOpen>()
+            .open(
+                0x42,
+                4,
+                vec![StabledPet {
+                    pet_number: 1,
+                    creature_entry: 299,
+                    level: 70,
+                    name: "Rex".into(),
+                    flags: 0,
+                }],
+            );
+        app.insert_non_send_resource(script);
+        let held =
+            app.world_mut()
+                .resource_mut::<Assets<Image>>()
+                .add(benilla_assets::cursor_texture(
+                    1,
+                    1,
+                    vec![0xFF, 0, 0xFF, 0xFF],
+                ));
+        app.world_mut()
+            .resource_mut::<other::PayloadCursorImages>()
+            .0
+            .insert(icon, held.clone());
+        let lua = app
+            .world()
+            .non_send_resource::<benilla_ui::script::UiScript>()
+            .lua()
+            .clone();
+        install_art_probe(&lua, "ArtIsHeld", held.clone());
+        let inside = crate::ui_script::live::with_live_world(app.world_mut(), |s| {
+            s.eval::<bool>("PickupStablePet(0) return ArtIsHeld()")
+        })
+        .expect("a VM")
+        .expect("the chunk runs");
+        assert!(
+            inside,
+            "the stable grab composed the family icon before it returned (0x6162c0)"
+        );
+        assert_eq!(
+            app.world()
+                .resource::<other::SoftwareCursor>()
+                .image()
+                .cloned(),
+            Some(held)
+        );
+    }
+
+    /// A Lua global `name` that answers whether the device cursor's image is `handle`, read off
+    /// the lent `World` inside the chunk.
+    #[cfg(not(target_os = "macos"))]
+    fn install_art_probe(lua: &mlua::Lua, name: &str, handle: Handle<Image>) {
+        let check = lua
+            .create_function(move |_, ()| {
+                Ok(crate::ui_script::safe_world::with_world(|world| {
+                    world
+                        .get_resource::<other::SoftwareCursor>()
+                        .and_then(|sw| sw.image().cloned())
+                        == Some(handle.clone())
+                })
+                .unwrap_or(false))
+            })
+            .unwrap();
+        lua.globals().set(name, check).unwrap();
+    }
+
+    /// A payload pickup rebuilds the device cursor to the held icon inside its call (`0x6164b0`
+    /// at `0x616506` -> `0x6162c0`), and `ClearCursor` restores the mode's cursor inside its own
+    /// (`0x519280` -> `0x6167e0` at `0x6167f3` -> `0x6162c0`).
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_payload_change_rebuilds_the_device_cursor_inside_its_call() {
+        let path = "Interface\\Icons\\INV_Misc_Food_16";
+        let mut script = benilla_ui::script::UiScript::new().unwrap();
+        script.set_container(
+            0,
+            Some(benilla_ui::script::ContainerState {
+                bag_family: 0,
+                name: None,
+                num_slots: 16,
+                slots: std::collections::HashMap::from([(
+                    1,
+                    benilla_ui::script::ContainerSlot {
+                        item_id: 1,
+                        texture: Some(path.to_string()),
+                        count: 1,
+                        quality: Some(1),
+                        bar_placeable: true,
+                        ..Default::default()
+                    },
+                )]),
+            }),
+        );
+        let mut app = cursor_app();
+        app.insert_non_send_resource(script);
+        let held = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(benilla_assets::cursor_texture(1, 1, vec![0, 0xFF, 0, 0xFF]));
+        app.world_mut()
+            .resource_mut::<other::PayloadCursorImages>()
+            .0
+            .insert(path.to_string(), held.clone());
+        let image = |app: &App| {
+            app.world()
+                .resource::<other::SoftwareCursor>()
+                .image()
+                .cloned()
+                .expect("the art is set")
+        };
+        let point = app.world().resource::<other::CursorImages>().0["Point"].clone();
+        let lua = app
+            .world()
+            .non_send_resource::<benilla_ui::script::UiScript>()
+            .lua()
+            .clone();
+        install_art_probe(&lua, "ArtIsHeld", held.clone());
+        install_art_probe(&lua, "ArtIsPoint", point.clone());
+        let inside = crate::ui_script::live::with_live_world(app.world_mut(), |s| {
+            s.eval::<bool>("PickupContainerItem(0, 1) return ArtIsHeld()")
+        })
+        .expect("a VM")
+        .expect("the chunk runs");
+        assert!(
+            inside,
+            "the pickup's call composed the held icon before it returned (0x6162c0)"
+        );
+        assert_eq!(image(&app), held);
+        let inside = crate::ui_script::live::with_live_world(app.world_mut(), |s| {
+            s.eval::<bool>("ClearCursor() return ArtIsPoint()")
+        })
+        .expect("a VM")
+        .expect("the chunk runs");
+        assert!(
+            inside,
+            "the clear's call restored the mode's cursor before it returned (0x6167f3)"
+        );
+        assert_eq!(image(&app), point);
+    }
+
+    /// The held cursor is the `Item` cursor with the icon in each of its alpha-0 texels (`0x6162c0`).
+    #[test]
+    fn the_held_icon_shows_only_where_the_item_cursor_is_clear() {
+        let frame = [1, 2, 3, 0xFF, 9, 9, 9, 0];
+        let icon = [50, 60, 70, 0xFF, 80, 90, 100, 0xFF];
+        assert_eq!(
+            held_cursor(&frame, &icon),
+            [1, 2, 3, 0xFF, 80, 90, 100, 0xFF]
+        );
+    }
+
+    /// On the install: `Item.blp` is a 32×32 image whose arrow keeps its alpha and whose clear
+    /// texels let the icon through; a 64×64 file would come out opaque and hide the icon.
+    #[test]
+    fn the_item_cursor_is_an_arrow_over_a_clear_field() {
+        let data = benilla_formats::wow_data_or_skip!();
+        let mut chain = benilla_formats::open_chain(&data).expect("open chain");
+        let (w, h, rgba) =
+            benilla_formats::read_texture_rgba(&mut chain, &cursor_path("Item")).expect("Item.blp");
+        assert_eq!((w, h), (32, 32));
+        let image = cursor_image(w, h, &rgba);
+        let clear = image
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|t| t[3] == 0)
+            .count();
+        assert!(clear > 0 && clear < 32 * 32, "{clear} clear texels");
+        assert_ne!(image[3], 0, "the arrow's tip is the top-left texel");
     }
 
     /// The insignia kinds draw from the preloaded table; a creature's own cursor name is the one
@@ -1068,10 +1634,9 @@ mod tests {
     /// its cursor.
     #[test]
     fn the_sell_cursor_does_not_paint_over_an_armed_spell() {
-        // The gate reads the app-fed targeting flag.
+        // The gate reads the targeting cursor through the lent view.
         let mut app = App::new();
         let mut script = benilla_ui::script::UiScript::new().unwrap();
-        script.set_spell_targeting(true);
         script.set_container(
             0,
             Some(benilla_ui::script::ContainerState {
@@ -1084,20 +1649,22 @@ mod tests {
                 )]),
             }),
         );
-        script.run("ShowContainerSellCursor(0, 1)").unwrap();
         app.insert_non_send_resource(script);
         app.insert_resource(crate::loading_screen::LoadingScreen::default());
         app.insert_resource(CAST_GREY);
         app.insert_resource(crate::ui_script::PointerOverUi(true));
         app.insert_resource(DisplayedCursor(CAST_GREY));
+        app.init_resource::<CursorRestore>();
         let mut targeting = crate::spell::SpellTargeting::default();
         targeting.enter(6991, crate::spell::CastCommit::Spell, 0x0010);
         app.insert_resource(targeting);
-        app.world_mut()
-            .run_system_once(drive_displayed_cursor)
-            .expect("the displayed cursor drives");
+        crate::ui_script::live::with_live_world(app.world_mut(), |s| {
+            s.run("ShowContainerSellCursor(0, 1)")
+        })
+        .expect("a VM")
+        .unwrap();
         assert_eq!(
-            app.world().resource::<DisplayedCursor>().0,
+            settle(&mut app),
             WorldCursor {
                 kind: CursorKind::Cast,
                 unable: false

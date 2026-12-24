@@ -12,27 +12,29 @@ use benilla_protocol::messages::PetSpells;
 
 use crate::net::{GuidIndex, ObjectStore};
 use crate::spell::Cooldowns;
-use crate::ui_action::CooldownEvents;
-use crate::ui_script::UiInput;
-use crate::ui_unit::UnitFeed;
 
 mod bar;
 mod drain;
 mod menu;
 mod net;
-mod possess;
+pub(crate) mod possess;
 mod temp_bar;
 mod unit;
 mod usable;
 
-use bar::{feed_pet_bar, fire_pet_cooldown_events};
-use drain::drain_pet_actions;
+pub(crate) use bar::{action_live, bar_live, PetSlotWalk, WalkLent};
 // A pet bar press, applied in call order by `crate::script_calls`.
 pub(crate) use drain::pet_stop_on_old_target_clear;
-pub(crate) use drain::{PetCast, PetPress};
-use menu::{drain_pet_menu, feed_pet_menu};
-pub(crate) use temp_bar::temp_slot_texture;
-use unit::feed_pet_unit;
+pub(crate) use drain::{
+    plain_press_word, press_plain, send_pet_action, stop_pet_attack, toggle_slot_autocast, PetCast,
+    PetPress,
+};
+#[cfg(test)]
+pub(crate) use menu::PET_FLAG_ABANDON;
+pub(crate) use menu::{menu_predicates, run_menu_verb, summon_bars_dismiss, MenuCx};
+pub(crate) use net::{set_pet_tail, tame_failure_line};
+pub(crate) use temp_bar::{temp_slot_icon, update_pet_temp_bar_step};
+pub(crate) use unit::{pet_combat_flag, pet_renamed};
 
 #[cfg(test)]
 mod flush_tests;
@@ -45,74 +47,38 @@ mod tests;
 #[cfg(test)]
 mod usable_tests;
 
-/// The pet's temporary-bar writer, which the override bar's follows.
-#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct PetTempBar;
-
 /// The pet action bar's state. A zero `spells.pet_guid` means no bar: the teardown packet carries
 /// only that guid.
 #[derive(Resource, Default)]
 pub(crate) struct PetBar {
     /// The last `SMSG_PET_SPELLS`, with `SMSG_PET_MODE` and local presses folded in.
     pub(crate) spells: PetSpells,
-    /// The pet's own cooldowns, the list. Seeded from `SMSG_PET_SPELLS`, topped up by
-    /// `SMSG_SPELL_COOLDOWN` for the pet's guid, by the pet's own `SMSG_SPELL_GO` and by a press's
-    /// GCD. Each mutation but the seed fires the flush, off [`Cooldowns::generation`]
-    /// (`bar::fire_pet_cooldown_events`).
+    /// The setter's cached guid `[0xc234d0]`, read only by its change test (`0x5d6903`) and never written by `SMSG_PET_GUIDS` (`0x5d6550`).
+    pub(crate) cached: u64,
+    /// The pet's own cooldowns, the list. Seeded from `SMSG_PET_SPELLS`, topped up by `SMSG_SPELL_COOLDOWN` for the pet's guid, by the pet's own `SMSG_SPELL_GO` and by a press's GCD. Each mutation but the seed signals where it lands ([`crate::ui_action::signals`]).
     pub(crate) cooldowns: Cooldowns,
-    /// The client's attack latch, local: all of `IsPetAttackActive`, and the only thing that lights
-    /// Attack. Raised only for a possessed unit, so never on a hunter's bar; lowered by
-    /// `PetStopAttack`, a new pet and the old-target clear. `PET_ATTACK_*` read the pet's flag
-    /// `0x800` instead.
+    /// The pet-attacking global `[0xc234dc]`: all of `IsPetAttackActive` and the only thing that lights Attack. Written by the flags field's pet arm after its event (`0x5d30ba`), a possessed Attack press (`0x5d4509`), the stop (`0x5d46c2`) and a new pet's combat test (`0x5d6a80`).
     pub(crate) attacking: bool,
-    /// `PET_BAR_UPDATE` signals, counted. Both state writes signal unconditionally, and `OnClick`'s
-    /// `SetChecked(0)` needs that repaint to relight a press on the current mode, so the count is
-    /// in the feed's dedup key. Wrapping: only a change is read.
+    /// The `PET_BAR_UPDATE`s a press's latch raised, counted (`0x5d300c`, `0x5d3041`): its applier fires one per count as the press returns ([`bar_signals_in_turn`]). Wrapping.
     pub(crate) bar_signals: u32,
     /// The charm or possess expiry, the packet's duration past its arrival; `None` when the
     /// duration is 0, as for a hunter's or warlock's own pet.
     pub(crate) expires: Option<Instant>,
-    /// The pet's pending cast, the spell a cast as the pet sent and its expiry: the per-caster
-    /// pending list the cast ladder asks (`0x80d34b`), released by the pet's go or failure.
-    pub(crate) pending_cast: Option<(u32, Instant)>,
-    /// The controlled-pet list (`[0xc23500]`, count `[0xc234fc]`), its head `spells.pet_guid`:
-    /// written by the pet setter and replaced whole by `SMSG_PET_GUIDS`.
-    pub(crate) pets: Vec<u64>,
 }
 
-/// `SMSG_PET_RENAMEABLE`s not yet fired as `PET_RENAMEABLE`.
+/// The controlled-pet list (`[0xc23500]`), which the pet verbs read at call time (`0x5d3a24`).
 #[derive(Resource, Default)]
-pub(crate) struct PetRenameable(pub(crate) u32);
+pub(crate) struct PetList(pub(crate) Vec<u64>);
 
-/// Refused pet names with their five declined forms, not yet fired as
-/// `PET_FORCE_NAME_DECLENSION`.
-#[derive(Resource, Default)]
-pub(crate) struct PetDeclensions(pub(crate) Vec<(String, [String; 5])>);
-
-/// The world-enter cascade's pet step (`0x5d6e60`): the pet setter cleared, then the bodyless
-/// `CMSG_REQUEST_PET_INFO` while our charm, else our summon, is set; the `SMSG_PET_SPELLS` it
-/// answers rebuilds the bar. The reference's entry waits out the loading screen, so the summon
-/// field has landed; ours rides the self create, which a login's `SMSG_PET_SPELLS` can beat while
-/// the field comes a frame later, so the bar drops only when the ask goes out.
-pub(crate) fn request_pet_info_on_world_enter(
-    mut cascades: MessageReader<crate::net::WorldEnterCascadeMessage>,
-    mut bar: ResMut<PetBar>,
-    player: Query<&ObjectStore, With<crate::net::SelfPlayer>>,
-    commands: Res<crate::net::NetCommands>,
-) {
-    if cascades.read().next().is_none() {
-        return;
+impl PetList {
+    /// The head the pet verbs read, `None` for an empty list (`0x5d3a2b`).
+    pub(crate) fn head(&self) -> Option<u64> {
+        self.0.first().copied()
     }
-    let Some(pet) = player.iter().next().and_then(|s| s.0.unit_pet_guid()) else {
-        return;
-    };
-    debug!("ui_pet: world entry with pet {pet:#x}, asking its bar");
-    bar.clear();
-    let _ = commands.0.send(crate::net::ClientCommand::RequestPetInfo);
 }
 
 impl PetBar {
-    /// `PetHasActionBar()`: a nonzero cached guid, with no alive or control check.
+    /// A nonzero list head, which `spells.pet_guid` mirrors (`0x5d3723`-`0x5d3737`), with no alive or control check.
     pub(crate) fn has_bar(&self) -> bool {
         self.spells.pet_guid != 0
     }
@@ -129,68 +95,32 @@ impl PetBar {
     }
 }
 
+/// The `PET_BAR_UPDATE`s a press raised since `before`, the bar's signal count then, in turn on `ui`.
+pub(crate) fn bar_signals_in_turn(
+    ui: &mut crate::ui_script::live::UiEvents,
+    before: u32,
+    now: u32,
+) {
+    for _ in 0..now.wrapping_sub(before) {
+        ui.fire("PET_BAR_UPDATE", Vec::new());
+    }
+}
+
 pub(crate) struct UiPetPlugin;
 
 impl Plugin for UiPetPlugin {
     fn build(&self, app: &mut App) {
         net::register(app);
         app.init_resource::<PetBar>()
-            .init_resource::<PetRenameable>()
-            .init_resource::<PetDeclensions>()
-            .add_message::<crate::net::WorldEnterCascadeMessage>()
+            .init_resource::<PetList>()
+            .init_resource::<possess::PossessSpell>()
+            .init_resource::<possess::WorldEntryPetStep>()
             .add_systems(
                 Update,
-                (
-                    // Feeds ride the unit feed, before the VM ticks; drains run after the input pass so
-                    // a click is sent that frame (a press is a script call, `PetPress`). The old-target
-                    // clear precedes the bar feed so Attack
-                    // goes dark the frame the selection moves.
-                    pet_stop_on_old_target_clear
-                        .in_set(UnitFeed)
-                        .before(feed_pet_bar)
-                        .before(crate::ui_action::SlotIdentityFeed),
-                    // After the pet snapshot: these feeds' events reach Lua at once, and their
-                    // handlers read `HasPetUI()`, which `crate::ui_pet_stats` pushes. The bar pushes
-                    // its cooldown triples before the cooldown events and the pet's flush fires after
-                    // them, so the buttons it wakes read the new list.
-                    feed_pet_bar
-                        .in_set(UnitFeed)
-                        .after(crate::ui_pet_stats::PetSnapshot)
-                        .before(CooldownEvents),
-                    fire_pet_cooldown_events
-                        .in_set(UnitFeed)
-                        .after(CooldownEvents),
-                    feed_pet_unit
-                        .in_set(UnitFeed)
-                        .after(crate::ui_pet_stats::PetSnapshot),
-                    feed_pet_menu.in_set(UnitFeed),
-                    // The UI's world entry asks after the time and before the mail (`0x528010`);
-                    // its bar drop lands before the feeds read the bar.
-                    request_pet_info_on_world_enter
-                        .after(crate::net::send_query_time)
-                        .before(crate::ui_mail::send_query_next_mail_time_on_enter)
-                        .before(UnitFeed)
-                        .before(crate::ui_script::UiFeed),
-                    possess::feed_possess_spell.in_set(UnitFeed),
-                    // Before the slot feed, which shows the slots it writes.
-                    temp_bar::update_pet_temp_bar
-                        .in_set(UnitFeed)
-                        .in_set(PetTempBar)
-                        .after(crate::ui_action::ActionRanks)
-                        .after(pet_stop_on_old_target_clear)
-                        .before(crate::ui_action::SlotIdentityFeed),
-                    // After this frame's presses, as the one drain before it ran them ahead of the
-                    // toggles, stops and writes.
-                    drain_pet_actions
-                        .after(UiInput)
-                        .after(crate::script_calls::apply_script_calls),
-                    // It fires `PET_DISMISS_START`, so it waits for the interface. An abandon re-lists
-                    // the stable it reads before the stable's own verbs move it.
-                    drain_pet_menu
-                        .after(UiInput)
-                        .before(crate::ui_stable::drain_stable)
-                        .run_if(crate::ui_script::ingame_ui_up),
-                ),
+                // The old-target clear after the press pass whose selects move the target, in the input pass.
+                pet_stop_on_old_target_clear
+                    .in_set(crate::game_loop::GameLoop::Input)
+                    .after(crate::ui_script::UiPress),
             );
     }
 }
@@ -206,6 +136,9 @@ pub(crate) struct PetUnit<'w, 's> {
     self_guid: Res<'w, crate::net::SelfGuid>,
     /// Our seat, whose vehicle is the transport the predicate asks after.
     seat: Query<'w, 's, &'static crate::vehicle::Passenger, With<crate::net::SelfPlayer>>,
+    /// The pet's own seat and `SummonProperties.dbc`, the active test's reads (`0x802ce8`, `0x802d6e`).
+    seats: Query<'w, 's, &'static crate::vehicle::Passenger>,
+    summons: Option<Res<'w, crate::spell::SummonSlots>>,
 }
 
 impl PetUnit<'_, '_> {
@@ -219,6 +152,31 @@ impl PetUnit<'_, '_> {
     pub(crate) fn auras(&self, pet_guid: u64) -> Option<&crate::unit_auras::UnitAuras> {
         let e = *self.index.0.get(&pet_guid)?;
         self.auras.get(e).ok()
+    }
+
+    /// The active test on the pet unit (`0x5d42fa`, `0x5d4ff0` -> `0x802cb0`): false while its object is not streamed (`0x802cbf`), and never the early form cancel, the active player's alone (`0x802e0e`).
+    pub(crate) fn spell_active(
+        &self,
+        pet_guid: u64,
+        spell_id: u32,
+        d: &benilla_formats::SpellDisplay,
+        catalog: &benilla_formats::SpellCatalog,
+    ) -> bool {
+        use crate::ui_action::toggle::{is_active_spell, own_vehicle, ActiveUnit};
+        let Some(&e) = self.index.0.get(&pet_guid) else {
+            return false;
+        };
+        let Ok(store) = self.stores.get(e) else {
+            return false;
+        };
+        let vehicle = self.seats.get(e).ok().and_then(|p| self.store(p.vehicle));
+        let vehicle = own_vehicle(vehicle.map(|v| &v.0), self.self_guid.0);
+        let unit = ActiveUnit::other(&store.0, self.auras.get(e).ok(), vehicle);
+        let summons = self
+            .summons
+            .as_deref()
+            .map_or(&*crate::ui_companion::EMPTY_SUMMONS, |s| &s.0);
+        is_active_spell(spell_id, d, unit, catalog, summons)
     }
 
     /// The active player's descriptor, `None` while its object is not streamed: the lookup the

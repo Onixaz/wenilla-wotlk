@@ -43,18 +43,21 @@ pub(super) fn spin_angle(base: f32, spin: f32, age: f32, random_sign: bool, phas
 }
 
 /// The camera basis one frame of expansion billboards against.
+#[derive(Clone, Copy)]
 pub(super) struct CamBasis {
     pub(crate) right: Vec3,
     pub(crate) up: Vec3,
 }
 
 /// How a cloud's stored coordinates reach the world (the two modes on [`super::Particle`]).
+#[derive(Clone, Copy)]
 pub(super) struct DrawFrame {
     pub(crate) anchored: bool,
     /// World mode's ride frame `A`, the reference's `[ebp+8]`, folded on the world-mode leg; the
     /// identity off a transport. Model mode never reads it.
     pub(crate) ride: crate::ride_frame::StoredFrame,
-    /// The owning model's render alpha, folded into every particle's alpha (`emitter+0x1a8`).
+    /// The owning model's render alpha, multiplied into every particle's alpha: the model's
+    /// `+0x198` clamped into `emitter+0x130` at `0x830c05` and applied at `0x979dc4`, `0x97a77c`.
     pub(crate) alpha: f32,
     /// One model unit of half-extent in the stored frame: 1.0 in the world, a UI tile's pixels per
     /// unit (the reference's `768·√(a²+1)` FrameXML units, instance scale excluded).
@@ -163,7 +166,7 @@ pub(super) fn expand_quads(
         let center = particle_center(frame, placement, p);
         // The half-extents per axis (corners ±1.0), times the particle's size roll, the gated
         // twinkle and the flagged instance scale (`0x97bf88`); a twinkle range with min == max
-        // burns steady.
+        // burns steady at `min` times the ramp.
         let k = def.twinkle(noise) * scale;
         let (half_x, half_y) = (
             ol.size[0] * p.size_mul[0] * k,
@@ -261,8 +264,9 @@ pub(crate) fn twinkle_table() -> &'static [f32; 128] {
     &TWINKLE_LUT
 }
 
-/// One particle for the GPU expansion; its pool row is set at commit.
-pub(super) fn gpu_particle(p: &Particle) -> GpuParticle {
+/// One particle for the GPU expansion, stamped with its pool row.
+#[inline]
+pub(super) fn gpu_particle(p: &Particle, pool: u32) -> GpuParticle {
     GpuParticle {
         pos: p.pos.to_array(),
         age: p.age,
@@ -273,7 +277,7 @@ pub(super) fn gpu_particle(p: &Particle) -> GpuParticle {
         spin: p.spin,
         phase: p.phase,
         cell: u32::from(p.cell),
-        pool: 0,
+        pool,
         _pad: 0,
     }
 }
@@ -398,8 +402,6 @@ pub(super) fn pool_record(
     pool.mat = rows;
     pool.base_r = v4(base_r);
     pool.base_u = v4(base_u);
-    pool.cam_r = v4(cam.right);
-    pool.cam_u = v4(cam.up);
     pool.params[0] = frame.alpha;
     pool.params[1] = scale;
     pool.light = light;
@@ -446,8 +448,6 @@ mod tests {
             cell: 0,
             phase: 0,
             fresh: false,
-            quat: Quat::IDENTITY,
-            angvel: Vec3::ZERO,
         }
     }
 
@@ -580,8 +580,8 @@ mod tests {
         );
     }
 
-    /// The reference folds `emitter+0x1a8`, the model's `+0x19c`, into the alpha byte
-    /// alone.
+    /// The reference folds `emitter+0x130`, the model's `+0x198` clamped at `0x830c05`, into the
+    /// alpha byte alone (`0x979dc4`, `0x97a77c`).
     #[test]
     fn the_models_render_alpha_scales_particle_alpha_and_nothing_else() {
         let mut def = crate::particles::tests::plain_def();

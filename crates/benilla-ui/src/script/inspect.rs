@@ -1,128 +1,134 @@
-//! The inspect bindings: `NotifyInspect` and `ClearInspectPlayer` queue intents, the app pushes
-//! the inspected unit's equipment ([`UiScript::set_inspect`]) for the unit-keyed
-//! `GetInventoryItem*` verbs, and `CanInspect` and `CheckInteractDistance` read a per-guid
-//! distance map ([`UiScript::set_unit_reach`]) through the token resolver ([`super::UnitGuids`]).
-//!
-//! Worn gear is public descriptor state (`PLAYER_VISIBLE_ITEM_<n>_0`), so the window paints from
-//! what the client holds: `SMSG_INSPECT` echoes only the guid, `InspectFrame_Show` calls
-//! `NotifyInspect` and `ShowUIPanel` together (`Blizzard_InspectUI.lua:6-13`), and the paper doll
-//! reads all 19 slots on show (`InspectPaperDollFrame.lua:57-79`). The view is keyed by unit token,
-//! as the reference keeps `InspectFrame.unit`, so it follows a re-target.
+//! The inspect bindings. `NotifyInspect` sends `CMSG_INSPECT` and sets the inspect target inside
+//! its call (`0x522870`), `ClearInspectPlayer` clears it (`0x5e7890`), and the unit-keyed
+//! `GetInventoryItem*` verbs read the inspected unit at the call when it is the target
+//! (`0x5e7a00`). `CanInspect`, `CheckInteractDistance` and `UnitInRange` resolve their token and
+//! measure the unit at the call through the lent view (`0x51b240`, `0x612f10`).
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
 
 use mlua::{Lua, Value};
 
-use super::char_stats::InventorySlots;
+/// `CheckInteractDistance`'s squared thresholds for types 1..=4, built from `[0xac8a6c]`,
+/// `[0xac8a68]`, `[0xac8a64]` and `[0xac8a70]` on its first call (`0x51b279`-`0x51b2aa`):
+/// `{30², 11.1111², 10², 30²}`.
+pub const INTERACT_DIST_SQ: [f64; 4] = [900.0, 123.45678, 100.0, 900.0];
 
-/// `CheckInteractDistance`'s squared thresholds for types 1..=4, `{10², 11.1111², 10², 30²}` (from
-/// the `.rdata`).
-pub const INTERACT_DIST_SQ: [f64; 4] = [100.0, 123.45678, 100.0, 900.0];
+/// The inspect gate's threshold squared, `[0xac8a6c]` (`0x520410`): 30 yards.
+pub const CAN_INSPECT_DIST_SQ: f64 = 900.0;
 
-/// `CanInspect`'s threshold squared (the `.rdata` 10.0 squared); vmangos checks the same 10 yards
-/// (`INSPECT_DISTANCE`, `ObjectDefines.h:26`).
-pub const CAN_INSPECT_DIST_SQ: f64 = 100.0;
-
-/// One unit this frame, as the two range verbs read it. An entry exists only for a live unit
-/// object: the reference maps the token to a GUID and answers nil when the object manager has no
-/// such unit, as for a party member out of the area, whose GUID comes from the roster.
+/// One unit at the call, as the range verbs read it. It exists only for a live unit object: the
+/// reference maps the token to a GUID and answers nil when the object manager has no such unit, as
+/// for a party member out of the area, whose GUID comes from the roster.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct UnitReach {
     /// Squared distance from the player.
     pub dist_sq: f64,
-    /// A player, and not a valid attack target: vmangos's inspect refusals besides distance
-    /// (`MiscHandler.cpp:945-956`). Only `CanInspect` reads it: `CheckInteractDistance` is a pure
-    /// distance test, so a creature or an enemy player still answers it.
+    /// Squared distance from the active mover, a ridden vehicle while seated, which `UnitInRange`
+    /// measures from (`0x612f99`).
+    pub mover_dist_sq: f64,
+    /// A player, and not attackable: the inspect gate's legs besides distance (`0x520410`). Only
+    /// the inspect verbs read it: `CheckInteractDistance` is a pure distance test, so a creature or
+    /// an enemy player still answers it.
     pub inspectable: bool,
 }
 
-/// What the app has resolved for the unit currently being inspected.
+/// A test's inspected unit, read where no view is lent: the token it answers for, its guid, its
+/// slots by inventory id and its worn gems by colour.
 #[derive(Clone, Debug, PartialEq)]
 pub struct InspectView {
-    /// The inspected unit token, the reference's `InspectFrame.unit`; the inventory verbs match
-    /// their `unit` argument against it.
     pub unit: String,
-    /// The player the token resolved to, so the app can tell a new player behind the same token.
     pub guid: u64,
-    /// Equipment by inventory slot id 1..=19, like the self feed; ammo (0) and bags (20..=23) stay
-    /// `None`, since another player's are not visible.
-    pub slots: InventorySlots,
-    /// The inspected player's worn gems by colour (meta, red, yellow, blue), which a condition on
-    /// one of their items reads (`0x6de4d0`).
+    pub slots: super::char_stats::InventorySlots,
     pub gem_counts: [i32; 4],
 }
 
 impl super::UiScript {
-    /// Push the squared distance of every live unit a token can name this frame, creature included;
-    /// both range verbs read the same d². A verb resolves its token to a guid through
-    /// [`super::UnitGuids`], so `"party1target"` and `"PLAYER"` read the unit they name, and a guid
-    /// absent from the map answers nil from both, the reference's null-object arms (for
-    /// `CheckInteractDistance`, for `CanInspect`). It changes every frame, so it stays off
-    /// [`super::UnitState`], whose diffs fire `UNIT_*` events.
-    pub fn set_unit_reach(&mut self, reach: HashMap<u64, UnitReach>) {
-        set_field!(self, unit_reach, reach);
-    }
-
-    /// The guids of the held units the resolver's inputs reach ([`Self::set_unit_guids`]): every
-    /// unit a token can name, the `target` chains included, that the object manager holds. These
-    /// are the guids [`Self::set_unit_reach`] is measured for.
-    pub fn held_unit_guids(&self) -> Vec<u64> {
-        self.model_ref().unit_guids.held.keys().copied().collect()
-    }
-
-    /// Push (or clear, with `None`) the inspected unit's equipment. It fires nothing: the app fires
-    /// `UNIT_INVENTORY_CHANGED` for the token, which the stock slot buttons listen for.
+    /// A test's inspected unit, read where no view is lent.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn set_inspect(&mut self, view: Option<InspectView>) {
-        set_field!(self, inspect, view);
+        self.model_mut().fixture_inspect = view;
     }
 
-    /// Drain the tokens `NotifyInspect` queued; the app sends `CMSG_INSPECT` for each, which also
-    /// sets the server-side selection (`MiscHandler.cpp:945`).
-    pub fn take_inspect_notifies(&mut self) -> Vec<String> {
-        drain_field!(self, inspect_notifies)
-    }
-
-    /// Where `ClearInspectPlayer` last ran since the drain, as a count of the notifies queued before
-    /// it; the app drops its target there.
-    pub fn take_inspect_clear(&mut self) -> Option<usize> {
-        drain_field!(self, inspect_clear)
+    /// A test's reach per guid, read where no view holds units; a guid absent from it answers as
+    /// no unit.
+    #[cfg(any(test, feature = "fixtures"))]
+    pub fn set_unit_reach(&mut self, reach: std::collections::HashMap<u64, UnitReach>) {
+        set_field!(self, unit_reach, reach);
     }
 }
 
-/// The reach of the unit `token` names, through the resolver: the guid it answers, then that guid's
-/// entry. A token the resolver does not recognise answers nobody here.
-fn reach(lua: &Lua, token: &Option<String>) -> Option<UnitReach> {
-    let token = token.as_deref()?;
+/// The guid `token` names and its reach; the guid alone when no live unit is held for it.
+fn resolve(lua: &Lua, token: &str) -> (Option<u64>, Option<UnitReach>) {
     let model = lua
         .app_data_ref::<crate::script::ModelCell>()
         .expect("model app_data");
-    let guid = model.unit_guids.resolve(token).ok().flatten()?;
-    model.unit_reach.get(&guid).copied()
+    let guid = model.resolve_token(token).ok().flatten();
+    (guid, guid.and_then(|g| unit_reach(&model, g)))
+}
+
+/// The reach of `guid` at the call through the lent view, else a test's.
+fn unit_reach(model: &super::Model, guid: u64) -> Option<UnitReach> {
+    match super::read_live(|l| l.unit_reach(guid)).flatten() {
+        Some(reach) => reach,
+        #[cfg(any(test, feature = "fixtures"))]
+        None => model.unit_reach.get(&guid).copied(),
+        #[cfg(not(any(test, feature = "fixtures")))]
+        None => {
+            let _ = model;
+            None
+        }
+    }
+}
+
+/// The reach of the unit `token` names, through the resolver.
+fn reach(lua: &Lua, token: &Option<String>) -> Option<UnitReach> {
+    resolve(lua, token.as_deref()?).1
+}
+
+/// The inspect gate's distance leg (`0x520410`): in range unless `900.0 < d²`; `test ah,0x41`
+/// counts an unordered compare as in range, so a NaN distance passes.
+fn in_inspect_range(r: &UnitReach) -> bool {
+    matches!(
+        r.dist_sq.partial_cmp(&CAN_INSPECT_DIST_SQ),
+        Some(Ordering::Less | Ordering::Equal) | None
+    )
+}
+
+/// The inspect gate (`0x520410`): a player, not attackable, in range.
+fn inspectable(r: &UnitReach) -> bool {
+    r.inspectable && in_inspect_range(r)
 }
 
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     let g = lua.globals();
 
-    // CanInspect(unit) → 1/nil, the gate of `InspectFrame_Show` (`Blizzard_InspectUI.lua:8`): in
-    // range unless `100.0 < d²`, and `test ah,0x41; jne` counts an unordered compare as in range,
-    // so a NaN distance passes. The player and attackability legs ride in
-    // [`UnitReach::inspectable`].
+    // CanInspect(unit [, showError]) (`0x522710`): 1 or nil from the inspect gate (`0x522834`).
+    // With `showError` true, a refusal shows its line inside the call (`0x52282b`): no unit,
+    // `ERR_GENERIC_NO_TARGET` for an empty or `"target"` token, else `ERR_UNIT_NOT_FOUND`; no
+    // player or an attackable unit, `ERR_INVALID_INSPECT_TARGET`; out of range,
+    // `ERR_OUT_OF_RANGE`. The stock `InspectFrame_Show` passes it (`Blizzard_InspectUI.lua:8`).
     g.set(
         "CanInspect",
-        lua.create_function(|lua, unit: Option<String>| {
-            let ok = match reach(lua, &unit) {
-                Some(r) => {
-                    r.inspectable
-                        && matches!(
-                            r.dist_sq.partial_cmp(&CAN_INSPECT_DIST_SQ),
-                            Some(Ordering::Less | Ordering::Equal) | None
-                        )
-                }
-                // No live unit: nil, through the inspect check's null-`this` guard.
-                None => false,
+        lua.create_function(|lua, (unit, show_error): (Value, Value)| {
+            let Some(unit) = super::binding_abi::optional_string(lua, &unit) else {
+                return Err(mlua::Error::runtime(
+                    "Usage: CanInspect(unit [, showError])",
+                ));
             };
-            Ok(if ok { Value::Integer(1) } else { Value::Nil })
+            let show_error = super::binding_abi::bool_or_default(Some(&show_error), false);
+            let refusal = match resolve(lua, &unit).1 {
+                None if unit.is_empty() || unit.eq_ignore_ascii_case("target") => {
+                    Some("ERR_GENERIC_NO_TARGET")
+                }
+                None => Some("ERR_UNIT_NOT_FOUND"),
+                Some(r) if !r.inspectable => Some("ERR_INVALID_INSPECT_TARGET"),
+                Some(r) if !in_inspect_range(&r) => Some("ERR_OUT_OF_RANGE"),
+                Some(_) => None,
+            };
+            if let (Some(key), true) = (refusal, show_error) {
+                super::ui_errors::show_now(lua, key);
+            }
+            Ok(super::binding_abi::flag(refusal.is_none()))
         })?,
     )?;
 
@@ -160,47 +166,40 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
-            let guids = &model.unit_guids;
-            let Some(guid) = guids.resolve(&unit).ok().flatten() else {
+            let Some(guid) = model.resolve_token(&unit).ok().flatten() else {
                 return Ok(Value::Nil);
             };
-            let ours = guid == guids.player
-                || guid == guids.pet
-                || guids.party.contains(&guid)
-                || guids.party_pets.contains(&guid)
-                || guids.raid.contains(&guid)
-                || guids.raid_pets.contains(&guid);
-            let near = model
-                .unit_reach
-                .get(&guid)
-                .is_some_and(|r| r.dist_sq <= 1600.0);
+            let ours = model.tokens().is_member_or_pet(guid);
+            let near = unit_reach(&model, guid).is_some_and(|r| r.mover_dist_sq <= 1600.0);
             Ok(super::binding_abi::flag(ours && near))
         })?,
     )?;
 
-    // NotifyInspect(unit) (`Blizzard_InspectUI.lua:9`): fire-and-forget, as nothing waits on the
-    // reply.
+    // NotifyInspect(unit) (`0x522870`): a string or the usage error; the unit past the inspect
+    // gate (`0x5228b3`) is sent for and set as the target inside the call (`0x5228c3`,
+    // `0x52291a`), which on a move drops the honor latch, the pending ask, the teams and the talent
+    // tabs (`0x5e76d9`-`0x5e76f2`). It sends again for the same unit.
     g.set(
         "NotifyInspect",
-        lua.create_function(|lua, unit: String| {
-            crate::script::model_mut_of(lua).inspect_notifies.push(unit);
+        lua.create_function(|lua, unit: Value| {
+            let Some(unit) = super::binding_abi::optional_string(lua, &unit) else {
+                return Err(mlua::Error::runtime("Usage: NotifyInspect(unit)"));
+            };
+            let guid = match resolve(lua, &unit) {
+                (Some(guid), Some(r)) if inspectable(&r) => guid,
+                _ => return Ok(()),
+            };
+            super::live::write_live(|l| l.notify_inspect(guid));
             Ok(())
         })?,
     )?;
 
-    // ClearInspectPlayer(): called from `InspectFrame_OnHide` (`Blizzard_InspectUI.lua:58`). The
-    // honor latch and its pending flag clear at once (`0x5e78b8`), so a `RequestInspectHonorData`
-    // in the same chunk asks again; the target itself clears in the app.
+    // ClearInspectPlayer() (`0x5e7890`): with a target held, the target, the honor latch and
+    // pending ask, the teams and the talent tabs clear inside the call; no send, no event.
     g.set(
         "ClearInspectPlayer",
-        lua.create_function(|lua, ()| {
-            let mut model = crate::script::model_mut_of(lua);
-            model.inspect_clear = Some(model.inspect_notifies.len());
-            model.inspect_honor = None;
-            model.inspect_honor_pending = false;
-            // The inspected talent tabs go at once (`0x5c9f70` with no player).
-            model.inspect_talents.tabs.clear();
-            model.inspect_talents.talents.clear();
+        lua.create_function(|_, ()| {
+            super::live::write_live(|l| l.clear_inspect_target());
             Ok(())
         })?,
     )?;
@@ -224,6 +223,7 @@ mod tests {
     fn reach(dist_sq: f64, inspectable: bool) -> UnitReach {
         UnitReach {
             dist_sq,
+            mover_dist_sq: dist_sq,
             inspectable,
         }
     }
@@ -252,6 +252,54 @@ mod tests {
         s
     }
 
+    /// `NotifyInspect` sets the target inside the call for a unit past the inspect gate
+    /// (`0x5228b3`); a refused unit, here an attackable mob, sets nothing (`0x5228bd`); a
+    /// non-string raises (`0x52287d`).
+    #[test]
+    fn notify_inspect_sets_the_target_at_the_call() {
+        let s = seeded();
+        let mut live_v = crate::script::live::TestView::default();
+        crate::script::live::lending(&mut live_v, || {
+            let target = || crate::script::live::test_view(|v| v.inspect_target.get());
+            s.run(r#"NotifyInspect("party1")"#).unwrap();
+            assert_eq!(target(), P1);
+            s.run(r#"NotifyInspect("target")"#).unwrap();
+            assert_eq!(target(), P1, "the mob is refused");
+            s.run(r#"ClearInspectPlayer()"#).unwrap();
+            assert_eq!(target(), 0);
+            assert!(s.run("NotifyInspect()").is_err());
+        });
+    }
+
+    /// `CanInspect(unit, true)` shows its refusal inside the call (`0x52282b`): an empty or
+    /// `"target"` token with no unit, a unit not found, an invalid target, out of range.
+    #[test]
+    fn can_inspect_shows_its_refusal_with_show_error() {
+        let mut s = seeded();
+        s.set_unit_reach(HashMap::from([
+            (P1, reach(25.0, true)),
+            (MOB, reach(400.0, false)),
+            (P1_PET, reach(2500.0, true)),
+        ]));
+        assert!(answers(&s, r#"CanInspect("party1", true)"#));
+        assert!(!answers(&s, r#"CanInspect("target", true)"#));
+        assert!(!answers(&s, r#"CanInspect("partypet1", true)"#));
+        assert!(!answers(&s, r#"CanInspect("party2", true)"#));
+        assert!(
+            !answers(&s, r#"CanInspect("party2")"#),
+            "silent without the flag"
+        );
+        assert_eq!(
+            s.take_shown(),
+            [
+                "ERR_INVALID_INSPECT_TARGET",
+                "ERR_OUT_OF_RANGE",
+                "ERR_UNIT_NOT_FOUND"
+            ]
+        );
+        assert!(s.run("CanInspect()").is_err());
+    }
+
     fn answers(s: &UiScript, expr: &str) -> bool {
         s.eval::<bool>(&format!("return {expr} ~= nil")).unwrap()
     }
@@ -261,10 +309,12 @@ mod tests {
     #[test]
     fn a_target_chain_reads_the_reach_of_the_unit_it_names() {
         let s = seeded();
-        // The base, then each hop: MOB is 20 yards off, outside the 10-yard row, inside the 30.
-        assert!(!answers(&s, r#"CheckInteractDistance("target", 1)"#));
+        // The base, then each hop: MOB is 20 yards off, outside the 10-yard row (type 3), inside
+        // the 30-yard rows (types 1 and 4).
+        assert!(!answers(&s, r#"CheckInteractDistance("target", 3)"#));
+        assert!(answers(&s, r#"CheckInteractDistance("target", 1)"#));
         assert!(answers(&s, r#"CheckInteractDistance("target", 4)"#));
-        assert!(!answers(&s, r#"CheckInteractDistance("playertarget", 1)"#));
+        assert!(!answers(&s, r#"CheckInteractDistance("playertarget", 3)"#));
         assert!(answers(&s, r#"CheckInteractDistance("playertarget", 4)"#));
         // party1 is 5 yards off, and so is whom the target targets.
         assert!(answers(&s, r#"CheckInteractDistance("targettarget", 1)"#));
@@ -284,7 +334,7 @@ mod tests {
         // Four hops come back round to the mob.
         assert!(!answers(
             &s,
-            r#"CheckInteractDistance("targettargettargettarget", 1)"#
+            r#"CheckInteractDistance("targettargettargettarget", 3)"#
         ));
         // The pet is 50 yards off, outside every row.
         assert!(!answers(&s, r#"CheckInteractDistance("partypet1", 4)"#));

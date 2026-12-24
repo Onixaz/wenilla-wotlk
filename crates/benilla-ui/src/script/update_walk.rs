@@ -18,6 +18,18 @@ use crate::widget::{FrameHandle, FrameKind, KindState};
 
 type WalkKey = (Strata, u16, u32);
 
+/// The host's world frame update: the world frame's own work after its base layer update
+/// (`0x4fa040`: `0x4fa052` -> `0x490770`, then `0x4fa057` onward), run with the host's state lent.
+pub type WorldFrameStep = fn(&Lua);
+
+/// The host's world frame update, kept in the VM's app data.
+struct HostWorldFrameStep(WorldFrameStep);
+
+/// Name the host's update of the world frame, run in the frame's walk slot after its `OnUpdate`.
+pub fn set_world_frame_step(lua: &Lua, step: WorldFrameStep) {
+    lua.set_app_data(HostWorldFrameStep(step));
+}
+
 /// A frame the walk visits, as gathered.
 #[derive(Clone, Copy)]
 struct Entry {
@@ -63,12 +75,15 @@ fn gather(lua: &Lua, after: Option<(Strata, u16)>) -> Vec<Entry> {
     for &(h, id) in &m.on_update_frames {
         push(h, Some(id), false);
     }
-    // The kinds whose own update does work: every EditBox flushes, the fades, clocks and sweeps.
+    // The kinds whose own update does work: every EditBox flushes, the fades, clocks and sweeps,
+    // every Minimap turns, and the world frame runs the world's frame work.
     for &h in arena
         .editbox_kinds()
         .iter()
+        .chain(arena.world_frame_kinds())
         .chain(arena.ticked_kinds())
         .chain(arena.tooltip_kinds())
+        .chain(arena.minimap_kinds())
     {
         push(h, None, false);
     }
@@ -168,7 +183,16 @@ impl UiScript {
             // fire in its place in the walk.
             FrameKind::EditBox => editbox::update(lua, entry.h, elapsed),
             FrameKind::Cooldown => super::cooldown_widget::update(lua, entry.h),
-            FrameKind::GameTooltip => super::tooltip::update(lua, entry.h),
+            FrameKind::GameTooltip => super::tooltip::update(lua, entry.h, elapsed),
+            FrameKind::Minimap => super::minimap::update(lua, entry.h),
+            // The world frame's own work follows its `OnUpdate` (`0x4fa052` -> `0x490770`, then
+            // `0x4fa057`): the hit test, the object track and the rest see this frame's handler.
+            FrameKind::WorldFrame => {
+                let step = lua.app_data_ref::<HostWorldFrameStep>().map(|s| s.0);
+                if let Some(step) = step {
+                    step(lua);
+                }
+            }
             FrameKind::MessageFrame | FrameKind::ScrollingMessageFrame => {
                 self.update_message_lines(entry.h, kind, elapsed)
             }

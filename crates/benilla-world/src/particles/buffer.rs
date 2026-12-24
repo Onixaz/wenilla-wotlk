@@ -101,9 +101,25 @@ pub enum EffectTopology {
     Quads,
     /// A plain triangle list: identity indices (the decal projector's fans, rain's streaks).
     Tris,
-    /// Particles expanded on the GPU: the range counts vertex ids, 12 per [`GpuParticle`] (its
-    /// head quad, then its tail quad), which the shader turns into corners.
+    /// Particles expanded on the GPU: the range counts [`GpuParticle`] instances in
+    /// [`EffectQuads::particles`], drawn instanced over [`EffectDraw::particle_verts`].
     Particles,
+    /// A triangle list that lays a ground map ([`EffectDraw::map`]) over the terrain: `uv` is the
+    /// map's, `color.x` the height the map's own heights are measured from.
+    GroundMap,
+}
+
+/// Which vertex-id range (`0..6` head, `6..12` tail, `0..12` both) a GPU-expanded particle draw
+/// invokes per instance; head-only and tail-only pools skip the unused quad on the GPU.
+pub(crate) fn particle_vert_range(flags: u32) -> Range<u32> {
+    let head = flags & GPU_DRAWS_HEAD != 0;
+    let tail = flags & GPU_DRAWS_TAIL != 0;
+    match (head, tail) {
+        (true, false) => 0..6,
+        (false, true) => 6..12,
+        (true, true) => 0..12,
+        (false, false) => 0..0,
+    }
 }
 
 /// One live particle as the GPU expansion reads it: what `expand_quads` reads of a
@@ -132,11 +148,9 @@ pub struct GpuPool {
     /// Rows of the affine `stored → world` map: the ride frame in world mode, the placement times
     /// the WoW-to-Bevy axes in model mode; its linear part carries a tail's velocity.
     pub mat: [[f32; 4]; 3],
-    /// The head quad's bases (the XY plane's, or the camera's) and the camera's own.
+    /// The head quad's bases (the XY plane's, or the camera's); camera right/up come from `View`.
     pub base_r: [f32; 4],
     pub base_u: [f32; 4],
-    pub cam_r: [f32; 4],
-    pub cam_u: [f32; 4],
     pub color_t: [f32; 4],
     /// RGB, authored 0..255.
     pub color_v: [[f32; 4]; 4],
@@ -256,14 +270,21 @@ pub struct EffectDraw {
     pub(crate) anchor: Vec3,
     /// The rung added to the view-space sort distance (`sky_order`: positive draws later).
     pub(crate) bias: f32,
+    /// The place in the owning model's transparent order, which then decides over [`Self::anchor`].
+    pub(crate) sort: Option<crate::model_render::EffectSort>,
     /// The rasterizer depth-bias constant, nonzero only for coplanar draws, which then skip the
     /// rebase for the world meshes' own `clip_from_world`, so the tie it settles is like for like.
     pub(crate) raster_bias: i32,
     pub(crate) raster_slope: f32,
     pub(crate) cam_relative: bool,
     pub(crate) no_depth_test: bool,
-    /// Vertex range in [`EffectQuads::verts`] (a multiple of 4 for quads, 3 for tris).
+    /// Vertex range in [`EffectQuads::verts`] (a multiple of 4 for quads, 3 for tris), or
+    /// particle range in [`EffectQuads::particles`] for [`EffectTopology::Particles`].
     pub range: Range<u32>,
+    /// Per-instance vertex-id range (`0..6`, `6..12`, or `0..12`) for [`EffectTopology::Particles`].
+    pub(crate) particle_verts: Range<u32>,
+    /// The ground map an [`EffectTopology::GroundMap`] draw samples, in [`EffectQuads::maps`].
+    pub(crate) map: u32,
     /// The producing entity, the item's identity in the phase (`item.entity.1`).
     pub main_entity: Entity,
     /// [`EffectLightOverride`]'s buffer; `None` is the world's.
@@ -279,6 +300,9 @@ pub struct EffectQuads {
     /// The GPU-expanded pools and their particles ([`EffectTopology::Particles`]).
     pub pools: Vec<GpuPool>,
     pub particles: Vec<GpuParticle>,
+    /// This frame's ground maps, each a run of [`Self::map_verts`].
+    pub(crate) maps: Vec<GroundMapDraw>,
+    pub(crate) map_verts: Vec<MapVertex>,
     /// Has [`begin_effect_frame`] run this frame? A commit before it would be erased, so
     /// [`Self::commit`] asserts it in debug builds: every writer needs
     /// `.after(begin_effect_frame)`. [`clear_effect_frame_flag`] resets it in `Last`.
@@ -292,10 +316,33 @@ impl Default for EffectQuads {
             draws: Vec::new(),
             pools: Vec::new(),
             particles: Vec::new(),
+            maps: Vec::new(),
+            map_verts: Vec::new(),
             // True, so a fixture with no clear can commit; the app's `Last` reset arms the check.
             cleared_this_frame: true,
         }
     }
+}
+
+/// A ground map's side in texels.
+pub(crate) const MAP_TEXELS: u32 = 512;
+
+/// One corner of a ground quad drawn into a ground map.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct MapVertex {
+    /// The map's uv.
+    pub pos: [f32; 2],
+    pub uv: [f32; 2],
+    pub color: [f32; 4],
+    /// The quad's height from the map's, and its slab's half-height.
+    pub slab: [f32; 2],
+}
+
+/// One ground map to fill: the quads' texture and their run of [`EffectQuads::map_verts`].
+pub(crate) struct GroundMapDraw {
+    pub texture: AssetId<Image>,
+    pub range: Range<u32>,
 }
 
 /// Everything about one draw but its vertex range, as `commit_quads` and `commit_tris` take it.
@@ -310,6 +357,8 @@ pub struct EffectDrawSpec {
     pub lighting: EffectLighting,
     pub anchor: Vec3,
     pub bias: f32,
+    /// The place in the owning model's transparent order; `None` sorts at the anchor.
+    pub sort: Option<crate::model_render::EffectSort>,
     pub raster_bias: i32,
     /// The rasterizer depth-bias slope scale. The reference uses none: its one slope term
     /// (`glPolygonOffset` factor `0xc0800000` = −4.0) is in the GL arm, never built.
@@ -351,6 +400,15 @@ impl EffectQuads {
         self.commit(start, EffectTopology::Tris, spec);
     }
 
+    /// Close a ground-map draw over everything pushed since `begin`, over the last pushed map.
+    pub(crate) fn commit_ground_map(&mut self, start: u32, spec: EffectDrawSpec) {
+        let drawn = self.draws.len();
+        self.commit(start, EffectTopology::GroundMap, spec);
+        if let Some(draw) = self.draws.get_mut(drawn) {
+            draw.map = self.maps.len() as u32 - 1;
+        }
+    }
+
     /// Push one pool and its particles for the GPU expansion and close their draw; an empty pool
     /// commits nothing.
     pub fn commit_particles(
@@ -359,15 +417,52 @@ impl EffectQuads {
         particles: &[GpuParticle],
         spec: EffectDrawSpec,
     ) {
+        if particles.is_empty() {
+            return;
+        }
         let index = self.pools.len() as u32;
-        let first = self.particles.len();
+        let first = self.particles.len() as u32;
         self.particles
             .extend(particles.iter().map(|p| GpuParticle { pool: index, ..*p }));
-        let (start, end) = (first as u32 * 12, self.particles.len() as u32 * 12);
-        if end > start {
-            self.pools.push(pool);
-            self.push_draw(start..end, EffectTopology::Particles, spec);
-        }
+        let end = self.particles.len() as u32;
+        let vert_range = particle_vert_range(pool.counts2[1]);
+        self.pools.push(pool);
+        self.push_draw(first..end, vert_range, EffectTopology::Particles, spec);
+    }
+
+    /// Reserve one GPU-expanded pool and its draw record ahead of a parallel pack into
+    /// [`Self::particles`]; returns `(pool_index, first_particle)` for the pack pass.
+    pub(crate) fn reserve_particle_draw(
+        &mut self,
+        pool: GpuPool,
+        count: u32,
+        first_particle: u32,
+        spec: EffectDrawSpec,
+    ) -> u32 {
+        debug_assert!(
+            self.cleared_this_frame,
+            "effect-stream write before `begin_effect_frame`: this draw is about to be erased."
+        );
+        let index = self.pools.len() as u32;
+        let vert_range = particle_vert_range(pool.counts2[1]);
+        self.pools.push(pool);
+        self.push_draw(
+            first_particle..first_particle + count,
+            vert_range,
+            EffectTopology::Particles,
+            spec,
+        );
+        index
+    }
+
+    /// Reserve an empty quad draw slot so a CPU-expanded pool keeps its walk-order position beside
+    /// GPU-expanded pools; the caller fills in `range` once expanded.
+    pub(crate) fn reserve_placeholder_draw(&mut self, spec: EffectDrawSpec) {
+        debug_assert!(
+            self.cleared_this_frame,
+            "effect-stream write before `begin_effect_frame`: this draw is about to be erased."
+        );
+        self.push_draw(0..0, 0..0, EffectTopology::Quads, spec);
     }
 
     fn commit(&mut self, start: u32, topology: EffectTopology, spec: EffectDrawSpec) {
@@ -379,11 +474,17 @@ impl EffectQuads {
         );
         let end = self.verts.len() as u32;
         if end > start {
-            self.push_draw(start..end, topology, spec);
+            self.push_draw(start..end, 0..0, topology, spec);
         }
     }
 
-    fn push_draw(&mut self, range: Range<u32>, topology: EffectTopology, spec: EffectDrawSpec) {
+    fn push_draw(
+        &mut self,
+        range: Range<u32>,
+        particle_verts: Range<u32>,
+        topology: EffectTopology,
+        spec: EffectDrawSpec,
+    ) {
         self.draws.push(EffectDraw {
             cam: spec.cam,
             texture: spec.texture,
@@ -393,11 +494,14 @@ impl EffectQuads {
             lit: spec.lighting == EffectLighting::Scene,
             anchor: spec.anchor,
             bias: spec.bias,
+            sort: spec.sort,
             raster_bias: spec.raster_bias,
             raster_slope: spec.raster_slope,
             cam_relative: spec.cam_relative,
             no_depth_test: spec.no_depth_test,
             range,
+            particle_verts,
+            map: 0,
             main_entity: spec.main_entity,
             light: spec.light,
             clip: spec.clip,
@@ -411,6 +515,8 @@ pub fn begin_effect_frame(mut quads: ResMut<EffectQuads>) {
     quads.draws.clear();
     quads.pools.clear();
     quads.particles.clear();
+    quads.maps.clear();
+    quads.map_verts.clear();
     quads.cleared_this_frame = true;
 }
 
@@ -431,6 +537,15 @@ mod tests {
         assert_eq!(EffectBlend::from_gx(4), EffectBlend::Multiply);
         assert_eq!(EffectBlend::from_gx(5), EffectBlend::Mod2x);
         assert_eq!(EffectBlend::from_gx(6), EffectBlend::ModAdd);
+    }
+
+    /// Instanced GPU particle draws invoke only the active head/tail vertex span per particle.
+    #[test]
+    fn particle_vert_range_picks_only_the_active_quads() {
+        assert_eq!(particle_vert_range(GPU_DRAWS_HEAD), 0..6);
+        assert_eq!(particle_vert_range(GPU_DRAWS_TAIL), 6..12);
+        assert_eq!(particle_vert_range(GPU_DRAWS_HEAD | GPU_DRAWS_TAIL), 0..12);
+        assert_eq!(particle_vert_range(0), 0..0);
     }
 
     /// M2 modes 2 to 4 fold into `ModelBlend::Blend`; flat `Spells\` ground quads are mode 4.
@@ -508,6 +623,7 @@ mod tests {
                     lighting: EffectLighting::None,
                     anchor: Vec3::ZERO,
                     bias: 0.0,
+                    sort: None,
                     raster_bias: 0,
                     raster_slope: 0.0,
                     cam_relative: false,
@@ -598,6 +714,7 @@ impl<'w> WorldEffectDraw<'w> {
                 lighting: EffectLighting::None,
                 anchor: Vec3::ZERO,
                 bias: 0.0,
+                sort: None,
                 raster_bias: 0,
                 raster_slope: 0.0,
                 cam_relative: false,

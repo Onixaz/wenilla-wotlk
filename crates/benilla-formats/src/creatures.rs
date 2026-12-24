@@ -64,7 +64,7 @@ pub struct NpcAppearance {
 }
 
 /// One CreatureDisplayInfo row (the parts we use).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct DisplayRow {
     model_id: u32,
     /// `ExtendedDisplayInfoID`: the `CreatureDisplayInfoExtra` key; 0 = none.
@@ -83,7 +83,7 @@ struct DisplayRow {
 }
 
 /// One CreatureModelData row (the parts we use).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct ModelRow {
     path: String,
     scale: f32,
@@ -100,6 +100,10 @@ struct ModelRow {
     footprint_width: f32,
     /// `collisionHeight` (field 15), raw model units.
     collision_height: f32,
+    /// `CollisionWidth` (field 14), raw model units.
+    collision_width: f32,
+    /// `MountHeight` (field 16, `+0x40`), raw model units: a rider's seat over the mount.
+    mount_height: f32,
     /// `FoleyMaterialID` (field 10): the reference reads `[unit+0xb3c]+0x28`, field 10 of 16.
     foley_material: u32,
     /// `FootstepShakeSize`/`DeathThudShakeSize` (fields 11/12), `CameraShakes.dbc` ids; 0 = none.
@@ -107,6 +111,8 @@ struct ModelRow {
     death_thud_shake: u32,
     /// `MissileCollisionRadius`, `…Push` and `…Raise` (fields 25-27).
     missile_collision: [f32; 3],
+    /// `GeoBoxMin` and `GeoBoxMax` (fields 17-22, `+0x44`-`+0x58`), raw model units, WoW axes.
+    geo_box: [[f32; 3]; 2],
 }
 
 /// A model's missile hit sphere inputs (`0x6fbff0`), before the unit's scale.
@@ -153,6 +159,27 @@ pub fn compose_unit_model_scale(product: f32, family: Option<f32>, is_pet: bool)
 }
 
 impl CreatureCatalog {
+    /// One display per `(display id, MountHeight, GeoBoxMin and GeoBoxMax)`, all at scale 1.
+    pub fn from_geo_boxes(rows: impl IntoIterator<Item = (u32, f32, [[f32; 3]; 2])>) -> Self {
+        let mut catalog = Self::default();
+        for (id, mount_height, geo_box) in rows {
+            let model = ModelRow {
+                scale: 1.0,
+                mount_height,
+                geo_box,
+                ..Default::default()
+            };
+            let display = DisplayRow {
+                model_id: id,
+                scale: 1.0,
+                ..Default::default()
+            };
+            catalog.models.insert(id, model);
+            catalog.display.insert(id, display);
+        }
+        catalog
+    }
+
     /// A display's own `creatureModelScale`, the mount scale law: a mounted unit's true scale takes
     /// the mount display's column alone (`0x73d5d0`), without its `modelScale`.
     pub fn display_scale(&self, display_id: u32) -> Option<f32> {
@@ -266,6 +293,48 @@ impl CreatureCatalog {
     pub fn collision_height(&self, display_id: u32) -> Option<f32> {
         let row = self.display.get(&display_id)?;
         Some(self.models.get(&row.model_id)?.collision_height)
+    }
+
+    /// A display's `CreatureModelData.CollisionWidth`, pre-scale: the movement box's width,
+    /// half of which times the scale is its radius (`0x6e95af`).
+    pub fn collision_width(&self, display_id: u32) -> Option<f32> {
+        let row = self.display.get(&display_id)?;
+        Some(self.models.get(&row.model_id)?.collision_width)
+    }
+
+    /// A mount display's `CreatureModelData.MountHeight`, pre-scale: the rider's box rises by it
+    /// (`0x72a5e7`, `0x73d8b4`).
+    pub fn mount_height(&self, display_id: u32) -> Option<f32> {
+        let row = self.display.get(&display_id)?;
+        Some(self.models.get(&row.model_id)?.mount_height)
+    }
+
+    /// A display's stand height before the unit's true scale: its geometry box's Z extent
+    /// (`0x717ad0`).
+    pub fn stand_height(&self, display_id: u32) -> Option<f32> {
+        let row = self.display.get(&display_id)?;
+        let [low, high] = self.models.get(&row.model_id)?.geo_box;
+        Some(high[2] - low[2])
+    }
+
+    /// A unit's box, `[min, max]` before its model's scale (`0x71ed80`): its display's geometry box
+    /// (`0x71edb3`), and mounted, that box raised by the mount's `MountHeight` less half its own
+    /// height (`0x71ee30`-`0x71ee54`), joined with the mount's (`0x71ee57`). Zero with no row.
+    pub fn unit_box(&self, display: Option<u32>, mount: Option<u32>) -> [[f32; 3]; 2] {
+        let model = |id: Option<u32>| self.models.get(&self.display.get(&id?)?.model_id);
+        let own = model(display).map_or([[0.0; 3]; 2], |m| m.geo_box);
+        let Some(mount) = model(mount) else {
+            return own;
+        };
+        let [mut min, mut max] = own;
+        let rise = mount.mount_height - (max[2] - min[2]) * 0.5;
+        min[2] += rise;
+        max[2] += rise;
+        let [mount_min, mount_max] = mount.geo_box;
+        [
+            std::array::from_fn(|i| min[i].min(mount_min[i])),
+            std::array::from_fn(|i| max[i].max(mount_max[i])),
+        ]
     }
 
     /// A display's missile hit sphere inputs, `CreatureModelData` fields 15 and 25-27.
@@ -508,12 +577,19 @@ pub fn load_creature_catalog(chain: &mut Chain) -> Result<CreatureCatalog> {
                         footprint_length: f32_at(r, 7).unwrap_or(0.0),
                         footprint_width: f32_at(r, 8).unwrap_or(0.0),
                         collision_height: f32_at(r, 15).unwrap_or(0.0),
+                        collision_width: f32_at(r, 14).unwrap_or(0.0),
+                        mount_height: f32::from_bits(u32_at(r, 16).unwrap_or(0)),
                         foley_material: u32_at(r, 10).unwrap_or(0),
                         footstep_shake: u32_at(r, 11).unwrap_or(0),
                         death_thud_shake: u32_at(r, 12).unwrap_or(0),
                         // Past the named columns the schema reads raw words.
                         missile_collision: std::array::from_fn(|i| {
                             f32::from_bits(u32_at(r, 25 + i).unwrap_or(0))
+                        }),
+                        geo_box: [17, 20].map(|corner| {
+                            std::array::from_fn(|i| {
+                                f32::from_bits(u32_at(r, corner + i).unwrap_or(0))
+                            })
                         }),
                     },
                 );
@@ -794,10 +870,13 @@ mod tests {
             footprint_length: 0.0,
             footprint_width: 0.0,
             collision_height: 0.0,
+            collision_width: 0.0,
+            mount_height: 0.0,
             foley_material: 0,
             footstep_shake: 0,
             death_thud_shake: 0,
             missile_collision: [0.0; 3],
+            geo_box: [[0.0; 3]; 2],
         }
     }
 
@@ -839,6 +918,52 @@ mod tests {
             "a pet always takes it"
         );
         assert_eq!(compose_unit_model_scale(1.0, Some(1.0), false), 1.0);
+    }
+
+    /// `0x717ad0`: a display's stand height is its model's geometry box Z extent, before scale.
+    #[test]
+    fn the_stand_height_is_the_geometry_box_z_extent() {
+        let mut cat = CreatureCatalog::default();
+        let mut m = model_row(2.0);
+        m.geo_box = [[0.0, 0.0, -0.5], [0.0, 0.0, 3.0]];
+        cat.models.insert(1, m);
+        cat.display.insert(10, display_row(1, 0, 1.5));
+        cat.display.insert(30, display_row(99, 0, 1.0));
+        assert_eq!(cat.stand_height(10), Some(3.5));
+        assert_eq!(cat.stand_height(30), None, "no model row");
+        assert_eq!(cat.stand_height(11), None, "no display row");
+    }
+
+    /// `0x71ed80`: the display's geometry box, a mount's joined after the rider's rises by
+    /// `MountHeight` less half its height, and a missing row at either end left out.
+    #[test]
+    fn a_units_box_joins_its_mounts() {
+        let rider = [[-0.5, -1.0, 0.0], [0.5, 1.0, 2.0]];
+        let horse = [[-1.5, -0.5, -0.25], [1.0, 0.5, 1.5]];
+        let cat = CreatureCatalog::from_geo_boxes([(1, 0.0, rider), (2, 1.75, horse)]);
+        assert_eq!(cat.unit_box(Some(1), None), rider);
+        assert_eq!(cat.unit_box(Some(1), Some(3)), rider, "no mount row");
+        let joined = [[-1.5, -1.0, -0.25], [1.0, 1.0, 2.75]];
+        assert_eq!(cat.unit_box(Some(1), Some(2)), joined);
+        let seat = [[-1.5, -0.5, -0.25], [1.0, 0.5, 1.75]];
+        assert_eq!(cat.unit_box(None, Some(2)), seat, "a rider with no row");
+        assert_eq!(cat.unit_box(Some(3), None), [[0.0; 3]; 2]);
+    }
+
+    /// `GeoBoxMin` and `GeoBoxMax` are fields 17-22: boxes about the model's origin, the lower
+    /// corner first on every axis.
+    #[test]
+    fn the_geometry_box_is_fields_seventeen_to_twenty_two() {
+        let data = crate::wow_data_or_skip!();
+        let mut chain = crate::open_chain(&data).expect("open chain");
+        let cat = load_creature_catalog(&mut chain).expect("load creature catalog");
+        let boxes: Vec<_> = cat.models.values().map(|m| m.geo_box).collect();
+        let ordered = |b: &&[[f32; 3]; 2]| (0..3).all(|i| b[0][i] < b[1][i]);
+        let spans = |b: &&[[f32; 3]; 2]| (0..2).all(|i| b[0][i] < 0.0 && b[1][i] > 0.0);
+        let filled = boxes.iter().filter(ordered).count();
+        let about = boxes.iter().filter(ordered).filter(spans).count();
+        assert!(filled * 10 > boxes.len() * 8, "{filled} of {}", boxes.len());
+        assert!(about * 10 > filled * 9, "{about} of {filled}");
     }
 
     /// `0x71c050` × `creatureModelScale` × `modelScale`: a character-model display multiplies in
@@ -1141,6 +1266,33 @@ mod tests {
             .filter(|m| m.footstep_shake != 0)
             .count();
         assert_eq!(shakers, 67, "footstep-shake rows (schema alignment guard)");
+    }
+
+    /// The geometry box columns are aligned: every race body stands taller than its collision
+    /// box's half and under four yards.
+    #[test]
+    fn the_race_bodies_stand_heights_are_their_geometry_boxes() {
+        let data = crate::wow_data_or_skip!();
+        let mut chain = crate::open_chain(&data).expect("open chain");
+        let cat = load_creature_catalog(&mut chain).expect("load creature catalog");
+        for display_id in [49, 50, 53, 55, 59, 1563, 1478] {
+            let h = cat.stand_height(display_id).expect("stand height");
+            let c = cat.collision_height(display_id).expect("collision height");
+            assert!(h > c * 0.5 && h < 4.0, "display {display_id}: {h} vs {c}");
+        }
+    }
+
+    /// `MountHeight` is the raw word at field 16 (`+0x40`), a float in seat range.
+    #[test]
+    fn mount_height_is_field_sixteen() {
+        let data = crate::wow_data_or_skip!();
+        let mut chain = crate::open_chain(&data).expect("open chain");
+        let cat = load_creature_catalog(&mut chain).expect("load creature catalog");
+        let seated = cat
+            .display_models()
+            .filter(|&(d, _)| cat.mount_height(d).is_some_and(|h| h > 0.5 && h < 20.0))
+            .count();
+        assert!(seated > 100, "{seated} displays seat a rider");
     }
 
     #[test]

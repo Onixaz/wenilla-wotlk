@@ -248,3 +248,110 @@ fn an_unfocused_editbox_does_not_swallow_a_focused_boxs_editing_key() {
     );
     assert!(s.errors().is_empty(), "{:?}", s.errors());
 }
+
+/// The release goes to the frame the press went to, alone (`0x494490`): its `OnKeyUp` runs with
+/// the key's name, once; a frame shown above it since the press does not take it, a hidden one
+/// runs nothing, and a key no frame took is not consumed.
+#[test]
+fn a_key_up_goes_to_the_frame_that_took_its_press() {
+    let mut s = script();
+    s.run(
+        r#"
+        ups = {}
+        low = CreateFrame("Frame", "KbLow")
+        low:EnableKeyboard(true)
+        low:SetScript("OnKeyUp", function(self, key) table.insert(ups, "low " .. key) end)
+        high = CreateFrame("Frame", "KbHigh")
+        high:SetFrameStrata("DIALOG")
+        high:EnableKeyboard(true)
+        high:SetScript("OnKeyUp", function(self, key) table.insert(ups, "high " .. key) end)
+        high:Hide()
+    "#,
+    )
+    .unwrap();
+    let ups =
+        |s: &crate::script::UiScript| s.eval::<String>("return table.concat(ups, ', ')").unwrap();
+    assert!(s.key_input("SPACE"));
+    s.run("high:Show()").unwrap();
+    assert!(s.key_up("SPACE"), "the press's frame takes its release");
+    assert!(!s.key_up("SPACE"), "once");
+    assert_eq!(ups(&s), "low SPACE");
+    assert!(
+        s.key_input("ENTER"),
+        "now the shown dialog frame takes the press"
+    );
+    s.run("high:Hide()").unwrap();
+    assert!(s.key_up("ENTER"), "a hidden capture still consumes");
+    assert_eq!(ups(&s), "low SPACE", "…and runs nothing");
+    assert!(!s.key_up("ESCAPE"), "no press, no capture");
+    assert!(s.errors().is_empty(), "{:?}", s.errors());
+}
+
+/// `EnableKeyboard` on a shown frame whose keyboard was off registers it at the tail of its level
+/// in the key list (`0x4a0f2b` -> `0x48f6d0` -> `0x495670`), so a frame linked after it walks
+/// first; turning it on again while on, or while hidden, registers nothing.
+#[test]
+fn a_keyboard_turned_on_while_shown_joins_its_levels_tail_in_the_walk() {
+    let mut s = script();
+    s.run(
+        r#"
+        winner = nil
+        function mk(name)
+            local f = CreateFrame("Frame", name)
+            f:SetScript("OnKeyDown", function() winner = name end)
+            return f
+        end
+        early = mk("KbEarly")
+        late = mk("KbLate")
+        late:EnableKeyboard(true)
+        early:EnableKeyboard(true)
+    "#,
+    )
+    .unwrap();
+    assert!(s.key_input("A"));
+    assert_eq!(
+        s.eval::<Option<String>>("return winner")
+            .unwrap()
+            .as_deref(),
+        Some("KbLate"),
+        "the frame turned on last walks after its level's others, though linked first"
+    );
+
+    s.run("winner = nil; late:EnableKeyboard(true)").unwrap();
+    assert!(s.key_input("A"));
+    assert_eq!(
+        s.eval::<Option<String>>("return winner")
+            .unwrap()
+            .as_deref(),
+        Some("KbLate"),
+        "a turn-on while already on keeps the frame's place"
+    );
+
+    s.run(
+        r#"
+        winner = nil
+        late:EnableKeyboard(false)
+        late:Hide()
+        late:EnableKeyboard(true)
+    "#,
+    )
+    .unwrap();
+    assert!(s.key_input("A"));
+    assert_eq!(
+        s.eval::<Option<String>>("return winner")
+            .unwrap()
+            .as_deref(),
+        Some("KbEarly"),
+        "hidden, it is out of the walk"
+    );
+    s.run("winner = nil; late:Show()").unwrap();
+    assert!(s.key_input("A"));
+    assert_eq!(
+        s.eval::<Option<String>>("return winner")
+            .unwrap()
+            .as_deref(),
+        Some("KbEarly"),
+        "the show links it at its level's tail (0x4960f0), after the frame already there"
+    );
+    assert!(s.errors().is_empty(), "{:?}", s.errors());
+}

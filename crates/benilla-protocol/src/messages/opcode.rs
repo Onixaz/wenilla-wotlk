@@ -69,7 +69,7 @@ pub const CMSG_OPENING_CINEMATIC: u16 = 0x00F9;
 pub const SMSG_TRIGGER_CINEMATIC: u16 = 0x00FA;
 /// A server-started movie: one `u32` `Movie.dbc` id (`0x526c7a`).
 pub const SMSG_TRIGGER_MOVIE: u16 = 0x0464; // 1124
-/// The movie ended, from `StopMovie` (`0x518870`); empty body.
+/// The movie ended, from the movie's stop (`0x518870`); empty body.
 pub const CMSG_COMPLETE_MOVIE: u16 = 0x0465; // 1125
 /// A dest-location cast, for a caster this client may not see (`0x810050`).
 pub const SMSG_NOTIFY_DEST_LOC_SPELL_CAST: u16 = 0x048E; // 1166
@@ -91,10 +91,10 @@ pub const CMSG_SET_FACTION_INACTIVE: u16 = 0x0317; // 791
 pub const CMSG_SET_WATCHED_FACTION: u16 = 0x0318; // 792
 pub const SMSG_AUTH_CHALLENGE: u16 = 0x01EC;
 pub const SMSG_AUTH_RESPONSE: u16 = 0x01EE;
-/// The Warden anticheat challenge; vmangos kicks a client that leaves it unanswered for 30 s
-/// (`Warden::Update`). Deviation: benilla has no Warden, so the connect refuses such a server
-/// ([`crate::WardenRequired`]) because a session there would only be kicked.
+/// The Warden anticheat channel, answered in [`crate::warden`] wherever the session reads.
 pub const SMSG_WARDEN_DATA: u16 = 0x02E6;
+/// A Warden module's reply (`0x7daab0`).
+pub const CMSG_WARDEN_DATA: u16 = 0x02E7;
 /// The answer to `CMSG_AUTH_SESSION`'s addon block: one record per `## Secure:` addon, in order,
 /// with no count or names.
 pub const SMSG_ADDON_INFO: u16 = 0x02EF;
@@ -230,6 +230,10 @@ pub const CMSG_MOVE_SPLINE_DONE: u16 = 0x02C9; // 713
 /// Our movement clock skipped (a stall, a long frame): the mover and the missing milliseconds.
 /// vmangos shifts its clock, and re-creates a just-boarded transport (`MovementHandler.cpp:989`).
 pub const CMSG_MOVE_TIME_SKIPPED: u16 = 0x02CE; // 718
+/// A fall's clock restarted on the ground, with the status (`0x71f2c0`, from `0x6e9270`).
+pub const CMSG_MOVE_FALL_RESET: u16 = 0x02CA; // 714
+/// The mover's transport changed under it, with the status (`0x6eb0b0`).
+pub const CMSG_MOVE_CHNG_TRANSPORT: u16 = 0x038D; // 909
 /// The server asks for our movement clock, `u32 counter` (`0x6dc010`).
 pub const SMSG_TIME_SYNC_REQ: u16 = 0x0390; // 912
 /// The answer: the echoed counter, then our movement clock when the request was handled
@@ -369,6 +373,9 @@ pub const CMSG_PET_ACTION: u16 = 0x0175; // 373
 /// A cast whose caster is not the active player, the pet's client-targeted or possessed casts
 /// (the pending-cast send, `0x80b315`).
 pub const CMSG_PET_CAST_SPELL: u16 = 0x01F0; // 496
+/// A trajectory cast's final aim, sent when its cast time ends or its animation releases the
+/// missile (`0x6fd6b0`).
+pub const CMSG_UPDATE_MISSILE_TRAJECTORY: u16 = 0x0462; // 1122
 /// A pet bar drag: one or two `(position, packed)` pairs, told apart by body size alone.
 pub const CMSG_PET_SET_ACTION: u16 = 0x0174; // 372
 /// Set a pet spell's autocast bit to a given value (the right-click).
@@ -449,6 +456,10 @@ pub const SMSG_USERLIST_ADD: u16 = 0x03F0; // 1008
 pub const SMSG_USERLIST_REMOVE: u16 = 0x03F1; // 1009
 /// A member's flags changed in the watched channel (`0x500380`).
 pub const SMSG_USERLIST_UPDATE: u16 = 0x03F2; // 1010
+/// 3.3.5a only: stop watching a channel (`0x4ffc50`), empty body.
+pub const CMSG_CLEAR_CHANNEL_WATCH: u16 = 0x03F3; // 1011
+/// `ReportBug` (`0x510930`) / `ReportSuggestion` (`0x510980`): `u32 suggestion, u32 content_len, content+NUL, u32 desc_len, desc+NUL` (`0x6b22a0`).
+pub const CMSG_BUG: u16 = 0x01CA; // 458
 
 /// The ignore notice ("Name is now ignoring you"): a raw `u64` guid (`Misc.cpp:127-130`).
 pub const CMSG_CHAT_IGNORED: u16 = 0x0225; // 549
@@ -533,6 +544,9 @@ pub const CMSG_ATTACKSTOP: u16 = 0x0142; // 322
 /// Set our weapon sheath state.
 pub const CMSG_SETSHEATHED: u16 = 0x01E0; // 480
 pub const CMSG_AUTH_SESSION: u16 = 0x01ED;
+/// Report the zone we stand in (`0x78ee30` at `0x78f00f`): one `u32` zone id, sent from the
+/// no-WMO zone step when its keys changed and skipped for zone id 0 (`0x78ee3b`).
+pub const CMSG_ZONEUPDATE: u16 = 0x01F4; // 500
 pub const CMSG_SET_ACTIVE_MOVER: u16 = 0x026A;
 /// Give up a mover: its full u64 guid, then a `MovementInfo`. The server re-broadcasts a stop for
 /// it; unsent, observers keep its last relayed pose (`MovementHandler.cpp:886-965`).
@@ -741,7 +755,7 @@ pub const CMSG_TAXIQUERYAVAILABLENODES: u16 = 0x01AC; // 428
 pub const CMSG_ACTIVATETAXI: u16 = 0x01AD; // 429
 pub const SMSG_ACTIVATETAXIREPLY: u16 = 0x01AE; // 430
 pub const SMSG_NEW_TAXI_PATH: u16 = 0x01AF; // 431
-/// A multi-hop flight: guid, total cost, node list; a single hop uses `CMSG_ACTIVATETAXI`.
+/// A multi-hop flight: guid, node count, node list; a single hop uses `CMSG_ACTIVATETAXI`.
 pub const CMSG_ACTIVATETAXIEXPRESS: u16 = 0x0312; // 786
 
 // Trainers, class and profession alike, open from `GOSSIP_OPTION_TRAINER`; there is no open verb.
@@ -991,11 +1005,11 @@ pub const CMSG_UNLEARN_SKILL: u16 = 0x0202; // 514
 /// waits out the server's timer.
 pub const CMSG_TOGGLE_PVP: u16 = 0x0253; // 595
 
-/// Toggle `PLAYER_FLAGS_HIDE_HELM`: an empty body and a pure toggle, so send only when the held
-/// flag differs (`CharacterHandler.cpp:753-761`). No ack; the public flag hides it for everyone.
-pub const CMSG_TOGGLE_HELM: u16 = 0x02B9; // 697
-/// [`CMSG_TOGGLE_HELM`] for `PLAYER_FLAGS_HIDE_CLOAK`.
-pub const CMSG_TOGGLE_CLOAK: u16 = 0x02BA; // 698
+/// Ask to show (1) or hide (0) the helm: one byte, sent only while `PLAYER_FLAGS_HIDE_HELM` says
+/// otherwise (`0x6e0e7c`, `0x6dd142`). No ack; the public flag hides it for everyone.
+pub const CMSG_SHOWING_HELM: u16 = 0x02B9; // 697
+/// [`CMSG_SHOWING_HELM`] for `PLAYER_FLAGS_HIDE_CLOAK`.
+pub const CMSG_SHOWING_CLOAK: u16 = 0x02BA; // 698
 
 pub const CMSG_AUTOSTORE_LOOT_ITEM: u16 = 0x0108; // 264
 pub const CMSG_LOOT: u16 = 0x015D; // 349
@@ -1336,6 +1350,11 @@ pub const SMSG_DUEL_COUNTDOWN: u16 = 0x02B7; // 695
 // Instance difficulty, both `u32 difficulty, u32 set the player's, u32 set the group's` (`0x526b04`).
 pub const MSG_SET_DUNGEON_DIFFICULTY: u16 = 0x0329; // 809
 pub const MSG_SET_RAID_DIFFICULTY: u16 = 0x04EB; // 1259
+/// Dynamic raid difficulty switch (`ChangePlayerDifficulty`, `0x52d8d0`): `u32 difficulty` (`0` or `1`).
+pub const CMSG_CHANGEPLAYER_DIFFICULTY: u16 = 0x01FD; // 509
+/// `SetAllowLowLevelRaid` (`0x51d600`): `u8 allow`, sent as both `0x508` and `0x509`.
+pub const CMSG_SET_ALLOW_LOW_LEVEL_RAID1: u16 = 0x0508; // 1288
+pub const CMSG_SET_ALLOW_LOW_LEVEL_RAID2: u16 = 0x0509; // 1289
 /// A packed guid the client stops targeting and focusing (`0x526586`).
 pub const SMSG_BREAK_TARGET: u16 = 0x0152; // 338
 
@@ -1527,6 +1546,8 @@ pub const SMSG_REAL_GROUP_UPDATE: u16 = 0x0397; // 919
 pub const SMSG_POWER_UPDATE: u16 = 0x0480; // 1152
 /// A unit's health, set as its predicted copy (`0x716d20`).
 pub const SMSG_HEALTH_UPDATE: u16 = 0x047F; // 1151
+/// A whisper the spam filter dropped, its sender's guid (`0x50a6e4`).
+pub const CMSG_CHAT_FILTERED: u16 = 0x0331; // 817
 /// The server's chat spam patterns, replacing the last list (`0x501c70`).
 pub const SMSG_EXPECTED_SPAM_RECORDS: u16 = 0x0332; // 818
 /// One reputation slot's at-war flag, set or cleared (`0x5d0850`).

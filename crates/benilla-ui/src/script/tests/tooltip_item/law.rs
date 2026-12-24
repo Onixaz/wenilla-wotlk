@@ -8,21 +8,22 @@ use crate::script::*;
 
 #[test]
 fn a_known_higher_rank_clears_the_spell_requirement_and_marks_a_taught_spell() {
-    let mut s = script();
-    s.set_screen_size(800.0, 600.0);
-    s.set_item_template(
-        9,
-        ItemTemplateView {
-            name: "Reins".into(),
-            quality: 1,
-            required_spell: 100,
-            required_spell_name: Some("Riding".into()),
-            spell_triggers: vec![(6, 100, String::new())],
-            ..Default::default()
-        },
-    );
-    let read = |s: &mut UiScript| {
-        s.run(
+    crate::script::live::lending(&mut crate::script::live::TestView::default(), || {
+        let mut s = script();
+        s.set_screen_size(800.0, 600.0);
+        s.set_item_template(
+            9,
+            ItemTemplateView {
+                name: "Reins".into(),
+                quality: 1,
+                required_spell: 100,
+                required_spell_name: Some("Riding".into()),
+                taught: Some((100, false)),
+                ..Default::default()
+            },
+        );
+        let read = |s: &mut UiScript| {
+            s.run(
             r#"
             local a = Slot9 or CreateFrame("Button", "Slot9"); a:SetPoint("CENTER", 0, 0); a:SetWidth(10); a:SetHeight(10)
             local tt = TT or CreateFrame("GameTooltip", "TT")
@@ -31,28 +32,29 @@ fn a_known_higher_rank_clears_the_spell_requirement_and_marks_a_taught_spell() {
         "#,
         )
         .unwrap();
-        lines_of(s)
-    };
-    let red = [1.0, 32.0 / 255.0, 32.0 / 255.0, 1.0];
-    s.set_next_ranks(HashMap::from([(100, 101)]));
-    s.set_known_spells([500]);
-    let lines = read(&mut s);
-    let color = |lines: &[(String, [f32; 4])]| {
-        lines
-            .iter()
-            .find(|(t, _)| t == "[REQ_SKILL Riding]")
-            .unwrap()
-            .1
-    };
-    assert_eq!(color(&lines), red, "no rank known");
-    assert!(!lines.iter().any(|(t, _)| t == "[ITEM_SPELL_KNOWN]"));
-    s.set_known_spells([101]);
-    let lines = read(&mut s);
-    assert_ne!(color(&lines), red, "the higher rank clears the red");
-    assert!(
-        lines.iter().any(|(t, _)| t == "[ITEM_SPELL_KNOWN]"),
-        "a higher rank of a taught spell reads known"
-    );
+            lines_of(s)
+        };
+        let red = [1.0, 32.0 / 255.0, 32.0 / 255.0, 1.0];
+        s.set_next_ranks(HashMap::from([(100, 101)]));
+        s.set_known_spells([500]);
+        let lines = read(&mut s);
+        let color = |lines: &[(String, [f32; 4])]| {
+            lines
+                .iter()
+                .find(|(t, _)| t == "[REQ_SKILL Riding]")
+                .unwrap()
+                .1
+        };
+        assert_eq!(color(&lines), red, "no rank known");
+        assert!(!lines.iter().any(|(t, _)| t == "[ITEM_SPELL_KNOWN]"));
+        s.set_known_spells([101]);
+        let lines = read(&mut s);
+        assert_ne!(color(&lines), red, "the higher rank clears the red");
+        assert!(
+            lines.iter().any(|(t, _)| t == "[ITEM_SPELL_KNOWN]"),
+            "a higher rank of a taught spell reads known"
+        );
+    });
 }
 
 #[test]
@@ -167,25 +169,27 @@ fn red_lines_track_player_state() {
 /// needs an item object, and a template has none.
 #[test]
 fn verified_families_signable_locked_resists_known() {
-    let mut s = script();
-    s.set_screen_size(800.0, 600.0);
-    s.set_item_template(
-        5518,
-        ItemTemplateView {
-            name: "Sealed Charter".into(),
-            quality: 1,
-            flags: 0x2000 | 0x4, // signable + openable
-            max_count: 1,
-            start_quest: 42,
-            lock_id: 7,
-            resistances: [5, 5, 5, 5, 5, 5],
-            spell_triggers: vec![(6, 2020, "Recipe: Stew".into())],
-            description: "Sign here.".into(),
-            ..Default::default()
-        },
-    );
-    s.set_known_spells([2020]);
-    s.run(
+    crate::script::live::lending(&mut crate::script::live::TestView::default(), || {
+        let mut s = script();
+        s.set_screen_size(800.0, 600.0);
+        s.set_item_template(
+            5518,
+            ItemTemplateView {
+                name: "Sealed Charter".into(),
+                quality: 1,
+                flags: 0x2000 | 0x4, // signable + openable
+                max_count: 1,
+                start_quest: 42,
+                lock_id: 7,
+                resistances: [5, 5, 5, 5, 5, 5],
+                spell_triggers: vec![(6, 2020, "Recipe: Stew".into())],
+                taught: Some((2020, false)),
+                description: "Sign here.".into(),
+                ..Default::default()
+            },
+        );
+        s.set_known_spells([2020]);
+        s.run(
         r#"
         local a = CreateFrame("Button", "Slot5"); a:SetPoint("CENTER", 0, 0); a:SetWidth(10); a:SetHeight(10)
         local tt = CreateFrame("GameTooltip", "TT")
@@ -194,84 +198,85 @@ fn verified_families_signable_locked_resists_known() {
     "#,
     )
     .unwrap();
-    let lines = lines_of(&mut s);
-    let texts: Vec<&str> = lines.iter().map(|(t, _)| t.as_str()).collect();
-    assert_eq!(
-        texts,
-        vec![
-            "Sealed Charter",
-            "[ITEM_SIGNABLE]",
-            "[ITEM_UNIQUE]",
-            "[ITEM_STARTS_QUEST]",
-            "[LOCKED]",
-            "[RESIST_ALL +5]",
-            "[ITEM_SPELL_KNOWN]",
-            "\"Sign here.\"",
-        ],
-        "the verified gated families in the verified order"
-    );
-    let color = |needle: &str| lines.iter().find(|(t, _)| t == needle).unwrap().1;
-    let red = [1.0, 32.0 / 255.0, 32.0 / 255.0, 1.0];
-    assert_eq!(color("[LOCKED]"), red, "LOCKED is red");
-    assert_eq!(
-        color("[ITEM_SPELL_KNOWN]"),
-        red,
-        "SPELL_KNOWN is unconditional red"
-    );
-    assert_eq!(
-        color("[ITEM_SIGNABLE]"),
-        [0.0, 1.0, 0.0, 1.0],
-        "SIGNABLE is green"
-    );
-    assert_eq!(
-        color("\"Sign here.\""),
-        [1.0, 210.0 / 255.0, 0.0, 1.0],
-        "the description is the byte-verified gold"
-    );
-    s.set_item_template(
-        5519,
-        ItemTemplateView {
-            name: "Blessed Trinket".into(),
-            quality: 1,
-            resistances: [10, 0, 0, 0, 0, 0],
-            ..Default::default()
-        },
-    );
-    s.run(
-        r#"
+        let lines = lines_of(&mut s);
+        let texts: Vec<&str> = lines.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "Sealed Charter",
+                "[ITEM_SIGNABLE]",
+                "[ITEM_UNIQUE]",
+                "[ITEM_STARTS_QUEST]",
+                "[LOCKED]",
+                "[RESIST_ALL +5]",
+                "[ITEM_SPELL_KNOWN]",
+                "\"Sign here.\"",
+            ],
+            "the verified gated families in the verified order"
+        );
+        let color = |needle: &str| lines.iter().find(|(t, _)| t == needle).unwrap().1;
+        let red = [1.0, 32.0 / 255.0, 32.0 / 255.0, 1.0];
+        assert_eq!(color("[LOCKED]"), red, "LOCKED is red");
+        assert_eq!(
+            color("[ITEM_SPELL_KNOWN]"),
+            red,
+            "SPELL_KNOWN is unconditional red"
+        );
+        assert_eq!(
+            color("[ITEM_SIGNABLE]"),
+            [0.0, 1.0, 0.0, 1.0],
+            "SIGNABLE is green"
+        );
+        assert_eq!(
+            color("\"Sign here.\""),
+            [1.0, 210.0 / 255.0, 0.0, 1.0],
+            "the description is the byte-verified gold"
+        );
+        s.set_item_template(
+            5519,
+            ItemTemplateView {
+                name: "Blessed Trinket".into(),
+                quality: 1,
+                resistances: [10, 0, 0, 0, 0, 0],
+                ..Default::default()
+            },
+        );
+        s.run(
+            r#"
         TT:SetOwner(Slot5, "ANCHOR_RIGHT")
         SetItemByIdForTest(TT, 5519)
         assert(TT:NumLines() == 1, "a lone Holy resist prints no line, got " .. TT:NumLines())
     "#,
-    )
-    .unwrap();
-    // The five that print follow the builder, not the fields: its loop runs `edi` 1..5 reading
-    // school `(edi == 1) ? 6 : edi`, so Arcane leads.
-    s.set_item_template(
-        5520,
-        ItemTemplateView {
-            name: "Prismatic Band".into(),
-            quality: 1,
-            resistances: [9, 1, 2, 3, 4, 5],
-            ..Default::default()
-        },
-    );
-    s.run(r#"TT:SetOwner(Slot5, "ANCHOR_RIGHT"); SetItemByIdForTest(TT, 5520)"#)
+        )
         .unwrap();
-    let lines = lines_of(&mut s);
-    let texts: Vec<&str> = lines.iter().map(|(t, _)| t.as_str()).collect();
-    assert_eq!(
-        &texts[1..],
-        [
-            "[RESIST_SINGLE +5 [SCHOOL6]]",
-            "[RESIST_SINGLE +1 [SCHOOL2]]",
-            "[RESIST_SINGLE +2 [SCHOOL3]]",
-            "[RESIST_SINGLE +3 [SCHOOL4]]",
-            "[RESIST_SINGLE +4 [SCHOOL5]]",
-        ],
-        "Arcane, Fire, Nature, Frost, Shadow — and the +9 Holy never prints"
-    );
-    assert!(s.take_errors().is_empty());
+        // The five that print follow the builder, not the fields: its loop runs `edi` 1..5 reading
+        // school `(edi == 1) ? 6 : edi`, so Arcane leads.
+        s.set_item_template(
+            5520,
+            ItemTemplateView {
+                name: "Prismatic Band".into(),
+                quality: 1,
+                resistances: [9, 1, 2, 3, 4, 5],
+                ..Default::default()
+            },
+        );
+        s.run(r#"TT:SetOwner(Slot5, "ANCHOR_RIGHT"); SetItemByIdForTest(TT, 5520)"#)
+            .unwrap();
+        let lines = lines_of(&mut s);
+        let texts: Vec<&str> = lines.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(
+            &texts[1..],
+            [
+                "[RESIST_SINGLE +5 [SCHOOL6]]",
+                "[RESIST_SINGLE +1 [SCHOOL2]]",
+                "[RESIST_SINGLE +2 [SCHOOL3]]",
+                "[RESIST_SINGLE +3 [SCHOOL4]]",
+                "[RESIST_SINGLE +4 [SCHOOL5]]",
+            ],
+            "Arcane, Fire, Nature, Frost, Shadow — and the +9 Holy never prints"
+        );
+        assert!(s.take_errors().is_empty());
+    });
 }
 
 /// The slot and type cells red separately: a hard proficiency miss (the class's proficiency mask,
@@ -1210,4 +1215,296 @@ fn name_only_mode_prints_no_line_under_the_name() {
     )
     .unwrap();
     assert!(s.take_errors().is_empty());
+}
+
+/// Stand-ins for the requirement block's rank, medal and arena keys.
+fn seed_requirement_strings(s: &mut UiScript) {
+    s.run(
+        r#"
+        PVP_RANK_5_1 = "[RANK5]"; PVP_RANK_5_1_FEMALE = "[RANK5F]"
+        PVP_MEDAL2 = "[MEDAL2]"
+        ITEM_REQ_ARENA_RATING = "[ARENA %d]"
+        ITEM_REQ_ARENA_RATING_3V3 = "[ARENA3 %d]"
+        ITEM_REQ_ARENA_RATING_5V5 = "[ARENA5 %d]"
+        ITEM_REQ_PURCHASE_GROUP = "[GROUP %s]"
+        ITEM_PROSPECTABLE = "[ITEM_PROSPECTABLE]"
+        ITEM_MILLABLE = "[ITEM_MILLABLE]"
+        local a = CreateFrame("Button", "Slot9"); a:SetPoint("CENTER", 0, 0); a:SetWidth(10); a:SetHeight(10)
+        CreateFrame("GameTooltip", "TT")
+    "#,
+    )
+    .unwrap();
+}
+
+/// An item carrying every requirement, sold by the open merchant for an arena rating.
+fn all_requirements() -> ItemTemplateView {
+    ItemTemplateView {
+        name: "Pattern".into(),
+        quality: 1,
+        required_skill: 197,
+        required_skill_rank: 300,
+        required_skill_name: Some("Tailoring".into()),
+        taught: Some((2020, false)),
+        required_spell: 100,
+        required_spell_name: Some("Riding".into()),
+        required_honor_rank: 5,
+        required_city_rank: 2,
+        required_rep_faction: 72,
+        required_rep_rank: 5,
+        required_rep_line: Some("Requires Stormwind - Honored".into()),
+        ..Default::default()
+    }
+}
+
+fn rated_merchant(item_id: u32, bracket: i32) -> MerchantState {
+    MerchantState {
+        items: vec![MerchantItem {
+            item_id,
+            extended_cost: Some(ExtendedCost {
+                required_rating: 1800,
+                arena_bracket: bracket,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+/// The builder's order (`0x6277f0`): skill, taught spell known, required spell, honor rank, the
+/// merchant's arena rating, medal, reputation.
+#[test]
+fn requirement_lines_come_out_in_the_reference_order() {
+    crate::script::live::lending(&mut crate::script::live::TestView::default(), || {
+        let mut s = script();
+        s.set_screen_size(800.0, 600.0);
+        seed_requirement_strings(&mut s);
+        s.set_item_template(9, all_requirements());
+        s.set_known_spells([2020]);
+        s.set_unit(
+            "player",
+            Some(UnitState {
+                exists: true,
+                pvp_team: 1,
+                sex: 3,
+                ..Default::default()
+            }),
+        );
+        s.set_merchant(Some(rated_merchant(9, 1)));
+        s.run("TT:SetOwner(Slot9, 'ANCHOR_RIGHT'); TT:SetMerchantItem(1)")
+            .unwrap();
+        let lines = lines_of(&mut s);
+        let texts: Vec<&str> = lines.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "Pattern",
+                "[MIN_SKILL Tailoring 300]",
+                "[ITEM_SPELL_KNOWN]",
+                "[REQ_SKILL Riding]",
+                "[REQ_SKILL [RANK5F]]",
+                "[ARENA3 1800]",
+                "[REQ_SKILL [MEDAL2]]",
+                "Requires Stormwind - Honored",
+            ],
+        );
+
+        // Off the merchant the arena line is gone; the rest keep their order.
+        s.run("TT:SetOwner(Slot9, 'ANCHOR_RIGHT'); SetItemByIdForTest(TT, 9)")
+            .unwrap();
+        let lines = lines_of(&mut s);
+        assert!(!lines.iter().any(|(t, _)| t.starts_with("[ARENA")));
+        assert_eq!(lines.len(), 7);
+    });
+}
+
+/// The merchant tooltip's purchase group requirement (`0x62b727`..`0x62b7b5`): normal colour when
+/// any item in the group is held (including bank), red when none is held, and omitted when absent.
+#[test]
+fn merchant_purchase_group_requirement_line_reflects_ownership() {
+    let mut s = script();
+    s.set_screen_size(800.0, 600.0);
+    seed_requirement_strings(&mut s);
+    s.set_item_template(
+        42,
+        ItemTemplateView {
+            name: "Upgraded Helm".into(),
+            quality: 4,
+            ..Default::default()
+        },
+    );
+    let group_merchant = |group: Option<crate::script::PurchaseGroup>| MerchantState {
+        items: vec![MerchantItem {
+            item_id: 42,
+            extended_cost: Some(ExtendedCost {
+                purchase_group: group,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let group = crate::script::PurchaseGroup {
+        name: "Tier 1 Helm".into(),
+        item_ids: [1001, 1002, 0, 0, 0, 0, 0, 0],
+    };
+    let red = [1.0, 32.0 / 255.0, 32.0 / 255.0, 1.0];
+    let white = [1.0, 1.0, 1.0, 1.0];
+
+    // Unowned: red line.
+    s.set_merchant(Some(group_merchant(Some(group.clone()))));
+    s.run("TT:SetOwner(Slot9, 'ANCHOR_RIGHT'); TT:SetMerchantItem(1)")
+        .unwrap();
+    let lines = lines_of(&mut s);
+    let req = lines
+        .iter()
+        .find(|(t, _)| t == "[GROUP Tier 1 Helm]")
+        .expect("unowned purchase group prints");
+    assert_eq!(req.1, red, "unowned is red");
+
+    // Owned in bank (`0x754a20` -> `0x7546f0` with flag `8`, searching equipped, bags, backpack,
+    // bank, keyring and currency): normal white colour.
+    let mut bank_slots = HashMap::new();
+    bank_slots.insert(
+        1,
+        ContainerSlot {
+            count: 1,
+            item_id: 1002,
+            ..Default::default()
+        },
+    );
+    s.set_container(
+        -1,
+        Some(ContainerState {
+            bag_family: 0,
+            name: Some("Bank".into()),
+            num_slots: 28,
+            slots: bank_slots,
+        }),
+    );
+    s.run("TT:SetMerchantItem(1)").unwrap();
+    let lines = lines_of(&mut s);
+    let req = lines
+        .iter()
+        .find(|(t, _)| t == "[GROUP Tier 1 Helm]")
+        .expect("owned purchase group prints");
+    assert_eq!(req.1, white, "owned is white");
+
+    // Missing / absent purchase group: no line.
+    s.set_merchant(Some(group_merchant(None)));
+    s.run("TT:SetMerchantItem(1)").unwrap();
+    let lines = lines_of(&mut s);
+    assert!(
+        !lines.iter().any(|(t, _)| t.starts_with("[GROUP ")),
+        "missing row prints no line: {lines:?}"
+    );
+}
+
+/// The arena line's key follows the bracket, and it reads white once a team of the bracket's size
+/// and its member's personal rating both reach the demand (`0x5a37b0`); the medal line reads white
+/// once its bit is held.
+#[test]
+fn the_arena_rating_and_medal_lines_turn_white_when_met() {
+    let mut s = script();
+    s.set_screen_size(800.0, 600.0);
+    seed_requirement_strings(&mut s);
+    s.set_item_template(9, all_requirements());
+    let red = [1.0, 32.0 / 255.0, 32.0 / 255.0, 1.0];
+    let white = [1.0, 1.0, 1.0, 1.0];
+    let read = |s: &mut UiScript, needle: &str| {
+        s.run("TT:SetOwner(Slot9, 'ANCHOR_RIGHT'); TT:SetMerchantItem(1)")
+            .unwrap();
+        lines_of(s)
+            .into_iter()
+            .find(|(t, _)| t == needle)
+            .unwrap_or_else(|| panic!("no line {needle:?}"))
+            .1
+    };
+    for (bracket, key) in [
+        (0, "[ARENA 1800]"),
+        (2, "[ARENA5 1800]"),
+        (7, "[ARENA 1800]"),
+    ] {
+        s.set_merchant(Some(rated_merchant(9, bracket)));
+        assert_eq!(read(&mut s, key), red, "no team, bracket {bracket}");
+    }
+    assert_eq!(read(&mut s, "[REQ_SKILL [MEDAL2]]"), red);
+
+    s.set_merchant(Some(rated_merchant(9, 1)));
+    let team = |personal: u32, rating: u32| ArenaTeamSlotView {
+        info: [7, 3, 1, 0, 0, 0, personal],
+        record: Some(ArenaTeamRecordView {
+            team_type: 3,
+            ..Default::default()
+        }),
+        stats: [rating, 0, 0, 0, 0, 0],
+        roster_type: 3,
+        members: Vec::new(),
+    };
+    let lend = |a| crate::script::live::arena_teams([a, Default::default(), Default::default()]);
+    let mut live_v = lend(team(1799, 1900));
+    crate::script::live::lending(&mut live_v, || {
+        assert_eq!(read(&mut s, "[ARENA3 1800]"), red, "personal rating short");
+    });
+
+    let mut live_v = lend(team(1800, 1799));
+    crate::script::live::lending(&mut live_v, || {
+        assert_eq!(read(&mut s, "[ARENA3 1800]"), red, "team rating short");
+    });
+
+    let mut live_v = lend(team(1800, 1800));
+    crate::script::live::lending(&mut live_v, || {
+        assert_eq!(read(&mut s, "[ARENA3 1800]"), white);
+        // A 3v3 team does not meet a 5v5 demand.
+        s.set_merchant(Some(rated_merchant(9, 2)));
+        assert_eq!(read(&mut s, "[ARENA5 1800]"), red);
+
+        s.set_player_req_state(PlayerReqState {
+            pvp_medals: 0b10,
+            ..Default::default()
+        });
+        assert_eq!(read(&mut s, "[REQ_SKILL [MEDAL2]]"), white);
+    });
+}
+
+/// A prospectable or millable item draws its gathering line instead of the skill line, and only
+/// once the skill has a value (`0x62b2a2`).
+#[test]
+fn a_prospectable_item_reads_its_line_only_with_the_skill() {
+    let mut s = script();
+    s.set_screen_size(800.0, 600.0);
+    seed_requirement_strings(&mut s);
+    let red = [1.0, 32.0 / 255.0, 32.0 / 255.0, 1.0];
+    for (flag, key) in [
+        (0x4_0000, "[ITEM_PROSPECTABLE]"),
+        (0x2000_0000, "[ITEM_MILLABLE]"),
+    ] {
+        s.set_item_template(
+            9,
+            ItemTemplateView {
+                name: "Ore".into(),
+                flags: flag,
+                required_skill: 755,
+                required_skill_rank: 20,
+                required_skill_name: Some("Jewelcrafting".into()),
+                ..Default::default()
+            },
+        );
+        let read = |s: &mut UiScript| {
+            s.run("TT:SetOwner(Slot9, 'ANCHOR_RIGHT'); SetItemByIdForTest(TT, 9)")
+                .unwrap();
+            lines_of(s)
+        };
+        s.set_player_req_state(PlayerReqState::default());
+        let texts: Vec<String> = read(&mut s).into_iter().map(|(t, _)| t).collect();
+        assert_eq!(texts, vec!["Ore".to_string()], "no skill, no line");
+        let mut req = PlayerReqState::default();
+        req.skills.insert(755, 10);
+        s.set_player_req_state(req.clone());
+        let lines = read(&mut s);
+        assert_eq!((lines[1].0.as_str(), lines[1].1), (key, red), "below rank");
+        req.skills.insert(755, 20);
+        s.set_player_req_state(req);
+        assert_eq!(read(&mut s)[1].1, [1.0, 1.0, 1.0, 1.0]);
+    }
 }

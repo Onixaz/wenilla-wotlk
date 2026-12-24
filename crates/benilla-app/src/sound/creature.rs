@@ -7,7 +7,7 @@
 //! on landing, but columns 25 and 26 are empty in every `CreatureSoundData.dbc` row. None of the
 //! three is played here.
 
-use bevy::ecs::entity::EntityHashMap;
+use bevy::ecs::entity::{EntityHashMap, EntityHashSet};
 use bevy::prelude::*;
 
 use benilla_formats::CreatureVoiceCatalog;
@@ -393,9 +393,12 @@ fn pet_dismiss_sounds(
 
 /// The body loop (column 23, an elemental's rumble, a shredder's engine) while alive, under the
 /// reference's gate: health > 0, `UNIT_DYNFLAG_DEAD` clear, the column nonzero, not already
-/// playing. Reconciled every frame, which also re-arms it after an out-of-range cull. It loops
-/// whatever the kit's `0x200` flag, which half the column's kits omit: the reference never reads
-/// the kit's flags.
+/// playing. A unit is asked when it is created or its display, mount or descriptor changes, as
+/// the reference asks from its create, display, mount, life and flag handlers (`0x7467f0`'s eight
+/// callers); an armed loop is then tended each frame, which restarts it after an out-of-range
+/// cull. It loops whatever the kit's `0x200` flag, which half the column's kits omit: the
+/// reference never reads the kit's flags.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)] // one Bevy system's full input set
 fn creature_body_loops(
     units: Query<(
         Entity,
@@ -404,9 +407,26 @@ fn creature_body_loops(
         &Transform,
         Option<&MountChild>,
     )>,
+    changed: Query<
+        Entity,
+        (
+            With<ObjectStore>,
+            Or<(
+                Changed<NetEntity>,
+                Changed<ObjectStore>,
+                Changed<MountChild>,
+            )>,
+        ),
+    >,
+    mut dismounted: RemovedComponents<MountChild>,
     mounts: Query<&NetEntity, With<MountBody>>,
+    changed_mounts: Query<&MountBody, Changed<NetEntity>>,
     // The kit last armed per unit: a mount swap changes it, and the old loop must stop.
-    mut armed: Local<EntityHashMap<u32>>,
+    (mut armed, mut due, mut primed): (
+        Local<EntityHashMap<u32>>,
+        Local<EntityHashSet>,
+        Local<bool>,
+    ),
     voices: Option<Res<CreatureVoices>>,
     kits: Option<ResMut<SoundKits>>,
     assets: Option<Res<WorldAssets>>,
@@ -415,9 +435,24 @@ fn creature_body_loops(
     listener: Res<AudioListener>,
 ) {
     let (Some(voices), Some(mut kits), Some(assets)) = (voices, kits, assets) else {
+        // A change seen here is spent, so the first run with sound asks every unit.
+        *primed = false;
         return;
     };
     let listener = listener.pos;
+    due.clear();
+    if std::mem::replace(&mut *primed, true) && !voices.is_changed() {
+        due.extend(&changed);
+        due.extend(dismounted.read());
+        due.extend(changed_mounts.iter().map(|m| m.host));
+        due.extend(armed.keys());
+    } else {
+        dismounted.clear();
+        due.extend(units.iter().map(|(entity, ..)| entity));
+    }
+    if due.is_empty() {
+        return;
+    }
     // What plays now, once: each unit asks about itself alone, and its own stop and play below
     // touch no other unit's answer (a per-unit channel scan was units × channels).
     let playing: bevy::platform::collections::HashSet<(Entity, u32)> = out
@@ -425,7 +460,8 @@ fn creature_body_loops(
         .iter()
         .filter_map(|c| c.source().map(|s| (s, c.kit)))
         .collect();
-    for (entity, net, store, transform, mount_child) in &units {
+    armed.retain(|&entity, _| units.contains(entity));
+    for (entity, net, store, transform, mount_child) in units.iter_many(due.iter()) {
         if !matches!(net.kind, EntityKind::Unit | EntityKind::Player) {
             continue;
         }
@@ -564,10 +600,7 @@ fn creature_anim_vocals(
 /// The hard-landing grunt: the reference's landing predictor voices a landing past the hard
 /// threshold with the class-2 wound vocal (column `+0xc`, `injury[0]`), predicted client-side;
 /// `SMSG_ENVIRONMENTALDAMAGELOG` plays nothing. The dust in `creature_anim::env_damage` shares
-/// [`crate::creature_anim::HARD_LANDING_DESCENT`].
-///
-/// This gates on fall height alone. The reference also sends a mover with SAFE_FALL, SWIMMING or
-/// FIXED_Z to the soft landing at every height, and a dead or ghost unit in the 13-70 yd band.
+/// [`crate::creature_anim::HardLanding`], which the landing decides ([`crate::creature_anim::lands_hard`]).
 fn fall_landing_vocals(
     mut landings: MessageReader<crate::creature_anim::HardLanding>,
     units: Query<(&NetEntity, &Transform)>,
@@ -586,7 +619,7 @@ fn fall_landing_vocals(
     };
     let listener = listener.pos;
     for l in landings.read() {
-        if l.descent <= crate::creature_anim::HARD_LANDING_DESCENT {
+        if !l.voiced {
             continue;
         }
         let Ok((net, transform)) = units.get(l.entity) else {
@@ -619,7 +652,7 @@ fn fall_landing_vocals(
 pub(super) fn plugin(app: &mut App) {
     app.add_systems(Startup, load_creature_voices.after(AssetSet::Open))
         .add_systems(
-            Update,
+            PostUpdate,
             (
                 death_vocals,
                 creature_anim_vocals,
@@ -629,6 +662,7 @@ pub(super) fn plugin(app: &mut App) {
                 fall_landing_vocals,
                 creature_body_loops,
             )
+                .in_set(super::SoundPlays)
                 .in_set(WorldStage::Present),
         );
 }

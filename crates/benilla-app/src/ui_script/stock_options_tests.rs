@@ -150,22 +150,32 @@ fn the_game_menu_rungs_open_the_stock_windows() {
 /// Logout and Exit Game are the stock rungs' `Logout()` and `Quit()`.
 #[test]
 fn the_logout_and_exit_rungs_queue_their_session_requests() {
-    use benilla_ui::script::SessionRequest;
+    use benilla_ui::script::{ScriptCall, SessionRequest};
     benilla_formats::wow_data_or_skip!();
     let _l = ENV_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (mut s, _) = loaded("opt-exit");
-    let _ = s.take_session_requests();
-    s.run("ShowUIPanel(GameMenuFrame) GameMenuButtonLogout:Click()")
-        .unwrap();
-    assert_eq!(s.take_session_requests(), vec![SessionRequest::Logout]);
+    let session = |calls: Vec<ScriptCall>| -> Vec<SessionRequest> {
+        calls
+            .into_iter()
+            .filter_map(|c| match c {
+                ScriptCall::Session(r) => Some(r),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(
+        session(s.run_recording("ShowUIPanel(GameMenuFrame) GameMenuButtonLogout:Click()")),
+        vec![SessionRequest::Logout]
+    );
     assert!(!s
         .eval::<bool>("return GameMenuFrame:IsShown() == 1")
         .unwrap());
-    s.run("ShowUIPanel(GameMenuFrame) GameMenuButtonQuit:Click()")
-        .unwrap();
-    assert_eq!(s.take_session_requests(), vec![SessionRequest::Quit]);
+    assert_eq!(
+        session(s.run_recording("ShowUIPanel(GameMenuFrame) GameMenuButtonQuit:Click()")),
+        vec![SessionRequest::Quit]
+    );
 }
 
 /// A panel's Okay writes its CVar through `SetCVar`: Auto Loot on the Controls panel.
@@ -510,22 +520,26 @@ fn every_help_checkbox_shows_writes_cancels_and_defaults_its_cvar() {
         );
     }
     // `CanResetTutorials` (`0x530700`) greys the button until a tutorial has been seen.
+    use super::test_live::{NoticesExt as _, VerbWritesExt as _};
+    s.set_tutorials_shown(false);
     let _ = s.take_tutorial_resets();
-    s.run(&format!(
-        "{open} InterfaceOptionsHelpPanelResetTutorials:Click()"
-    ))
+    s.with_writes(|s| {
+        s.run(&format!(
+            "{open} InterfaceOptionsHelpPanelResetTutorials:Click()"
+        ))
+    })
     .unwrap();
     assert_eq!(
         s.take_tutorial_resets(),
         0,
         "nothing seen: the button is greyed"
     );
-    let mut bank = vec![0u8; 32];
-    bank[0] = 1;
-    s.set_tutorial_bank(Some(bank));
-    s.run(&format!(
-        "InterfaceOptionsFrameCancel:Click() {open} InterfaceOptionsHelpPanelResetTutorials:Click()"
-    ))
+    s.set_tutorials_shown(true);
+    s.with_writes(|s| {
+        s.run(&format!(
+            "InterfaceOptionsFrameCancel:Click() {open} InterfaceOptionsHelpPanelResetTutorials:Click()"
+        ))
+    })
     .unwrap();
     assert_eq!(
         s.take_tutorial_resets(),
@@ -549,7 +563,7 @@ fn the_sound_panels_device_pick_writes_the_index_and_restarts() {
     s.set_sound_output_drivers(Some(vec!["Speakers".into(), "Headphones".into()]));
     s.fire_event("PLAYER_ENTERING_WORLD", Vec::<ScriptValue>::new());
     let _ = s.take_cvar_changes();
-    assert!(!s.take_sound_restart());
+    assert_eq!(s.take_sound_restarts(), 0);
     s.run(
         "AudioOptionsFrame_Toggle() \
          ToggleDropDownMenu(1, nil, AudioOptionsSoundPanelHardwareDropDown)",
@@ -571,7 +585,7 @@ fn the_sound_panels_device_pick_writes_the_index_and_restarts() {
     );
     s.run("DropDownList1Button3:Click()").unwrap();
     assert_eq!(s.cvar("Sound_OutputDriverIndex").as_deref(), Some("2"));
-    assert!(s.take_sound_restart(), "a device pick restarts at once");
+    assert_eq!(s.take_sound_restarts(), 1, "a device pick restarts at once");
     assert_eq!(
         s.eval::<String>("return AudioOptionsSoundPanelHardwareDropDownText:GetText()")
             .unwrap(),
@@ -579,7 +593,11 @@ fn the_sound_panels_device_pick_writes_the_index_and_restarts() {
     );
     s.run("AudioOptionsFrameCancel:Click()").unwrap();
     assert_eq!(s.cvar("Sound_OutputDriverIndex").as_deref(), Some("0"));
-    assert!(s.take_sound_restart(), "Cancel restarts on the old device");
+    assert_eq!(
+        s.take_sound_restarts(),
+        1,
+        "Cancel restarts on the old device"
+    );
     let errors = options_errors(s.take_errors());
     assert!(errors.is_empty(), "errors: {errors:#?}");
 }

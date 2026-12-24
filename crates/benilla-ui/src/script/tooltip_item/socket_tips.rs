@@ -10,8 +10,8 @@ use crate::script::socket::{find, Held, MAX_SOCKETS};
 use crate::script::tooltip::{clear_content, fire_cleared, show_or_hide_empty};
 
 /// A held item's instance block, as `SetBagItem` and `SetInventoryItem` build theirs.
-fn instance_of(held: &Held<'_>) -> (ItemInstance, u32) {
-    match *held {
+fn instance_of(held: &Held) -> (ItemInstance, u32) {
+    match held {
         Held::Bag(_, _, s) => (
             ItemInstance {
                 name: held.name(),
@@ -28,6 +28,7 @@ fn instance_of(held: &Held<'_>) -> (ItemInstance, u32) {
                 socket_preview: None,
                 inspected: false,
                 link: link_of(s.link.as_deref()),
+                is_object: true,
                 ..Default::default()
             },
             s.count.max(1),
@@ -48,6 +49,7 @@ fn instance_of(held: &Held<'_>) -> (ItemInstance, u32) {
                 socket_preview: None,
                 inspected: false,
                 link: link_of(s.link.as_deref()),
+                is_object: true,
                 ..Default::default()
             },
             s.count.max(1),
@@ -80,7 +82,7 @@ fn render(
 }
 
 /// An item object's money block: the stack, no repair, worn below inventory slot 23.
-fn sell_of(held: &Held<'_>, stack: u32) -> Sell {
+fn sell_of(held: &Held, stack: u32) -> Sell {
     Sell::Object {
         stack,
         repair_cost: 0,
@@ -119,8 +121,9 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
                 find(&model, model.socket_info.item).map(|held| {
                     let (mut inst, stack) = instance_of(&held);
                     let preview = model.socket_info.gems.map(|gem| {
-                        find(&model, gem)
-                            .and_then(|g| model.item_templates.get(&g.item_id()).cloned())
+                        find(&model, gem).and_then(|g| {
+                            crate::script::item_stats::item_record(&model, g.item_id())
+                        })
                     });
                     inst.socket_preview = Some(preview);
                     (held.item_id(), inst, sell_of(&held, stack))

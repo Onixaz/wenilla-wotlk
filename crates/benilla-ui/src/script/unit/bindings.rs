@@ -13,6 +13,9 @@ use super::{
     SelectionRequest, UnitBase, UnitTokenParse,
 };
 
+/// Bit 19 of a unit's flags word, the combat state `UnitAffectingCombat` tests (`0x60f8ac`).
+const UNIT_FLAG_IN_COMBAT: u32 = 1 << 19;
+
 /// The type `UnitPower` and `UnitPowerMax` read with no type argument, the unit's own display
 /// power (`0x60ed72`, `0x60effd`).
 const OWN_POWER_TYPE: i64 = 7;
@@ -43,7 +46,7 @@ fn unit_power(
     let model = lua
         .app_data_ref::<crate::script::ModelCell>()
         .expect("model app_data");
-    let player = model.unit_guids.player;
+    let player = model.player_guid();
     let Some(u) = model.unit(&token) else {
         return Ok(0);
     };
@@ -72,9 +75,64 @@ fn unit_power(
     Ok(i64::from(shown))
 }
 
-/// The `"player"` fast path of `UnitName`, `UnitRace`, `UnitClass` and `UnitSex`, never
-/// `UnitLevel`: the record's answer when the token equals `"player"` whole and case-insensitively;
-/// any other token, `"playerfoo"` included, goes to the resolver.
+/// Our `PLAYER_XP` and `PLAYER_NEXT_LEVEL_XP` read at the call (`0x60ea60`, `0x60eae0`), zeros
+/// with no player object; where no view holds units, a fixture's push.
+fn player_xp(model: &crate::script::model::Model) -> (u32, u32) {
+    match crate::script::read_live(|l| l.player_xp()).flatten() {
+        Some(xp) => xp.unwrap_or_default(),
+        #[cfg(any(test, feature = "fixtures"))]
+        None => (model.player_xp, model.player_next_level_xp),
+        #[cfg(not(any(test, feature = "fixtures")))]
+        None => {
+            let _ = model;
+            (0, 0)
+        }
+    }
+}
+
+/// Our rest byte and rested pool read at the call (`0x51b8b0`, `0x51b960`), state 0 and an empty
+/// pool with no player object; where no view holds units, a fixture's push.
+fn player_rest(model: &crate::script::model::Model) -> (u8, u32) {
+    match crate::script::read_live(|l| l.player_rest()).flatten() {
+        Some(rest) => rest.unwrap_or_default(),
+        #[cfg(any(test, feature = "fixtures"))]
+        None => (model.rest_state, model.rest_pool),
+        #[cfg(not(any(test, feature = "fixtures")))]
+        None => {
+            let _ = model;
+            (0, 0)
+        }
+    }
+}
+
+/// Our player object's `PLAYER_FLAGS` read at the call, `None` with no object; where no view holds
+/// units, a fixture's pushed bits.
+fn player_flags(model: &crate::script::model::Model) -> Option<u32> {
+    match crate::script::read_live(|l| l.active_player_flags()).flatten() {
+        Some(flags) => flags,
+        #[cfg(any(test, feature = "fixtures"))]
+        None => model.unit("player").filter(|u| u.exists).map(|_| {
+            (u32::from(model.resting) * 0x20)
+                | (u32::from(model.partial_play_time) * 0x1000)
+                | (u32::from(model.no_play_time) * 0x2000)
+                | (u32::from(model.xp_user_disabled) * 0x0200_0000)
+        }),
+        #[cfg(not(any(test, feature = "fixtures")))]
+        None => {
+            let _ = model;
+            None
+        }
+    }
+}
+
+/// A `PLAYER_FLAGS` bit of our player object read at the call, clear with none.
+fn player_flag(bit: u32, model: &crate::script::model::Model) -> bool {
+    player_flags(model).unwrap_or(0) & bit != 0
+}
+
+/// The `"player"` fast path of `UnitName`, `UnitRace`, `UnitClass`, `UnitClassBase`, `UnitSex` and
+/// `UnitFactionGroup` (`0x60d0a0`): the record's answer when the token equals `"player"` whole and
+/// case-insensitively; any other token, `"playerfoo"` included, goes to the resolver.
 fn player_record_arm<T>(
     lua: &Lua,
     token: &Option<String>,
@@ -114,6 +172,68 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
         "UnitIsVisible",
         lua.create_function(|lua, token: Option<String>| {
             unit_predicate(lua, &token, |u| u.has_object)
+        })?,
+    )?;
+
+    // `GetUnitSpeed(unit)` (`0x613290`): the held unit's current movement speed in yd/s, else 0.
+    g.set(
+        "GetUnitSpeed",
+        lua.create_function(|lua, token: Value| {
+            let token = crate::script::binding_abi::string_arg(
+                lua,
+                token,
+                r#"Usage: GetUnitSpeed("unit")"#,
+            )?;
+            let guid = {
+                let model = lua
+                    .app_data_ref::<crate::script::ModelCell>()
+                    .expect("model app_data");
+                model.token_guid(&token)
+            };
+            let live =
+                guid.and_then(|g| crate::script::live::read_live(|l| l.unit_speed(g)).flatten());
+            let speed = match live {
+                Some(s) => s,
+                None => with_unit(lua, &Some(token), 0.0f32, |u| {
+                    if u.has_object {
+                        u.speed
+                    } else {
+                        0.0
+                    }
+                })?,
+            };
+            Ok(f64::from(speed))
+        })?,
+    )?;
+
+    // `GetUnitPitch(unit)` (`0x613330`): the held unit's movement pitch in radians, else 0.
+    g.set(
+        "GetUnitPitch",
+        lua.create_function(|lua, token: Value| {
+            let token = crate::script::binding_abi::string_arg(
+                lua,
+                token,
+                r#"Usage: GetUnitPitch("unit")"#,
+            )?;
+            let guid = {
+                let model = lua
+                    .app_data_ref::<crate::script::ModelCell>()
+                    .expect("model app_data");
+                model.token_guid(&token)
+            };
+            let live =
+                guid.and_then(|g| crate::script::live::read_live(|l| l.unit_pitch(g)).flatten());
+            let pitch = match live {
+                Some(p) => p,
+                None => with_unit(lua, &Some(token), 0.0f32, |u| {
+                    if u.has_object {
+                        u.pitch
+                    } else {
+                        0.0
+                    }
+                })?,
+            };
+            Ok(f64::from(pitch))
         })?,
     )?;
 
@@ -171,11 +291,20 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
-            if model.unit_guids.player == 0 {
+            if model.player_guid() == 0 {
                 return Ok(Value::Nil);
             }
             let unit = token.as_deref().and_then(|t| model.unit(t));
-            Ok(flag(crate::script::unit_menu::is_raf_player(&model, unit)))
+            let guid = token
+                .as_deref()
+                .and_then(|t| model.token_guid(t))
+                .or_else(|| unit.as_deref().map(|u| u.guid))
+                .unwrap_or(0);
+            Ok(flag(crate::script::unit_menu::is_raf_player(
+                &model,
+                guid,
+                unit.as_deref(),
+            )))
         })?,
     )?;
 
@@ -199,7 +328,7 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
                 .as_ref()
                 .and_then(|t| model.unit(t))
                 .map_or(0, |u| u.guid);
-            Ok(flag(by_flag || guid == model.party.leader_guid))
+            Ok(flag(by_flag || guid == model.group_cells().leader_guid))
         })?,
     )?;
 
@@ -220,8 +349,8 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
                 return Ok(Value::Nil);
             };
             let hidden = model
-                .unit(&token)
-                .is_some_and(|u| u.guid == guid && u.counter_hidden);
+                .unit_named(&token, guid)
+                .is_some_and(|u| u.counter_hidden);
             let shown = if hidden { guid & !0xff_ffff } else { guid };
             Ok(Value::String(lua.create_string(format!("0x{shown:016X}"))?))
         })?,
@@ -249,7 +378,15 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
                 };
                 return Ok((name, Value::Nil));
             }
-            let name = with_unit(lua, &token, None, |u| Some(u.name.clone()))?;
+            let name = with_unit(lua, &token, None, |u| Some((u.guid, u.name.clone())))?;
+            // A held unit's name through the name cache, asked for on a miss (`0x60e824`); the
+            // other getters read with no ask.
+            let name = name.map(|(guid, name)| {
+                crate::script::world_loan::read_unit_name(guid)
+                    .flatten()
+                    .flatten()
+                    .or(name)
+            });
             let name = match name {
                 None => Value::Nil,
                 Some(Some(n)) => Value::String(lua.create_string(&n)?),
@@ -300,13 +437,18 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
             let Some(u) = token.as_ref().and_then(|t| model.unit(t)) else {
                 return Ok(0i64);
             };
-            Ok(if u.level == 0 {
-                0
-            } else if level_reads_unknown(u, model.player_req.level) {
-                -1
-            } else {
-                i64::from(u.level)
-            })
+            // The hostile and boss legs run before the level test (`0x60fa83`-`0x60fabd`): a boss
+            // at level 0 reads -1, any other level 0 reads 0 (`0x60face`).
+            Ok(
+                if u.is_boss
+                    || (u.level != 0
+                        && level_reads_unknown(&u, crate::script::item_stats::player_level()))
+                {
+                    -1
+                } else {
+                    i64::from(u.level)
+                },
+            )
         })?,
     )?;
 
@@ -346,49 +488,33 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
     // the table's first entry, 4.
     g.set(
         "GetQuestGreenRange",
-        lua.create_function(|lua, ()| {
-            let model = lua
-                .app_data_ref::<crate::script::ModelCell>()
-                .expect("model app_data");
-            Ok(i64::from(grey_band(model.player_req.level)))
+        lua.create_function(|_, ()| {
+            Ok(i64::from(grey_band(
+                crate::script::item_stats::player_level(),
+            )))
         })?,
     )?;
 
-    g.set(
-        "UnitIsDead",
-        lua.create_function(|lua, token: Value| {
-            let token = Some(crate::script::binding_abi::string_arg(
-                lua,
-                token,
-                r#"Usage: UnitIsDead("unit")"#,
-            )?);
-            unit_predicate(lua, &token, |u| u.dead)
-        })?,
-    )?;
-
-    // A released ghost has health 1, so `UnitIsDead` is false for it.
-    g.set(
-        "UnitIsGhost",
-        lua.create_function(|lua, token: Value| {
-            let token = Some(crate::script::binding_abi::string_arg(
-                lua,
-                token,
-                r#"Usage: UnitIsGhost("unit")"#,
-            )?);
-            unit_predicate(lua, &token, |u| u.ghost)
-        })?,
-    )?;
-    g.set(
-        "UnitIsDeadOrGhost",
-        lua.create_function(|lua, token: Value| {
-            let token = Some(crate::script::binding_abi::string_arg(
-                lua,
-                token,
-                r#"Usage: UnitIsDeadOrGhost("unit")"#,
-            )?);
-            unit_predicate(lua, &token, |u| u.dead || u.ghost)
-        })?,
-    )?;
+    // UnitIsDead (`0x60f480`), UnitIsGhost (`0x60f580`) and UnitIsDeadOrGhost (`0x60f680`) read
+    // the held unit at call time; a unit the client holds no object for answers its party record.
+    for (name, ask) in [
+        ("UnitIsDead", DeathAsk::Dead),
+        ("UnitIsGhost", DeathAsk::Ghost),
+        ("UnitIsDeadOrGhost", DeathAsk::DeadOrGhost),
+    ] {
+        g.set(
+            name,
+            lua.create_function(move |lua, token: Value| {
+                let usage = match ask {
+                    DeathAsk::Dead => r#"Usage: UnitIsDead("unit")"#,
+                    DeathAsk::Ghost => r#"Usage: UnitIsGhost("unit")"#,
+                    DeathAsk::DeadOrGhost => r#"Usage: UnitIsDeadOrGhost("unit")"#,
+                };
+                let token = crate::script::binding_abi::string_arg(lua, token, usage)?;
+                Ok(flag(unit_reads_dead(lua, &token, ask)))
+            })?,
+        )?;
+    }
 
     // UnitReaction(unit, other) (12340 `0x60d280`): both tokens resolved (`0x60c1f0`), then
     // `0x7251c0(unit, other)` plus one (`0x60d2dc`), so 1-based, 5 for a unit toward itself; nil
@@ -463,11 +589,10 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
-            let player_level = model.player_req.level;
-            Ok(flag(
-                unit.and_then(|u| model.unit(&u))
-                    .is_some_and(|u| super::is_civilian_kill(u, player_level)),
-            ))
+            let player_level = crate::script::item_stats::player_level();
+            Ok(flag(unit.and_then(|u| model.unit(&u)).is_some_and(|u| {
+                super::is_civilian_kill(&u, player_level)
+            })))
         })?,
     )?;
     // UnitPlayerControlled(unit): `UNIT_FIELD_FLAGS` bit 0x8, vmangos
@@ -501,11 +626,7 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
                 token,
                 r#"Usage: UnitIsTrivial("unit")"#,
             )?);
-            let player_level = lua
-                .app_data_ref::<crate::script::ModelCell>()
-                .expect("model app_data")
-                .player_req
-                .level;
+            let player_level = crate::script::item_stats::player_level();
             let hit = with_unit(lua, &token, false, |u| {
                 u.has_object && !u.is_player && unit_is_grey(player_level, u.level)
             })?;
@@ -558,8 +679,8 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
 
     // UnitAffectingCombat(unit): 1 in combat, else nil. No such unit takes the same arm as a unit
     // out of combat, so it cannot probe existence. A missing argument, or one neither string nor
-    // number, raises `Usage:`, unlike `UnitInRaid`; a number reaches the resolver, which raises
-    // `Unknown unit name`.
+    // number, raises `Usage:`, unlike `UnitInRaid`. Bit 19 of the named unit's live flags word
+    // (`0x60f8ac`).
     g.set(
         "UnitAffectingCombat",
         lua.create_function(|lua, token: Value| {
@@ -568,20 +689,33 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
                 token,
                 "Usage: UnitAffectingCombat(\"unit\")",
             )?;
-            let hot = with_unit(lua, &Some(token), false, |u| u.exists && u.in_combat)?;
-            Ok(flag(hot))
+            let guid = lua
+                .app_data_ref::<crate::script::ModelCell>()
+                .expect("model app_data")
+                .token_guid(&token);
+            let hot = crate::script::read_live(|live| {
+                guid.and_then(|g| live.unit_flags(g))
+                    .is_some_and(|f| f & UNIT_FLAG_IN_COMBAT != 0)
+            });
+            Ok(flag(hot == Some(true)))
         })?,
     )?;
 
-    // HasFullControl(): the flag `SMSG_CLIENT_CONTROL_UPDATE` writes for the local player, which
-    // the stock unit menu greys Trade and Duel on (`UnitPopup.lua:474-477`, `:502-505`).
+    // HasFullControl(): the active player held (type mask 0x10 at `0x611612`), not looking through
+    // far sight, with health above zero and the control flag set (`0x611603`-`0x611637`); with no
+    // view lent, the game start's in-control default (`0x52b8a0`). The stock unit menu greys Trade
+    // and Duel on it.
     g.set(
         "HasFullControl",
-        lua.create_function(|lua, ()| {
-            let model = lua
-                .app_data_ref::<crate::script::ModelCell>()
-                .expect("model app_data");
-            Ok(flag(model.player_control))
+        lua.create_function(|_, ()| {
+            let full = crate::script::read_live(|live| {
+                live.active_player()
+                    .and_then(|p| live.unit_health(p))
+                    .is_some_and(|h| h > 0)
+                    && !live.far_sight()
+                    && live.has_control()
+            });
+            Ok(flag(full.unwrap_or(true)))
         })?,
     )?;
 
@@ -605,17 +739,20 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
                 }
                 let me = model.unit("player").map(|p| p.guid).unwrap_or(0);
                 let in_group = |guid: u64| {
-                    guid != 0
-                        && if raid {
-                            model.party.raid.iter().any(|m| m.guid == guid)
+                    guid != 0 && {
+                        let at = model.group_membership(guid);
+                        if raid {
+                            at.raid_row.is_some()
                         } else {
-                            guid == me || model.party.members.iter().any(|m| m.guid == guid)
+                            guid == me || at.party_slot.is_some()
                         }
+                    }
                 };
+                let cells = model.group_cells();
                 let grouped = if raid {
-                    !model.party.raid.is_empty()
+                    cells.raid_count != 0
                 } else {
-                    !model.party.members.is_empty()
+                    cells.party_count != 0
                 };
                 let hit = grouped && (in_group(u.guid) || in_group(u.owner));
                 Ok(flag(hit))
@@ -636,13 +773,7 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
                 .as_ref()
                 .and_then(|t| model.unit(t))
                 .filter(|u| u.exists && u.guid != 0)
-                .is_some_and(|u| {
-                    model
-                        .party
-                        .raid
-                        .iter()
-                        .any(|m| m.guid != 0 && m.guid == u.guid)
-                });
+                .is_some_and(|u| model.group_membership(u.guid).raid_row.is_some());
             Ok(flag(hit))
         })?,
     )?;
@@ -656,14 +787,14 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
-            if !matches!(model.instance_type, Some(3 | 4)) {
+            if !matches!(super::super::instance::current_instance_type(), Some(3 | 4)) {
                 return Ok(Value::Nil);
             }
             let row = token
                 .as_ref()
                 .and_then(|t| model.unit(t))
                 .filter(|u| u.exists && u.guid != 0)
-                .and_then(|u| model.party.raid.iter().position(|m| m.guid == u.guid));
+                .and_then(|u| model.group_membership(u.guid).raid_row);
             Ok(row.map_or(Value::Nil, |i| Value::Number(i as f64)))
         })?,
     )?;
@@ -681,7 +812,7 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
             let Some(u) = model.unit(&t) else {
                 return Ok(Value::Nil);
             };
-            let grouped = !model.party.members.is_empty();
+            let grouped = model.group_cells().party_count != 0;
             if !u.exists || !grouped {
                 return Ok(Value::Nil);
             }
@@ -691,18 +822,14 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
                 parse_unit_token(&t),
                 UnitTokenParse::Unit {
                     base: UnitBase::Party(_),
-                    hops: 0
-                }
+                    hops
+                } if hops.is_empty()
             );
             let hit = party_slot
                 || t.eq_ignore_ascii_case("player")
                 || (u.guid != 0
                     && (model.unit("player").is_some_and(|p| p.guid == u.guid)
-                        || model
-                            .party
-                            .members
-                            .iter()
-                            .any(|m| m.guid != 0 && m.guid == u.guid)));
+                        || model.group_membership(u.guid).party_slot.is_some()));
             Ok(flag(hit))
         })?,
     )?;
@@ -756,7 +883,20 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
                 token,
                 "Usage: GetRaidTargetIndex(unit)",
             )?);
-            let idx = with_unit(lua, &token, 0u8, |u| u.raid_target)?;
+            // The token's guid against the board at the call (`0x572ab0` -> `0x5728c0`): the walk has no zero guard, so a token naming nobody matches the first unset icon, as in 12340.
+            let idx = {
+                let model = lua
+                    .app_data_ref::<crate::script::ModelCell>()
+                    .expect("model app_data");
+                let guid = model
+                    .token_guid(token.as_deref().unwrap_or_default())
+                    .unwrap_or(0);
+                model
+                    .raid_targets()
+                    .iter()
+                    .position(|&m| m == guid)
+                    .map_or(0, |i| i as u8 + 1)
+            };
             Ok(if idx > 0 {
                 Value::Integer(i64::from(idx))
             } else {
@@ -838,9 +978,51 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
             unit_predicate(lua, &token, |u| u.is_pvp_ffa)
         })?,
     )?;
-    // UnitFactionGroup(unit) → FactionGroup.dbc's `InternalName` (field 2), which stock FrameXML
-    // builds texture paths from (`PlayerFrame.lua:68`), and its localized `Name0` (field 3); nil,
-    // nil for a unit with no side or no snapshot.
+    // UnitIsPVPSanctuary(unit) (`0x60cf20`): the held unit's sanctuary bit, 1 or nil. The reference
+    // reads its argument with no type check, so anything that names no unit is a miss, unraised.
+    g.set(
+        "UnitIsPVPSanctuary",
+        lua.create_function(|lua, token: Value| {
+            let token = lua.coerce_string(token)?.map(|s| s.to_string_lossy());
+            let hit = with_unit(lua, &token, false, |u| u.has_object && u.pvp_sanctuary)?;
+            Ok(flag(hit))
+        })?,
+    )?;
+    // UnitIsFeignDeath(unit) (`0x60f3d0`): 1 when a held unit of the player's own group shows dead
+    // by its dynamic flags (`UNIT_DYNAMIC_FLAGS` bit `0x20`), else nil. The group test
+    // (`0x512a30`) takes the player, a party or raid member, or a pet of one; a feigning stranger
+    // reads nil.
+    g.set(
+        "UnitIsFeignDeath",
+        lua.create_function(|lua, token: Value| {
+            let token = crate::script::binding_abi::string_arg(
+                lua,
+                token,
+                r#"Usage: UnitIsFeignDeath("unit")"#,
+            )?;
+            let model = lua
+                .app_data_ref::<crate::script::ModelCell>()
+                .expect("model app_data");
+            let Some(u) = model.unit(&token).filter(|u| u.exists && u.has_object) else {
+                return Ok(Value::Nil);
+            };
+            let me = model.group_cells().own_guid;
+            let ours = |guid: u64| {
+                guid != 0
+                    && (guid == me || {
+                        let at = model.group_membership(guid);
+                        at.party_slot.is_some() || at.raid_row.is_some()
+                    })
+            };
+            Ok(flag(
+                (ours(u.guid) || ours(u.owner)) && u.dynamic_flags & 0x20 != 0,
+            ))
+        })?,
+    )?;
+    // UnitFactionGroup(unit) (`0x60d0a0`) → FactionGroup.dbc's `InternalName` (field 2), which
+    // stock FrameXML builds texture paths from (`PlayerFrame.lua:68`), and its localized `Name0`
+    // (field 3); nil, nil for a unit with no side or no snapshot. The `"player"` arm reads the
+    // character-select record's race byte (`0x6b1070`), never the unit resolver or live template.
     g.set(
         "UnitFactionGroup",
         lua.create_function(|lua, token: Value| {
@@ -849,6 +1031,20 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
                 token,
                 r#"Usage: UnitFactionGroup("unit")"#,
             )?);
+            if let Some(pair) = player_record_arm(lua, &token, |r| r.faction_group.clone()) {
+                return match pair {
+                    Some((english, localized)) => {
+                        let a = Value::String(lua.create_string(&english)?);
+                        let b = if localized.is_empty() {
+                            a.clone()
+                        } else {
+                            Value::String(lua.create_string(&localized)?)
+                        };
+                        Ok((a, b))
+                    }
+                    None => Ok((Value::Nil, Value::Nil)),
+                };
+            }
             let pair = with_unit(lua, &token, (None, None), |u| {
                 (u.faction_group.clone(), u.faction_group_localized.clone())
             })?;
@@ -973,8 +1169,12 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
-            let held = crate::script::binding_abi::optional_string(lua, &token)
-                .and_then(|t| model.unit(&t).filter(|u| u.exists && u.has_object).cloned());
+            let held = crate::script::binding_abi::optional_string(lua, &token).and_then(|t| {
+                model
+                    .unit(&t)
+                    .filter(|u| u.exists && u.has_object)
+                    .map(std::borrow::Cow::into_owned)
+            });
             Ok(crate::script::binding_abi::flag(
                 held.is_some_and(|u| u.controlling),
             ))
@@ -1049,13 +1249,13 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
                 .coerce_number(index)?
                 .map_or(0, |n| (n as i64 as u32).wrapping_sub(1));
             let unit = with_unit(lua, &token, None, |u| Some((u.guid, u.power_type)))?;
+            // The unit's vehicle record and its display rows, read at the call (`0x60f1b8`).
             let display = unit.and_then(|(guid, power_type)| {
-                let model = lua
-                    .app_data_ref::<crate::script::ModelCell>()
-                    .expect("model app_data");
-                let ids = model.vehicles.units.get(&guid)?.power_displays;
-                let row = model.power_displays.get(ids.get(slot as usize)?)?;
-                (row.actual_type == u32::from(power_type)).then(|| row.clone())
+                crate::script::vehicle::read_in(lua, |v| {
+                    let ids = v.unit(guid)?.power_displays;
+                    let row = v.power_display(*ids.get(slot as usize)?)?;
+                    (row.actual_type == u32::from(power_type)).then_some(row)
+                })
             });
             if let Some(row) = display {
                 // `0x60f224`: each byte times the float 1/255, widened to a double.
@@ -1114,19 +1314,26 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
                 .expect("model app_data");
             let resolve = |v: &Value| -> mlua::Result<Option<u64>> {
                 crate::script::binding_abi::optional_string(lua, v)
-                    .and_then(|t| model.unit_guids.resolve(&t).ok())
+                    .and_then(|t| model.resolve_token(&t).ok())
                     .ok_or_else(|| mlua::Error::runtime(USAGE))
             };
             let Some(guid) = resolve(&unit)? else {
                 return Ok(mlua::MultiValue::new());
             };
             // The mob goes through the resolver only when `lua_isstring` passes (`0x613aae`).
-            let status = if matches!(mob, Value::String(_) | Value::Number(_) | Value::Integer(_)) {
-                resolve(&mob)?
-                    .and_then(|m| model.threat.lists.get(&m))
-                    .map_or(0, |list| list.calculate(guid).1.status)
+            let mob = if matches!(mob, Value::String(_) | Value::Number(_) | Value::Integer(_)) {
+                Some(resolve(&mob)?)
             } else {
-                model.threat.max_level(guid)
+                None
+            };
+            drop(model);
+            // The lists read live at the call: the held mob's (`0x7374c0`), else every list
+            // naming the unit (`0x52a1a0`).
+            let status = match mob {
+                Some(mob) => mob
+                    .and_then(|m| crate::script::read_live(|l| l.threat_list(m)).flatten())
+                    .map_or(0, |list| list.calculate(guid).1.status),
+                None => crate::script::read_live(|l| l.threat_situation(guid)).unwrap_or(0),
             };
             Ok(match status {
                 0 => mlua::MultiValue::new(),
@@ -1149,12 +1356,14 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
             let mut guids = [0u64; 2];
             for (slot, v) in guids.iter_mut().zip([&unit, &mob]) {
                 *slot = crate::script::binding_abi::optional_string(lua, v)
-                    .and_then(|t| model.unit_guids.resolve(&t).ok())
+                    .and_then(|t| model.resolve_token(&t).ok())
                     .ok_or_else(|| mlua::Error::runtime(USAGE))?
                     .unwrap_or(0);
             }
             let [guid, mob] = guids;
-            let Some(list) = model.threat.lists.get(&mob) else {
+            drop(model);
+            // The held mob's list read live at the call (`0x613bcc` -> `0x7374c0`).
+            let Some(list) = crate::script::read_live(|l| l.threat_list(mob)).flatten() else {
                 return Ok(mlua::MultiValue::new());
             };
             let r = list.calculate(guid).1;
@@ -1183,7 +1392,7 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "GetThreatStatusColor",
         lua.create_function(|lua, status: Option<Value>| {
-            const COLORS: [u32; 5] = [0xffffff, 0xb0b0b0, 0xffff77, 0xff9900, 0xff0000];
+            const COLORS: [u32; 5] = crate::script::threat::THREAT_STATUS_COLORS;
             const SCALE: f32 = 0.003_921_56;
             let status = crate::script::binding_abi::coerced_number(lua, status) + 1.0;
             let index = if status.is_finite() {
@@ -1212,7 +1421,7 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
             Ok(if is_player(&token) {
-                i64::from(model.player_xp)
+                i64::from(player_xp(&model).0)
             } else {
                 0
             })
@@ -1230,7 +1439,7 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
             Ok(if is_player(&token) {
-                i64::from(model.player_next_level_xp)
+                i64::from(player_xp(&model).1)
             } else {
                 0
             })
@@ -1261,14 +1470,15 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
-            Ok(model.money as i64)
+            Ok(crate::script::live::money(&model) as i64)
         })?,
     )?;
 
-    // GetComboPoints("unit"[, "target"]) (`0x611670`): the unit names whose bank to read, the
-    // player's or the pet's; any other answers 0. The bank counts only while its unit is the
-    // target argument, the current target when that names nobody (`0x513920`, `0x5d3520`). The
-    // player's also needs a rogue or druid (`0x611712`), so a warrior's dodge point never shows.
+    // GetComboPoints("unit"[, "target"]) (`0x611670`): the unit names whose bank to read, ours or
+    // the pet info's pet's (`0x611733`); any other answers 0. The bank counts only while its unit
+    // is the target argument, the current target when that names nobody (`0x513920`, `0x5d3520`),
+    // both banks read at the call. Ours also needs a rogue or druid when our object is held
+    // (`0x611705`-`0x611718`), so a warrior's dodge point never shows.
     g.set(
         "GetComboPoints",
         lua.create_function(|lua, (unit, target): (Value, Value)| {
@@ -1278,26 +1488,32 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
                 r#"Usage: GetComboPoints("unit"[, "target"]"#,
             )?;
             let target = crate::script::binding_abi::optional_string(lua, &target);
-            let model = lua
-                .app_data_ref::<crate::script::ModelCell>()
-                .expect("model app_data");
-            let guid_of = |token: &str| model.unit_guids.guid_of(token).unwrap_or(0);
-            let unit = guid_of(&unit);
-            let target = match target.as_deref().map(guid_of).unwrap_or(0) {
-                0 => model.unit("target").map_or(0, |u| u.guid),
-                g => g,
+            let (unit, target, player) = {
+                let model = lua
+                    .app_data_ref::<crate::script::ModelCell>()
+                    .expect("model app_data");
+                let guid_of = |token: &str| model.token_guid(token).unwrap_or(0);
+                let target = match target.as_deref().map(guid_of).unwrap_or(0) {
+                    0 => guid_of("target"),
+                    g => g,
+                };
+                (guid_of(&unit), target, guid_of("player"))
             };
-            let bank = |points: u8, on: u64| if on == target { points } else { 0 };
-            let player = guid_of("player");
-            let points = if unit != 0 && unit == player {
-                let class = model.player_req.class_id;
-                if class == CLASS_ROGUE || class == CLASS_DRUID {
-                    bank(model.combo_points, model.combo_target)
+            let banks = crate::script::read_live(|l| l.combo_banks())
+                .flatten()
+                .unwrap_or_default();
+            let bank = |b: crate::script::ComboBank| if b.target == target { b.points } else { 0 };
+            let points = if unit == player {
+                let held = crate::script::read_live(|l| l.active_player_held()).unwrap_or(false);
+                let class =
+                    crate::script::ReqFields::class_id(&crate::script::item_stats::player_req());
+                if !held || class == CLASS_ROGUE || class == CLASS_DRUID {
+                    bank(banks.player)
                 } else {
                     0
                 }
-            } else if unit != 0 && unit == guid_of("pet") {
-                bank(model.pet_combo_points, model.pet_combo_target)
+            } else if unit == banks.pet_guid {
+                bank(banks.pet)
             } else {
                 0
             };
@@ -1313,9 +1529,10 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
-            Ok(match model.exhaustion.get(&model.rest_state) {
+            let (state, _) = player_rest(&model);
+            Ok(match model.exhaustion.get(&state) {
                 Some((name, factor)) => (
-                    Value::Number(f64::from(model.rest_state)),
+                    Value::Number(f64::from(state)),
                     Value::String(lua.create_string(name)?),
                     Value::Number(*factor),
                 ),
@@ -1332,11 +1549,12 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
-            Ok(if model.rest_state != 1 {
+            let (state, pool) = player_rest(&model);
+            Ok(if state != 1 {
                 Value::Nil
             } else {
                 let factor = model.exhaustion.get(&1).map_or(2.0, |(_, f)| *f);
-                Value::Number(f64::from(model.rest_pool) * factor)
+                Value::Number(f64::from(pool) * factor)
             })
         })?,
     )?;
@@ -1347,7 +1565,7 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
-            Ok(flag(model.resting))
+            Ok(flag(player_flag(0x20, &model)))
         })?,
     )?;
     // IsXPUserDisabled() (`0x614140`): `PLAYER_FLAGS` bit 25 as a boolean; nothing without a player.
@@ -1357,12 +1575,28 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
-            if !model.unit("player").is_some_and(|u| u.exists) {
+            // No player object, no return (`0x614163`); else bit 25 of its `PLAYER_FLAGS`.
+            let Some(flags) = player_flags(&model) else {
                 return Ok(MultiValue::new());
-            }
+            };
             Ok(MultiValue::from_vec(vec![Value::Boolean(
-                model.xp_user_disabled,
+                flags & 0x0200_0000 != 0,
             )]))
+        })?,
+    )?;
+    // GetTaxiBenchmarkMode() (`0x51d100`): 1 for the active player's `PLAYER_FLAGS` bit 0x20000,
+    // else nil.
+    g.set(
+        "GetTaxiBenchmarkMode",
+        lua.create_function(|lua, ()| {
+            let model = lua
+                .app_data_ref::<crate::script::ModelCell>()
+                .expect("model app_data");
+            Ok(if player_flag(0x20000, &model) {
+                Value::Number(1.0)
+            } else {
+                Value::Nil
+            })
         })?,
     )?;
     // PartialPlayTime()/NoPlayTime(): the play-time limit flags, `PLAYER_FLAGS` bits 0x1000
@@ -1373,7 +1607,7 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
-            Ok(flag(model.partial_play_time))
+            Ok(flag(player_flag(0x1000, &model)))
         })?,
     )?;
     g.set(
@@ -1382,18 +1616,19 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
-            Ok(flag(model.no_play_time))
+            Ok(flag(player_flag(0x2000, &model)))
         })?,
     )?;
     // GetBillingTimeRested() (`0x511c40`): always one number, unconverted (`0x511c57`); stock
-    // `PlayerFrame.lua:246` reads it as minutes. vmangos always sends 0 (`World.cpp:331`).
+    // `PlayerFrame.lua` reads it as minutes.
     g.set(
         "GetBillingTimeRested",
-        lua.create_function(|lua, ()| {
-            let model = lua
-                .app_data_ref::<crate::script::ModelCell>()
-                .expect("model app_data");
-            Ok(Value::Number(f64::from(model.billing_time_rested)))
+        lua.create_function(|_, ()| {
+            // The session's value at the call; none before a session admits us.
+            let minutes = crate::script::read_live(|l| l.billing_time_rested())
+                .flatten()
+                .unwrap_or(0);
+            Ok(Value::Number(f64::from(minutes)))
         })?,
     )?;
     // GetTimeToWellRested(): always nil; the reference's binding (`0x510b90`) only pushes nil.
@@ -1402,16 +1637,16 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|_, ()| Ok(Value::Nil))?,
     )?;
 
-    // TargetUnit(unit or name [, exact]) (`0x525a30`): a token queues for the app to resolve and
-    // select, and one naming no unit is a no-op; anything else is the closest name match
-    // (`0x520190`), which `/target <name>` reaches.
+    // TargetUnit(unit or name [, exact]) (`0x525a30`): a token, or the name of a group
+    // member or pet, queues for the app to resolve and select, and one naming no unit is
+    // a no-op; anything else is the closest name match (`0x520190`), which `/target <name>`
+    // reaches.
     g.set(
         "TargetUnit",
         lua.create_function(|lua, (token, exact): (Option<String>, Option<Value>)| {
             if let Some(token) = token {
-                let call = if super::resolve::parse_unit_token(&token)
-                    == super::resolve::UnitTokenParse::Unknown
-                {
+                let unknown = crate::script::model_mut_of(lua).token_unknown(&token);
+                let call = if unknown {
                     ScriptCall::TargetByName {
                         name: token,
                         exact: bool_or_default(exact.as_ref(), false),
@@ -1419,7 +1654,7 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
                 } else {
                     ScriptCall::Select(SelectionRequest::Unit(token))
                 };
-                crate::script::model_mut_of(lua).script_calls.push(call);
+                crate::script::calls::make(lua, call);
             }
             Ok(())
         })?,
@@ -1432,12 +1667,10 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "AssistUnit",
         lua.create_function(|lua, token: Option<String>| {
-            let mut model = crate::script::model_mut_of(lua);
-            model
-                .script_calls
-                .push(ScriptCall::Select(SelectionRequest::Assist(
-                    token.unwrap_or_default(),
-                )));
+            crate::script::calls::make(
+                lua,
+                ScriptCall::Select(SelectionRequest::Assist(token.unwrap_or_default())),
+            );
             Ok(())
         })?,
     )?;
@@ -1447,20 +1680,14 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "TargetLastFriend",
         lua.create_function(|lua, ()| {
-            let mut model = crate::script::model_mut_of(lua);
-            model
-                .script_calls
-                .push(ScriptCall::Select(SelectionRequest::LastFriend));
+            crate::script::calls::make(lua, ScriptCall::Select(SelectionRequest::LastFriend));
             Ok(())
         })?,
     )?;
     g.set(
         "TargetLastEnemy",
         lua.create_function(|lua, ()| {
-            let mut model = crate::script::model_mut_of(lua);
-            model
-                .script_calls
-                .push(ScriptCall::Select(SelectionRequest::LastEnemy));
+            crate::script::calls::make(lua, ScriptCall::Select(SelectionRequest::LastEnemy));
             Ok(())
         })?,
     )?;
@@ -1484,23 +1711,23 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
                 Some(Value::Number(n)) => n != 0.0,
                 Some(_) => true,
             };
-            let mut model = crate::script::model_mut_of(lua);
-            model
-                .script_calls
-                .push(ScriptCall::TargetByName { name, exact });
+            crate::script::calls::make(lua, ScriptCall::TargetByName { name, exact });
             Ok(())
         })?,
     )?;
 
-    // DropItemOnUnit(unit): drop the cursor's item on a unit, feeding a pet or opening a trade with
-    // a player. Only the token is queued; the app runs every gate.
+    // DropItemOnUnit(unit) (`0x51bdd0`): drop the cursor's item on a unit, feeding a pet or opening
+    // a trade with a player, inside the call. An argument `lua_isstring` refuses raises the usage
+    // text (`0x51bde9`); the host runs every gate.
     g.set(
         "DropItemOnUnit",
-        lua.create_function(|lua, token: Option<String>| {
-            if let Some(token) = token {
-                let mut model = crate::script::model_mut_of(lua);
-                model.drop_item_on_unit.push(token);
-            }
+        lua.create_function(|lua, token: Value| {
+            let token = super::super::binding_abi::string_arg(
+                lua,
+                token,
+                "Usage: DropItemOnUnit(\"unit\")",
+            )?;
+            crate::script::calls::make(lua, ScriptCall::DropItemOnUnit(token));
             Ok(())
         })?,
     )?;
@@ -1517,15 +1744,10 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
                 token,
                 r#"Usage: SpellTargetUnit("unit")"#,
             )?;
-            if !lua
-                .app_data_ref::<crate::script::ModelCell>()
-                .expect("model app_data")
-                .spell_targeting
-            {
+            if !crate::script::spellbook::targeting().active {
                 return Ok(());
             }
-            let mut model = crate::script::model_mut_of(lua);
-            model.script_calls.push(ScriptCall::SpellTargetUnit(token));
+            crate::script::calls::make(lua, ScriptCall::SpellTargetUnit(token));
             Ok(())
         })?,
     )?;
@@ -1537,9 +1759,10 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "ClearTarget",
         lua.create_function(|lua, ()| {
-            let mut model = crate::script::model_mut_of(lua);
-            let had = model.unit("target").is_some_and(|u| u.exists);
-            model.script_calls.push(ScriptCall::ClearTarget);
+            let had = crate::script::model_mut_of(lua)
+                .unit("target")
+                .is_some_and(|u| u.exists);
+            crate::script::calls::make(lua, ScriptCall::ClearTarget);
             Ok(flag(had))
         })?,
     )?;
@@ -1577,4 +1800,57 @@ fn class_pair(lua: &Lua, token: &Option<String>) -> mlua::Result<(Value, Value)>
         )),
         None => Ok((Value::Nil, Value::Nil)),
     }
+}
+
+/// Which death verb asks.
+#[derive(Clone, Copy)]
+enum DeathAsk {
+    Dead,
+    Ghost,
+    DeadOrGhost,
+}
+
+/// The death verbs' answer for `token`. A held unit reads live: health at or below zero
+/// (`0x60f4fe`), the dead-looking dynamic flag `0x20` on anyone outside our group and its pets
+/// (`0x60f504`-`0x60f52e`, `0x512a30`), and for a player the ghost bit (`0x60f612`; the
+/// dead-or-ghost test `0x6dac10`). A unit held by no object answers its party record (`0x513c30`):
+/// dead `& 4`, ghost `& 8`, either `& 0xc` (`0x60f769`). With no view lent, the pushed snapshot.
+fn unit_reads_dead(lua: &Lua, token: &str, ask: DeathAsk) -> bool {
+    let model = lua
+        .app_data_ref::<crate::script::ModelCell>()
+        .expect("model app_data");
+    let guid = model.token_guid(token);
+    let live = crate::script::read_live(|live| {
+        let guid = guid?;
+        let health = live.unit_health(guid)?;
+        let ghost = live.player_flags(guid).is_some_and(|f| f & 0x10 != 0);
+        let flagged = live.unit_dynamic_flags(guid).is_some_and(|f| f & 0x20 != 0);
+        Some((health, ghost, flagged))
+    });
+    if let Some(Some((health, ghost, flagged))) = live {
+        // The group test only where the flag asks it.
+        let looks_dead = || flagged && !guid.is_some_and(|g| model.tokens().is_member_or_pet(g));
+        return match ask {
+            DeathAsk::Dead => health == 0 || looks_dead(),
+            DeathAsk::Ghost => ghost,
+            DeathAsk::DeadOrGhost => health == 0 || ghost || looks_dead(),
+        };
+    }
+    // No held object: the group record's flags at the call (`0x513c30`), dead `& 4`, ghost `& 8`.
+    let mask = match ask {
+        DeathAsk::Dead => 0x4,
+        DeathAsk::Ghost => 0x8,
+        DeathAsk::DeadOrGhost => 0xc,
+    };
+    if live.is_some() {
+        return guid
+            .and_then(|g| crate::script::read_live(|l| l.group_record_status(g)).flatten())
+            .is_some_and(|status| status & mask != 0);
+    }
+    // With no view lent, a fixture's snapshot.
+    model.unit(token).is_some_and(|u| match ask {
+        DeathAsk::Dead => u.dead,
+        DeathAsk::Ghost => u.ghost,
+        DeathAsk::DeadOrGhost => u.dead || u.ghost,
+    })
 }

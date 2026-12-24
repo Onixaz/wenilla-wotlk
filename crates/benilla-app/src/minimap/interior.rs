@@ -272,11 +272,15 @@ mod tests {
         };
         let model = WmoModel {
             wmo_id: 1,
+            hash: 0,
             root_bbox: None,
+            convex_volume: Vec::new(),
             submeshes: Vec::new(),
             submesh_group: Vec::new(),
             portal_vertices,
             portal_infos: vec![info(0), info(4), info(8)],
+            group_occluder_segments: Vec::new(),
+            group_loaded: Vec::new(),
             // g0 refs portals 0,1 · g1 refs portal 0 · g2 refs portals 1,2 · g3 refs portal 2
             portal_refs: vec![
                 pref(0, 1, 1),
@@ -295,12 +299,16 @@ mod tests {
             fogs: Vec::new(),
             skybox: None,
             group_collision_tris: Vec::new(),
-            group_camera_only_tris: Vec::new(),
+            group_detail_tris: Vec::new(),
+            group_detail_grids: Vec::new(),
             group_collision_bounds: Vec::new(),
             group_collision_grids: Vec::new(),
             collision_bounds: None,
             collision: None,
             collision_camera: None,
+            link_faces: Default::default(),
+            collision_pick: None,
+            collision_decal_blended: None,
             doodads: Vec::new(),
             doodad_sets: Vec::new(),
             lights: Vec::new(),
@@ -312,9 +320,12 @@ mod tests {
             group_footprint_grids: Vec::new(),
             group_light_refs: Vec::new(),
             group_liquids: Vec::new(),
+            group_doodad_refs: Vec::new(),
+            movement: None,
             doodad_base: Default::default(),
             doodad_owner: Default::default(),
             doodad_groups: Default::default(),
+            doodad_modr: Default::default(),
         };
 
         let drawable =
@@ -355,7 +366,9 @@ mod tests {
         // The connecting portal sits at z ≈ -300, far below the box floor (player.z - 1.5·25).
         let model = WmoModel {
             wmo_id: 1,
+            hash: 0,
             root_bbox: None,
+            convex_volume: Vec::new(),
             submeshes: Vec::new(),
             submesh_group: Vec::new(),
             portal_vertices: vec![
@@ -364,6 +377,8 @@ mod tests {
                 [0.0, 0.5, -299.5],
                 [0.0, -0.5, -299.5],
             ],
+            group_occluder_segments: Vec::new(),
+            group_loaded: Vec::new(),
             portal_infos: vec![WmoPortalInfo {
                 start_vertex: 0,
                 count: 4,
@@ -385,12 +400,16 @@ mod tests {
             fogs: Vec::new(),
             skybox: None,
             group_collision_tris: Vec::new(),
-            group_camera_only_tris: Vec::new(),
+            group_detail_tris: Vec::new(),
+            group_detail_grids: Vec::new(),
             group_collision_bounds: Vec::new(),
             group_collision_grids: Vec::new(),
             collision_bounds: None,
             collision: None,
             collision_camera: None,
+            link_faces: Default::default(),
+            collision_pick: None,
+            collision_decal_blended: None,
             doodads: Vec::new(),
             doodad_sets: Vec::new(),
             lights: Vec::new(),
@@ -402,9 +421,12 @@ mod tests {
             group_footprint_grids: Vec::new(),
             group_light_refs: Vec::new(),
             group_liquids: Vec::new(),
+            group_doodad_refs: Vec::new(),
+            movement: None,
             doodad_base: Default::default(),
             doodad_owner: Default::default(),
             doodad_groups: Default::default(),
+            doodad_modr: Default::default(),
         };
 
         let drawable =

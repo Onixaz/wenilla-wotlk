@@ -1,120 +1,88 @@
-//! The animation-LOD gate: a rig off the frustum, or in a room the portal PVS does not reach, parks
-//! its pose evaluation ([`AnimParked`]) while its clocks run on; every [`RigPose`] is covered,
-//! GameObject rigs included. The reference elects every scene object each frame: a pass-2 unit is
-//! neither drawn, animated nor event-ticked, except a `MORE_AUDIBLE` creature, re-linked for the
-//! tick. So a parked rig fires no event keys unless flagged, and wakes to the pose its absolute
-//! clock dictates (samples the world clock). Unlike the doodad gate
-//! ([`benilla_world::doodad_anim`]) this never stops the [`AnimationPlayer`], whose clock the
-//! driver and the event scan still use.
+//! The animation-LOD gate: a rig the frame's culls did not set animating parks its pose evaluation
+//! ([`AnimParked`]) while its clocks run on; every [`RigPose`] is covered, GameObject rigs
+//! included. The answer is the scene's ([`SceneAnimLinked`], written by
+//! [`crate::scene_keys::cull_scene_anim_list`] in the same frame): the sort table's cull
+//! (`0x793060`), the room walk's (`0x793270`), or the left-out pass within 33.3 yd (`0x793450`,
+//! `0x793510`). A rig no cull judges never parks. A parked rig wakes to the pose its absolute clock
+//! dictates (samples the world clock). Unlike the doodad gate ([`benilla_world::doodad_anim`]) this
+//! never stops the [`AnimationPlayer`], whose clock the driver and the event scan still use.
 //!
-//! The room leg parks a rig whose WMO room ([`UnitWmoRoom`]) and every room one portal hop away
-//! are outside the PVS: a body pokes out of its room only through a portal. The PVS is built in
-//! `Update`, before this gate, so a reveal wakes the same frame; every lookup seam fails open.
+//! There is no room test here: the scene's answer already has 12340's. Its portal walk lists the
+//! groups it reaches (`0x799310`, linked at `0x799366`) and the room walk (`0x79a260`) culls each
+//! listed group's objects (`0x793270`) against the views that reached it, so a rig in a room no
+//! portal shows is set animating only by the left-out pass.
 
-use bevy::app::AnimationSystems;
-use bevy::camera::primitives::{Frustum, Sphere as CullSphere};
 use bevy::ecs::entity::EntityHashMap;
 use bevy::prelude::*;
 
-use benilla_assets::WmoModel;
-
 use crate::entities::mount::MountBody;
 use crate::net::Embodied;
-use crate::target::SelectionRadius;
-use benilla_world::view::WorldCamera;
-use benilla_world::wmo_portal::{room_pvs_visible, UnitWmoRoom, WmoPortalInstance};
 
+use benilla_world::model_fade::ParentModel;
 use benilla_world::rig_anim::{AnimParked, RigPose};
+use benilla_world::scene_list::{DetachedModel, SceneAnimLinked};
 
 use crate::portrait::StageRig;
+use benilla_world::view::WorldCamera;
 
-/// Time out of view before a rig parks, so a camera swing does not churn; waking is instant.
+/// Time unset before a rig takes the marker, so a camera swing moves no entity between tables. Its
+/// pose stops at once, as 12340 unlinks a stopped model (`0x823f10`): [`RigPose::set_unlinked`].
 const PARK_AFTER_SECS: f32 = 0.5;
 
-/// The frustum sphere, `SelectionRadius × root scale × RADIUS_SCALE + RADIUS_PAD`, keeps any rig
-/// with a pixel on screen inside, past swings, attachments and the one-frame-old frustum; a
-/// model-less unit takes [`FALLBACK_RADIUS`]. Too large only keeps more rigs live.
-const RADIUS_SCALE: f32 = 2.0;
-const RADIUS_PAD: f32 = 4.0;
-const FALLBACK_RADIUS: f32 = 6.0;
-
-/// Park or wake each rig by its padded frustum sphere and its room, before [`AnimationSystems`] so
-/// a wake samples the same frame. The body we drive and its mount never park: the camera rides its
-/// attachment 17 and it animates faded out in first person. `WOW_NO_ANIM_LOD=1` never parks and
-/// `WOW_NO_ROOM_LOD=1` drops the room leg.
+/// Park or wake each rig by the scene's answer, before [`bevy::app::AnimationSystems`] so a wake
+/// samples the same frame. The body we drive and its mount never park: the camera rides its
+/// attachment 17 and it animates faded out in first person. `WOW_NO_ANIM_LOD=1` never parks.
 #[allow(clippy::type_complexity)] // one Bevy system's full input set
 pub(super) fn gate_rig_animation(
     time: Res<Time>,
-    cam: Query<&Frustum, With<WorldCamera>>,
-    rigs: Query<
+    cam: Query<(), With<WorldCamera>>,
+    mut rigs: Query<
         (
             Entity,
-            &GlobalTransform,
-            Option<&SelectionRadius>,
+            &mut RigPose,
             Has<AnimParked>,
             Has<Embodied>,
             Option<&MountBody>,
-            Option<&UnitWmoRoom>,
+            Option<&SceneAnimLinked>,
         ),
         // Every rig, driver or not: a GameObject rig's looping player is its whole animation.
         // Doodads and booth stages are left out: their own gates own their `AnimParked`, and two
         // writers to one marker would fight (a booth stage is outside every world frustum).
         (
-            With<RigPose>,
             Without<benilla_world::doodad_anim::DoodadAnimHost>,
             Without<StageRig>,
+            // Attached children are the scene gate's: its park follows the parent's animate
+            // membership and attachment record byte, so two writers never fight.
+            Or<(Without<ParentModel>, With<DetachedModel>)>,
         ),
     >,
     self_hosts: Query<Has<Embodied>>,
-    instances: Query<&WmoPortalInstance>,
-    wmos: Res<Assets<WmoModel>>,
     mut out_since: Local<EntityHashMap<f32>>,
     mut disabled: Local<Option<bool>>,
     mut park_all: Local<Option<bool>>,
-    mut no_room: Local<Option<bool>>,
     mut commands: Commands,
 ) {
     let disabled = *disabled.get_or_insert_with(|| std::env::var_os("WOW_NO_ANIM_LOD").is_some());
     // `WOW_ANIM_PARK_ALL` parks every rig, visible ones too: the pose lane's cost floor, as
     // `WOW_NO_ANIM_LOD` is its ceiling. A measuring lever only.
     let park_all = *park_all.get_or_insert_with(|| std::env::var_os("WOW_ANIM_PARK_ALL").is_some());
-    let no_room = *no_room.get_or_insert_with(|| std::env::var_os("WOW_NO_ROOM_LOD").is_some());
-    // The `[rig-gate]` counters (`WOW_RIG_COST`): `room_out` counts the rigs the frustum keeps and
-    // the PVS rejects, even under `WOW_NO_ROOM_LOD`.
+    // The `[rig-gate]` counters (`WOW_RIG_COST`).
     let cost_on = benilla_world::rig_palette::rig_cost_enabled();
-    let (mut n_rigs, mut n_parked, mut room_out) = (0u32, 0u32, 0u32);
-    let Ok(frustum) = cam.single() else {
+    let (mut n_rigs, mut n_parked) = (0u32, 0u32);
+    // No world camera, no culls to answer.
+    if cam.is_empty() {
         return;
-    };
+    }
     let now = time.elapsed_secs();
-    for (entity, tf, radius, parked, is_self, mount, room) in &rigs {
+    for (entity, mut rig, parked, is_self, mount, link) in &mut rigs {
         let exempt =
             disabled || is_self || mount.is_some_and(|m| self_hosts.get(m.host).unwrap_or(false));
-        let visible = exempt
-            || !park_all && {
-                let scale = tf.to_scale_rotation_translation().0.max_element();
-                let r = radius.map_or(FALLBACK_RADIUS, |r| r.0 * scale * RADIUS_SCALE + RADIUS_PAD);
-                let sphere_in = frustum.intersects_sphere(
-                    &CullSphere {
-                        center: tf.translation().into(),
-                        radius: r,
-                    },
-                    false,
-                );
-                // The room leg: only a rig the frustum leg kept can be room-parked.
-                let room_in = !sphere_in || (no_room && !cost_on) || {
-                    let ok = room_pvs_visible(room, &instances, &wmos);
-                    if !ok {
-                        room_out += 1;
-                    }
-                    ok || no_room
-                };
-                sphere_in && room_in
-            };
+        let visible = exempt || !park_all && link.is_none_or(|link| link.0);
         if cost_on {
             n_rigs += 1;
             n_parked += u32::from(parked);
         }
+        RigPose::set_unlinked(&mut rig, !visible);
         if visible {
             out_since.remove(&entity);
             if parked {
@@ -129,7 +97,7 @@ pub(super) fn gate_rig_animation(
         }
     }
     if cost_on {
-        eprintln!("[rig-gate] rigs={n_rigs} parked={n_parked} room_out={room_out}");
+        eprintln!("[rig-gate] rigs={n_rigs} parked={n_parked}");
     }
     // Drop entries for rigs that despawned (or lost their model) before parking.
     out_since.retain(|e, _| rigs.contains(*e));
@@ -137,7 +105,16 @@ pub(super) fn gate_rig_animation(
 
 /// Register [`gate_rig_animation`] before the frame's pose evaluation.
 pub(super) fn plugin(app: &mut App) {
-    app.add_systems(PostUpdate, gate_rig_animation.before(AnimationSystems));
+    // The cull's per-model verdict (`0x823f10` at `0x793551`) chooses the animation LOD, ahead of
+    // the units' pre-animate (`0x71fa90` at `0x73dadc`) and the time advance.
+    app.add_systems(
+        PostUpdate,
+        gate_rig_animation
+            .in_set(benilla_world::schedule::WorldWork::Scene)
+            .after(crate::scene_keys::cull_scene_anim_list)
+            .before(crate::creature_anim::UnitPreAnimate)
+            .before(bevy::app::AnimationSystems),
+    );
 }
 
 #[cfg(test)]
@@ -148,11 +125,12 @@ mod tests {
 
     use benilla_assets::{
         bone_target_id, AnimClip, ModelAnimations, PoseBone, PoseClip, PoseSource, PoseTrack,
-        WmoGroupNav, WmoPortalRef,
+        WmoGroupNav, WmoModel,
     };
-    use benilla_world::wmo_portal::WmoRoom;
+    use benilla_world::wmo_portal::{UnitWmoRoom, WmoPortalInstance, WmoRoom};
+    use bevy::camera::primitives::Frustum;
 
-    use super::super::{events::fire_anim_events, AnimDriver, AnimSoundEvent};
+    use super::super::{AnimDriver, AnimSoundEvent};
     use super::*;
 
     /// The test clip's loop length in seconds, short so real frames wrap it several times.
@@ -257,6 +235,7 @@ mod tests {
             }],
             spine_bone: None,
             head_bone: None,
+            wheel_bones: [None; 8],
         };
         app.world_mut()
             .entity_mut(root)
@@ -264,15 +243,25 @@ mod tests {
         (root, root)
     }
 
-    /// A camera at the origin looking down −Z (view = identity): rigs at −Z are in frame, rigs
-    /// at +Z are behind it.
-    fn spawn_camera(app: &mut App) {
+    /// A camera at the origin looking down −Z: rigs at −Z are in frame, rigs at +Z are behind it.
+    fn spawn_placed_camera(app: &mut App) {
         let clip_from_world = Mat4::perspective_rh(1.2, 1.0, 0.1, 1000.0);
-        app.world_mut()
-            .spawn((WorldCamera, Frustum::from_clip_from_world(&clip_from_world)));
+        app.world_mut().spawn((
+            WorldCamera,
+            GlobalTransform::IDENTITY,
+            Frustum::from_clip_from_world(&clip_from_world),
+            bevy::camera::Projection::Perspective(bevy::camera::PerspectiveProjection {
+                fov: 1.2,
+                aspect_ratio: 1.0,
+                near: 0.1,
+                far: 1000.0,
+                ..default()
+            }),
+        ));
     }
 
-    fn app() -> App {
+    /// The gate and the pose evaluation, with no key scan.
+    fn bare_app() -> App {
         let mut app = App::new();
         app.add_plugins((
             MinimalPlugins,
@@ -280,13 +269,38 @@ mod tests {
             bevy::animation::AnimationPlugin,
         ));
         app.init_asset::<WmoModel>();
+        app.init_resource::<benilla_world::view::ViewDistance>();
         app.add_message::<AnimSoundEvent>();
-        // Empty: every parked rig reads unflagged.
-        app.init_resource::<crate::names::NameCache>();
-        // The live order: the gate, the pose evaluation, then the event scan.
-        app.add_systems(PostUpdate, gate_rig_animation.before(AnimationSystems));
+        // The live order: the culls, the gate, then the pose evaluation.
+        app.add_systems(
+            PostUpdate,
+            gate_rig_animation
+                .after(crate::scene_keys::cull_scene_anim_list)
+                .before(bevy::app::AnimationSystems),
+        );
         benilla_world::rig_anim::plugin(&mut app);
-        app.add_systems(PostUpdate, fire_anim_events.after(AnimationSystems));
+        app
+    }
+
+    /// [`bare_app`] with the scene's culls and key walk (`crate::scene_keys`).
+    fn scene_app() -> App {
+        let mut app = bare_app();
+        app.init_resource::<crate::scene_keys::AnimateList>();
+        app.init_resource::<benilla_world::scene_list::GroupCulls>();
+        app.init_resource::<benilla_world::scene_doodads::SceneDoodads>();
+        app.init_resource::<benilla_world::ext_shadow::EntityCasts>();
+        app.init_resource::<benilla_world::occlusion::OcclusionQueries>();
+        app.init_resource::<benilla_world::wmo_portal::SortPortalView>();
+        app.add_systems(
+            PostUpdate,
+            crate::scene_keys::cull_scene_anim_list
+                .before(bevy::app::AnimationSystems)
+                .before(crate::scene_keys::fire_scene_anim_keys),
+        );
+        app.add_systems(
+            PostUpdate,
+            crate::scene_keys::fire_scene_anim_keys.after(bevy::app::AnimationSystems),
+        );
         app
     }
 
@@ -317,8 +331,8 @@ mod tests {
     /// pass 2 never ticks an unflagged model; woken, it matches a never-parked twin.
     #[test]
     fn parked_rig_keeps_its_clock_falls_silent_and_wakes_to_the_absolute_pose() {
-        let mut app = app();
-        spawn_camera(&mut app);
+        let mut app = scene_app();
+        spawn_placed_camera(&mut app);
         // `behind` starts off-frustum (+Z, behind the camera); `twin` stays in frame at −Z.
         let (behind, behind_joint) = spawn_rig(&mut app, Vec3::Z * 50.0);
         let (twin, twin_joint) = spawn_rig(&mut app, -Vec3::Z * 20.0);
@@ -372,7 +386,7 @@ mod tests {
         // players were armed the same frame and tick the same deltas).
         app.world_mut()
             .entity_mut(behind)
-            .insert(GlobalTransform::from_translation(-Vec3::Z * 20.0));
+            .insert(Transform::from_translation(-Vec3::Z * 20.0));
         app.update();
         assert!(
             !app.world().entity(behind).contains::<AnimParked>(),
@@ -390,45 +404,71 @@ mod tests {
         );
     }
 
-    /// A parked creature whose template carries `MORE_AUDIBLE` (`0x20`) keeps firing: the
-    /// reference's pass-2 re-link.
+    /// Behind the camera, a unit within 33.3 yd stays live and keeps firing its keys, as the
+    /// sorted-models pass sets it animating (`0x793510`, `0x793551`); one farther off parks and
+    /// falls silent.
     #[test]
-    fn a_more_audible_parked_rig_keeps_firing() {
-        let mut app = app();
-        spawn_camera(&mut app);
+    fn a_unit_within_a_third_of_a_hundred_yards_behind_the_camera_keeps_firing() {
+        let mut app = scene_app();
+        spawn_placed_camera(&mut app);
+        let (near, _) = spawn_rig(&mut app, Vec3::Z * 20.0);
+        let (far, _) = spawn_rig(&mut app, Vec3::Z * 50.0);
+        app.update();
+        advance(&mut app, PARK_AFTER_SECS + 0.2, 4);
+        assert!(
+            !app.world().entity(near).contains::<AnimParked>(),
+            "20 yd behind ⇒ live"
+        );
+        assert!(
+            app.world().entity(far).contains::<AnimParked>(),
+            "50 yd behind ⇒ parked"
+        );
+        let mut cursor = app
+            .world()
+            .resource::<Messages<AnimSoundEvent>>()
+            .get_cursor_current();
+        let (mut fired_near, mut fired_far) = (0usize, 0usize);
+        for _ in 0..6 {
+            std::thread::sleep(std::time::Duration::from_secs_f32(DUR * 0.3));
+            app.update();
+            let messages = app.world().resource::<Messages<AnimSoundEvent>>();
+            for ev in cursor.read(messages).filter(|ev| &ev.ident == b"$TST") {
+                fired_near += usize::from(ev.entity == near);
+                fired_far += usize::from(ev.entity == far);
+            }
+        }
+        assert!(fired_near > 0, "20 yd behind: set animating, its keys fire");
+        assert_eq!(fired_far, 0, "50 yd behind: nothing sets it");
+    }
+
+    /// A creature whose template carries `MORE_AUDIBLE` (`0x20`) fires no key while nothing sets it
+    /// animating: only the culls and the sorted-models pass set a map object's model animating
+    /// (`0x823f10`'s callers), and the flag's one reader picks a sound group (`0x746b30`).
+    #[test]
+    fn a_more_audible_unit_outside_the_animate_list_fires_nothing() {
+        let mut app = scene_app();
+        spawn_placed_camera(&mut app);
         let (behind, _) = spawn_rig(&mut app, Vec3::Z * 50.0);
-        // The gate keys on `OBJECT_FIELD_ENTRY` (field 3), as the reference keys its
-        // creature-query record, not on the guid's entry.
         const ENTRY: u32 = 69;
         app.world_mut()
             .entity_mut(behind)
             .insert(crate::net::ObjectStore(
-                benilla_protocol::ObjectFields::from_pairs(&[(3, ENTRY)]),
+                benilla_protocol::ObjectFields::from_pairs(&[(
+                    benilla_protocol::field::FIELD_OBJECT_ENTRY,
+                    ENTRY,
+                )]),
             ));
-        app.world_mut()
-            .resource_mut::<crate::names::NameCache>()
-            .insert_creature(
-                ENTRY,
-                Some(crate::names::CreatureRecord {
-                    cursor_name: None,
-                    name: "Growler".into(),
-                    subname: None,
-                    creature_type: 1,
-                    pet_family: 0,
-                    rank: 0,
-                    type_flags: crate::names::type_flags::MORE_AUDIBLE,
-                    civilian: false,
-                    racial_leader: false,
-                    display_id: 0,
-                    ..Default::default()
-                }),
-            );
-        app.update();
-        advance(&mut app, PARK_AFTER_SECS + 0.2, 4);
-        assert!(
-            app.world().entity(behind).contains::<AnimParked>(),
-            "flagged or not, the POSE still parks — the flag is tick-only"
+        let mut names = crate::names::NameCache::default();
+        names.insert_creature(
+            ENTRY,
+            Some(crate::names::CreatureRecord {
+                name: "Growler".into(),
+                creature_type: 1,
+                type_flags: crate::names::type_flags::MORE_AUDIBLE,
+                ..Default::default()
+            }),
         );
+        app.insert_resource(names);
         let mut cursor = app
             .world()
             .resource::<Messages<AnimSoundEvent>>()
@@ -443,9 +483,113 @@ mod tests {
                 .filter(|ev| ev.entity == behind && &ev.ident == b"$TST")
                 .count();
         }
-        assert!(
-            fired > 0,
-            "MORE_AUDIBLE keeps the off-screen event track scanned"
+        assert_eq!(
+            fired, 0,
+            "50 yd behind the camera, flagged: nothing sets it"
+        );
+    }
+
+    /// The room walk's views for the doorway test, written by a system that stands for the frame's
+    /// room walk: `views[frame]` is the one view carried into group 0 on that update.
+    #[derive(Resource)]
+    struct DoorwayViews {
+        frame: usize,
+        views: Vec<Frustum>,
+    }
+
+    fn walk_rooms(mut doorway: ResMut<DoorwayViews>, mut rooms: Query<&mut WmoPortalInstance>) {
+        let at = doorway.frame.min(doorway.views.len() - 1);
+        let view = doorway.views[at];
+        for mut room in &mut rooms {
+            room.views = vec![(0, view)];
+        }
+        doorway.frame += 1;
+    }
+
+    /// A unit in a room is set animating on the frame the room walk's view first holds it (the
+    /// room walk's cull `0x793270` at `0x79a30b`, ahead of the time advance at `0x79ac08`), so its
+    /// key fires on the next frame it crosses one; a walk ahead of the frame's room walk would
+    /// arm it a frame late and miss that key.
+    #[test]
+    fn a_unit_is_set_animating_on_the_frame_a_doorways_view_first_holds_it() {
+        let mut app = scene_app();
+        spawn_placed_camera(&mut app);
+        // 50 yd ahead: past the sorted-models pass's 33.3 yd, so only the room walk sets it.
+        let (unit, _) = spawn_rig(&mut app, -Vec3::Z * 50.0);
+        let handle = app
+            .world_mut()
+            .resource_mut::<Assets<WmoModel>>()
+            .add(WmoModel {
+                wmo_id: 1,
+                // An interior group (no `0x8`): the room walk sets what it holds.
+                group_nav: vec![nav(0, 0)],
+                ..Default::default()
+            });
+        let room = app
+            .world_mut()
+            .spawn(WmoPortalInstance {
+                handle,
+                world_from_local: bevy::math::Affine3A::IDENTITY,
+                name_set: 0,
+                visible: vec![true],
+                interior_fog: vec![false],
+                liquid_visited: vec![false],
+                views: Vec::new(),
+                flooded: vec![None],
+            })
+            .id();
+        app.world_mut()
+            .entity_mut(unit)
+            .insert(UnitWmoRoom::claimed(WmoRoom {
+                instance: room,
+                group: 0,
+            }));
+        // The doorway's view turned away from the unit, then the camera's own.
+        let lens = Mat4::perspective_rh(1.2, 1.0, 0.1, 1000.0);
+        let away =
+            Frustum::from_clip_from_world(&(lens * Mat4::look_to_rh(Vec3::ZERO, Vec3::X, Vec3::Y)));
+        let holds = Frustum::from_clip_from_world(&lens);
+        app.insert_resource(DoorwayViews {
+            frame: 0,
+            views: vec![away, holds],
+        });
+        app.add_systems(
+            PostUpdate,
+            walk_rooms.before(crate::scene_keys::cull_scene_anim_list),
+        );
+        // The clip held still, its seek set by hand: the key sits at half the loop.
+        let node = app
+            .world()
+            .entity(unit)
+            .get::<ModelAnimations>()
+            .unwrap()
+            .clips[0]
+            .node;
+        let seek = |app: &mut App, t: f32| {
+            let mut player = app.world_mut().get_mut::<AnimationPlayer>(unit).unwrap();
+            player.animation_mut(node).unwrap().pause().seek_to(t);
+        };
+        let mut cursor = app
+            .world()
+            .resource::<Messages<AnimSoundEvent>>()
+            .get_cursor_current();
+        let mut fired = Vec::new();
+        // Frame 0 the view is away; frame 1 it first holds the unit; frame 2 crosses the key.
+        for (frame, t) in [DUR * 0.1, DUR * 0.25, DUR * 0.75].into_iter().enumerate() {
+            seek(&mut app, t);
+            app.update();
+            let messages = app.world().resource::<Messages<AnimSoundEvent>>();
+            if cursor
+                .read(messages)
+                .any(|ev| ev.entity == unit && &ev.ident == b"$TST")
+            {
+                fired.push(frame);
+            }
+        }
+        assert_eq!(
+            fired,
+            [2],
+            "armed on the doorway's frame, its key fires the next"
         );
     }
 
@@ -453,8 +597,8 @@ mod tests {
     /// booth camera gate owns its `AnimParked`.
     #[test]
     fn a_stage_rig_is_never_world_parked() {
-        let mut app = app();
-        spawn_camera(&mut app);
+        let mut app = scene_app();
+        spawn_placed_camera(&mut app);
         let (stage, _) = spawn_rig(&mut app, Vec3::Z * 50.0); // behind the camera, like any stage
         app.world_mut()
             .entity_mut(stage)
@@ -481,80 +625,110 @@ mod tests {
         }
     }
 
-    fn pref(group: u16) -> WmoPortalRef {
-        WmoPortalRef {
-            portal: 0,
-            group,
-            side: 1,
-        }
-    }
-
-    /// An in-frustum rig whose room and its one hop are dark parks; the room's bit wakes it.
+    /// A rig in frame whose room the portal walk does not reach parks, as the room walk
+    /// (`0x79a260`) never tests it; the frame a view reaches the room it wakes and poses.
     #[test]
-    fn a_room_dark_rig_parks_and_wakes_when_the_pvs_reaches_it() {
-        let mut app = app();
-        spawn_camera(&mut app);
-        // In front of the camera: only the room leg can park it.
-        let (rig, joint) = spawn_rig(&mut app, -Vec3::Z * 20.0);
-        let model = WmoModel {
-            wmo_id: 1,
-            portal_refs: vec![pref(1), pref(0)],
-            group_nav: vec![nav(0, 1), nav(1, 1)],
-            ..Default::default()
-        };
+    fn a_rig_in_a_room_the_walk_does_not_reach_parks_until_a_view_holds_it() {
+        let mut app = scene_app();
+        spawn_placed_camera(&mut app);
+        // 50 yd ahead, past the left-out pass's 33.3 yd: only its room keeps it unset.
+        let (rig, joint) = spawn_rig(&mut app, -Vec3::Z * 50.0);
         let handle = app
             .world_mut()
             .resource_mut::<Assets<WmoModel>>()
-            .add(model);
-        let inst = app
+            .add(WmoModel {
+                wmo_id: 1,
+                group_nav: vec![nav(0, 0)],
+                ..Default::default()
+            });
+        let room = app
             .world_mut()
             .spawn(WmoPortalInstance {
                 handle,
                 world_from_local: bevy::math::Affine3A::IDENTITY,
                 name_set: 0,
-                visible: vec![false, false],
-                interior_fog: vec![false, false],
-                liquid_visited: vec![false, false],
-                flooded: vec![None, None],
+                visible: vec![false],
+                interior_fog: vec![false],
+                liquid_visited: vec![false],
+                views: Vec::new(),
+                flooded: vec![None],
             })
             .id();
         app.world_mut()
             .entity_mut(rig)
             .insert(UnitWmoRoom::claimed(WmoRoom {
-                instance: inst,
+                instance: room,
                 group: 0,
             }));
+        app.update();
         advance(&mut app, PARK_AFTER_SECS + 0.2, 4);
         assert!(
             app.world().entity(rig).contains::<AnimParked>(),
-            "in-frustum but room-dark past the hysteresis window ⇒ parked"
+            "in frame, its room unreached: parked"
         );
         let frozen = bone(&app, joint);
-        // The flood reaches the room: wake and sample.
-        app.world_mut()
-            .entity_mut(inst)
-            .get_mut::<WmoPortalInstance>()
-            .unwrap()
-            .visible[0] = true;
-        advance(&mut app, DUR * 0.3, 2);
-        assert!(
-            !app.world().entity(rig).contains::<AnimParked>(),
-            "PVS reach ⇒ instant wake"
-        );
+        {
+            let mut instance = app.world_mut().get_mut::<WmoPortalInstance>(room).unwrap();
+            instance.visible[0] = true;
+            instance.views = vec![(
+                0,
+                Frustum::from_clip_from_world(&Mat4::perspective_rh(1.2, 1.0, 0.1, 1000.0)),
+            )];
+        }
+        std::thread::sleep(std::time::Duration::from_secs_f32(DUR * 0.3));
+        app.update();
+        assert!(!app.world().entity(rig).contains::<AnimParked>());
         assert_ne!(
             frozen,
             bone(&app, joint),
-            "the woken rig's bones sample again"
+            "posed the frame its room is reached"
         );
+    }
+
+    /// Every rig the culls set animating is posed that frame: kept by the sort table's cull, or
+    /// set by the left-out pass within 33.3 yd, each parked before it.
+    #[test]
+    fn every_rig_the_cull_sets_animating_is_posed_that_frame() {
+        let mut app = scene_app();
+        spawn_placed_camera(&mut app);
+        let rigs: Vec<_> = (0..3)
+            .map(|_| spawn_rig(&mut app, Vec3::Z * 200.0))
+            .collect();
+        app.update();
+        advance(&mut app, PARK_AFTER_SECS + 0.2, 4);
+        for (rig, _) in &rigs {
+            assert!(app.world().entity(*rig).contains::<AnimParked>());
+        }
+        let frozen: Vec<Vec3> = rigs.iter().map(|(_, j)| bone(&app, *j)).collect();
+        // In view far off, in view close by, and behind the camera within the pass's reach.
+        for ((rig, _), z) in rigs.iter().zip([-300.0, -10.0, 20.0]) {
+            app.world_mut()
+                .entity_mut(*rig)
+                .insert(Transform::from_xyz(0.0, 0.0, z));
+        }
+        std::thread::sleep(std::time::Duration::from_secs_f32(DUR * 0.3));
+        app.update();
+        for ((rig, joint), before) in rigs.iter().zip(frozen) {
+            assert!(app.world().get::<SceneAnimLinked>(*rig).unwrap().0);
+            assert!(!app.world().entity(*rig).contains::<AnimParked>());
+            assert_ne!(
+                before,
+                bone(&app, *joint),
+                "{rig} is posed the frame it is set"
+            );
+        }
     }
 
     /// A driverless rig (a GameObject's) parks too: the gate keys on `RigPose`, not `AnimDriver`.
     #[test]
     fn a_driverless_go_rig_parks_too() {
-        let mut app = app();
-        spawn_camera(&mut app);
+        let mut app = scene_app();
+        spawn_placed_camera(&mut app);
         let (behind, joint) = spawn_rig(&mut app, Vec3::Z * 50.0);
-        app.world_mut().entity_mut(behind).remove::<AnimDriver>();
+        app.world_mut()
+            .entity_mut(behind)
+            .remove::<AnimDriver>()
+            .insert(SceneAnimLinked(true));
         advance(&mut app, PARK_AFTER_SECS + 0.2, 4);
         assert!(
             app.world().entity(behind).contains::<AnimParked>(),
@@ -565,10 +739,24 @@ mod tests {
         assert_eq!(frozen, bone(&app, joint), "the parked GO rig's bones hold");
     }
 
+    /// 12340 unlinks a stopped model at once (`0x823f10`): its bones hold from that frame on,
+    /// ahead of the marker.
+    #[test]
+    fn an_unlinked_rig_holds_its_pose_before_it_parks() {
+        let mut app = scene_app();
+        spawn_placed_camera(&mut app);
+        let (behind, joint) = spawn_rig(&mut app, Vec3::Z * 50.0);
+        advance(&mut app, 0.05, 2);
+        let held = bone(&app, joint);
+        advance(&mut app, DUR * 0.35, 2);
+        assert!(!app.world().entity(behind).contains::<AnimParked>());
+        assert_eq!(held, bone(&app, joint), "the unlinked rig's bones hold");
+    }
+
     #[test]
     fn the_self_avatar_is_exempt() {
-        let mut app = app();
-        spawn_camera(&mut app);
+        let mut app = scene_app();
+        spawn_placed_camera(&mut app);
         let (behind, behind_joint) = spawn_rig(&mut app, Vec3::Z * 50.0);
         app.world_mut().entity_mut(behind).insert(Embodied);
         advance(&mut app, PARK_AFTER_SECS + 0.2, 4);
@@ -580,5 +768,82 @@ mod tests {
         let before = bone(&app, behind_joint);
         advance(&mut app, DUR * 0.35, 2);
         assert_ne!(before, bone(&app, behind_joint), "its joints stay live");
+    }
+
+    /// The LOD gate reads the cull's per-model verdict (`SceneAnimLinked`, set by `0x823f10`): a
+    /// rig inside the frustum behind an occluder volume is left out by `0x793126` and stopped
+    /// beyond 33.3 yd (`0x793551`), so the gate parks it; with an empty volume list the cull sets
+    /// it and the gate keeps it live.
+    #[test]
+    fn the_lod_gate_follows_the_culls_occlusion_verdict() {
+        fn scene_with_wall(with_wall: bool) -> (App, Entity) {
+            let mut app = scene_app();
+            spawn_placed_camera(&mut app);
+            app.init_resource::<benilla_world::occlusion::WorldCulling>();
+            app.init_resource::<benilla_world::schedule::WorldLive>();
+            app.insert_resource(benilla_world::world_map::CurrentMap(0));
+            app.world_mut()
+                .resource_mut::<benilla_world::schedule::WorldLive>()
+                .0 = true;
+            app.insert_resource(benilla_world::view::ViewDistance {
+                farclip: 1000.0,
+                setting: 1000.0,
+                nearclip: 0.1,
+                horizon_scale: 3.0,
+            });
+            app.world_mut()
+                .resource_mut::<benilla_world::occlusion::OcclusionQueries>()
+                .set_tables(&[], &[]);
+            if with_wall {
+                let verts: &'static [[f32; 3]] = Box::leak(
+                    [
+                        [20.0, -200.0, -300.0],
+                        [20.0, 432.0, -300.0],
+                        [20.0, 432.0, 300.0],
+                        [20.0, -200.0, 300.0],
+                    ]
+                    .to_vec()
+                    .into_boxed_slice(),
+                );
+                let vols: &'static [benilla_world::occlusion::VolumeDef] = Box::leak(
+                    vec![benilla_world::occlusion::VolumeDef {
+                        map_id: 0,
+                        flags: 0,
+                        verts,
+                    }]
+                    .into_boxed_slice(),
+                );
+                app.world_mut()
+                    .resource_mut::<benilla_world::occlusion::OcclusionQueries>()
+                    .set_tables(vols, &[]);
+            }
+            app.add_systems(
+                PostUpdate,
+                crate::occlusion::build_occlusion_queries
+                    .after(benilla_world::schedule::SceneModels)
+                    .before(crate::scene_keys::cull_scene_anim_list),
+            );
+            // 45 yd ahead of the camera: inside the frustum, beyond the 33.3 yd reach.
+            let (rig, _) = spawn_rig(&mut app, -Vec3::Z * 45.0);
+            (app, rig)
+        }
+        let (mut app, rig) = scene_with_wall(false);
+        advance(&mut app, PARK_AFTER_SECS + 0.4, 6);
+        assert!(
+            !app.world().entity(rig).contains::<AnimParked>(),
+            "empty volume list: the cull sets the rig and the gate keeps it live"
+        );
+        let (mut app, rig) = scene_with_wall(true);
+        advance(&mut app, PARK_AFTER_SECS + 0.4, 6);
+        let link = app.world().entity(rig).get::<SceneAnimLinked>().copied();
+        assert_eq!(
+            link,
+            Some(SceneAnimLinked(false)),
+            "the cull leaves the occluded rig out of the animate list"
+        );
+        assert!(
+            app.world().entity(rig).contains::<AnimParked>(),
+            "the LOD gate parks the rig the cull left out"
+        );
     }
 }

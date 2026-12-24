@@ -112,18 +112,31 @@ impl Model {
         }
     }
 
-    /// The host's facts for `path`; on a miss the path is queued, once, for the host to load.
+    /// The facts of `path`'s file. The first pane to name a file has the host create its model
+    /// inside the call (`0x95f9c2` -> `0x81f8f0`): a resident file answers at once, as its loaded
+    /// callback runs in the registration (`0x960178` -> `0x8251b0`), and any other is loading
+    /// from then on, its facts handed over when it lands ([`UiScript::set_model_facts`]). With no
+    /// view lent nothing starts the load, and a fixture records the ask; a view that lends no
+    /// loader leaves it loading.
     pub(crate) fn model_facts_for(&mut self, path: &str) -> Option<Arc<ModelFileFacts>> {
         let key = model_key(path);
-        match self.model_facts.get(&key) {
-            Some(facts) => Some(facts.clone()),
-            None => {
-                if !self.model_facts_wanted.contains(&key) {
-                    self.model_facts_wanted.push(key);
-                }
-                None
-            }
+        if let Some(facts) = self.model_facts.get(&key) {
+            return Some(facts.clone());
         }
+        if self.model_files_loading.contains(&key) {
+            return None;
+        }
+        match super::live::write_live(|l| l.model_file(&key)) {
+            Some(Some(Some(facts))) => {
+                let facts = Arc::new(facts);
+                self.model_facts.insert(key, facts.clone());
+                return Some(facts);
+            }
+            Some(_) => {}
+            None => unlent!(self, super::ScriptCall::ModelFile(key.clone())),
+        }
+        self.model_files_loading.insert(key);
+        None
     }
 }
 
@@ -559,16 +572,23 @@ pub(super) fn install_player_model(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // `SetCreature(creatureID)` (`0x597960`): the id is a number or `Usage:`; the pane drops its
-    // unit and draws the creature's cached record, which the host resolves at render.
+    // `SetCreature(creatureID)` (`0x597960`): the id is a number or `Usage:`; a creature whose
+    // record is cached takes the pane, which drops its unit (`0x5979e4`-`0x5979f0`); one with no
+    // cached record changes nothing and asks nothing, the cache read with no callback (`0x5979d5`,
+    // `0x5979dc`).
     m.set(
         "SetCreature",
         lua.create_function(|lua, (this, id): (Table, Value)| {
             let id = super::binding_abi::number_arg(lua, id, "Usage: SetCreature(creatureID)")?;
+            let entry = u32::try_from(id).ok().filter(|&id| id != 0);
+            let cached = entry
+                .is_some_and(|e| super::read_live(|l| l.creature_record_cached(e)) == Some(true));
             with_model(lua, &this, |m| {
-                m.unit = None;
-                m.path = None;
-                m.creature = u32::try_from(id).ok().filter(|&id| id != 0);
+                if cached {
+                    m.unit = None;
+                    m.path = None;
+                    m.creature = entry;
+                }
             })
         })?,
     )?;
@@ -618,6 +638,30 @@ impl crate::script::UiScript {
         self.model_pane(name).map_or(0.0, |m| m.facing)
     }
 
+    /// A named pane's handle and yaw while it is effectively visible: the host draws a shown pane's own model.
+    pub fn shown_model_pane(&self, name: &str) -> Option<(crate::widget::FrameHandle, f32)> {
+        self.model_ref()
+            .arena
+            .frames_named(name)
+            .find_map(|(h, f)| match &f.kind_state {
+                KindState::Model(m) if f.effective_visible => Some((h, m.facing)),
+                _ => None,
+            })
+    }
+
+    /// The model files this VM asked for and has not been answered: a pane named each while it
+    /// was loading, and its facts are owed to this VM when it lands.
+    pub fn model_files_awaited(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .model_ref()
+            .model_files_loading
+            .iter()
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
+    }
+
     /// The host's facts for a model file, read off the loaded asset: every pane holding it runs the
     /// reference's load completion ([`ModelState::seed_from_facts`]) and takes its implicit rect.
     pub fn set_model_facts(&mut self, path: &str, facts: ModelFileFacts) {
@@ -625,7 +669,7 @@ impl crate::script::UiScript {
         let facts = Arc::new(facts);
         let mut model = self.model_mut();
         model.model_facts.insert(key.clone(), facts.clone());
-        model.model_facts_wanted.retain(|k| *k != key);
+        model.model_files_loading.remove(&key);
         // The panes holding this file: the waiters the reference links on its streaming drain.
         let handles: Vec<_> = model
             .arena
@@ -664,10 +708,18 @@ impl crate::script::UiScript {
         }
     }
 
-    /// Drain the model files panes named with no facts yet, as [`crate::widget::model_key`]s; the
-    /// host loads each once and answers through [`Self::set_model_facts`].
-    pub fn model_facts_wanted(&mut self) -> Vec<String> {
-        drain_field!(self, model_facts_wanted)
+    /// The model files a fixture recorded as named where no view was lent, as
+    /// [`crate::widget::model_key`]s, in call order.
+    #[cfg(any(test, feature = "fixtures"))]
+    pub fn waiting_model_files(&self) -> Vec<String> {
+        self.model_ref()
+            .unlent_calls
+            .iter()
+            .filter_map(|c| match c {
+                super::ScriptCall::ModelFile(key) => Some(key.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Whether the engine holds facts for `path`'s file.

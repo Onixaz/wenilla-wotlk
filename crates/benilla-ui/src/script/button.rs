@@ -99,16 +99,14 @@ fn adopt_label(model: &mut Model, owner: FrameHandle, rh: RegionHandle) {
         super::region::justify_anchor_point(normal_font_justify(model, bs).0)
     };
     super::region::anchor_unanchored_at(model, rh, point);
-    apply_normal_font(model, owner);
+    update_text_state(model, owner);
 }
 
-/// Link the label to the normal font object (the text-state update, `0x96f4a0` →
-/// `SetFontObject 0x485160`), so its `GetFont` answers what it paints; the stock `DropDownList1`
-/// reads it (`UIDropDownMenu.xml:11`). Deviation: a hovered or disabled label still reports the
-/// normal font, since the state fonts are overlaid at paint and a link made here would outlive the
-/// state. `font::repaint` keeps what the label set itself (its severance mask, the font string's
-/// `+0xd4`).
-fn apply_normal_font(model: &mut Model, owner: FrameHandle) {
+/// Link the button's label to the current state's font object (`0x96f4a0` → `0x485160` →
+/// `0x4872f0`): disabled, else highlight while the HIGHLIGHT layer is on (`0x96f4d4`), else normal.
+/// Re-linking to the same object is a no-op (`0x485160`); an empty slot unlinks and keeps the
+/// last paint.
+pub(super) fn update_text_state(model: &mut Model, owner: FrameHandle) {
     let (rh, name) = {
         let Some(frame) = model.arena.frame(owner) else {
             return;
@@ -119,24 +117,67 @@ fn apply_normal_font(model: &mut Model, owner: FrameHandle) {
         let Some(rh) = bs.text else {
             return;
         };
-        (rh, bs.normal_font.clone())
+        let name = if !bs.enabled() {
+            bs.disabled_font.clone()
+        } else if frame.draws_layer(DrawLayer::Highlight) {
+            bs.highlight_font.clone()
+        } else {
+            bs.normal_font.clone()
+        };
+        (rh, name)
     };
     // An unregistered name is no error here: the setter accepted it and the loader reports it.
     let fo = name.as_deref().and_then(|n| model.font_object(n).cloned());
-    let d = model.region_data.entry(rh).or_default();
-    match (&name, fo) {
-        (None, _) => d.font_object = None,
-        (Some(_), None) => {}
-        (Some(name), Some(fo)) => {
-            d.font_object = Some(name.clone());
-            super::font::repaint(d, &fo);
+    let changed = {
+        let d = model.region_data.entry(rh).or_default();
+        match (&name, fo) {
+            (None, _) => {
+                let was = d.font_object.is_some();
+                d.font_object = None;
+                was
+            }
+            (Some(_), None) => false,
+            (Some(name), Some(fo)) => {
+                if d.font_object
+                    .as_deref()
+                    .is_some_and(|cur| cur.eq_ignore_ascii_case(name))
+                {
+                    false
+                } else {
+                    d.font_object = Some(name.clone());
+                    super::font::repaint(d, &fo);
+                    true
+                }
+            }
         }
+    };
+    if changed {
+        model.touch_measure(rh);
     }
-    model.touch_measure(rh);
 }
 
 /// Reads one of the three per-state font slots.
 type FontSlot = fn(&ButtonState) -> Option<String>;
+
+/// Read a frame's Button state under a shared borrow (leaves the mutation count put).
+fn with_button_ref<T>(
+    lua: &Lua,
+    this: &Table,
+    f: impl FnOnce(&ButtonState) -> T,
+) -> mlua::Result<T> {
+    let h = frame_handle_of(lua, this)?;
+    let model = lua
+        .app_data_ref::<crate::script::ModelCell>()
+        .expect("model app_data");
+    let frame = model
+        .arena
+        .frame(h)
+        .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
+    match &frame.kind_state {
+        KindState::Button(bs) => Ok(f(bs)),
+        _ => Err(mlua::Error::runtime("not a Button")),
+    }
+}
 
 /// Run `f` over a frame's Button state under one short write borrow. It moves no state, only an
 /// edge does: re-registering a held button's clicks does not un-press it, as in the reference.
@@ -157,29 +198,43 @@ fn with_button<T>(
     }
 }
 
-/// `Enable()`/`Disable()`. `Disable` reaches the button's enable setter, which also turns draw
-/// layer 4, HIGHLIGHT, off in the array `DisableDrawLayer` writes, so every region in that layer
-/// goes dark, not only the HighlightTexture. `Enable()` here turns it back on; the reference
-/// restores it only on a hovered button, by re-running its `<OnEnter>`, and never while
-/// `LockHighlight` holds (`[frame+0xf8]`).
+/// `Enable()`/`Disable()` (`0x970440`), a no-op in the state it asks for. `Disable` also turns draw
+/// layer 4, HIGHLIGHT, off (`0x9704be`), so every region in that layer goes dark, not only the
+/// HighlightTexture; `Enable` turns it on where the button is hovered (`0x970480`) or
+/// highlight-locked (`0x97048f`).
 fn set_enabled(lua: &Lua, this: &Table, on: bool) -> mlua::Result<()> {
     let h = frame_handle_of(lua, this)?;
+    // Already in the requested state: no-op, epoch stays put.
+    {
+        let model = lua
+            .app_data_ref::<crate::script::ModelCell>()
+            .expect("model app_data");
+        let frame = model
+            .arena
+            .frame(h)
+            .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
+        match &frame.kind_state {
+            KindState::Button(bs) => {
+                if bs.enabled() == on {
+                    return Ok(());
+                }
+            }
+            _ => return Err(mlua::Error::runtime("not a Button")),
+        }
+    }
     let fire = {
         let mut model = crate::script::model_mut_of(lua);
+        let hovered = model.mouseover == Some(h);
         let frame = model
             .arena
             .frame_mut(h)
             .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
-        let changed = match &mut frame.kind_state {
-            KindState::Button(bs) => bs.set_enabled(on),
+        let (changed, locked) = match &mut frame.kind_state {
+            KindState::Button(bs) => (bs.set_enabled(on), bs.locked_highlight),
             _ => return Err(mlua::Error::runtime("not a Button")),
         };
-        let bit = 1u8 << DrawLayer::Highlight.index();
-        if on {
-            frame.disabled_layers &= !bit;
-        } else {
-            frame.disabled_layers |= bit;
-        }
+        frame.set_draw_layer(DrawLayer::Highlight, on && (hovered || locked));
+        update_text_state(&mut model, h);
         // A change runs `OnEnable`/`OnDisable` (`0x9704eb`), unless the frame is still in its XML
         // load (`+0x130`, `0x9704fe`).
         (changed && !model.xml_loading.contains(&h)).then(|| model.frame_id(h))
@@ -197,15 +252,53 @@ fn set_enabled(lua: &Lua, this: &Table, on: bool) -> mlua::Result<()> {
 /// the reference's call sites but Lua's: enable, disable, hide, press, release and drag start; the
 /// cursor entering or leaving a button is not one.
 pub(super) fn edge(model: &mut Model, h: FrameHandle, f: impl FnOnce(&mut ButtonState)) {
+    let mut ran = false;
     if let Some(frame) = model.arena.frame_mut(h) {
         if let KindState::Button(bs) = &mut frame.kind_state {
             f(bs);
+            ran = true;
         }
+    }
+    if ran {
+        update_text_state(model, h);
     }
 }
 
-/// Whether a hover edge on `h` reaches the base notify, the HIGHLIGHT layer and the Lua
-/// `<OnEnter>`/`<OnLeave>`: `OnEnter`/`OnLeave` skip it on a DISABLED Button that does not run its
+/// The mouse focus entering or leaving `h`, any frame type, ahead of its `OnEnter`/`OnLeave`: the
+/// HIGHLIGHT layer goes on (`0x490938`) or off (`0x4909d5`), unless `LockHighlight` holds
+/// (`0x49092b`, `0x4909c9`) or `h` is a disabled Button (`0x96fca6`, `0x96fd06`), whatever its
+/// motion scripts do. A button's label then takes its state's font (`0x96fcc7`, `0x96fd2d`).
+pub(super) fn hover_step(model: &mut Model, h: FrameHandle, entered: bool) {
+    if let Some(frame) = model.arena.frame_mut(h) {
+        let runs = match &frame.kind_state {
+            KindState::Button(bs) => bs.enabled() && !bs.locked_highlight,
+            _ => true,
+        };
+        if runs {
+            frame.set_draw_layer(DrawLayer::Highlight, entered);
+        }
+    }
+    update_text_state(model, h);
+}
+
+/// `LockHighlight`/`UnlockHighlight` (`0x962120`): a change of the lock turns the HIGHLIGHT layer on
+/// (`0x490a4a`), or off unless the button is the mouse focus (`0x490a63`, `0x490a6a`).
+fn set_highlight_lock(lua: &Lua, this: &Table, on: bool) -> mlua::Result<()> {
+    let changed = with_button(lua, this, |bs| {
+        std::mem::replace(&mut bs.locked_highlight, on) != on
+    })?;
+    let h = frame_handle_of(lua, this)?;
+    let mut model = crate::script::model_mut_of(lua);
+    if changed && (on || model.mouseover != Some(h)) {
+        if let Some(frame) = model.arena.frame_mut(h) {
+            frame.set_draw_layer(DrawLayer::Highlight, on);
+        }
+    }
+    update_text_state(&mut model, h);
+    Ok(())
+}
+
+/// Whether a hover edge on `h` runs the Lua `<OnEnter>`/`<OnLeave>`: `OnEnter`/`OnLeave` skip it on a DISABLED Button that does not run its
 /// motion scripts while disabled, leaving only the hover sound. Every hover path goes through that pair (the mouse-focus set), and the Hyperlink
 /// and NamePlate overrides chain back. The hover target still moves, so `GetMouseFocus()` answers a
 /// disabled button.
@@ -220,7 +313,30 @@ pub(super) fn hover_notify_runs(model: &Model, h: Option<FrameHandle>) -> bool {
 /// Get-or-create the region behind `slot`; returns its id.
 fn ensure_slot(lua: &Lua, this: &Table, slot: Slot) -> mlua::Result<u32> {
     let h = frame_handle_of(lua, this)?;
+    // Fast path: the slot already holds a region with an id — no mutable borrow, epoch stays put.
+    {
+        let model = lua
+            .app_data_ref::<crate::script::ModelCell>()
+            .expect("model app_data");
+        match &model
+            .arena
+            .frame(h)
+            .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?
+            .kind_state
+        {
+            KindState::Button(bs) => {
+                if let Some(id) = slot
+                    .get(bs)
+                    .and_then(|rh| model.region_to_id.get(&rh).copied())
+                {
+                    return Ok(id);
+                }
+            }
+            _ => return Err(mlua::Error::runtime("not a Button")),
+        }
+    }
     let mut model = crate::script::model_mut_of(lua);
+    let quiet = model.epoch();
     let existing = match &model
         .arena
         .frame(h)
@@ -231,7 +347,12 @@ fn ensure_slot(lua: &Lua, this: &Table, slot: Slot) -> mlua::Result<u32> {
         _ => return Err(mlua::Error::runtime("not a Button")),
     };
     let rh = match existing {
-        Some(rh) => rh,
+        Some(rh) => {
+            let id = model.region_id(rh);
+            // Minting an id for an existing region changes nothing the extract reads.
+            model.set_epoch(quiet);
+            return Ok(id);
+        }
         None => {
             let (kind, layer) = slot.shape();
             let rh = model
@@ -364,26 +485,51 @@ fn set_slot_texture(
         return Err(mlua::Error::runtime(format!("Usage: {who}:{usage}")));
     };
     let id = ensure_slot(lua, this, slot)?;
+    // `""` clears the texture, which `QuestLogFrame.lua:165` relies on.
+    let target = (!path.is_empty()).then_some(path);
+    {
+        let model = lua
+            .app_data_ref::<crate::script::ModelCell>()
+            .expect("model app_data");
+        let rh = *model.id_to_region.get(&id).expect("slot region id");
+        if model
+            .region_data
+            .get(&rh)
+            .is_some_and(|d| d.texture == target && d.fill.is_none())
+        {
+            return Ok(());
+        }
+    }
     let mut model = crate::script::model_mut_of(lua);
     let rh = *model.id_to_region.get(&id).expect("slot region id");
     let data = model.region_data.entry(rh).or_default();
-    // `""` clears the texture, which `QuestLogFrame.lua:165` relies on.
-    data.texture = (!path.is_empty()).then_some(path);
+    data.texture = target;
     data.fill = None;
     Ok(())
 }
 
 /// `Get<State>Texture`: the region wrapper, or nil while unset.
 fn get_slot_texture(lua: &Lua, this: &Table, slot: Slot) -> mlua::Result<Value> {
-    let rh = with_button(lua, this, |bs| slot.get(bs))?;
-    let id = {
-        let mut model = crate::script::model_mut_of(lua);
-        rh.map(|rh| model.region_id(rh))
+    let Some(rh) = with_button_ref(lua, this, |bs| slot.get(bs))? else {
+        return Ok(Value::Nil);
     };
-    match id {
-        Some(id) => Ok(Value::Table(region_wrapper(lua, id)?)),
-        None => Ok(Value::Nil),
-    }
+    let cached = lua
+        .app_data_ref::<crate::script::ModelCell>()
+        .expect("model app_data")
+        .region_to_id
+        .get(&rh)
+        .copied();
+    let id = match cached {
+        Some(id) => id,
+        None => {
+            let mut model = crate::script::model_mut_of(lua);
+            let quiet = model.epoch();
+            let id = model.region_id(rh);
+            model.set_epoch(quiet);
+            id
+        }
+    };
+    Ok(Value::Table(region_wrapper(lua, id)?))
 }
 
 /// Register one `Set<X>Texture`/`Get<X>Texture` pair on `m`.
@@ -444,7 +590,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "SetFormattedText",
         lua.create_function(|lua, (this, args): (Table, MultiValue)| {
             let text = super::formatted_text::format(lua, &args)?;
-            if text.is_empty() && with_button(lua, &this, |bs| bs.text)?.is_none() {
+            if text.is_empty() && with_button_ref(lua, &this, |bs| bs.text)?.is_none() {
                 return Ok(());
             }
             set_label(lua, &this, text)
@@ -454,7 +600,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     m.set(
         "GetText",
         lua.create_function(|lua, this: Table| {
-            let rh = with_button(lua, &this, |bs| bs.text)?;
+            let rh = with_button_ref(lua, &this, |bs| bs.text)?;
             let text = {
                 let model = lua
                     .app_data_ref::<crate::script::ModelCell>()
@@ -587,9 +733,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     }
 
     // The per-state label fonts, and `<NormalFont>` and kin through the loader. Each takes a font
-    // object, its name or nil, stored by name: the slots point at the shared object (`+0x2b0`,
-    // `+0x2b4`, `+0x2b8`) and extract re-resolves the current state's every frame, so a state
-    // change or a later edit to the object reaches the label.
+    // object, its name or nil, stored by name in the shared slots (`+0x2b0`, `+0x2b4`, `+0x2b8`)
+    // and pushed into the label via `0x96f4a0` on every setter and state transition.
     m.set(
         "SetNormalFontObject",
         lua.create_function(|lua, (this, font): (Table, Value)| {
@@ -597,7 +742,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let owner = frame_handle_of(lua, &this)?;
             with_button(lua, &this, |bs| bs.normal_font = font)?;
             let mut model = crate::script::model_mut_of(lua);
-            apply_normal_font(&mut model, owner);
+            update_text_state(&mut model, owner);
             Ok(())
         })?,
     )?;
@@ -612,7 +757,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         m.set(
             name,
             lua.create_function(move |lua, this: Table| {
-                let font = with_button(lua, &this, |bs| slot(bs))?.filter(|n| {
+                let font = with_button_ref(lua, &this, slot)?.filter(|n| {
                     lua.app_data_ref::<crate::script::ModelCell>()
                         .expect("model app_data")
                         .font_object(n)
@@ -631,14 +776,22 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "SetHighlightFontObject",
         lua.create_function(|lua, (this, font): (Table, Value)| {
             let name = super::font::resolve("SetHighlightFontObject", &font)?;
-            with_button(lua, &this, |bs| bs.highlight_font = name)
+            let owner = frame_handle_of(lua, &this)?;
+            with_button(lua, &this, |bs| bs.highlight_font = name)?;
+            let mut model = crate::script::model_mut_of(lua);
+            update_text_state(&mut model, owner);
+            Ok(())
         })?,
     )?;
     m.set(
         "SetDisabledFontObject",
         lua.create_function(|lua, (this, font): (Table, Value)| {
             let name = super::font::resolve("SetDisabledFontObject", &font)?;
-            with_button(lua, &this, |bs| bs.disabled_font = name)
+            let owner = frame_handle_of(lua, &this)?;
+            with_button(lua, &this, |bs| bs.disabled_font = name)?;
+            let mut model = crate::script::model_mut_of(lua);
+            update_text_state(&mut model, owner);
+            Ok(())
         })?,
     )?;
 
@@ -666,7 +819,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     m.set(
         "GetPushedTextOffset",
         lua.create_function(|lua, this: Table| {
-            let [x, y] = with_button(lua, &this, |bs| bs.pushed_text_offset)?;
+            let [x, y] = with_button_ref(lua, &this, |bs| bs.pushed_text_offset)?;
             Ok((f64::from(x), f64::from(y)))
         })?,
     )?;
@@ -682,31 +835,37 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     m.set(
         "GetMotionScriptsWhileDisabled",
         lua.create_function(|lua, this: Table| {
-            with_button(lua, &this, |bs| bs.motion_scripts_while_disabled)
+            with_button_ref(lua, &this, |bs| bs.motion_scripts_while_disabled)
         })?,
     )?;
 
-    // LockHighlight and UnlockHighlight: the highlight shows regardless of hover.
     m.set(
         "LockHighlight",
-        lua.create_function(|lua, this: Table| {
-            with_button(lua, &this, |bs| bs.locked_highlight = true)
-        })?,
+        lua.create_function(|lua, this: Table| set_highlight_lock(lua, &this, true))?,
     )?;
     m.set(
         "UnlockHighlight",
-        lua.create_function(|lua, this: Table| {
-            with_button(lua, &this, |bs| bs.locked_highlight = false)
-        })?,
+        lua.create_function(|lua, this: Table| set_highlight_lock(lua, &this, false))?,
     )?;
 
+    // Enable/Disable (`0x977090`/`0x977100`), behind the protected gate.
     m.set(
         "Enable",
-        lua.create_function(|lua, this: Table| set_enabled(lua, &this, true))?,
+        lua.create_function(|lua, this: Table| {
+            if !crate::script::taint::gate(lua, &this)? {
+                return Ok(());
+            }
+            set_enabled(lua, &this, true)
+        })?,
     )?;
     m.set(
         "Disable",
-        lua.create_function(|lua, this: Table| set_enabled(lua, &this, false))?,
+        lua.create_function(|lua, this: Table| {
+            if !crate::script::taint::gate(lua, &this)? {
+                return Ok(());
+            }
+            set_enabled(lua, &this, false)
+        })?,
     )?;
     // IsEnabled() → the number 1 or 0 from the state at `+0x328`, never a boolean: 0 is truthy in
     // Lua, and the stock UI tests `== 0` (`FriendsFrame.lua:404`) and `== 1`
@@ -714,7 +873,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     m.set(
         "IsEnabled",
         lua.create_function(|lua, this: Table| {
-            with_button(lua, &this, |bs| i64::from(bs.enabled()))
+            with_button_ref(lua, &this, |bs| i64::from(bs.enabled()))
         })?,
     )?;
 
@@ -755,7 +914,11 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             };
             let first = lock.into_iter().next();
             let locked = super::binding_abi::bool_or_default(first.as_ref(), false);
-            with_button(lua, &this, |bs| bs.set_button_state(new, locked))
+            let owner = frame_handle_of(lua, &this)?;
+            with_button(lua, &this, |bs| bs.set_button_state(new, locked))?;
+            let mut model = crate::script::model_mut_of(lua);
+            update_text_state(&mut model, owner);
+            Ok(())
         })?,
     )?;
     m.set(
@@ -828,7 +991,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         // `tostring(this:GetChecked())` and `BuffFrame.lua:71` compares it with `"1"`.
         "GetChecked",
         lua.create_function(|lua, this: Table| {
-            let checked = with_button(lua, &this, |bs| bs.checked)?;
+            let checked = with_button_ref(lua, &this, |bs| bs.checked)?;
             Ok(crate::script::binding_abi::flag(checked))
         })?,
     )?;
@@ -889,7 +1052,8 @@ pub(super) fn binding_click(
 /// The click shared by the input path and `Click()`: a disabled Button fires nothing, a CheckButton
 /// toggles before `OnClick` runs, then `OnClick` gets the button name alone as `arg1` (the
 /// reference fires it with the format `"%s"`); `down`, true only for a click a `…ButtonDown`
-/// registration fired, reaches the nameplate's select alone.
+/// registration fired, and `pointer`, true only for the pointer's own click, reach the nameplate's
+/// click alone.
 pub(super) fn click_button(lua: &Lua, id: u32, button: &str, down: bool) {
     let fire = {
         let mut model = crate::script::model_mut_of(lua);
@@ -937,10 +1101,4 @@ pub(super) fn click_button(lua: &Lua, id: u32, button: &str, down: bool) {
         }
     }
     crate::script::model_mut_of(lua).click_button = outer;
-    // A nameplate click selects its unit, from the pointer or `Click()` alike (the plate's override
-    // chains the base), after the handler so an erroring hook cannot eat it. A press selects
-    // nothing: the plate registers Up clicks only.
-    if !down {
-        super::nameplate::note_click(lua, id, button);
-    }
 }

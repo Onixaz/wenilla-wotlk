@@ -48,18 +48,16 @@ impl WorldWriter {
         )
     }
 
-    /// `CMSG_USE_ITEM`: use the item at a bag position, casting `spell_id`; a GameObject `target`
-    /// is how a key opens a locked door. It takes the cast counter's next `castCount`, so the
-    /// server's `SMSG_SPELL_START` or `SMSG_CAST_FAILED` keys to it.
+    /// `CMSG_USE_ITEM`: use the item at a bag position casting `spell_id` (a GameObject `target` opens a lock); `count` is the attempt's record `castCount`.
     pub fn use_item(
         &mut self,
+        count: u8,
         bag_index: u8,
         slot: u8,
         spell_id: u32,
         item_guid: u64,
         target: messages::UseItemTarget,
     ) -> Result<()> {
-        let count = self.cast_counter.take();
         self.send(
             opcode::CMSG_USE_ITEM,
             &messages::use_item(count, bag_index, slot, spell_id, item_guid, target),
@@ -151,7 +149,7 @@ impl WorldWriter {
     }
 
     /// `CMSG_DESTROYITEM`: `count` 0 destroys the whole stack; there is no reply packet.
-    pub fn destroy_item(&mut self, bag: u8, slot: u8, count: u8) -> Result<()> {
+    pub fn destroy_item(&mut self, bag: u8, slot: u8, count: u32) -> Result<()> {
         self.send(
             opcode::CMSG_DESTROYITEM,
             &messages::destroy_item(bag, slot, count),

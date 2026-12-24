@@ -25,8 +25,8 @@ use bevy::prelude::*;
 use crate::items::Items;
 use crate::net::{ClientCommand, NetCommands, Objects, SelfPlayer};
 
-use super::{cast_target, validator, AutoRepeatActive};
-use crate::ui_action::{reagent_totem_refusal, CastErrors, Spells};
+use super::{cast_target, rank_pick, validator, AutoRepeatActive};
+use crate::ui_action::{reagent_totem_refusal, CastRefusals, Spells};
 
 /// What the commit sends: the cast send branches on whether the pending-cast guid (the item's when
 /// the cast attempt got one, else the caster's) is the caster's; the item arm sends
@@ -67,9 +67,6 @@ impl CastCommit {
     }
 }
 
-/// How long a cast as the pet stays pending when neither its go nor its failure arrives.
-const PET_PENDING_LIFE: std::time::Duration = std::time::Duration::from_secs(5);
-
 /// A targeting click's bind as a cast's targets block, the same under every opcode.
 fn bound_target(bound: TargetedBind) -> UseItemTarget {
     match bound {
@@ -87,8 +84,7 @@ fn bound_target(bound: TargetedBind) -> UseItemTarget {
 /// The class byte the finisher rung tests (`0x80d57d`).
 const CLASS_WARRIOR: u8 = 1;
 
-/// A player's spell press held at the cast attempt's attack pick, which can move the selection the
-/// ladder only reads. [`crate::script_calls`] runs the pick and resumes it.
+/// A player's spell press held at the cast attempt's attack pick in a harness without the press's step queue; with it, the pick is a step of its own ([`attack_pick_step`]).
 #[derive(Resource, Default)]
 pub(crate) struct HeldForPick(Option<HeldCast>);
 
@@ -98,15 +94,41 @@ pub(crate) struct HeldCast {
     /// The cast attempt's guid argument, the verb's explicit unit, which the pick tries before the
     /// selection.
     pub(crate) passed: Option<u64>,
+    /// The attempt's record count, taken at its top (`0x80cda8`), which its rest keeps.
+    pub(crate) count: u8,
 }
+
+/// Where a cast attempt enters its ladder: its top, below the targeting cursor's stop (`0x80d3ce`), or below the attack pick (`0x80d661`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Rung {
+    Top,
+    CursorStop,
+    AttackPick,
+}
+
+/// Our player as the cast send reads it: the entity and the attack-sent guid `[+0xa20]`'s two
+/// writers, the server's attack start and our swing sent.
+pub(crate) type SelfAttack = (
+    Entity,
+    Has<crate::creature_anim::Engaged>,
+    Has<crate::creature_anim::AttackSent>,
+);
+
+/// What the attempt's melee enter reads of us: the player, the pending list and our flags.
+type MeleeUs<'a, 'w, 's> = (
+    &'a Query<'w, 's, SelfAttack, With<SelfPlayer>>,
+    &'a crate::spell::PendingCast,
+    crate::creature_anim::SwingFlags,
+);
 
 /// Everything the cast-send path reads, as one [`SystemParam`]: [`CastLadder::send`] is the only
 /// way into [`send_spell_cast`], for every caster surface.
 #[derive(SystemParam)]
 pub(crate) struct CastLadder<'w, 's> {
     pub(crate) commands: Res<'w, NetCommands>,
-    pub(crate) self_player:
-        Query<'w, 's, (Entity, Has<crate::creature_anim::Engaged>), With<SelfPlayer>>,
+    pub(crate) self_player: Query<'w, 's, SelfAttack, With<SelfPlayer>>,
+    /// Our swing-sent and stop flags, which the attempt's melee enter reads (`0x6e27b5`).
+    pub(crate) swing: Option<Res<'w, crate::creature_anim::SwingFlags>>,
     pub(crate) spells: Option<Res<'w, Spells>>,
     pub(crate) items: Res<'w, Items>,
     /// `TotemCategory.dbc`, the pre-send check's tool leg; absent without client data.
@@ -120,11 +142,11 @@ pub(crate) struct CastLadder<'w, 's> {
     pub(crate) cooldowns: ResMut<'w, crate::spell::Cooldowns>,
     /// The talent spell modifiers the power gate's cost goes through.
     pub(crate) spell_mods: Res<'w, crate::spell::SpellModifiers>,
-    pub(crate) cast_errors: ResMut<'w, CastErrors>,
     pub(crate) auto_repeat: ResMut<'w, AutoRepeatActive>,
-    pub(crate) trade_skill_opens: ResMut<'w, crate::ui_tradeskill::TradeSkillOpens>,
     pub(crate) ground: ResMut<'w, super::targeting::SpellTargeting>,
     pub(crate) held_for_pick: ResMut<'w, HeldForPick>,
+    /// The cast send's `UNIT_SPELLCAST_SENT`, fired by the caller inside the press (`0x80b556`).
+    pub(crate) press: crate::ui_cast::PressSignals<'w>,
     /// The pet's cooldown list and pending cast, which a cast as the pet reads; its writes are
     /// queued, as the script appliers share the bar.
     pub(crate) pet_bar: Option<Res<'w, crate::ui_pet::PetBar>>,
@@ -144,6 +166,20 @@ pub(crate) struct CastLadder<'w, 's> {
     pub(crate) summons: Option<Res<'w, super::SummonSlots>>,
     /// The area leg of the player's cast.
     pub(crate) area_gate: crate::area::CastAreaGate<'w>,
+    /// The player's book, which the send's rank pick walks (`0x53d9d0`).
+    pub(crate) actions: Option<Res<'w, crate::ui_action::PlayerActions>>,
+    /// The pet list, whose head alone re-ranks a pet's cast.
+    pub(crate) pet_list: Option<Res<'w, crate::ui_pet::PetList>>,
+    /// The item use's requirement reads (`0x6dc3f0` at `0x708eb9`).
+    pub(crate) use_reqs: crate::ui_items::feed::UseReqs<'w, 's>,
+    /// The current map's instance type, the item use's arena refusal (`0x708e23`).
+    pub(crate) arena: crate::ui_items::ArenaMap<'w>,
+    /// Our passenger record, the active-spell test's vehicle (`[unit+0xf60]`).
+    pub(crate) seat: Query<'w, 's, &'static crate::vehicle::Passenger, With<SelfPlayer>>,
+    /// The auto-ranged spell the spell click hands to the attack icon (`0x80db30`).
+    pub(crate) modal: crate::auto_combat::ModalNextSpell<'w>,
+    /// Combat-mode bits (`[player+0x1858]`), read by the attempt tail (`0x80d921`, `0x80d96a`).
+    pub(crate) mode_flags: Option<Res<'w, crate::auto_combat::CombatModeFlags>>,
 }
 
 /// What a targeting-cursor click bound: what the location bind or the target bind fills into the
@@ -175,7 +211,10 @@ impl CastLadder<'_, '_> {
     /// press does nothing.
     pub(crate) fn keeps_fresh_toggle(&self, spell_id: u32) -> bool {
         self.secure_toggle.as_deref().is_none_or(|s| s.0)
-            && self.cooldowns.recently_cast(spell_id, 0, Instant::now())
+            && self
+                .cooldowns
+                .as_ref()
+                .recently_cast(spell_id, 0, Instant::now())
     }
 
     /// The click paths' active-spell test on our own player (`0x802cb0`).
@@ -191,22 +230,31 @@ impl CastLadder<'_, '_> {
         let Some(d) = spells.catalog.get(spell_id) else {
             return false;
         };
+        // No player object answers false (`0x802cbf`).
+        let Some(store) = store else {
+            return false;
+        };
         let none = benilla_formats::SummonPropertiesCatalog::default();
         let summons = self.summons.as_ref().map_or(&none, |s| &s.0);
-        let critter = store.and_then(|s| s.0.unit_critter());
-        crate::ui_action::toggle::is_active_spell(
-            spell_id,
-            d,
-            auras,
-            &spells.catalog,
-            summons,
-            critter,
-        )
+        let vehicle = self.seat.single().ok();
+        let vehicle = vehicle.and_then(|p| self.objects.object(p.vehicle));
+        let own_vehicle = crate::ui_action::toggle::own_vehicle(vehicle, store.0.object_guid());
+        let unit = crate::ui_action::toggle::ActiveUnit::player(&store.0, auras, own_vehicle);
+        crate::ui_action::toggle::is_active_spell(spell_id, d, unit, &spells.catalog, summons)
+    }
+
+    /// Our aura cancel (`0x802f80`): the early form drop at the press's step, `CMSG_CANCEL_AURA` after its listeners (`0x80324d`, `0x803458`).
+    pub(crate) fn cancel_aura(&mut self, spell_id: u32) {
+        if self.press.raises_at_step() {
+            self.press.aura_cancel(spell_id);
+        } else {
+            let _ = self.commands.0.send(ClientCommand::CancelAura { spell_id });
+        }
     }
 
     /// Sends the aura cancel (`0x802f80`) for an active spell on our own player.
     pub(crate) fn cancel_active_spell(
-        &self,
+        &mut self,
         spell_id: u32,
         store: Option<&crate::net::ObjectStore>,
         auras: Option<&crate::unit_auras::UnitAuras>,
@@ -214,10 +262,78 @@ impl CastLadder<'_, '_> {
         let (Some(spells), Some(store)) = (self.spells.as_ref(), store) else {
             return;
         };
+        let form_byte = store.0.unit_shapeshift_form();
         let none = benilla_formats::SummonPropertiesCatalog::default();
         let summons = self.summons.as_ref().map_or(&none, |s| &s.0);
-        for send in crate::ui_companion::dismiss(spell_id, &spells.catalog, summons, store, auras) {
-            let _ = self.commands.0.send(send);
+        let sends: Vec<_> =
+            crate::ui_companion::dismiss(spell_id, &spells.catalog, summons, store, auras)
+                .into_iter()
+                .filter(|send| match send {
+                    ClientCommand::CancelAura { spell_id } => {
+                        !spells.catalog.get(*spell_id).is_some_and(|d| {
+                            crate::ui_action::toggle::form_cancel_blocked(
+                                d,
+                                form_byte,
+                                &spells.forms,
+                            )
+                        })
+                    }
+                    _ => true,
+                })
+                .collect();
+        for send in sends {
+            match send {
+                ClientCommand::CancelAura { spell_id } => self.cancel_aura(spell_id),
+                send => {
+                    let _ = self.commands.0.send(send);
+                }
+            }
+        }
+    }
+
+    /// The send's rank pick (`0x53d9d0`) for a cast at `unit` by the player (`caster` `None`) or by
+    /// the pet `caster`, given the caster's assist check toward the unit.
+    pub(crate) fn rank_for(
+        &self,
+        spell_id: u32,
+        caster: Option<u64>,
+        unit: Option<&benilla_protocol::messages::ObjectFields>,
+        assists: bool,
+    ) -> u32 {
+        let (Some(spells), Some(unit), true) = (self.spells.as_deref(), unit, assists) else {
+            return spell_id;
+        };
+        let summoner = unit
+            .unit_summoned_by()
+            .and_then(|guid| self.objects.object(guid));
+        match caster {
+            None => {
+                let Some(actions) = self.actions.as_deref() else {
+                    return spell_id;
+                };
+                let none = benilla_formats::SummonPropertiesCatalog::default();
+                let book = rank_pick::Book::Player {
+                    spells: &actions.spells,
+                    summons: self.summons.as_ref().map_or(&none, |s| &s.0),
+                };
+                book.pick(spell_id, &spells.catalog, unit, summoner)
+            }
+            // A caster other than the player re-ranks only as the pet list's head.
+            Some(pet) => {
+                let head = self
+                    .pet_list
+                    .as_deref()
+                    .and_then(crate::ui_pet::PetList::head);
+                let (true, Some(bar)) = (head == Some(pet), self.pet_bar.as_deref()) else {
+                    return spell_id;
+                };
+                rank_pick::Book::Pet(&bar.spells.spells).pick(
+                    spell_id,
+                    &spells.catalog,
+                    unit,
+                    summoner,
+                )
+            }
         }
     }
 
@@ -229,86 +345,116 @@ impl CastLadder<'_, '_> {
         commit: CastCommit,
         bound: TargetedBind,
     ) {
+        // The click re-enters the cast attempt with the cursor's record and its count (`0x80cda4`).
+        let count = self.ground.count();
         if let CastCommit::Pet { caster } = commit {
-            self.commit_pet(spell_id, caster, bound_target(bound));
+            self.commit_pet(spell_id, caster, bound_target(bound), count);
             self.ground.clear();
             return;
         }
-        let cmd = match commit {
-            CastCommit::Pet { .. } => unreachable!("committed above"),
-            // The same targets block under either opcode; the spell side has one builder per bind.
-            CastCommit::Spell => match bound {
-                TargetedBind::Dest(dest) => ClientCommand::CastSpellAtDest { spell_id, dest },
-                TargetedBind::Source(src) => ClientCommand::CastSpellAtSource { spell_id, src },
-                TargetedBind::Item(item_guid) => ClientCommand::CastSpellItem {
-                    spell_id,
-                    item_guid,
-                },
-                TargetedBind::TradeItem => ClientCommand::CastSpellTradeItem { spell_id },
-                // The right-click OPEN_LOCK packet: the target bind's GameObject arm fills both.
-                TargetedBind::Object(go_guid) => {
-                    ClientCommand::CastSpellGameObject { spell_id, go_guid }
-                }
-                TargetedBind::Unit(unit_guid) => ClientCommand::CastSpell {
-                    spell_id,
-                    target: Some(unit_guid),
-                },
-                TargetedBind::Corpse(corpse_guid, target) => ClientCommand::CastSpellCorpse {
-                    spell_id,
-                    target,
-                    corpse_guid,
-                },
-                TargetedBind::Glyph(_) => ClientCommand::CastSpellGlyph { spell_id },
-            },
-            CastCommit::Item {
-                bag_index,
-                slot,
-                item_guid,
-                ..
-            } => ClientCommand::UseItem {
-                bag_index,
-                slot,
-                spell_id,
-                item_guid,
-                target: bound_target(bound),
-            },
+        if let TargetedBind::Dest(p) | TargetedBind::Source(p) = bound {
+            debug!(
+                "spell: {spell_id} commits a point {:?} on transport {:#x}",
+                p.pos, p.transport
+            );
+        }
+        let target = match bound {
+            TargetedBind::Unit(guid) => Some(guid),
+            _ => None,
         };
-        if !commit.is_item() {
-            let target = match bound {
-                TargetedBind::Unit(guid) => Some(guid),
-                _ => None,
-            };
-            crate::ui_cast::queue_sent(&mut self.ecs, spell_id, target);
-        }
-        if let Some(prelude) = self.ground.prelude() {
-            prelude.send(&self.commands, &mut self.ecs);
-        }
-        let _ = self.commands.0.send(cmd);
-        let now = Instant::now();
-        if commit.is_item() {
-            self.pending.arm_item(spell_id, now);
-        } else {
-            // The ladder's `normal_cast` predicate; a ranged shot never raises the cursor.
-            let guards = self
-                .spells
-                .as_ref()
-                .and_then(|s| s.catalog.get(spell_id))
-                .is_none_or(|d| !d.ranged_attack() && !d.on_next_swing());
-            self.pending.arm(spell_id, now, guards);
-        }
-        if let Some(d) = self.spells.as_ref().and_then(|s| s.catalog.get(spell_id)) {
-            self.cooldowns.start_gcd(spell_id, d, now, &self.spell_mods);
-        }
+        // The send clears the cursor's pending cast before it goes out (`0x80b4a2`).
+        let prelude = self.ground.prelude().cloned();
         self.ground.clear();
+        let cancel_auras = prelude
+            .map(|p| p.send(&self.commands, &mut self.ecs, &mut self.press))
+            .unwrap_or_default();
+        let send = SendCommit {
+            cancel_auras,
+            packet: SendPacket::Cursor { commit, bound },
+            // The item send joins the shared tail that raises `SENT` for the active player (`0x80b2dc` -> `0x80b348`, `0x80b514`).
+            sent: Some(target),
+            // The cursor's record goes on the list with the send (`0x80cda4`).
+            record: match commit {
+                CastCommit::Item {
+                    entry, item_guid, ..
+                } => crate::spell::PendingRecord {
+                    item: Some(entry),
+                    ..crate::spell::PendingRecord::player(spell_id, count, item_guid)
+                },
+                _ => crate::spell::PendingRecord::player(spell_id, count, 0),
+            },
+            on_next_swing: false,
+            tail: SendTail {
+                spell_id,
+                caster: None,
+                visuals: bound != TargetedBind::TradeItem,
+                // The cursor's commit sends no attack start.
+                attack_at: None,
+                now: Instant::now(),
+                attempt: false,
+                count,
+            },
+            tail_at_step: true,
+        };
+        // The form drop's listeners run before the send (`0x80af88` -> `0x721d89`, `0x80b4ee`).
+        if send.waits_for_the_drop() {
+            self.press.send_commit(send);
+            return;
+        }
+        let tail = commit_send(
+            send,
+            &self.commands,
+            self.pending.as_mut(),
+            self.queued_melee.as_mut(),
+            &mut self.press,
+        );
+        if let Some(tail) = tail {
+            self.finish_send(tail);
+        }
+    }
+
+    /// The cast send's tail after its `UNIT_SPELLCAST_SENT` ([`SendTail`]).
+    pub(crate) fn finish_send(&mut self, tail: SendTail) {
+        let swing = self.swing.as_deref().copied().unwrap_or_default();
+        let modal = self.modal.get();
+        let mode_auto = self.mode_flags.as_deref().is_some_and(|m| m.auto());
+        let targeting = self.ground.script_active();
+        finish_send(
+            tail,
+            self.spells.as_deref(),
+            &self.objects,
+            (&self.self_player, &*self.pending, swing),
+            (modal, mode_auto, targeting),
+            &mut self.ecs,
+            &self.commands,
+            &mut self.sheath,
+            self.auto_repeat.as_mut(),
+            self.queued_melee.as_mut(),
+            self.cooldowns.as_mut(),
+            &self.spell_mods,
+            &mut self.press,
+        );
     }
 
     /// The spell-cast entry (`0x80cce0`) with the pet as caster, for the pet's client-targeted and
     /// possessed presses (`0x5d445a`). The rungs that read the casting unit run on the pet's
     /// [`cast_target::CastContext`]: a passive never casts, the dead rung, the per-caster pending
-    /// bail (`0x80d34b`), the targeting abort, the target bind and its range, power, crowd control,
-    /// then the targeting cursor or the send. The player's own state (bags, combo points,
+    /// bail (`0x80d34b`), the targeting abort, the target bind and its range, the arena legs,
+    /// cooldown, power, crowd control, then [`inhibit_legs`] (mounted, seated, water, moving, form,
+    /// aura spells, area), then the targeting cursor or the send. The player's own state (bags, combo points,
     /// auto-repeat, the swing) is not the pet's and is not asked.
     pub(crate) fn send_pet(&mut self, spell_id: u32, ctx: &cast_target::CastContext, pet: u64) {
+        self.send_pet_from(spell_id, ctx, pet, None);
+    }
+
+    /// [`Self::send_pet`], or with `rest` (the record's count) its rungs below the targeting cursor's stop alone.
+    fn send_pet_from(
+        &mut self,
+        spell_id: u32,
+        ctx: &cast_target::CastContext,
+        pet: u64,
+        rest: Option<u8>,
+    ) {
         let now = Instant::now();
         let Some(d) = self.spells.as_ref().and_then(|s| s.catalog.get(spell_id)) else {
             return;
@@ -316,23 +462,41 @@ impl CastLadder<'_, '_> {
         if d.attributes & 0x40 != 0 {
             return;
         }
-        if caster_dead_refusal(spell_id, Some(d), ctx.rel.self_store, &mut self.cast_errors) {
+        // The attempt files its record with the next count (`0x80cda8`).
+        let count = rest.unwrap_or_else(|| self.pending.take_count());
+        let rest = rest.is_some();
+        if !rest && caster_dead_refusal(spell_id, Some(d), ctx.rel.self_store, &mut self.press) {
             return;
         }
-        // The same spell pending for this caster bails on cooldown or `0x404` (`0x80d36d`).
-        if let Some(bar) = self.pet_bar.as_deref() {
-            let pending = bar
-                .pending_cast
-                .is_some_and(|(id, until)| id == spell_id && now < until);
-            if pending
-                && (bar.cooldowns.not_ready(spell_id, 0, Some(d), now) || d.attributes & 0x404 != 0)
-            {
+        // The same spell pending for this caster bails on cooldown or `0x404` (`0x80d34b`, `0x80d36d`): the pet's history for the pet.
+        if !rest && self.pending.listed_for(spell_id, pet) {
+            let cooling = self
+                .pet_bar
+                .as_deref()
+                .is_some_and(|bar| bar.cooldowns.not_ready(spell_id, 0, Some(d), now));
+            if cooling || d.attributes & 0x404 != 0 {
                 debug!("ui_pet: pet cast {spell_id} already pending — no packet");
+                self.press.pending_bail();
                 return;
             }
         }
-        if self.ground.active() {
-            self.ground.clear();
+        if !rest && self.ground.active() {
+            let stop = self.ground.stop();
+            self.press.cursor_stop(stop);
+            // The rungs below run after the stop's events have (`0x80d3ce`).
+            if self.press.raises_at_step() {
+                self.press.ladder_rest(LadderRest {
+                    spell_id,
+                    commit: CastCommit::Pet { caster: pet },
+                    bound_object: None,
+                    hold: None,
+                    candidate: ctx.selection_guid,
+                    owner_casts: ctx.self_guid != Some(pet),
+                    count,
+                    from: Rung::CursorStop,
+                });
+                return;
+            }
         }
         let candidates = cast_target::CastCandidates {
             selection: ctx.selection_guid,
@@ -356,7 +520,7 @@ impl CastLadder<'_, '_> {
                 None
             }
             cast_target::CastWireTarget::Refused(reason) => {
-                self.cast_errors.push_local(spell_id, reason);
+                self.press.push_local(spell_id, reason);
                 return;
             }
             cast_target::CastWireTarget::RefusedAtArm(reason) => {
@@ -371,13 +535,31 @@ impl CastLadder<'_, '_> {
                 .and_then(|s| s.ranges.get(d.range_index));
             if let Some(reason) = ctx.range.refusal(d, row, &self.spell_mods) {
                 debug!("ui_pet: pet cast {spell_id} refused locally — range ({reason:#x})");
-                self.cast_errors.push_local(spell_id, reason);
+                self.press.push_local(spell_id, reason);
                 return;
             }
         }
+        // The arena legs, the inhibit check's first (`0x739650`).
+        if let Some(reason) = validator::cast_arena_refusal(d, self.arena.in_arena()) {
+            debug!("ui_pet: pet cast {spell_id} refused locally — the arena legs ({reason:#x})");
+            self.press.push_local(spell_id, reason);
+            return;
+        }
+        // The not-ready leg, ahead of the power leg (`0x739650`): a cast as another unit reads that
+        // unit's cooldowns, the pet's history for the pet.
+        if self
+            .pet_bar
+            .as_deref()
+            .is_some_and(|bar| bar.cooldowns.not_ready(spell_id, 0, Some(d), now))
+        {
+            debug!("ui_pet: pet cast {spell_id} refused locally — not ready");
+            self.press
+                .push_local(spell_id, CastCommit::Pet { caster: pet }.not_ready_reason());
+            return;
+        }
         if let Some(store) = ctx.rel.self_store {
             if !super::usable::can_afford(d, store, &self.spell_mods) {
-                self.cast_errors.push_local(spell_id, 0x4d);
+                self.press.push_local(spell_id, 0x4d);
                 return;
             }
         }
@@ -407,66 +589,103 @@ impl CastLadder<'_, '_> {
             },
         ) {
             match mechanic {
-                Some(m) => self.cast_errors.push_local_arg(spell_id, reason, m),
-                None => self.cast_errors.push_local(spell_id, reason),
+                Some(m) => self.press.push_local_arg(spell_id, reason, m),
+                None => self.press.push_local(spell_id, reason),
+            }
+            return;
+        }
+        // The legs after crowd control, on the pet, which no auto-stand, -dismount or -unshift
+        // spares (`0x71b090`, `0x71b0c0`, `0x71b130` answer for the active player alone).
+        if let Err((reason, arg)) = inhibit_legs(
+            spell_id,
+            Some(d),
+            ctx,
+            target,
+            self.spells.as_deref(),
+            &self.spell_mods,
+            &self.area_gate,
+        ) {
+            match arg {
+                Some(arg) => self.press.push_local_arg(spell_id, reason, arg),
+                None => self.press.push_local(spell_id, reason),
             }
             return;
         }
         if let Some(reason) = deferred_refusal {
-            self.cast_errors.push_local(spell_id, reason);
+            self.press.push_local(spell_id, reason);
             return;
         }
         if let Some(word) = pending_word {
             debug!("ui_pet: pet cast {spell_id} awaits its click ({word:#06x})");
             self.ground
+                .as_mut()
                 .enter(spell_id, CastCommit::Pet { caster: pet }, word);
+            self.ground.count_at_commit(count);
+            self.press.selection();
+            self.press.targeting_repick();
             return;
         }
+        // The send's rank pick (`0x53d9d0`); with `owner_casts` the player is the caster.
+        let spell_id = match target {
+            Some(unit) => {
+                let is_self = ctx.self_guid == Some(unit);
+                let store = if is_self {
+                    ctx.rel.self_store
+                } else {
+                    ctx.rel.target_store
+                };
+                let caster = ctx.self_guid.filter(|&guid| guid == pet);
+                let assists = ctx.rel.assistable(is_self);
+                self.rank_for(spell_id, caster, store.map(|s| &s.0), assists)
+            }
+            None => spell_id,
+        };
         let target = target.map_or(UseItemTarget::SelfImplicit, UseItemTarget::Unit);
-        self.commit_pet(spell_id, pet, target);
+        self.commit_pet(spell_id, pet, target, count);
     }
 
     /// The pending send's pet arm (`0x80b315`): `CMSG_PET_CAST_SPELL`, no `UNIT_SPELLCAST_SENT`
     /// (the player's only), the pet's pending cast and its cooldown start (the player's, with the
     /// pet as caster).
-    fn commit_pet(&mut self, spell_id: u32, pet: u64, target: UseItemTarget) {
+    fn commit_pet(&mut self, spell_id: u32, pet: u64, target: UseItemTarget, count: u8) {
         let flies_aim = self
             .spells
             .as_deref()
             .and_then(|s| s.catalog.get(spell_id))
             .is_some_and(|d| d.flies_aim);
         let aims = self.trajectory_casts.as_deref_mut().filter(|_| flies_aim);
+        let aimed = aims.is_some();
         if let Some(aims) = aims {
             // `0x80b39d`: the aim replaces the targets, flown from the mover.
             debug!("ui_pet: pet cast {spell_id} as {pet:#x} flies an aim");
             aims.0.push(crate::vehicle::TrajectoryCast {
                 caster: pet,
                 spell_id,
+                count,
             });
         } else {
             debug!("ui_pet: pet cast {spell_id} sent as {pet:#x} at {target:?}");
             let _ = self.commands.0.send(ClientCommand::PetCastSpell {
+                count,
                 pet_guid: pet,
                 spell_id,
                 target,
             });
         }
-        let now = Instant::now();
-        let mods = self.spell_mods.clone();
-        self.ecs.queue(move |world: &mut World| {
-            if !world.contains_resource::<crate::ui_pet::PetBar>() {
-                return;
-            }
-            world.resource_scope(|world, mut bar: Mut<crate::ui_pet::PetBar>| {
-                bar.pending_cast = Some((spell_id, now + PET_PENDING_LIFE));
-                let d = world
-                    .get_resource::<crate::ui_action::Spells>()
-                    .and_then(|s| s.catalog.get(spell_id));
-                if let Some(d) = d {
-                    bar.cooldowns.start_gcd(spell_id, d, now, &mods);
-                }
-            });
+        // The pet's record, keyed on the pet (`0x80cda8`).
+        self.pending.file(crate::spell::PendingRecord {
+            pet: true,
+            ..crate::spell::PendingRecord::player(spell_id, count, pet)
         });
+        start_sent_cast(&mut self.ecs, Some(pet), spell_id, count, aimed);
+        // A cast that flies an aim starts its GCD at its own send ([`crate::vehicle`]'s): a held one
+        // goes only at its animation's release, and its press starts none (`0x809f80` returns
+        // before `0x80ac90`'s cooldown start).
+        if !aimed {
+            let mods = self.spell_mods.clone();
+            let speed = cast_speed(self.objects.object(pet));
+            start_pet_gcd(&mut self.ecs, spell_id, mods, speed);
+        }
     }
 
     /// The cast attempt's dead rung alone, for the Attack button, whose short-circuit leaves the
@@ -477,7 +696,7 @@ impl CastLadder<'_, '_> {
         self_store: Option<&crate::net::ObjectStore>,
     ) -> bool {
         let def = self.spells.as_ref().and_then(|s| s.catalog.get(spell_id));
-        caster_dead_refusal(spell_id, def, self_store, &mut self.cast_errors)
+        caster_dead_refusal(spell_id, def, self_store, &mut self.press)
     }
 
     /// Run the ladder for `spell_id` and commit as `commit` says, with no attack pick: no 1.12 item
@@ -488,19 +707,23 @@ impl CastLadder<'_, '_> {
         ctx: &cast_target::CastContext,
         commit: CastCommit,
     ) {
-        self.send_bound(spell_id, ctx, commit, None, None);
+        self.send_bound(spell_id, ctx, commit, None, None, None);
     }
 
-    /// A player's spell press (`UseAction`, `CastSpell`, `CastSpellByName`): the ladder with the
-    /// cast attempt's attack pick, where the cast may stop in [`HeldForPick`].
+    /// A player's spell press (`UseAction`, `CastSpell`, `CastSpellByName`): the ladder with the cast attempt's attack pick, a step of its own ([`attack_pick_step`]).
     pub(crate) fn send_spell(
         &mut self,
         spell_id: u32,
         ctx: &cast_target::CastContext,
         passed: Option<u64>,
     ) {
-        let held = HeldCast { spell_id, passed };
-        self.send_bound(spell_id, ctx, CastCommit::Spell, None, Some(held));
+        // The count is filled in at the attempt's top.
+        let held = HeldCast {
+            spell_id,
+            passed,
+            count: 0,
+        };
+        self.send_bound(spell_id, ctx, CastCommit::Spell, None, Some(held), None);
     }
 
     /// The press held at the attack pick, if one is.
@@ -508,10 +731,10 @@ impl CastLadder<'_, '_> {
         self.held_for_pick.0.take()
     }
 
-    /// A held press after its pick, at the unit the pick left selected. The rungs above the pick
-    /// run again; none reads the selection, so each passes as it did.
+    /// A held press after its pick, at the unit the pick left selected: the rungs below the pick, with the attempt's own count (`0x80d661`, `0x80d6ad`).
     pub(crate) fn resume_after_pick(&mut self, held: HeldCast, ctx: &cast_target::CastContext) {
-        self.send_bound(held.spell_id, ctx, CastCommit::Spell, None, None);
+        let from = Some((Rung::AttackPick, held.count));
+        self.send_bound(held.spell_id, ctx, CastCommit::Spell, None, None, from);
     }
 
     /// The ladder for a cast the caller already bound to a GameObject (a lock opener): the cast
@@ -522,7 +745,7 @@ impl CastLadder<'_, '_> {
         ctx: &cast_target::CastContext,
         go_guid: u64,
     ) {
-        self.send_bound(spell_id, ctx, CastCommit::Spell, Some(go_guid), None);
+        self.send_bound(spell_id, ctx, CastCommit::Spell, Some(go_guid), None, None);
     }
 
     fn send_bound(
@@ -532,7 +755,10 @@ impl CastLadder<'_, '_> {
         commit: CastCommit,
         on_object: Option<u64>,
         hold: Option<HeldCast>,
+        rest: Option<(Rung, u8)>,
     ) {
+        // The attempt files its record with the next count (`0x80cda8`); its rest keeps it.
+        let (from, count) = rest.unwrap_or_else(|| (Rung::Top, self.pending.take_count()));
         let played = self.trade_window.0.as_deref().map_or(0, |c| c.now());
         let enchants = self.trade_window.1.as_deref();
         let objects = &self.objects;
@@ -542,31 +768,50 @@ impl CastLadder<'_, '_> {
                 .object(item)
                 .is_some_and(|f| crate::ui_socket::bound_tradeable(f, me, enchants, played))
         };
+        // The pressed spell's ranks in the book, taken here: a read of the lent book inside the
+        // send would sit beside its owner writes (the cooldown store's), which refuse it.
+        let ranks = match (commit, self.spells.as_deref(), self.actions.as_deref()) {
+            (CastCommit::Spell, Some(spells), Some(known)) => {
+                let none = benilla_formats::SummonPropertiesCatalog::default();
+                let book = rank_pick::Book::Player {
+                    spells: &known.spells,
+                    summons: self.summons.as_ref().map_or(&none, |s| &s.0),
+                };
+                book.ranks(spell_id, &spells.catalog)
+            }
+            _ => None,
+        };
         send_spell_cast(
             spell_id,
             ctx,
             commit,
             on_object,
             hold,
+            (from, count),
+            ranks.as_deref(),
             (self.spell_enchant.as_deref_mut(), &bound_trade),
             &self.commands,
-            &self.self_player,
+            (
+                &self.self_player,
+                self.swing.as_deref().copied().unwrap_or_default(),
+                self.modal.get(),
+                self.mode_flags.as_deref().is_some_and(|m| m.auto()),
+            ),
             self.spells.as_deref(),
             &self.objects,
             &self.items,
             self.totem_categories.as_deref().map(|t| &t.0),
             &mut self.sheath,
             &mut self.ecs,
-            &mut self.pending,
-            &mut self.queued_melee,
-            &mut self.cooldowns,
+            self.pending.as_mut(),
+            self.queued_melee.as_mut(),
+            self.cooldowns.as_mut(),
             &self.spell_mods,
-            &mut self.cast_errors,
-            &mut self.auto_repeat,
-            &mut self.trade_skill_opens,
-            &mut self.ground,
+            self.auto_repeat.as_mut(),
+            self.ground.as_mut(),
             &mut self.held_for_pick,
-            &self.area_gate,
+            (&self.area_gate, self.arena.in_arena()),
+            &mut self.press,
         );
     }
 }
@@ -578,7 +823,7 @@ fn caster_dead_refusal(
     spell_id: u32,
     def: Option<&benilla_formats::SpellDisplay>,
     self_store: Option<&crate::net::ObjectStore>,
-    cast_errors: &mut CastErrors,
+    cast_errors: &mut impl CastRefusals,
 ) -> bool {
     if !self_store.is_some_and(|s| s.0.is_dead_or_ghost())
         || def.is_some_and(|d| d.attributes & benilla_formats::ATTR_CASTABLE_WHILE_DEAD != 0)
@@ -606,13 +851,23 @@ fn send_spell_cast(
     bound_object: Option<u64>,
     // Set for a player's spell press, which parks in `held_for_pick` at the attack pick.
     hold: Option<HeldCast>,
+    // The rung the attempt enters at (below the cursor's stop or the attack pick, each run after its listeners), and the attempt's record count.
+    (from, count): (Rung, u8),
+    // The pressed spell's ranks in the player's book ([`rank_pick::Book::ranks`]), when the send's
+    // rank pick reads it.
+    ranks: Option<&[&benilla_formats::SpellDisplay]>,
     // The weapon imbue's trade-window confirm and its bound test.
     trade_confirm: (
         Option<&mut crate::ui_socket::SpellEnchantConfirm>,
         &dyn Fn(u64) -> bool,
     ),
     commands: &NetCommands,
-    self_player: &Query<(Entity, Has<crate::creature_anim::Engaged>), With<SelfPlayer>>,
+    (self_player, swing, modal, mode_auto): (
+        &Query<SelfAttack, With<SelfPlayer>>,
+        crate::creature_anim::SwingFlags,
+        Option<u32>,
+        bool,
+    ),
     spells: Option<&Spells>,
     objects: &Objects,
     items: &Items,
@@ -623,60 +878,80 @@ fn send_spell_cast(
     queued_melee: &mut crate::spell::QueuedMeleeSpell,
     cooldowns: &mut crate::spell::Cooldowns,
     spell_mods: &crate::spell::SpellModifiers,
-    cast_errors: &mut CastErrors,
     auto_repeat: &mut AutoRepeatActive,
-    trade_skill_opens: &mut crate::ui_tradeskill::TradeSkillOpens,
     ground: &mut super::targeting::SpellTargeting,
     held_for_pick: &mut HeldForPick,
-    area_gate: &crate::area::CastAreaGate,
+    // The area gate and whether the current map is an arena.
+    (area_gate, in_arena): (&crate::area::CastAreaGate, bool),
+    press: &mut crate::ui_cast::PressSignals,
 ) {
     let now = Instant::now();
     let def = spells.and_then(|s| s.catalog.get(spell_id));
+    let top = from == Rung::Top;
     // The cast attempt's first branch (ahead of every gate): an `Effect[0] == TRADE_SKILL` cast
     // never reaches the wire; the crafting window opens instead.
-    if def.is_some_and(|d| d.effects[0] == benilla_formats::SPELL_EFFECT_TRADE_SKILL) {
+    if top && def.is_some_and(|d| d.effects[0] == benilla_formats::SPELL_EFFECT_TRADE_SKILL) {
         debug!("ui_action: cast {spell_id} is a profession opener — the crafting book opens, no packet");
-        trade_skill_opens.0.push(spell_id);
+        press.trade_skill_open(spell_id);
         return;
     }
     // The re-press toggle: pressing the running auto-repeat spell cancels it. The reference does
     // this in the action-button handler, before the cast attempt is called.
-    if def.is_some_and(|d| d.auto_repeat()) && auto_repeat.0 == Some(spell_id) {
+    if top && def.is_some_and(|d| d.auto_repeat()) && auto_repeat.0 == Some(spell_id) {
         debug!("ui_action: cast {spell_id} re-pressed — auto-repeat toggles off");
-        let self_e = self_player.single().ok().map(|(e, _)| e);
-        crate::creature_anim::cancel_auto_repeat_local(self_e, auto_repeat, ecs, commands);
+        let self_e = self_player.single().ok().map(|(e, ..)| e);
+        crate::creature_anim::cancel_auto_repeat_local(
+            self_e,
+            auto_repeat,
+            ecs,
+            commands,
+            &mut *press,
+        );
         return;
     }
-    if caster_dead_refusal(spell_id, def, ctx.rel.self_store, cast_errors) {
+    if top && caster_dead_refusal(spell_id, def, ctx.rel.self_store, &mut *press) {
         return;
+    }
+    // The pending bail above the cursor's stop (`0x80d34b`, `0x80d3ce`): this caster's same spell pending ends the press silently while it cools or is on-next-swing.
+    if top {
+        let caster = ctx.self_guid.unwrap_or(0);
+        let listed =
+            pending.listed_for(spell_id, caster) || queued_melee.current() == Some(spell_id);
+        if listed
+            && (cooldowns.not_ready(spell_id, 0, def, now)
+                || def.is_some_and(|d| d.attributes & 0x404 != 0))
+        {
+            debug!("ui_action: cast {spell_id} suppressed — already pending");
+            press.pending_bail();
+            return;
+        }
     }
     // The cast attempt's targeting check leg: a new press while the cursor is up clears the word,
     // with no packet, and continues down the ladder.
-    if ground.active() {
+    if top && ground.active() {
         debug!("ui_action: cast {spell_id} supersedes the targeting cursor");
-        ground.clear();
-    }
-    // A ranged shot's record does not guard. An on-next-swing spell (`Attributes & 0x404`) queues
-    // on the melee slot ([`crate::spell::QueuedMeleeSpell`]) and does not guard either: the
-    // reference exempts an in-flight record with the 0x404 bits.
-    let on_next_swing = def.is_some_and(|d| d.on_next_swing());
-    let normal_cast = !def.is_some_and(|d| d.ranged_attack()) && !on_next_swing;
-    // Re-pressing the queued strike is the silent same-spell bail: 1.12 has no re-press-to-unqueue.
-    if on_next_swing && queued_melee.current() == Some(spell_id) {
-        debug!("ui_action: cast {spell_id} suppressed — already queued on next swing");
-        return;
-    }
-    if pending.in_flight(now) {
-        // The already-casting refusal: the same spell bails silently, another errors 0x61 "Another
-        // action is in progress". The gate reads the in-flight record's `Attributes & 0x404`, never
-        // the pressed spell's, and a guarding record is always an ordinary cast or an item use, so
-        // every press class is refused here.
-        if pending.current(now) != Some(spell_id) {
-            cast_errors.push_local(spell_id, 0x61);
+        // The targeting stop (`0x80d3ce` -> `0x809a60`).
+        let stop = ground.stop();
+        press.cursor_stop(stop);
+        // The rungs below run after the stop's listeners have.
+        if press.raises_at_step() {
+            press.ladder_rest(LadderRest {
+                spell_id,
+                commit,
+                bound_object,
+                hold,
+                candidate: ctx.selection_guid,
+                owner_casts: false,
+                count,
+                from: Rung::CursorStop,
+            });
+            return;
         }
-        debug!("ui_action: cast {spell_id} suppressed — a cast is already in flight");
-        return;
     }
+    // The rungs above the attack pick ran before it, in the attempt this resumes.
+    let above_pick = from < Rung::AttackPick;
+    // An on-next-swing spell (`Attributes & 0x404`) also queues on the melee slot ([`crate::spell::QueuedMeleeSpell`]).
+    let on_next_swing = def.is_some_and(|d| d.on_next_swing());
     // The reagent check (`0x8091d0`), before the validator: a missing totem, tool category or
     // reagent refuses with 0x78, 0x9c or 0x5c.
     let tools = totem_categories.map(|categories| crate::ui_action::ToolCheck {
@@ -684,25 +959,27 @@ fn send_spell_cast(
         items,
         commands,
     });
-    if reagent_totem_refusal(
-        spell_id,
-        def,
-        ctx.rel.self_store,
-        objects,
-        tools,
-        cast_errors,
-    ) {
+    if above_pick
+        && reagent_totem_refusal(
+            spell_id,
+            def,
+            ctx.rel.self_store,
+            objects,
+            tools,
+            &mut *press,
+        )
+    {
         return;
     }
     // The equipped-item requirement, the same search the button greying and tooltip use. It sits
     // above the crowd-control rung, so a stunned caster without the weapon is told about the
     // weapon.
-    if let Some(d) = def {
+    if let Some(d) = def.filter(|_| above_pick) {
         if let Some(store) = ctx.rel.self_store {
             if !super::usable::equipped_item_fits_cached(d, store, objects, items) {
                 let reason = super::usable::equipped_item_reason(d);
                 debug!("ui_action: cast {spell_id} refused locally — equipped item ({reason:#x})");
-                cast_errors.push_local(spell_id, reason);
+                press.push_local(spell_id, reason);
                 return;
             }
         }
@@ -712,7 +989,7 @@ fn send_spell_cast(
     // `CASTER_AURASTATE` for a warrior (class byte 1, `0x80d57d`), else `NO_COMBO_POINTS`
     // (12340's 0x16 and 0x4e, the shared table's 0x12 and 0x46). The player's aura-262
     // exemption (`0x80d56a`) is not built.
-    if let (Some(d), Some(store)) = (def, ctx.rel.self_store) {
+    if let (Some(d), Some(store), true) = (def, ctx.rel.self_store, above_pick) {
         if d.needs_combo_points() && ctx.combo_points == 0 {
             let reason = if store.0.unit_class() == Some(CLASS_WARRIOR) {
                 0x12
@@ -720,7 +997,7 @@ fn send_spell_cast(
                 0x46
             };
             debug!("ui_action: cast {spell_id} refused locally — no combo points ({reason:#x})");
-            cast_errors.push_local(spell_id, reason);
+            press.push_local(spell_id, reason);
             return;
         }
     }
@@ -728,11 +1005,26 @@ fn send_spell_cast(
     // through the attack validator, which keeps a hostile selection or selects the nearest enemy.
     // It sits above the bind and the range gate, so an acquired target out of reach reads "Out of
     // range.".
-    if let Some(held) = hold {
-        let engaged = self_player.single().is_ok_and(|(_, engaged)| engaged);
+    if let Some(held) = hold.filter(|_| above_pick) {
+        let engaged = self_player.single().is_ok_and(|(_, engaged, _)| engaged);
         if def.is_some_and(|d| d.initiates_combat()) && !engaged {
             debug!("ui_action: cast {spell_id} holds for the attack pick");
-            held_for_pick.0 = Some(held);
+            let held = HeldCast { count, ..held };
+            // The pick runs the target setter, whose signals its listeners hear before the rungs below it run (`0x80d661` -> `0x72bdb0` -> `0x524bf0`, then `0x80d6ad`).
+            if press.raises_at_step() {
+                press.attack_pick(LadderRest {
+                    spell_id,
+                    commit,
+                    bound_object,
+                    hold: Some(held),
+                    candidate: ctx.selection_guid,
+                    owner_casts: false,
+                    count,
+                    from: Rung::AttackPick,
+                });
+            } else {
+                held_for_pick.0 = Some(held);
+            }
             return;
         }
     }
@@ -778,7 +1070,7 @@ fn send_spell_cast(
                     debug!(
                     "ui_action: cast {spell_id} refused locally — unbindable target ({reason:#x})"
                 );
-                    cast_errors.push_local(spell_id, reason);
+                    press.push_local(spell_id, reason);
                     return;
                 }
                 // The cast attempt's tail after the target resolve returns false runs below the
@@ -797,7 +1089,12 @@ fn send_spell_cast(
         if bound_trade(item) {
             debug!("ui_action: cast {spell_id} on {item:#x} ends its trade window — confirm first");
             confirm.parked = Some((spell_id, item));
-            confirm.raise = true;
+            // Its signal inside the cast, after the pending cast's release (`0x80cb0f`, `0x80cb23`).
+            crate::ui_action::signals::SignalSink::fire(
+                press,
+                "END_BOUND_TRADEABLE",
+                vec![benilla_ui::script::ScriptValue::Str("spellenchant".into())],
+            );
             return;
         }
     }
@@ -808,7 +1105,7 @@ fn send_spell_cast(
             let row = spells.and_then(|s| s.ranges.get(d.range_index));
             if let Some(reason) = ctx.range.refusal(d, row, spell_mods) {
                 debug!("ui_action: cast {spell_id} refused locally — range ({reason:#x})");
-                cast_errors.push_local(spell_id, reason);
+                press.push_local(spell_id, reason);
                 return;
             }
         }
@@ -818,6 +1115,12 @@ fn send_spell_cast(
     // Not-ready: an item press queries (use-spell, entry) and refuses 0x28, a spell press queries
     // (spell, 0) and refuses 0x3c. The GCD rides the same query, matched on
     // `StartRecoveryCategory`. Local, because the server's NOT_READY fail clears the running GCD.
+    // The arena legs, the inhibit check's first (`0x739650`).
+    if let Some(reason) = def.and_then(|d| validator::cast_arena_refusal(d, in_arena)) {
+        debug!("ui_action: cast {spell_id} refused locally — the arena legs ({reason:#x})");
+        press.push_local(spell_id, reason);
+        return;
+    }
     let queried_item = match commit {
         CastCommit::Item { entry, .. } => entry,
         CastCommit::Spell | CastCommit::Pet { .. } => 0,
@@ -833,20 +1136,23 @@ fn send_spell_cast(
                     .is_some_and(|d| d.casting_cancels_autorepeat())
                 {
                     debug!("ui_action: the not-ready refusal cancels the wand repeat {cached}");
-                    let _ = commands
-                        .0
-                        .send(ClientCommand::CancelCast { spell_id: cached });
-                    let self_e = self_player.single().ok().map(|(e, _)| e);
+                    // The refusal's cancel writes count 0 (`0x8082ad`, `0x8082b1`).
+                    let _ = commands.0.send(ClientCommand::CancelCast {
+                        spell_id: cached,
+                        count: 0,
+                    });
+                    let self_e = self_player.single().ok().map(|(e, ..)| e);
                     crate::creature_anim::cancel_auto_repeat_local(
                         self_e,
                         auto_repeat,
                         ecs,
                         commands,
+                        &mut *press,
                     );
                 }
             }
         }
-        cast_errors.push_local(spell_id, commit.not_ready_reason());
+        press.push_local(spell_id, commit.not_ready_reason());
         return;
     }
     // The power gate (spells only: the item fork jumps past it): the power check `0x8017e0`
@@ -856,7 +1162,7 @@ fn send_spell_cast(
         if let (Some(d), Some(store)) = (def, ctx.rel.self_store) {
             if !super::usable::can_afford(d, store, spell_mods) {
                 debug!("ui_action: cast {spell_id} refused locally — not enough power (0x4d)");
-                cast_errors.push_local(spell_id, 0x4d);
+                press.push_local(spell_id, 0x4d);
                 return;
             }
         }
@@ -902,11 +1208,749 @@ fn send_spell_cast(
              mechanic {mechanic:?})"
         );
         match mechanic {
-            Some(m) => cast_errors.push_local_arg(spell_id, reason, m),
-            None => cast_errors.push_local(spell_id, reason),
+            Some(m) => press.push_local_arg(spell_id, reason, m),
+            None => press.push_local(spell_id, reason),
         }
         return;
     }
+    let prelude = match inhibit_legs(spell_id, def, ctx, target, spells, spell_mods, area_gate) {
+        Ok(prelude) => prelude,
+        Err((reason, arg)) => {
+            match arg {
+                Some(arg) => press.push_local_arg(spell_id, reason, arg),
+                None => press.push_local(spell_id, reason),
+            }
+            return;
+        }
+    };
+    // The place legs (`0x739650`), after the area leg.
+    if let Some(reason) = def.and_then(|d| area_gate.place_refusal(d)) {
+        debug!("ui_action: cast {spell_id} refused locally — the place leg ({reason:#x})");
+        press.push_local(spell_id, reason);
+        return;
+    }
+    // The deferred no-bind refusal: every rung passed and nothing bound.
+    if let Some(reason) = deferred_refusal {
+        debug!("ui_action: cast {spell_id} refused locally — the cast-arm tail ({reason:#x})");
+        press.push_local(spell_id, reason);
+        return;
+    }
+    // The deferred cursor entry: every rung passed, the cursor waits for its click.
+    if let Some(word) = pending_word {
+        debug!("ui_action: cast {spell_id} awaits its click — targeting cursor up ({word:#06x})");
+        ground.enter(spell_id, commit, word);
+        ground.prelude_at_commit(prelude);
+        ground.count_at_commit(count);
+        pending.mark_went(count);
+        // The cursor's arm runs the selection update (`0x80d806`), arms a focus repick
+        // (`0x80d8e5`), then runs the attempt's repeat tail (`0x80d8f6` -> `0x80d983`).
+        press.selection();
+        press.targeting_repick();
+        let tail = SendTail {
+            spell_id,
+            caster: None,
+            visuals: false,
+            attack_at: None,
+            now,
+            attempt: true,
+            count,
+        };
+        if press.raises_at_step() {
+            press.tail(tail);
+        } else {
+            finish_send(
+                tail,
+                spells,
+                objects,
+                (self_player, &*pending, swing),
+                (modal, mode_auto, true),
+                ecs,
+                commands,
+                sheath,
+                auto_repeat,
+                queued_melee,
+                cooldowns,
+                spell_mods,
+                press,
+            );
+        }
+        return;
+    }
+    if let Some(d) = def {
+        if let Ok((e, ..)) = self_player.single() {
+            if d.ranged_attack() {
+                sheath.write(crate::creature_anim::SheathRequest {
+                    entity: e,
+                    state: 2,
+                });
+            }
+        }
+    }
+    // The send's rank pick (`0x53d9d0`), first in the send: a cast at a unit the caster may assist
+    // goes out at the rank the unit can take, and everything from here names that rank.
+    let pressed = spell_id;
+    let spell_id = match (commit, target, explicit_object, item_target, ranks, spells) {
+        (CastCommit::Spell, Some(unit), None, None, Some(ranks), Some(spells)) => {
+            let is_self = ctx.self_guid == Some(unit);
+            let store = if is_self {
+                ctx.rel.self_store
+            } else {
+                ctx.rel.target_store
+            };
+            match store.filter(|_| ctx.rel.assistable(is_self)) {
+                Some(store) => {
+                    let summoner = store.0.unit_summoned_by().and_then(|g| objects.object(g));
+                    rank_pick::pick_among(spell_id, &spells.catalog, ranks, &store.0, summoner)
+                }
+                None => spell_id,
+            }
+        }
+        _ => spell_id,
+    };
+    if spell_id != pressed {
+        debug!("ui_action: cast {pressed} goes out as {spell_id}, the rank its target takes");
+    }
+    // The pending send's stand, dismount and unshift go out ahead of the cast.
+    let cancel_auras = prelude.send(commands, ecs, press);
+    // Every commit files its record (`0x80cda8`), so a `UNIT_SPELLCAST_SENT` listener reads it: the pet's caster is the pet, an item use's the item (`0x805fc0`), else the player.
+    let record = match commit {
+        CastCommit::Item {
+            entry, item_guid, ..
+        } => crate::spell::PendingRecord {
+            item: Some(entry),
+            ..crate::spell::PendingRecord::player(spell_id, count, item_guid)
+        },
+        CastCommit::Pet { caster } => crate::spell::PendingRecord {
+            pet: true,
+            ..crate::spell::PendingRecord::player(spell_id, count, caster)
+        },
+        _ => crate::spell::PendingRecord::player(spell_id, count, ctx.self_guid.unwrap_or(0)),
+    };
+    let caster = match commit {
+        CastCommit::Pet { caster } => Some(caster),
+        _ => None,
+    };
+    // Spell and item sends join the tail raising `SENT` for the active player, not the pet (`0x80b2dc` -> `0x80b348`, `0x80b514`).
+    let player_commit = !matches!(commit, CastCommit::Pet { .. });
+    let send = SendCommit {
+        cancel_auras,
+        packet: SendPacket::Attempt {
+            commit,
+            explicit_object,
+            item_target,
+            target,
+        },
+        sent: player_commit.then_some(target),
+        record,
+        on_next_swing,
+        tail: SendTail {
+            spell_id,
+            caster,
+            visuals: true,
+            attack_at: target,
+            now,
+            attempt: false,
+            count,
+        },
+        tail_at_step: player_commit,
+    };
+    pending.mark_went(count);
+    // The form drop's listeners run before the send (`0x80af88` -> `0x721d89`, `0x80b4ee`).
+    if send.waits_for_the_drop() {
+        press.send_commit(send);
+        return;
+    }
+    if let Some(tail) = commit_send(send, commands, pending, queued_melee, press) {
+        finish_send(
+            tail,
+            spells,
+            objects,
+            (self_player, &*pending, swing),
+            (modal, mode_auto, ground.script_active()),
+            ecs,
+            commands,
+            sheath,
+            auto_repeat,
+            queued_melee,
+            cooldowns,
+            spell_mods,
+            press,
+        );
+    }
+}
+
+/// The pending send's packet, built from what the ladder or the cursor's click bound.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SendPacket {
+    /// The attempt's own send: a caller-bound GameObject, the main-hand item, or the unit.
+    Attempt {
+        commit: CastCommit,
+        explicit_object: Option<u64>,
+        item_target: Option<u64>,
+        target: Option<u64>,
+    },
+    /// The targeting cursor's commit, at what its click bound.
+    Cursor {
+        commit: CastCommit,
+        bound: TargetedBind,
+    },
+}
+
+impl SendPacket {
+    /// The cast send: one targets block, two opcodes.
+    fn command(self, spell_id: u32, count: u8) -> ClientCommand {
+        match self {
+            Self::Attempt {
+                commit,
+                explicit_object,
+                item_target,
+                target,
+            } => match commit {
+                CastCommit::Spell => match (explicit_object, item_target) {
+                    // A lock opener bound by its click; the target bind's GameObject arm fills it.
+                    (Some(go_guid), _) => ClientCommand::CastSpellGameObject {
+                        count,
+                        spell_id,
+                        go_guid,
+                    },
+                    // The item leg, bound by the main-hand auto-pick.
+                    (None, Some(item_guid)) => ClientCommand::CastSpellItem {
+                        count,
+                        spell_id,
+                        item_guid,
+                    },
+                    (None, None) => ClientCommand::CastSpell {
+                        count,
+                        spell_id,
+                        target,
+                    },
+                },
+                CastCommit::Item {
+                    bag_index,
+                    slot,
+                    item_guid,
+                    on_object,
+                    ..
+                } => ClientCommand::UseItem {
+                    count,
+                    bag_index,
+                    slot,
+                    spell_id,
+                    item_guid,
+                    target: match (on_object, item_target, target) {
+                        (Some(go), _, _) => UseItemTarget::Object(go),
+                        (None, Some(item), _) => UseItemTarget::Item(item),
+                        (None, None, Some(unit)) => UseItemTarget::Unit(unit),
+                        (None, None, None) => UseItemTarget::SelfImplicit,
+                    },
+                },
+                // The pet's casts take `CastLadder::send_pet`, never this ladder.
+                CastCommit::Pet { caster } => ClientCommand::PetCastSpell {
+                    count,
+                    pet_guid: caster,
+                    spell_id,
+                    target: target.map_or(UseItemTarget::SelfImplicit, UseItemTarget::Unit),
+                },
+            },
+            Self::Cursor { commit, bound } => match commit {
+                // The same targets block under either opcode; one builder per bind. The pet's commit takes `commit_pet`.
+                CastCommit::Spell | CastCommit::Pet { .. } => match bound {
+                    TargetedBind::Dest(dest) => ClientCommand::CastSpellAtDest {
+                        count,
+                        spell_id,
+                        dest,
+                    },
+                    TargetedBind::Source(src) => ClientCommand::CastSpellAtSource {
+                        count,
+                        spell_id,
+                        src,
+                    },
+                    TargetedBind::Item(item_guid) => ClientCommand::CastSpellItem {
+                        count,
+                        spell_id,
+                        item_guid,
+                    },
+                    TargetedBind::TradeItem => {
+                        ClientCommand::CastSpellTradeItem { count, spell_id }
+                    }
+                    // The right-click OPEN_LOCK packet: the target bind's GameObject arm fills both.
+                    TargetedBind::Object(go_guid) => ClientCommand::CastSpellGameObject {
+                        count,
+                        spell_id,
+                        go_guid,
+                    },
+                    TargetedBind::Unit(unit_guid) => ClientCommand::CastSpell {
+                        count,
+                        spell_id,
+                        target: Some(unit_guid),
+                    },
+                    TargetedBind::Corpse(corpse_guid, target) => ClientCommand::CastSpellCorpse {
+                        count,
+                        spell_id,
+                        target,
+                        corpse_guid,
+                    },
+                    TargetedBind::Glyph(_) => ClientCommand::CastSpellGlyph { count, spell_id },
+                },
+                CastCommit::Item {
+                    bag_index,
+                    slot,
+                    item_guid,
+                    ..
+                } => ClientCommand::UseItem {
+                    count,
+                    bag_index,
+                    slot,
+                    spell_id,
+                    item_guid,
+                    target: bound_target(bound),
+                },
+            },
+        }
+    }
+}
+
+/// The pending send from its form drop on (`0x80324d`): the aura cancels (`0x803458`), `SENT` and the packet (`0x80b556`, `0x80b4ee`), the record and the tail, at a step after the drop's listeners.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SendCommit {
+    /// The form's auras the drop cancels, sent after its listeners; empty when the drop did not raise at a step (the prelude sent them).
+    cancel_auras: Vec<u32>,
+    packet: SendPacket,
+    /// `UNIT_SPELLCAST_SENT`'s unit, for a send that raises it.
+    sent: Option<Option<u64>>,
+    record: crate::spell::PendingRecord,
+    /// An on-next-swing spell (`Attributes & 0x404`) also queues on the melee slot.
+    on_next_swing: bool,
+    tail: SendTail,
+    /// The tail waits for `SENT`'s listeners at its own step.
+    tail_at_step: bool,
+}
+
+impl SendCommit {
+    /// The prelude's form drop raised at a step, so this waits for its listeners.
+    fn waits_for_the_drop(&self) -> bool {
+        !self.cancel_auras.is_empty()
+    }
+}
+
+/// [`SendCommit`] in place: the tail it owes now, or `None` when the tail waits at its step.
+fn commit_send(
+    send: SendCommit,
+    commands: &NetCommands,
+    pending: &mut crate::spell::PendingCast,
+    queued_melee: &mut crate::spell::QueuedMeleeSpell,
+    press: &mut crate::ui_cast::PressSignals,
+) -> Option<SendTail> {
+    for &spell_id in &send.cancel_auras {
+        let _ = commands.0.send(ClientCommand::CancelAura { spell_id });
+    }
+    let SendTail {
+        spell_id, count, ..
+    } = send.tail;
+    if let Some(target) = send.sent {
+        press.sent(spell_id, target);
+    }
+    let _ = commands.0.send(send.packet.command(spell_id, count));
+    pending.file(send.record);
+    if send.on_next_swing {
+        queued_melee.arm(spell_id, count);
+    }
+    // After `UNIT_SPELLCAST_SENT` (`0x80b556`) the rest runs at the raise's step, once its listeners have run: the start visuals (`0x80b573`) and the GCD arm (`0x80b583`).
+    if send.tail_at_step && press.raises_at_step() {
+        press.tail(send.tail);
+        return None;
+    }
+    Some(send.tail)
+}
+
+/// The send's commit at its step, after its form drop's listeners, with the `World` lent: its edges queue behind it on `ui`.
+pub(crate) fn run_send_commit(
+    In(send): In<SendCommit>,
+    mut ladder: CastLadder,
+    mut ui: ResMut<crate::ui_script::live::UiEvents>,
+) {
+    let tail = commit_send(
+        send,
+        &ladder.commands,
+        ladder.pending.as_mut(),
+        ladder.queued_melee.as_mut(),
+        &mut ladder.press,
+    );
+    if let Some(tail) = tail {
+        ladder.finish_send(tail);
+    }
+    ladder.press.defer(&mut ui);
+}
+
+/// What the cast send owes after `SENT` (`0x80b556`): the start visuals and the GCD arm (`0x80b573`, `0x80b583`), then the attempt's attack and repeat tail (`0x80d8ef`-`0x80d9fa`), each after the listeners before it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SendTail {
+    spell_id: u32,
+    /// The pet's guid for a pet commit, `None` the player.
+    caster: Option<u64>,
+    /// The trade-slot click sends with its visuals hidden (`0x80c62c`).
+    visuals: bool,
+    /// The unit the send named, which the attack tail starts the swing at.
+    attack_at: Option<u64>,
+    now: Instant,
+    /// The attempt's attack and repeat tail alone, after the GCD arm's signals.
+    attempt: bool,
+    /// The attempt's record count, which the sent cast state keeps (`0x8053cd`).
+    count: u8,
+}
+
+/// The send's tail at its step, with the `World` lent: the press's edges it raises queue behind it on `ui`.
+pub(crate) fn run_send_tail(
+    In(tail): In<SendTail>,
+    mut ladder: CastLadder,
+    mut ui: ResMut<crate::ui_script::live::UiEvents>,
+) {
+    ladder.finish_send(tail);
+    ladder.press.defer(&mut ui);
+}
+
+/// A cast attempt's rungs below a raising step, the cursor's stop (`0x80d3ce`, `0x8054f0`) or the attack pick (`0x80d661`), run after its listeners against the unit it holds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LadderRest {
+    spell_id: u32,
+    commit: CastCommit,
+    bound_object: Option<u64>,
+    hold: Option<HeldCast>,
+    candidate: Option<u64>,
+    /// A pet's cast whose owner is the unit the ladder reads (`AttributesEx6 & 0x40000`).
+    owner_casts: bool,
+    /// The attempt's record count, taken at its top (`0x80cda8`).
+    count: u8,
+    /// The rung the rest enters at.
+    from: Rung,
+}
+
+/// The attempt's rest at its step, with the `World` lent: its edges queue behind it on `ui`.
+pub(crate) fn run_ladder_rest(
+    In(rest): In<LadderRest>,
+    targeting: cast_target::CastTargeting,
+    mut ladder: CastLadder,
+    mut ui: ResMut<crate::ui_script::live::UiEvents>,
+) {
+    match rest.commit {
+        CastCommit::Pet { caster } => {
+            let ctx = targeting.pet_context(caster, rest.candidate, rest.owner_casts);
+            ladder.send_pet_from(rest.spell_id, &ctx, caster, Some(rest.count));
+        }
+        commit => {
+            let ctx = targeting.context_at(cast_target::Aim::Unit(rest.candidate));
+            ladder.send_bound(
+                rest.spell_id,
+                &ctx,
+                commit,
+                rest.bound_object,
+                rest.hold,
+                Some((rest.from, rest.count)),
+            );
+        }
+    }
+    ladder.press.defer(&mut ui);
+}
+
+/// The attack pick at its own step (`0x80d661` -> `0x72bdb0`): the setter's tail fires inside it (`0x524bf0`), the rungs below follow as a step; a failed pick ends the attempt (`0x80d67c`).
+pub(crate) fn attack_pick_step(world: &mut World, rest: LadderRest) {
+    let Some(held) = rest.hold else {
+        return;
+    };
+    let (picked, setter_rest) = crate::target::hold_setter_rest(world, |world| {
+        world.run_system_cached_with(run_attack_pick, held)
+    });
+    let picked = match picked {
+        Ok(picked) => picked,
+        Err(e) => {
+            crate::ui_cast::step_ran(Err(e), "a cast attempt's attack pick");
+            None
+        }
+    };
+    // The tail, then the setter's rest (`0x524f59`-`0x524f98`), ahead of the attempt's rest.
+    crate::target::setter_tail(world, setter_rest);
+    if let Some(unit) = picked {
+        // The rest goes on at the unit the pick bound into the attempt's guid argument (`0x80d65e`), whatever the setter's listeners select.
+        world
+            .get_resource_or_init::<crate::ui_script::live::UiEvents>()
+            .cast_edge(crate::ui_cast::CastBarEdge::LadderRest(LadderRest {
+                hold: None,
+                candidate: Some(unit),
+                ..rest
+            }));
+    }
+}
+
+/// The pick, its signals and lines queued in turn on `ui` ahead of the rest it gates.
+fn run_attack_pick(
+    In(held): In<HeldCast>,
+    mut attack: crate::ui_action::AttackPress,
+    mut ui: ResMut<crate::ui_script::live::UiEvents>,
+) -> Option<u64> {
+    attack.pick_for_cast(held, &mut crate::script_calls::StepSink(&mut ui))
+}
+
+/// The send's tail: the start visuals and the GCD arm with its signals (`0x80b573`, `0x805d70`, `0x805ec3`), then [`attempt_tail`] after those listeners when the press raises at its step.
+#[allow(clippy::too_many_arguments)]
+fn finish_send(
+    tail: SendTail,
+    spells: Option<&Spells>,
+    objects: &Objects,
+    us: MeleeUs,
+    combat: (Option<u32>, bool, bool),
+    ecs: &mut Commands,
+    commands: &NetCommands,
+    sheath: &mut MessageWriter<crate::creature_anim::SheathRequest>,
+    auto_repeat: &mut AutoRepeatActive,
+    queued_melee: &mut crate::spell::QueuedMeleeSpell,
+    cooldowns: &mut crate::spell::Cooldowns,
+    spell_mods: &crate::spell::SpellModifiers,
+    press: &mut crate::ui_cast::PressSignals,
+) {
+    let def = spells.and_then(|s| s.catalog.get(tail.spell_id));
+    if !tail.attempt {
+        let SendTail {
+            spell_id,
+            caster,
+            visuals,
+            now,
+            count,
+            ..
+        } = tail;
+        if visuals {
+            start_sent_cast(ecs, caster, spell_id, count, false);
+        }
+        // The GCD arms at send; a failed cast result clears it.
+        if let Some(d) = def {
+            let caster_fields = match caster {
+                Some(pet) => objects.object(pet),
+                None => objects.player_object(),
+            };
+            let armed =
+                cooldowns.start_gcd(spell_id, d, now, spell_mods, cast_speed(caster_fields));
+            debug!("spell: the send of {spell_id} finishes after its SENT (GCD armed: {armed})");
+            // An armed start signals after the send's events (`0x805ec3`, `0x805ed1`).
+            if armed {
+                press.cooldown_start(d.cooldown_on_event());
+                // The attempt's tail runs once the start's listeners have (`0x80d72c`).
+                if press.raises_at_step() {
+                    press.tail(SendTail {
+                        attempt: true,
+                        ..tail
+                    });
+                    return;
+                }
+            }
+        }
+    }
+    let channel = objects
+        .player_object()
+        .map_or(0, |f| f.unit_channel_spell());
+    attempt_tail(
+        tail,
+        def,
+        spells,
+        (us, channel),
+        combat,
+        ecs,
+        commands,
+        sheath,
+        auto_repeat,
+        queued_melee,
+        press,
+    );
+}
+
+/// The attempt's tail after its send: the auto-attack start (`0x80d8ef`-`0x80d983`), then the repeat arm (`0x80d99b`) or a running wand repeat's end (`0x80d9b7`-`0x80d9fa`).
+#[allow(clippy::too_many_arguments)]
+fn attempt_tail(
+    tail: SendTail,
+    def: Option<&benilla_formats::SpellDisplay>,
+    spells: Option<&Spells>,
+    (us, channel): (MeleeUs, u32),
+    (modal, mode_auto, targeting): (Option<u32>, bool, bool),
+    ecs: &mut Commands,
+    commands: &NetCommands,
+    sheath: &mut MessageWriter<crate::creature_anim::SheathRequest>,
+    auto_repeat: &mut AutoRepeatActive,
+    queued_melee: &mut crate::spell::QueuedMeleeSpell,
+    press: &mut crate::ui_cast::PressSignals,
+) {
+    let SendTail {
+        spell_id,
+        caster,
+        attack_at,
+        ..
+    } = tail;
+    let (self_player, pending, swing) = us;
+    // Both combat-entry legs gate on no active spell targeting cursor (`0x80d8ef`, `0x80d945`).
+    if !targeting {
+        // Leg 1 (`0x80d8fc`-`0x80d940`): a spell that initiates auto-attack (`0x404` or
+        // `AttributesEx & 0x200`) enters combat mode (`0x72c2b0` when `!in_melee` at `0x80d935`)
+        // and starts the melee swing (`0x6e2610` at `0x80d940`).
+        if let (Some(d), Some(guid), None) = (def, attack_at, caster) {
+            if d.initiates_auto_attack() {
+                if let Ok((e, engaged, sent)) = self_player.single() {
+                    let attacking = engaged || sent;
+                    if !attacking {
+                        debug!("ui_action: cast {spell_id} initiates auto-attack at {guid:#x}");
+                        if !mode_auto && modal.is_some() {
+                            ecs.queue(move |world: &mut World| {
+                                // `0x72c2b0` hands the enter whether the target differs from the
+                                // locked one (`0x72c2f0`-`0x72c2fa`), the exit bit's condition.
+                                let differs = world
+                                    .get_resource::<crate::target::Selection>()
+                                    .is_none_or(|s| s.guid != Some(guid));
+                                crate::auto_combat::enter(world, guid, differs);
+                            });
+                        }
+                        let read = crate::creature_anim::MeleeRead {
+                            attacking,
+                            seen: swing,
+                            cast_skip: crate::spell::cast_interrupted_by_combat(
+                                Some(pending),
+                                channel,
+                                spells,
+                            ),
+                        };
+                        crate::creature_anim::start_attack_local(
+                            e,
+                            guid,
+                            read,
+                            None,
+                            None,
+                            false,
+                            auto_repeat,
+                            sheath,
+                            ecs,
+                            commands,
+                            &mut *press,
+                        );
+                    }
+                }
+            }
+        }
+        // Leg 2 (`0x80d94e`-`0x80d97e`): casting the modal auto-ranged spell itself while not in
+        // combat mode (`0x5140e0`) presses the attack icon at its target (`0x72c2b0`).
+        if caster.is_none() && modal == Some(spell_id) {
+            if let Ok((_, engaged, sent)) = self_player.single() {
+                if !(mode_auto || engaged || sent) {
+                    ecs.queue(move |world: &mut World| {
+                        crate::ui_action::attack_icon_in_world(world, attack_at);
+                    });
+                }
+            }
+        }
+    }
+    // `AttributesEx2 & 0x20` (`0x80d983`): the caster, when it is us, repeats this spell: `START_AUTOREPEAT_SPELL`, then the melee swing ends (`0x800a2e`, `0x800a5d`).
+    if def.is_some_and(|d| d.auto_repeat()) {
+        if caster.is_none() {
+            if let Ok((e, engaged, sent)) = self_player.single() {
+                ecs.entity(e).insert(crate::creature_anim::AutoRepeatArmed);
+                auto_repeat.set(spell_id, &mut *press);
+                // The melee leave's gate: the attack-target test or the swing-sent flag (`0x6d5f8c`-`0x6d5f9c`).
+                let gate = engaged || sent || swing.sent;
+                crate::creature_anim::stop_attack_local(gate, None, ecs, queued_melee, commands);
+            }
+        }
+        return;
+    }
+    // Any other cast ends a running repeat whose spell needs a wand (`0x80d9e3`, `0x80d9ec`): the repeat cancel with its send (`0x807560`), so Auto Shot survives.
+    if let Some(cached) = auto_repeat.0 {
+        if spells
+            .and_then(|s| s.catalog.get(cached))
+            .is_some_and(|d| d.requires_wand())
+        {
+            debug!("ui_action: cast {spell_id} cancels the running wand repeat {cached}");
+            let self_e = self_player.single().ok().map(|(e, ..)| e);
+            crate::creature_anim::cancel_auto_repeat_local(
+                self_e,
+                auto_repeat,
+                ecs,
+                commands,
+                &mut *press,
+            );
+            // Then every pending record of it ends (`0x8075e2` -> `0x806440` -> `0x806200`), each naming its own count (`0x8062de`).
+            ecs.queue(move |world: &mut World| {
+                let me = world
+                    .get_resource::<crate::net::SelfGuid>()
+                    .and_then(|g| g.0);
+                let Some(me) = me else { return };
+                let Some(mut pending) = world.get_resource_mut::<crate::spell::PendingCast>()
+                else {
+                    return;
+                };
+                let records: Vec<_> = pending
+                    .release_spell(cached)
+                    .into_iter()
+                    .map(|r| (r, me))
+                    .collect();
+                crate::spell::cancel_records(world, &records, WAND_END_REASON);
+            });
+        }
+    }
+}
+
+/// The wand end's cancel reason (`0x806467`).
+const WAND_END_REASON: u8 = 0x1b;
+/// The pet's cooldown start at its cast send (`0x80ac90`'s tail, the pet as caster): its GCD into
+/// the pet bar's list, then the armed start's spellbook signals, the usable update when on hold
+/// and the pet bar's (`0x805ec3`-`0x805eda`), fired as `ecs` applies.
+pub(crate) fn start_pet_gcd(
+    ecs: &mut Commands,
+    spell_id: u32,
+    mods: crate::spell::SpellModifiers,
+    speed: f32,
+) {
+    let now = Instant::now();
+    ecs.queue(move |world: &mut World| {
+        if !world.contains_resource::<crate::ui_pet::PetBar>() {
+            return;
+        }
+        let armed = world.resource_scope(|world, mut bar: Mut<crate::ui_pet::PetBar>| {
+            let d = world
+                .get_resource::<crate::ui_action::Spells>()
+                .and_then(|s| s.catalog.get(spell_id));
+            d.and_then(|d| {
+                bar.cooldowns
+                    .start_gcd(spell_id, d, now, &mods, speed)
+                    .then(|| d.cooldown_on_event())
+            })
+        });
+        if let Some(on_hold) = armed {
+            if let Some(mut ui) = world.get_resource_mut::<crate::ui_script::live::UiEvents>() {
+                crate::ui_action::signals::cooldown_site(
+                    &mut ui,
+                    on_hold,
+                    crate::ui_action::signals::Tail::Pet,
+                );
+            }
+            crate::ui_script::live::fire_handler_events(world);
+        }
+    });
+}
+
+/// A caster's `UNIT_MOD_CAST_SPEED`, the GCD arm's haste factor (`0x805e09`); 1.0 before it streams.
+pub(crate) fn cast_speed(caster: Option<&benilla_protocol::messages::ObjectFields>) -> f32 {
+    caster.and_then(|f| f.unit_mod_cast_speed()).unwrap_or(1.0)
+}
+
+/// A local refusal: its reason and the word it names.
+type Refusal = (u8, Option<u32>);
+
+/// The cast attempt's legs after crowd control (`0x739650`), on `ctx`'s caster, ours or the pet's:
+/// mounted, seated, water, moving, form, the aura spells and the area, the first refusal ending
+/// it, else what the send does first.
+#[allow(clippy::too_many_arguments)] // the caster's facts and the tables the legs read
+fn inhibit_legs(
+    spell_id: u32,
+    def: Option<&benilla_formats::SpellDisplay>,
+    ctx: &cast_target::CastContext,
+    target: Option<u64>,
+    spells: Option<&Spells>,
+    spell_mods: &crate::spell::SpellModifiers,
+    area_gate: &crate::area::CastAreaGate,
+) -> Result<CastPrelude, Refusal> {
     // The mounted block (`0x739e8f`): unless `Attributes & 0x01000000`, a mounted caster the
     // auto-dismount check refuses reads 0x39 "You are mounted"; any other dismounts at the send.
     // The range gate runs first, so mounted and out of range reads "Out of range.".
@@ -918,8 +1962,7 @@ fn send_spell_cast(
     );
     if dismount && !ctx.auto_dismount {
         debug!("ui_action: cast {spell_id} refused locally — mounted (0x39)");
-        cast_errors.push_local(spell_id, 0x39);
-        return;
+        return Err((0x39, None));
     }
     // The seated block (`0x739650`): unless `Attributes & 0x08000000`, a seated caster the
     // auto-stand check refuses reads 0x3e "You have to be standing"; any other stands at the send.
@@ -930,16 +1973,14 @@ fn send_spell_cast(
             .is_some_and(|s| s.0.unit_stand_state() != 0);
     if stand && !ctx.auto_stand {
         debug!("ui_action: cast {spell_id} refused locally — seated (0x3e)");
-        cast_errors.push_local(spell_id, 0x3e);
-        return;
+        return Err((0x3e, None));
     }
     // The water leg: 0x50 "Cannot use while swimming" for mounts, Travel Form and food, 0x58 "Can
     // only use while swimming" for Aquatic Form. Local, because vmangos's CheckCast has no such arm
     // and would grant Aquatic Form on land.
     if let Some(reason) = validator::cast_water_refusal(ctx.self_move_flags, def) {
         debug!("ui_action: cast {spell_id} refused locally — water side ({reason:#x})");
-        cast_errors.push_local(spell_id, reason);
-        return;
+        return Err((reason, None));
     }
     // The moving leg: a cast-time press while moving refuses 0x2e. Local, because vmangos accepts
     // the cast and then interrupts it mid-bar.
@@ -952,8 +1993,7 @@ fn send_spell_cast(
         let cast_time_ms = spells.map_or(0, |s| s.cast_time_ms(d, caster_level, spell_mods));
         if validator::cast_moving_refusal(ctx.self_move_flags, cast_time_ms, def) {
             debug!("ui_action: cast {spell_id} refused locally — moving (0x2e)");
-            cast_errors.push_local(spell_id, 0x2e);
-            return;
+            return Err((0x2e, None));
         }
     }
     // The form leg (`0x72bac0`): needs-a-form always refuses, "Can't do that while shapeshifted"
@@ -977,8 +2017,7 @@ fn send_spell_cast(
             {
                 let reason = refusal.reason();
                 debug!("ui_action: cast {spell_id} refused locally — the form gate ({reason:#x})");
-                cast_errors.push_local(spell_id, reason);
-                return;
+                return Err((reason, None));
             }
             cancel_form = true;
         }
@@ -1014,157 +2053,19 @@ fn send_spell_cast(
         };
         if let Some(reason) = validator::cast_aura_refusal(d, sp, ctx.self_auras, target_auras) {
             debug!("ui_action: cast {spell_id} refused locally — an aura spell ({reason:#x})");
-            cast_errors.push_local(spell_id, reason);
-            return;
+            return Err((reason, None));
         }
     }
     // The area leg (`0x739650`), after the form and aura-state legs.
     if let Some((reason, area)) = def.and_then(|d| area_gate.refusal(d)) {
         debug!("ui_action: cast {spell_id} refused locally — the area leg ({reason:#x})");
-        match area {
-            Some(area) => cast_errors.push_local_arg(spell_id, reason, area),
-            None => cast_errors.push_local(spell_id, reason),
-        }
-        return;
+        return Err((reason, area));
     }
-    // The deferred no-bind refusal: every rung passed and nothing bound.
-    if let Some(reason) = deferred_refusal {
-        debug!("ui_action: cast {spell_id} refused locally — the cast-arm tail ({reason:#x})");
-        cast_errors.push_local(spell_id, reason);
-        return;
-    }
-    // The deferred cursor entry: every rung passed, the cursor waits for its click.
-    if let Some(word) = pending_word {
-        debug!("ui_action: cast {spell_id} awaits its click — targeting cursor up ({word:#06x})");
-        ground.enter(spell_id, commit, word);
-        ground.prelude_at_commit(prelude);
-        return;
-    }
-    // The wand handoff: a new cast cancels the running repeat only when it carries
-    // `AttributesEx3 & 0x400000` (wand Shoot 5019), so Auto Shot survives. `CMSG_CANCEL_CAST`
-    // naming it goes first, then the local cancel and its ack.
-    if let Some(cached) = auto_repeat.0 {
-        if spells
-            .and_then(|s| s.catalog.get(cached))
-            .is_some_and(|d| d.casting_cancels_autorepeat())
-        {
-            debug!("ui_action: cast {spell_id} cancels the running wand repeat {cached}");
-            let _ = commands
-                .0
-                .send(ClientCommand::CancelCast { spell_id: cached });
-            let self_e = self_player.single().ok().map(|(e, _)| e);
-            crate::creature_anim::cancel_auto_repeat_local(self_e, auto_repeat, ecs, commands);
-        }
-    }
-    if let Some(d) = def {
-        if let Ok((e, engaged)) = self_player.single() {
-            if d.ranged_attack() {
-                sheath.write(crate::creature_anim::SheathRequest {
-                    entity: e,
-                    state: 2,
-                    ceremony: false,
-                });
-            }
-            if d.auto_repeat() {
-                ecs.entity(e).insert(crate::creature_anim::AutoRepeatArmed);
-                // The autorepeat key the button's checked state reads.
-                auto_repeat.0 = Some(spell_id);
-                // The commit's StopAttack, gated only on the caster being the active player:
-                // starting a repeat ends the melee swing and its queued strike. This is where melee
-                // and auto-repeat are kept exclusive. It runs after the arm above, so it never
-                // cancels this repeat.
-                crate::creature_anim::stop_attack_local(engaged, queued_melee, commands);
-            }
-        }
-    }
-    if matches!(commit, CastCommit::Spell) {
-        crate::ui_cast::queue_sent(ecs, spell_id, target);
-    }
-    // The pending send's stand, dismount and unshift go out ahead of the cast.
-    prelude.send(commands, ecs);
-    // The cast send: one targets block, two opcodes.
-    let _ = commands.0.send(match commit {
-        CastCommit::Spell => match (explicit_object, item_target) {
-            // A lock opener bound by its click; the target bind's GameObject arm fills the block.
-            (Some(go_guid), _) => ClientCommand::CastSpellGameObject { spell_id, go_guid },
-            // The item leg, bound by the main-hand auto-pick.
-            (None, Some(item_guid)) => ClientCommand::CastSpellItem {
-                spell_id,
-                item_guid,
-            },
-            (None, None) => ClientCommand::CastSpell { spell_id, target },
-        },
-        CastCommit::Item {
-            bag_index,
-            slot,
-            item_guid,
-            on_object,
-            ..
-        } => ClientCommand::UseItem {
-            bag_index,
-            slot,
-            spell_id,
-            item_guid,
-            target: match (on_object, item_target, target) {
-                (Some(go), _, _) => UseItemTarget::Object(go),
-                (None, Some(item), _) => UseItemTarget::Item(item),
-                (None, None, Some(unit)) => UseItemTarget::Unit(unit),
-                (None, None, None) => UseItemTarget::SelfImplicit,
-            },
-        },
-        // The pet's casts take `CastLadder::send_pet`, never this ladder.
-        CastCommit::Pet { caster } => ClientCommand::PetCastSpell {
-            pet_guid: caster,
-            spell_id,
-            target: target.map_or(UseItemTarget::SelfImplicit, UseItemTarget::Unit),
-        },
-    });
-    // One in-flight id for every commit: every class is recorded, so the `modalNextSpell` test can
-    // match a ranged shot; only `normal_cast` and the item arm guard. The item arm's deadline is
-    // shorter because vmangos answers some `CMSG_USE_ITEM` legs with
-    // `SMSG_INVENTORY_CHANGE_FAILURE` and no cast result.
-    if commit.is_item() {
-        pending.arm_item(spell_id, now);
-    } else {
-        pending.arm(spell_id, now, normal_cast);
-    }
-    if on_next_swing {
-        queued_melee.arm(spell_id);
-    }
-    // The cast attempt's post-send tail: a spell that initiates auto-attack (on-next-swing `0x404`
-    // or `AttributesEx & 0x200`, not the GO-deferred Ex2 bit 20) starts the swing at its unit
-    // target (sheath snap and `CMSG_ATTACKSWING`).
-    if let (Some(d), Some(guid)) = (def, target) {
-        if d.initiates_auto_attack() {
-            if let Ok((e, engaged)) = self_player.single() {
-                // The tail's own gate (the attack lock `[player+0xc48]`, our `Engaged`) skips
-                // entirely, so a strike pressed mid-swing leaves a running repeat alone. The attack
-                // path's own test would still reach the repeat cancel; this route never gets there.
-                if !engaged {
-                    debug!("ui_action: cast {spell_id} initiates auto-attack at {guid:#x}");
-                    // No stop is in flight: the gate above guarantees the lock is clear.
-                    crate::creature_anim::start_attack_local(
-                        e,
-                        guid,
-                        engaged,
-                        false,
-                        auto_repeat,
-                        sheath,
-                        ecs,
-                        commands,
-                    );
-                }
-            }
-        }
-    }
-    // The GCD arms at send; a failed cast result clears it.
-    if let Some(d) = def {
-        cooldowns.start_gcd(spell_id, d, now, spell_mods);
-    }
+    Ok(prelude)
 }
 
 /// What the pending send does ahead of the cast (`0x80ac90`), in its order.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct CastPrelude {
     pub(crate) stand: bool,
     pub(crate) dismount: bool,
@@ -1173,19 +2074,117 @@ pub(crate) struct CastPrelude {
 }
 
 impl CastPrelude {
-    pub(crate) fn send(&self, net: &NetCommands, ecs: &mut Commands) {
+    /// Stand, dismount, then the form drop at a step, its aura cancels returned for the send's own step after the drop's listeners (`0x80324d` before `0x803458`); with no step queue they go out here.
+    #[must_use]
+    pub(crate) fn send(
+        &self,
+        net: &NetCommands,
+        ecs: &mut Commands,
+        press: &mut crate::ui_cast::PressSignals,
+    ) -> Vec<u32> {
         if self.stand {
             ecs.write_message(crate::player::StandStateRequest { state: 0 });
         }
         if self.dismount {
             debug!("ui_action: the cast dismounts first (CMSG_CANCEL_MOUNT_AURA)");
             let _ = net.0.send(ClientCommand::CancelMountAura);
+            crate::entities::queue_drop_own_mount(ecs);
         }
+        let at_step = press.raises_at_step();
         for &spell_id in &self.cancel_form {
             debug!("ui_action: the cast leaves the form first ({spell_id})");
-            let _ = net.0.send(ClientCommand::CancelAura { spell_id });
+            press.form_cancel(spell_id);
+            if !at_step {
+                let _ = net.0.send(ClientCommand::CancelAura { spell_id });
+            }
+        }
+        if at_step {
+            self.cancel_form.clone()
+        } else {
+            Vec::new()
         }
     }
+}
+
+/// The send's cast start (`0x80b573`): a caster holding no cast state takes a hidden one of the
+/// sent spell and starts its precast, ahead of the server's start (`0x8053cd`). `caster` is the
+/// pet's guid, `None` the player; `aimed` when the send flies a trajectory aim, whose instant
+/// missile cast takes no state (`0x8053d6`, set at `0x80a09a`).
+pub(crate) fn start_sent_cast(
+    ecs: &mut Commands,
+    caster: Option<u64>,
+    spell_id: u32,
+    count: u8,
+    aimed: bool,
+) {
+    ecs.queue(move |world: &mut World| {
+        let guid = caster.or(world
+            .get_resource::<crate::net::SelfGuid>()
+            .and_then(|g| g.0));
+        let Some(entity) = guid.and_then(|g| {
+            world
+                .get_resource::<crate::net::GuidIndex>()
+                .and_then(|i| i.0.get(&g).copied())
+        }) else {
+            return;
+        };
+        if world.get::<crate::creature_anim::Casting>(entity).is_some()
+            || (aimed && sends_trajectory(world, entity, spell_id))
+        {
+            return;
+        }
+        world
+            .entity_mut(entity)
+            .insert(crate::creature_anim::Casting {
+                spell_id,
+                // The state is the pending record, count and all (`0x8053cd`).
+                cast_count: count,
+                until: None,
+                listed: true,
+                hidden: true,
+            });
+        let seq = world
+            .get_resource_mut::<crate::creature_anim::PlaySeq>()
+            .map_or(0, |mut s| s.next());
+        if let Some(mut events) =
+            world.get_resource_mut::<Messages<crate::creature_anim::CastEvent>>()
+        {
+            events.write(crate::creature_anim::CastEvent {
+                entity,
+                spell_id,
+                kind: crate::creature_anim::CastEventKind::Sent,
+                cast_count: 0,
+                seq,
+            });
+        }
+    });
+}
+
+/// The trajectory mark of a flown aim (`0x80a09a`): an instant cast whose visual has a missile
+/// (`0x809fdf`, `0x80a065`).
+fn sends_trajectory(world: &World, caster: Entity, spell_id: u32) -> bool {
+    let Some(spells) = world.get_resource::<Spells>() else {
+        return false;
+    };
+    let Some(def) = spells.catalog.get(spell_id) else {
+        return false;
+    };
+    let level = world
+        .get::<crate::net::ObjectStore>(caster)
+        .and_then(|s| s.0.unit_level())
+        .unwrap_or(0);
+    let cast_ms = match world.get_resource::<crate::spell::SpellModifiers>() {
+        Some(mods) => spells.cast_time_unclamped_ms(def, level, mods),
+        None => spells.cast_time_unclamped_ms(def, level, &Default::default()),
+    };
+    let missile = world
+        .get_resource::<crate::creature_anim::SpellVisuals>()
+        .and_then(|v| {
+            v.0.stages(crate::creature_anim::spell_visual::spell_visual_id(def))
+                .map(|s| s.missile_gate != 0)
+        })
+        .unwrap_or(false);
+    cast_ms <= 0 && missile
 }
 
 #[cfg(test)]
@@ -1229,7 +2228,7 @@ mod tests {
             main_hand_item: None,
             self_auras: None,
             target_auras: None,
-            self_move_flags: 0,
+            self_move_flags: crate::creature_anim::move_flags::MoveFlags::empty(),
             auto_dismount: true,
             auto_stand: true,
             auto_unshift: true,
@@ -1249,9 +2248,9 @@ mod tests {
         world.init_resource::<crate::spell::QueuedMeleeSpell>();
         world.init_resource::<crate::spell::Cooldowns>();
         world.init_resource::<crate::spell::SpellModifiers>();
-        world.init_resource::<CastErrors>();
+        world.init_resource::<crate::ui_action::RefusalsSeen>();
+        world.init_resource::<crate::ui_cast::PressEdges>();
         world.init_resource::<AutoRepeatActive>();
-        world.init_resource::<crate::ui_tradeskill::TradeSkillOpens>();
         world.init_resource::<crate::spell::SpellTargeting>();
         world.init_resource::<crate::spell::HeldForPick>();
         // A bare World has no message storage until it is asked for.
@@ -1266,6 +2265,7 @@ mod tests {
                 ladder.send(spell_id, &ctx(), commit);
             })
             .expect("the ladder runs as a one-shot system");
+        crate::ui_cast::PressEdges::run_tails(world);
     }
 
     fn send_at_go(world: &mut World, spell_id: u32, go_guid: u64) {
@@ -1274,6 +2274,7 @@ mod tests {
                 ladder.send_at_object(spell_id, &ctx(), go_guid);
             })
             .expect("the ladder runs as a one-shot system");
+        crate::ui_cast::PressEdges::run_tails(world);
     }
 
     /// The cast attempt's dead rung: a corpse and a ghost (health 1, the `PLAYER_FLAGS` bit) are
@@ -1325,8 +2326,15 @@ mod tests {
         let leak = |pairs: &[(u16, u32)]| -> &'static ObjectStore {
             Box::leak(Box::new(ObjectStore(ObjectFields::from_pairs(pairs))))
         };
-        let corpse = leak(&[(22, 0), (28, 100)]);
-        let ghost = leak(&[(22, 1), (28, 100), (190, 0x10)]);
+        let corpse = leak(&[
+            (benilla_protocol::field::FIELD_UNIT_HEALTH, 0),
+            (benilla_protocol::field::FIELD_UNIT_MAXHEALTH, 100),
+        ]);
+        let ghost = leak(&[
+            (benilla_protocol::field::FIELD_UNIT_HEALTH, 1),
+            (benilla_protocol::field::FIELD_UNIT_MAXHEALTH, 100),
+            (benilla_protocol::field::FIELD_PLAYER_FLAGS, 0x10),
+        ]);
         let press = |world: &mut World, spell_id: u32, store: &'static ObjectStore| {
             world
                 .run_system_once(move |mut ladder: CastLadder| {
@@ -1350,7 +2358,7 @@ mod tests {
                 "{label}: a refused press never sends"
             );
             assert_eq!(
-                std::mem::take(&mut world.resource_mut::<CastErrors>().0),
+                crate::ui_action::take_refusals(&mut world),
                 vec![CastFail::local(PLAIN, 0x13)],
                 "{label}: \"You are dead\""
             );
@@ -1361,25 +2369,28 @@ mod tests {
                 .expect("one-shot");
             assert!(refused, "{label}: the Attack button stops at the same rung");
             assert_eq!(
-                std::mem::take(&mut world.resource_mut::<CastErrors>().0),
+                crate::ui_action::take_refusals(&mut world),
                 vec![CastFail::local(ATTACK, 0x13)]
             );
         }
 
         // The profession intercept comes first: the book opens, no error.
         press(&mut world, PROFESSION, ghost);
-        assert_eq!(
-            world.resource::<crate::ui_tradeskill::TradeSkillOpens>().0,
-            vec![PROFESSION]
+        assert!(
+            world
+                .resource::<crate::ui_cast::PressEdges>()
+                .waiting()
+                .contains(&crate::ui_cast::CastBarEdge::TradeSkillOpen(PROFESSION)),
+            "the open waits as the press's step"
         );
-        assert!(world.resource::<CastErrors>().0.is_empty());
+        assert!(crate::ui_action::take_refusals(&mut world).is_empty());
 
         press(&mut world, WHILE_DEAD, ghost);
         assert!(
             matches!(rx.try_recv(), Ok(ClientCommand::CastSpell { spell_id, .. }) if spell_id == WHILE_DEAD),
             "the castable-while-dead attribute waives the rung"
         );
-        assert!(world.resource::<CastErrors>().0.is_empty());
+        assert!(crate::ui_action::take_refusals(&mut world).is_empty());
     }
 
     /// The mounted block (`0x739e8f`): a mounted press the auto-dismount check allows sends
@@ -1400,9 +2411,9 @@ mod tests {
         world.insert_resource(spells);
         let seated: &'static ObjectStore =
             Box::leak(Box::new(ObjectStore(ObjectFields::from_pairs(&[
-                (22, 100),
-                (28, 100),
-                (138, 1),
+                (benilla_protocol::field::FIELD_UNIT_HEALTH, 100),
+                (benilla_protocol::field::FIELD_UNIT_MAXHEALTH, 100),
+                (benilla_protocol::field::FIELD_UNIT_BYTES_1, 1),
             ]))));
         for auto_stand in [true, false] {
             world
@@ -1421,7 +2432,7 @@ mod tests {
                 .expect("one-shot");
             world
                 .resource_mut::<crate::spell::PendingCast>()
-                .clear_if(SPELL);
+                .release_spell(SPELL);
             let cast = rx.try_iter().any(|c| {
                 matches!(
                     c,
@@ -1473,9 +2484,9 @@ mod tests {
         world.insert_resource(spells);
         let shifted: &'static ObjectStore =
             Box::leak(Box::new(ObjectStore(ObjectFields::from_pairs(&[
-                (22, 100),
-                (28, 100),
-                (164, 15 << 24),
+                (benilla_protocol::field::FIELD_UNIT_HEALTH, 100),
+                (benilla_protocol::field::FIELD_UNIT_MAXHEALTH, 100),
+                (benilla_protocol::field::FIELD_UNIT_BYTES_2, 15 << 24),
             ]))));
         let auras: &'static crate::unit_auras::UnitAuras = Box::leak(Box::new(
             crate::unit_auras::UnitAuras::of(1, &[(0, FORM_AURA, AURA_UPDATE_FLAG_CANCELABLE | 1)]),
@@ -1496,9 +2507,10 @@ mod tests {
                     ladder.send(SPELL, &shifted_ctx, CastCommit::Spell);
                 })
                 .expect("one-shot");
+            crate::ui_cast::PressEdges::run_tails(&mut world);
             world
                 .resource_mut::<crate::spell::PendingCast>()
-                .clear_if(SPELL);
+                .release_spell(SPELL);
             let sent: Vec<ClientCommand> = rx.try_iter().collect();
             if auto_unshift {
                 assert!(matches!(
@@ -1561,11 +2573,11 @@ mod tests {
         world.insert_resource(spells);
         let store: &'static ObjectStore =
             Box::leak(Box::new(ObjectStore(ObjectFields::from_pairs(&[
-                (22, 100),
-                (28, 100),
-                (131, 15374),
-                (132, 49),
-                (164, FORM << 24),
+                (benilla_protocol::field::FIELD_UNIT_HEALTH, 100),
+                (benilla_protocol::field::FIELD_UNIT_MAXHEALTH, 100),
+                (benilla_protocol::field::FIELD_UNIT_DISPLAYID, 15374),
+                (benilla_protocol::field::FIELD_UNIT_NATIVEDISPLAYID, 49),
+                (benilla_protocol::field::FIELD_UNIT_BYTES_2, FORM << 24),
             ]))));
         let auras: &'static crate::unit_auras::UnitAuras = Box::leak(Box::new(
             crate::unit_auras::UnitAuras::of(1, &[(0, FORM_AURA, AURA_UPDATE_FLAG_CANCELABLE | 1)]),
@@ -1584,6 +2596,7 @@ mod tests {
                 ladder.send(MOUNT, &form_ctx, CastCommit::Spell);
             })
             .expect("one-shot");
+        crate::ui_cast::PressEdges::run_tails(&mut world);
         let sent: Vec<ClientCommand> = rx.try_iter().collect();
         assert!(matches!(
             sent.as_slice(),
@@ -1627,8 +2640,8 @@ mod tests {
         world.insert_resource(spells);
         let mounted: &'static ObjectStore =
             Box::leak(Box::new(ObjectStore(ObjectFields::from_pairs(&[
-                (22, 100),
-                (28, 100),
+                (benilla_protocol::field::FIELD_UNIT_HEALTH, 100),
+                (benilla_protocol::field::FIELD_UNIT_MAXHEALTH, 100),
                 (FIELD_UNIT_MOUNTDISPLAYID, 2410),
             ]))));
         let press = |world: &mut World, spell_id: u32, auto_dismount: bool| {
@@ -1648,7 +2661,7 @@ mod tests {
                 .expect("one-shot");
             world
                 .resource_mut::<crate::spell::PendingCast>()
-                .clear_if(spell_id);
+                .release_spell(spell_id);
             rx.try_iter().collect::<Vec<ClientCommand>>()
         };
 
@@ -1666,14 +2679,14 @@ mod tests {
             ),
             "the dismount goes first: {sent:?}"
         );
-        assert!(world.resource::<CastErrors>().0.is_empty());
+        assert!(crate::ui_action::take_refusals(&mut world).is_empty());
 
         assert!(
             press(&mut world, PLAIN, false).is_empty(),
             "refused, no packet"
         );
         assert_eq!(
-            std::mem::take(&mut world.resource_mut::<CastErrors>().0),
+            crate::ui_action::take_refusals(&mut world),
             vec![CastFail::local(PLAIN, 0x39)],
             "\"You are mounted\""
         );
@@ -1708,6 +2721,7 @@ mod tests {
             &gcd,
             Instant::now(),
             &crate::spell::SpellModifiers::default(),
+            1.0,
         );
         let keeps = |world: &mut World| {
             world
@@ -1728,40 +2742,104 @@ mod tests {
         assert!(!other, "another spell's cast does not guard this one");
     }
 
-    /// A mashed chest opener goes out once as the GameObject block; the re-click is the reference's
-    /// silent same-spell bail, with no packet and no red line.
+    /// A mashed opener with nothing cooling sends again (`0x80d36d` reads 0, `0x80d379` clear), and a different spell mid-opener too, with no local `0x61`.
     #[test]
-    fn a_mashed_gameobject_opener_never_ships_the_duplicate() {
+    fn a_mashed_opener_with_nothing_cooling_sends_again() {
         const OPENING: u32 = 6478;
         const CHEST: u64 = 0xF110_0000_0000_1234;
         let (mut world, rx) = world();
-
+        let opener = |rx: &Receiver<ClientCommand>| {
+            rx.try_iter()
+                .filter(|c| matches!(c, ClientCommand::CastSpellGameObject { spell_id, go_guid, .. } if *spell_id == OPENING && *go_guid == CHEST))
+                .count()
+        };
         send_at_go(&mut world, OPENING, CHEST);
-        assert!(
-            matches!(
-                rx.try_recv(),
-                Ok(ClientCommand::CastSpellGameObject { spell_id, go_guid })
-                    if spell_id == OPENING && go_guid == CHEST
-            ),
-            "the first click commits as a GameObject-targeted cast and arms the one inflight id"
-        );
-
+        assert_eq!(opener(&rx), 1);
         send_at_go(&mut world, OPENING, CHEST);
-        assert!(rx.try_recv().is_err(), "no duplicate on the wire");
-        assert!(
-            world.resource::<CastErrors>().0.is_empty(),
-            "the same spell's re-press is the reference's SILENT bail, not \"Another \
-             action is in progress\""
+        assert_eq!(opener(&rx), 1, "the re-click goes out");
+        send(&mut world, MOUNT, CastCommit::Spell);
+        assert!(rx.try_iter().any(|c| matches!(
+            c,
+            ClientCommand::CastSpell {
+                spell_id: MOUNT,
+                ..
+            }
+        )));
+        assert!(crate::ui_action::take_refusals(&mut world).is_empty());
+        assert_eq!(
+            world
+                .resource::<crate::spell::PendingCast>()
+                .records()
+                .len(),
+            3,
+            "one record per send"
         );
+    }
 
-        // A different cast mid-opener is the loud refusal.
+    /// The same spell pending while it cools down ends the press silently (`0x80d34b`, `0x80d36d`): no packet, no line, the bail's sound edge alone (`0x80d385`).
+    #[test]
+    fn the_same_spell_pending_and_cooling_bails_silently() {
+        let (mut world, rx) = world();
+        world
+            .resource_mut::<crate::spell::PendingCast>()
+            .arm(MOUNT, 1);
+        world
+            .resource_mut::<crate::spell::Cooldowns>()
+            .start_recovery(MOUNT, 30_000, Instant::now());
+        send(&mut world, MOUNT, CastCommit::Spell);
+        assert!(rx.try_recv().is_err(), "no packet");
+        assert!(crate::ui_action::take_refusals(&mut world).is_empty());
+        assert_eq!(
+            world.resource::<crate::ui_cast::PressEdges>().waiting(),
+            [crate::ui_cast::CastBarEdge::PendingBail]
+        );
+    }
+
+    /// Cooling with nothing pending is the validator's not-ready rung, below the bail: `0x3c`.
+    #[test]
+    fn cooling_with_nothing_pending_reaches_the_not_ready_rung() {
+        let (mut world, rx) = world();
+        world
+            .resource_mut::<crate::spell::PendingCast>()
+            .arm(HEARTHSTONE, 1);
+        world
+            .resource_mut::<crate::spell::Cooldowns>()
+            .start_recovery(MOUNT, 30_000, Instant::now());
         send(&mut world, MOUNT, CastCommit::Spell);
         assert!(rx.try_recv().is_err());
         assert_eq!(
-            world.resource::<CastErrors>().0,
-            vec![CastFail::local(MOUNT, 0x61)],
-            "a different spell mid-cast still errors 0x61"
+            crate::ui_action::take_refusals(&mut world),
+            vec![CastFail::local(MOUNT, 0x3c)],
+            "a different spell pending is no bail; the cooldown refuses it"
         );
+    }
+
+    /// An answer naming another id releases nothing (`0x805180` keys on spell and count): the old record stays, and blocks no other spell.
+    #[test]
+    fn an_answer_naming_another_id_leaves_the_record_and_blocks_nothing() {
+        const SENT_RANK: u32 = 1461;
+        const CAST_RANK: u32 = 1459;
+        let (mut world, rx) = world();
+        world
+            .resource_mut::<crate::spell::PendingCast>()
+            .arm(SENT_RANK, 7);
+        assert_eq!(
+            world
+                .resource_mut::<crate::spell::PendingCast>()
+                .release(CAST_RANK, 7),
+            None
+        );
+        send(&mut world, MOUNT, CastCommit::Spell);
+        assert!(rx.try_iter().any(|c| matches!(
+            c,
+            ClientCommand::CastSpell {
+                spell_id: MOUNT,
+                ..
+            }
+        )));
+        assert!(world
+            .resource::<crate::spell::PendingCast>()
+            .listed_for(SENT_RANK, 0));
     }
 
     // ── Melee and auto-repeat exclusion ──
@@ -1770,6 +2848,7 @@ mod tests {
     // cancels the running repeat.
 
     const AUTO_SHOT: u32 = 75;
+    const SHOOT: u32 = 5019;
     const RAPTOR_STRIKE: u32 = 2973;
     const SERPENT_STING: u32 = 1978;
     const EVISCERATE: u32 = 2098;
@@ -1806,9 +2885,19 @@ mod tests {
             attributes_ex: 0x0010_0200,
             ..Default::default()
         };
+        // Wand Shoot: auto-repeat, its equipped item a wand (class 2, subclass 19).
+        let shoot = benilla_formats::SpellDisplay {
+            targets: 0x2,
+            attributes: 0x2,
+            attributes_ex2: 0x20,
+            equipped_item_class: 2,
+            equipped_item_subclass_mask: 1 << 19,
+            ..Default::default()
+        };
         Spells {
             catalog: benilla_formats::SpellCatalog::from_displays(HashMap::from([
                 (AUTO_SHOT, auto_shot),
+                (SHOOT, shoot),
                 (RAPTOR_STRIKE, raptor_strike),
                 (SERPENT_STING, serpent_sting),
                 (EVISCERATE, eviscerate),
@@ -1817,38 +2906,203 @@ mod tests {
         }
     }
 
-    /// Every commit is recorded, but a ranged shot does not guard: it must not refuse the next
-    /// press with `0x61`.
+    const SENDER: u64 = 0x10;
+
+    /// [`world`] with the player streamed in and the cast edges stored.
+    fn sender_world() -> (World, Receiver<ClientCommand>, Entity) {
+        let (mut world, rx) = world();
+        world.init_resource::<Messages<crate::creature_anim::CastEvent>>();
+        world.init_resource::<crate::creature_anim::PlaySeq>();
+        let me = world.spawn(SelfPlayer).id();
+        world.insert_resource(crate::net::SelfGuid(Some(SENDER)));
+        world
+            .resource_mut::<crate::net::GuidIndex>()
+            .0
+            .insert(SENDER, me);
+        (world, rx, me)
+    }
+
+    fn sent_edges(world: &mut World) -> Vec<(u32, crate::creature_anim::CastEventKind)> {
+        world
+            .resource_mut::<Messages<crate::creature_anim::CastEvent>>()
+            .drain()
+            .map(|e| (e.spell_id, e.kind))
+            .collect()
+    }
+
+    /// The send's cast start (`0x80b573`): a caster with no cast state takes a hidden one of the
+    /// sent spell and starts its precast; one already holding a state keeps it, and no edge plays
+    /// (`0x8053cd`).
     #[test]
-    fn a_committed_ranged_shot_is_recorded_but_does_not_guard() {
+    fn a_sent_cast_takes_the_free_cast_state_hidden_and_starts_its_precast() {
+        use crate::creature_anim::{CastEventKind, Casting};
+        let (mut world, _rx, me) = sender_world();
+        send(&mut world, MOUNT, CastCommit::Spell);
+        let held = *world.get::<Casting>(me).expect("the send set the state");
+        assert_eq!(
+            (held.spell_id, held.hidden, held.listed),
+            (MOUNT, true, true)
+        );
+        assert_eq!(sent_edges(&mut world), [(MOUNT, CastEventKind::Sent)]);
+
+        world.insert_resource(crate::spell::PendingCast::default());
+        send(&mut world, HEARTHSTONE, CastCommit::Spell);
+        assert_eq!(
+            world.get::<Casting>(me).map(|c| c.spell_id),
+            Some(MOUNT),
+            "a held state stays"
+        );
+        assert!(sent_edges(&mut world).is_empty(), "and no precast plays");
+    }
+
+    /// The trade-slot click sends with its visuals hidden (`0x80c62c`): no state, no precast.
+    /// Another cursor commit takes the state as a press does.
+    #[test]
+    fn the_trade_slot_send_hides_its_visuals() {
+        use crate::creature_anim::Casting;
+        let (mut world, _rx, me) = sender_world();
+        let commit = |world: &mut World, bound: TargetedBind| {
+            world.insert_resource(crate::spell::PendingCast::default());
+            world
+                .run_system_once(move |mut ladder: CastLadder| {
+                    ladder.commit_targeted(MOUNT, CastCommit::Spell, bound);
+                })
+                .expect("the tail runs as a one-shot system");
+            crate::ui_cast::PressEdges::run_tails(world);
+        };
+        commit(&mut world, TargetedBind::TradeItem);
+        assert!(world.get::<Casting>(me).is_none());
+        assert!(sent_edges(&mut world).is_empty());
+        commit(&mut world, TargetedBind::Glyph(0));
+        assert!(world.get::<Casting>(me).is_some_and(|c| c.hidden));
+    }
+
+    /// A pet cast that flies an aim starts no GCD at its commit: a held one is sent only at its
+    /// animation's release (`0x809f80` returns before `0x80ac90`'s cooldown start), so the GCD
+    /// waits for the trajectory send, which starts it there. A plain pet cast starts it at once.
+    #[test]
+    fn a_pet_cast_that_flies_an_aim_starts_its_gcd_at_its_send_not_its_commit() {
+        use std::collections::HashMap;
+        const AIM: u32 = 66456;
+        const PLAIN: u32 = 900;
+        const PET: u64 = 0x2A;
+        let gcd = |flies_aim| benilla_formats::SpellDisplay {
+            flies_aim,
+            start_recovery_category: 133,
+            start_recovery_ms: 1500,
+            ..Default::default()
+        };
+        let (mut world, rx, _me) = sender_world();
+        let mut spells = Spells::empty_for_tests();
+        spells.catalog = benilla_formats::SpellCatalog::from_displays(HashMap::from([
+            (AIM, gcd(true)),
+            (PLAIN, gcd(false)),
+        ]));
+        world.insert_resource(spells);
+        world.init_resource::<crate::ui_pet::PetBar>();
+        world.init_resource::<crate::vehicle::TrajectoryCasts>();
+        let ready = |world: &World, spell_id: u32| {
+            let def = world.resource::<Spells>().catalog.get(spell_id);
+            !world
+                .resource::<crate::ui_pet::PetBar>()
+                .cooldowns
+                .not_ready(spell_id, 0, def, Instant::now())
+        };
+        let commit = |world: &mut World, spell_id: u32| {
+            world
+                .run_system_once(move |mut ladder: CastLadder| {
+                    ladder.commit_pet(spell_id, PET, UseItemTarget::SelfImplicit, 1);
+                })
+                .expect("one-shot");
+        };
+
+        commit(&mut world, AIM);
+        assert_eq!(
+            world.resource::<crate::vehicle::TrajectoryCasts>().0.len(),
+            1,
+            "the aimed cast goes to the trajectory send"
+        );
+        assert!(ready(&world, AIM), "and its commit starts no GCD");
+
+        world
+            .run_system_once(|mut ecs: Commands| {
+                start_pet_gcd(&mut ecs, AIM, Default::default(), 1.0);
+            })
+            .expect("one-shot");
+        assert!(!ready(&world, AIM), "the send starts it");
+
+        world.insert_resource(crate::ui_pet::PetBar::default());
+        commit(&mut world, PLAIN);
+        assert!(
+            rx.try_iter().any(
+                |c| matches!(c, ClientCommand::PetCastSpell { spell_id, .. } if spell_id == PLAIN)
+            ),
+            "a plain pet cast is sent at its commit"
+        );
+        assert!(!ready(&world, PLAIN), "with its GCD");
+    }
+
+    /// A flown aim marks an instant cast whose visual has a missile as a trajectory cast, which
+    /// takes no state at the send (`0x80a09a`, `0x8053d6`); sent plain, or with no missile, it
+    /// does.
+    #[test]
+    fn a_flown_instant_missile_aim_takes_no_state_at_the_send() {
+        use crate::creature_anim::Casting;
+        use std::collections::HashMap;
+        const AIM: u32 = 900;
+        const VISUAL: u32 = 77;
+        let (mut world, _rx, me) = sender_world();
+        let flown = |cast_index: u32| benilla_formats::SpellDisplay {
+            visual: VISUAL,
+            flies_aim: true,
+            casting_time_index: cast_index,
+            ..Default::default()
+        };
+        let mut visuals = HashMap::new();
+        visuals.insert(
+            VISUAL,
+            benilla_formats::VisualStages {
+                missile_gate: 1,
+                ..Default::default()
+            },
+        );
+        world.insert_resource(crate::creature_anim::SpellVisuals(
+            benilla_formats::SpellVisualCatalog::from_tables(visuals, HashMap::new()),
+        ));
+        let mut spells = Spells::empty_for_tests();
+        spells.catalog =
+            benilla_formats::SpellCatalog::from_displays(HashMap::from([(AIM, flown(0))]));
+        world.insert_resource(spells);
+        let start = |world: &mut World, aimed: bool| {
+            world.entity_mut(me).remove::<Casting>();
+            world
+                .run_system_once(move |mut ecs: Commands| {
+                    start_sent_cast(&mut ecs, None, AIM, 1, aimed);
+                })
+                .expect("one-shot");
+            world.get::<Casting>(me).is_some()
+        };
+        assert!(!start(&mut world, true), "a trajectory cast holds no state");
+        assert!(start(&mut world, false), "sent plain, it does");
+        let mut no_missile = world.resource_mut::<crate::creature_anim::SpellVisuals>();
+        no_missile.0 = benilla_formats::SpellVisualCatalog::from_tables(
+            HashMap::from([(VISUAL, Default::default())]),
+            HashMap::new(),
+        );
+        assert!(start(&mut world, true), "no missile, no trajectory mark");
+    }
+
+    /// Every commit files its record on the pending list (`0x80cda8`), a ranged shot and an on-next-swing strike included, so the cast result's `modalNextSpell` test finds it.
+    #[test]
+    fn every_commit_files_its_record() {
         let (mut world, _rx) = combat_world(false);
         send_at(&mut world, SERPENT_STING, MOB);
-        let now = Instant::now();
         let pending = world.resource::<crate::spell::PendingCast>();
-        assert_eq!(
-            pending.committed(now),
-            Some(SERPENT_STING),
-            "the shot we just sent is the committed cast — this is what the reference reads"
-        );
-        assert!(
-            !pending.in_flight(now),
-            "...and it does not occupy the refusal: a shot must not block the next press"
-        );
-        assert_eq!(
-            pending.current(now),
-            None,
-            "...nor light the in-flight ring the ordinary casts drive"
-        );
-
-        // An on-next-swing strike is recorded too.
+        assert_eq!(pending.committed(), Some(SERPENT_STING));
         let (mut world, _rx) = combat_world(false);
         send_at(&mut world, RAPTOR_STRIKE, MOB);
         let pending = world.resource::<crate::spell::PendingCast>();
-        assert_eq!(
-            pending.committed(Instant::now()),
-            Some(RAPTOR_STRIKE),
-            "an on-next-swing strike is committed too"
-        );
+        assert_eq!(pending.committed(), Some(RAPTOR_STRIKE));
     }
 
     /// The chained Auto Shot passes every rung after the sting: the sting's GCD is running, but
@@ -1874,36 +3128,40 @@ mod tests {
         );
     }
 
-    /// A shot pressed mid-cast meets the reference's `0x61` like any press (the gate reads the
-    /// in-flight record's attributes), and the cast keeps its guard.
+    /// A different spell pending sends (`0x80d34b` tests the pressed spell alone): no local `0x61`, and the pending cast keeps its record.
     #[test]
-    fn a_shot_pressed_mid_cast_is_refused_and_the_cast_keeps_its_guard() {
+    fn a_shot_pressed_while_another_spell_is_pending_goes_out() {
         const FROSTBOLT: u32 = 116;
         let (mut world, rx) = combat_world(false);
         world
             .resource_mut::<crate::spell::PendingCast>()
-            .arm(FROSTBOLT, Instant::now(), true);
+            .arm(FROSTBOLT, 1);
 
         send_at(&mut world, AUTO_SHOT, MOB);
 
-        assert!(rx.try_recv().is_err(), "nothing goes out on the wire");
-        assert_eq!(
-            world.resource::<CastErrors>().0,
-            vec![CastFail::local(AUTO_SHOT, 0x61)],
-            "a different spell mid-cast is \"Another action is in progress\", whatever its class"
+        assert!(
+            rx.try_iter().any(
+                |c| matches!(c, ClientCommand::CastSpell { spell_id, .. } if spell_id == AUTO_SHOT)
+            ),
+            "the shot goes out"
         );
-        assert_eq!(
-            world
-                .resource::<crate::spell::PendingCast>()
-                .current(Instant::now()),
-            Some(FROSTBOLT),
-            "the Frostbolt still holds the guard"
-        );
-        assert_eq!(
-            world.resource::<AutoRepeatActive>().0,
-            None,
-            "and the refused shot armed no repeat"
-        );
+        assert!(crate::ui_action::take_refusals(&mut world).is_empty());
+        assert!(world
+            .resource::<crate::spell::PendingCast>()
+            .listed_for(FROSTBOLT, 0));
+    }
+
+    /// The press the attempt holds at its attack pick: its pick step waiting, or the harness's hold.
+    fn held_at_pick(world: &mut World) -> Option<HeldCast> {
+        let step = world
+            .resource_mut::<crate::ui_cast::PressEdges>()
+            .take_steps()
+            .into_iter()
+            .find_map(|e| match e {
+                crate::ui_cast::CastBarEdge::AttackPick(rest) => rest.hold,
+                _ => None,
+            });
+        step.or_else(|| world.resource_mut::<HeldForPick>().0.take())
     }
 
     /// [`world`] plus the catalog and the self player; `engaged` mirrors the attack lock
@@ -1928,6 +3186,7 @@ mod tests {
                 ladder.send(spell_id, &ctx, CastCommit::Spell);
             })
             .expect("the ladder runs as a one-shot system");
+        crate::ui_cast::PressEdges::run_tails(world);
     }
 
     /// The cast attempt's attack pick: a press of a spell stops there, above the bind, for its
@@ -1939,20 +3198,22 @@ mod tests {
             world
                 .run_system_once(move |mut ladder: CastLadder| {
                     ladder.send_spell(spell_id, &ctx(), None);
-                    ladder.take_held()
                 })
-                .expect("the ladder runs as a one-shot system")
+                .expect("the ladder runs as a one-shot system");
+            held_at_pick(world)
         };
         let (mut world, rx) = combat_world(false);
+        let count = world.resource::<crate::spell::PendingCast>().next_count();
         assert_eq!(
             press(&mut world, RAPTOR_STRIKE),
             Some(HeldCast {
                 spell_id: RAPTOR_STRIKE,
-                passed: None
+                passed: None,
+                count,
             })
         );
         assert!(rx.try_recv().is_err(), "a held press sends nothing");
-        assert!(world.resource::<CastErrors>().0.is_empty());
+        assert!(crate::ui_action::take_refusals(&mut world).is_empty());
         assert_eq!(
             press(&mut world, SERPENT_STING),
             None,
@@ -1973,29 +3234,29 @@ mod tests {
     #[test]
     fn the_rungs_above_the_attack_pick_refuse_before_it() {
         use benilla_protocol::ObjectFields;
+        // The same on-next-swing spell pending bails silently above the pick (`0x80d379`).
         let (mut world, rx) = combat_world(false);
         world
             .resource_mut::<crate::spell::PendingCast>()
-            .arm(SERPENT_STING, Instant::now(), true);
-        let held = world
+            .arm(RAPTOR_STRIKE, 1);
+        world
             .run_system_once(|mut ladder: CastLadder| {
                 ladder.send_spell(RAPTOR_STRIKE, &ctx(), None);
-                ladder.take_held()
             })
             .expect("the ladder runs as a one-shot system");
-        assert_eq!(held, None, "in flight");
-        assert_eq!(
-            world.resource::<CastErrors>().0,
-            vec![CastFail::local(RAPTOR_STRIKE, 0x61)]
-        );
+        assert_eq!(held_at_pick(&mut world), None, "pending");
+        assert!(crate::ui_action::take_refusals(&mut world).is_empty());
         assert!(rx.try_recv().is_err());
 
-        // `UNIT_FIELD_BYTES_0` (field 36) byte 1 is the class; the context banks no points.
+        // `UNIT_FIELD_BYTES_0` byte 1 is the class; the context banks no points.
         for (class, reason) in [(4u32, 0x46), (11, 0x46), (1, 0x12)] {
             let (mut world, rx) = combat_world(false);
-            let held = world
+            world
                 .run_system_once(move |mut ladder: CastLadder| {
-                    let me = crate::net::ObjectStore(ObjectFields::from_pairs(&[(36, class << 8)]));
+                    let me = crate::net::ObjectStore(ObjectFields::from_pairs(&[(
+                        benilla_protocol::field::FIELD_UNIT_BYTES_0,
+                        class << 8,
+                    )]));
                     let ctx = cast_target::CastContext {
                         rel: cast_target::TargetRelations {
                             self_store: Some(&me),
@@ -2004,12 +3265,15 @@ mod tests {
                         ..ctx()
                     };
                     ladder.send_spell(EVISCERATE, &ctx, None);
-                    ladder.take_held()
                 })
                 .expect("the ladder runs as a one-shot system");
-            assert_eq!(held, None, "class {class}: no combo points");
             assert_eq!(
-                world.resource::<CastErrors>().0,
+                held_at_pick(&mut world),
+                None,
+                "class {class}: no combo points"
+            );
+            assert_eq!(
+                crate::ui_action::take_refusals(&mut world),
                 vec![CastFail::local(EVISCERATE, reason)],
                 "class {class}"
             );
@@ -2017,28 +3281,27 @@ mod tests {
         }
     }
 
-    /// The commit's StopAttack: `CMSG_ATTACKSTOP`, then the queued-cast cancel hands the queued
-    /// strike to the cast cancel (`dl=1`) and its `CMSG_CANCEL_CAST`.
+    /// The shot goes out first (`0x80d727`), then the repeat arm ends the swing (`0x80d99b` -> `0x800a5d`): `CMSG_ATTACKSTOP`, then the strike's cancel with its own count (`0x8062de`).
     #[test]
     fn an_auto_repeat_press_stops_the_attack_and_takes_the_queued_strike_with_it() {
         let (mut world, rx) = combat_world(true);
         world
             .resource_mut::<crate::spell::QueuedMeleeSpell>()
-            .arm(RAPTOR_STRIKE);
+            .arm(RAPTOR_STRIKE, 7);
 
         send_at(&mut world, AUTO_SHOT, MOB);
 
         assert!(
-            matches!(rx.try_recv(), Ok(ClientCommand::AttackStop)),
-            "the auto-repeat arm calls StopAttack before the cast leaves"
-        );
-        assert!(
-            matches!(rx.try_recv(), Ok(ClientCommand::CancelCast { spell_id }) if spell_id == RAPTOR_STRIKE),
-            "the StopAttack tail cancels the queued strike by id"
-        );
-        assert!(
             matches!(rx.try_recv(), Ok(ClientCommand::CastSpell { spell_id, .. }) if spell_id == AUTO_SHOT),
-            "and then the shot itself commits"
+            "the shot commits first"
+        );
+        assert!(
+            matches!(rx.try_recv(), Ok(ClientCommand::AttackStop)),
+            "then the repeat arm's StopAttack"
+        );
+        assert!(
+            matches!(rx.try_recv(), Ok(ClientCommand::CancelCast { spell_id, count: 7 }) if spell_id == RAPTOR_STRIKE),
+            "the StopAttack tail cancels the queued strike with its record's count"
         );
         assert_eq!(
             world.resource::<crate::spell::QueuedMeleeSpell>().current(),
@@ -2047,14 +3310,126 @@ mod tests {
         );
     }
 
-    /// The reference's early-out (not attacking and `[+0xc50] == 0`): with no swing running nothing
-    /// is sent and the queued strike survives.
+    /// The repeat arm waits for the send's tail after `SENT`'s listeners (`0x80d727`, `0x80d99b`): the ladder leaves the repeat unset and `START_AUTOREPEAT_SPELL` unraised.
+    #[test]
+    fn the_repeat_arm_waits_for_the_sends_tail() {
+        let (mut world, rx) = combat_world(false);
+        world
+            .run_system_once(|mut ladder: CastLadder| {
+                let ctx = cast_target::CastContext {
+                    selection_guid: Some(MOB),
+                    ..ctx()
+                };
+                ladder.send(AUTO_SHOT, &ctx, CastCommit::Spell);
+            })
+            .expect("the ladder runs as a one-shot system");
+        assert!(
+            matches!(rx.try_recv(), Ok(ClientCommand::CastSpell { spell_id, .. }) if spell_id == AUTO_SHOT)
+        );
+        assert_eq!(
+            world.resource::<AutoRepeatActive>().0,
+            None,
+            "unset at SENT"
+        );
+        let edges = world
+            .resource::<crate::ui_cast::PressEdges>()
+            .waiting()
+            .to_vec();
+        assert!(
+            matches!(
+                edges.first(),
+                Some(crate::ui_cast::CastBarEdge::Sent { .. })
+            ),
+            "{edges:?}"
+        );
+        assert!(
+            !edges.iter().any(|e| matches!(
+                e,
+                crate::ui_cast::CastBarEdge::Signal("START_AUTOREPEAT_SPELL")
+            )),
+            "{edges:?}"
+        );
+        crate::ui_cast::PressEdges::run_tails(&mut world);
+        assert_eq!(world.resource::<AutoRepeatActive>().0, Some(AUTO_SHOT));
+        let raised = world
+            .resource::<crate::ui_script::live::UiEvents>()
+            .cast_edges();
+        assert!(
+            raised.iter().any(|e| matches!(
+                e,
+                crate::ui_cast::CastBarEdge::Signal("START_AUTOREPEAT_SPELL")
+            )),
+            "{raised:?}"
+        );
+    }
+
+    /// A cast over a wand repeat sends, then cancels the repeat (`0x80d9fa` -> `0x807560`), with no `CMSG_CANCEL_CAST` when no record of it is pending; Auto Shot survives.
+    #[test]
+    fn a_cast_over_a_wand_repeat_cancels_it_after_the_send() {
+        let (mut world, rx) = combat_world(false);
+        world.resource_mut::<AutoRepeatActive>().0 = Some(SHOOT);
+        send_at(&mut world, SERPENT_STING, MOB);
+        let sent: Vec<ClientCommand> = rx.try_iter().collect();
+        assert!(
+            matches!(sent.first(), Some(ClientCommand::CastSpell { spell_id, .. }) if *spell_id == SERPENT_STING),
+            "{sent:?}"
+        );
+        assert!(
+            matches!(sent.get(1), Some(ClientCommand::CancelAutoRepeat)),
+            "{sent:?}"
+        );
+        assert!(
+            !sent
+                .iter()
+                .any(|c| matches!(c, ClientCommand::CancelCast { .. })),
+            "{sent:?}"
+        );
+        assert_eq!(world.resource::<AutoRepeatActive>().0, None);
+
+        let (mut world, rx) = combat_world(false);
+        world.resource_mut::<AutoRepeatActive>().0 = Some(AUTO_SHOT);
+        send_at(&mut world, SERPENT_STING, MOB);
+        assert!(!rx
+            .try_iter()
+            .any(|c| matches!(c, ClientCommand::CancelAutoRepeat)));
+        assert_eq!(world.resource::<AutoRepeatActive>().0, Some(AUTO_SHOT));
+    }
+
+    /// The cast attempt's records take counts 1, 2, ... (`0x80cda8`, `0x8050dc`); a local cancel names the cancelled record's own count (`0x8062de`), not the spell's latest.
+    #[test]
+    fn a_cancel_names_its_records_own_count() {
+        let (mut world, rx) = combat_world(false);
+        send_at(&mut world, RAPTOR_STRIKE, MOB);
+        let first = rx.try_iter().find_map(|c| match c {
+            ClientCommand::CastSpell { count, .. } => Some(count),
+            _ => None,
+        });
+        assert_eq!(first, Some(1));
+        assert_eq!(
+            world.resource::<crate::spell::QueuedMeleeSpell>().count(),
+            Some(1)
+        );
+        send_at(&mut world, SERPENT_STING, MOB);
+        let second = rx.try_iter().find_map(|c| match c {
+            ClientCommand::CastSpell { count, .. } => Some(count),
+            _ => None,
+        });
+        assert_eq!(second, Some(2));
+        assert_eq!(
+            world.resource::<crate::spell::QueuedMeleeSpell>().count(),
+            Some(1),
+            "the strike keeps its record's count"
+        );
+    }
+
+    /// The melee leave's gate (`0x6d5f8c`-`0x6d5f9c`, the attack-target test or the swing-sent flag
+    /// `[+0xa28]`): with no swing running nothing is sent and the queued strike survives.
     #[test]
     fn an_auto_repeat_press_with_no_swing_running_stops_nothing() {
         let (mut world, rx) = combat_world(false);
         world
             .resource_mut::<crate::spell::QueuedMeleeSpell>()
-            .arm(RAPTOR_STRIKE);
+            .arm(RAPTOR_STRIKE, 1);
 
         send_at(&mut world, AUTO_SHOT, MOB);
 
@@ -2124,32 +3499,49 @@ mod tests {
         );
     }
 
-    /// An item use runs the same in-flight rung: a double-click bails silently, a different spell
-    /// errors 0x61, and nothing reaches the wire.
+    /// An item use raises `UNIT_SPELLCAST_SENT` first, on the send's shared tail (`0x80b2dc` -> `0x80b348`, `0x80b514`, `0x80b556`).
     #[test]
-    fn a_double_clicked_item_never_ships_the_duplicate() {
+    fn an_item_use_raises_sent_ahead_of_its_tail() {
+        let (mut world, _rx) = world();
+        world
+            .run_system_once(|mut ladder: CastLadder| {
+                ladder.send(HEARTHSTONE, &ctx(), HEARTH_COMMIT);
+            })
+            .expect("the ladder runs as a one-shot system");
+        let edges = world
+            .resource::<crate::ui_cast::PressEdges>()
+            .waiting()
+            .to_vec();
+        assert!(
+            matches!(
+                edges.first(),
+                Some(crate::ui_cast::CastBarEdge::Sent {
+                    spell_id: HEARTHSTONE,
+                    ..
+                })
+            ),
+            "{edges:?}"
+        );
+    }
+
+    /// An unanswered item use keeps its record with no deadline (`0x805180`); its re-click with nothing cooling and a different spell go out, with no local `0x61`.
+    #[test]
+    fn an_unanswered_item_use_blocks_no_press() {
         let (mut world, rx) = world();
-
+        let uses = |rx: &Receiver<ClientCommand>| {
+            rx.try_iter()
+                .filter(|c| matches!(c, ClientCommand::UseItem { .. }))
+                .count()
+        };
         send(&mut world, HEARTHSTONE, HEARTH_COMMIT);
-        assert!(
-            matches!(rx.try_recv(), Ok(ClientCommand::UseItem { .. })),
-            "the first click commits as USE_ITEM and arms the one inflight id"
-        );
-
+        assert_eq!(uses(&rx), 1);
+        let item = world.resource::<crate::spell::PendingCast>().records()[0];
+        assert_eq!((item.caster, item.item), (HEARTH_GUID, Some(6948)));
         send(&mut world, HEARTHSTONE, HEARTH_COMMIT);
-        assert!(rx.try_recv().is_err(), "no duplicate on the wire");
-        assert!(
-            world.resource::<CastErrors>().0.is_empty(),
-            "the same spell's re-press is the reference's SILENT bail, not a red line"
-        );
-
+        assert_eq!(uses(&rx), 1, "the re-click goes out");
         send(&mut world, MOUNT, HEARTH_COMMIT);
-        assert!(rx.try_recv().is_err());
-        assert_eq!(
-            world.resource::<CastErrors>().0,
-            vec![CastFail::local(MOUNT, 0x61)],
-            "a different spell mid-cast is the reference's \"Another action is in progress\""
-        );
+        assert_eq!(uses(&rx), 1, "a different spell goes out");
+        assert!(crate::ui_action::take_refusals(&mut world).is_empty());
     }
 
     /// The not-ready rung forks: an item refuses 0x28 "Item is not ready yet." (`609549`), a spell
@@ -2173,19 +3565,19 @@ mod tests {
         send(&mut world, HEARTHSTONE, HEARTH_COMMIT);
         assert!(rx.try_recv().is_err(), "an item on cooldown never sends");
         assert_eq!(
-            world.resource::<CastErrors>().0,
+            crate::ui_action::take_refusals(&mut world),
             vec![CastFail::local(HEARTHSTONE, 0x28)]
         );
 
         // The record is keyed (use-spell, entry); a spell press queries (spell, 0) and passes.
-        world.resource_mut::<CastErrors>().0.clear();
+        crate::ui_action::take_refusals(&mut world);
         world.insert_resource(crate::spell::PendingCast::default());
         send(&mut world, HEARTHSTONE, CastCommit::Spell);
         assert!(
             matches!(rx.try_recv(), Ok(ClientCommand::CastSpell { .. })),
             "the item-keyed record never not-readies a bare spell press"
         );
-        assert!(world.resource::<CastErrors>().0.is_empty());
+        assert!(crate::ui_action::take_refusals(&mut world).is_empty());
     }
 
     /// The cast send: two opcodes, one targets block; a key's lock rides it as
@@ -2200,7 +3592,8 @@ mod tests {
             rx.try_recv(),
             Ok(ClientCommand::CastSpell {
                 spell_id: HEARTHSTONE,
-                target: None
+                target: None,
+                ..
             })
         ));
 
@@ -2214,7 +3607,8 @@ mod tests {
                 slot: 24,
                 spell_id: HEARTHSTONE,
                 item_guid: HEARTH_GUID,
-                target: UseItemTarget::SelfImplicit
+                target: UseItemTarget::SelfImplicit,
+                ..
             })
         ));
 
@@ -2263,8 +3657,8 @@ mod tests {
         // 100 mana (field 23 = UNIT_FIELD_POWER1). Leaked: the one-shot closure must be 'static.
         let store: &'static ObjectStore =
             Box::leak(Box::new(ObjectStore(ObjectFields::from_pairs(&[
-                (22u16, 100u32),
-                (23, 100),
+                (benilla_protocol::field::FIELD_UNIT_HEALTH, 100u32),
+                (benilla_protocol::field::FIELD_UNIT_POWER1, 100),
             ]))));
 
         let base = ctx();
@@ -2282,11 +3676,11 @@ mod tests {
             .expect("one-shot");
         assert!(rx.try_recv().is_err(), "an unaffordable press never sends");
         assert_eq!(
-            world.resource::<CastErrors>().0,
+            crate::ui_action::take_refusals(&mut world),
             vec![CastFail::local(HEARTHSTONE, 0x4d)]
         );
 
-        world.resource_mut::<CastErrors>().0.clear();
+        crate::ui_action::take_refusals(&mut world);
         let base = ctx();
         let with_store = cast_target::CastContext {
             rel: cast_target::TargetRelations {
@@ -2304,37 +3698,7 @@ mod tests {
             matches!(rx.try_recv(), Ok(ClientCommand::UseItem { .. })),
             "an item press is never power-gated"
         );
-        assert!(world.resource::<CastErrors>().0.is_empty());
-    }
-
-    /// The cast attempt's in-flight refusal (`0x61`) precedes the not-ready rung.
-    #[test]
-    fn in_flight_outranks_not_ready() {
-        let (mut world, rx) = world();
-        // A long cooldown on MOUNT...
-        let use_spell = benilla_protocol::messages::ItemUseSpell {
-            spell_id: MOUNT,
-            cooldown_ms: 60_000,
-            category: 0,
-            category_cooldown_ms: 0,
-        };
-        world.resource_mut::<crate::spell::Cooldowns>().start_item(
-            0,
-            &use_spell,
-            None,
-            Instant::now(),
-        );
-        // ...and a different cast in flight.
-        send(&mut world, HEARTHSTONE, CastCommit::Spell);
-        assert!(matches!(rx.try_recv(), Ok(ClientCommand::CastSpell { .. })));
-
-        send(&mut world, MOUNT, CastCommit::Spell);
-        assert!(rx.try_recv().is_err());
-        assert_eq!(
-            world.resource::<CastErrors>().0,
-            vec![CastFail::local(MOUNT, 0x61)],
-            "mid-cast outranks the cooldown rung (the in-flight refusal precedes the validator)"
-        );
+        assert!(crate::ui_action::take_refusals(&mut world).is_empty());
     }
 
     /// The targeting commit over its commit × bind grid; every cell arms the guard and clears the
@@ -2373,9 +3737,7 @@ mod tests {
             "the commit clears the one word"
         );
         assert!(
-            world
-                .resource::<crate::spell::PendingCast>()
-                .in_flight(Instant::now()),
+            world.resource::<crate::spell::PendingCast>().in_flight(),
             "and arms the in-flight guard the click owes"
         );
 
@@ -2427,5 +3789,139 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// Renew's ranks 2 and 3 (`Spell.dbc`): spell levels 14 and 20, aura 8, implicit target 21.
+    const RENEW_2: u32 = 6074;
+    const RENEW_3: u32 = 6075;
+    const ALLY: u64 = 0x11;
+
+    /// A press of Renew rank 3 by a level-20 priest at `ally_level`, the ally a player of our own
+    /// faction: what went out, and what the in-flight guard holds for the go to clear.
+    fn renew_at(ally_level: u32, at_self: bool) -> (Option<ClientCommand>, Option<u32>) {
+        use benilla_formats::{FactionCatalog, FactionTemplate, SpellCatalog, SpellDisplay};
+        use benilla_protocol::field::{
+            FIELD_OBJECT_TYPE, FIELD_UNIT_FACTIONTEMPLATE, FIELD_UNIT_FLAGS, FIELD_UNIT_HEALTH,
+            FIELD_UNIT_LEVEL,
+        };
+        use std::collections::HashMap;
+        let (mut world, rx) = world();
+        let renew = |id, spell_level| SpellDisplay {
+            id,
+            name: "Renew".into(),
+            spell_level,
+            implicit_target_a1: 21,
+            effect_apply_aura: [8, 0, 0],
+            ..Default::default()
+        };
+        world.insert_resource(Spells {
+            catalog: SpellCatalog::from_displays(HashMap::from([
+                (RENEW_2, renew(RENEW_2, 14)),
+                (RENEW_3, renew(RENEW_3, 20)),
+            ])),
+            ..Spells::empty_for_tests()
+        });
+        world.insert_resource(crate::ui_action::PlayerActions {
+            spells: [RENEW_2, RENEW_3].into(),
+            ..Default::default()
+        });
+        world.spawn(SelfPlayer);
+        // A live, player-controlled player of faction template 1, which assists its own kind.
+        let player = |level: u32| {
+            crate::net::ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[
+                (FIELD_OBJECT_TYPE, 0x19),
+                (FIELD_UNIT_FACTIONTEMPLATE, 1),
+                (FIELD_UNIT_FLAGS, 0x8),
+                (FIELD_UNIT_HEALTH, 100),
+                (FIELD_UNIT_LEVEL, level),
+            ]))
+        };
+        let (me, ally) = (player(20), player(ally_level));
+        let factions = crate::target::Factions::from_catalog(FactionCatalog::from_rows(
+            HashMap::from([(
+                1,
+                FactionTemplate {
+                    faction: 1,
+                    group_mask: 3,
+                    friend_group_mask: 2,
+                    enemy_group_mask: 12,
+                    enemies: [0; 4],
+                    friends: [0; 4],
+                },
+            )]),
+            HashMap::new(),
+        ));
+        world
+            .run_system_once(move |mut ladder: CastLadder| {
+                let base = ctx();
+                let ctx = cast_target::CastContext {
+                    selection_guid: Some(if at_self { 0x7 } else { ALLY }),
+                    rel: cast_target::TargetRelations {
+                        target_store: Some(if at_self { &me } else { &ally }),
+                        self_store: Some(&me),
+                        factions: Some(&factions),
+                        ..base.rel
+                    },
+                    ..base
+                };
+                ladder.send(RENEW_3, &ctx, CastCommit::Spell);
+            })
+            .expect("the ladder runs as a one-shot system");
+        let sent = rx
+            .try_iter()
+            .find(|c| matches!(c, ClientCommand::CastSpell { .. }));
+        let armed = world.resource::<crate::spell::PendingCast>().committed();
+        (sent, armed)
+    }
+
+    /// The reported bug: Renew on an ally more than ten levels below it went out at the pressed
+    /// rank while the server cast the rank the ally takes, so the go never matched the guard and
+    /// every press for five seconds read "Another action is in progress". The send's rank pick
+    /// (`0x53d9d0`) now sends and guards the rank the ally takes; within ten levels, and on
+    /// ourselves, the pressed rank stands.
+    #[test]
+    fn a_buff_on_a_low_ally_sends_and_guards_the_rank_it_takes() {
+        let (sent, armed) = renew_at(9, false);
+        assert!(
+            matches!(
+                sent,
+                Some(ClientCommand::CastSpell {
+                    spell_id: RENEW_2,
+                    target: Some(ALLY),
+                    ..
+                })
+            ),
+            "rank 2 goes out at the ally: {sent:?}"
+        );
+        assert_eq!(
+            armed,
+            Some(RENEW_2),
+            "the guard names the rank the go will name"
+        );
+
+        let (sent, armed) = renew_at(10, false);
+        assert!(
+            matches!(
+                sent,
+                Some(ClientCommand::CastSpell {
+                    spell_id: RENEW_3,
+                    ..
+                })
+            ),
+            "within ten levels: {sent:?}"
+        );
+        assert_eq!(armed, Some(RENEW_3));
+
+        let (sent, _) = renew_at(9, true);
+        assert!(
+            matches!(
+                sent,
+                Some(ClientCommand::CastSpell {
+                    spell_id: RENEW_3,
+                    ..
+                })
+            ),
+            "ourselves at our own level: {sent:?}"
+        );
     }
 }

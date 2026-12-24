@@ -11,13 +11,12 @@ use benilla_formats::AnimDataCatalog;
 use bevy::prelude::*;
 
 use benilla_assets::AssetSet;
-use benilla_world::schedule::WorldStage;
 
 /// The pure selection logic: the tables, the gait, swing and ready picks, the rate math.
 pub(crate) mod select;
 pub(crate) use select::{
     ease_strafe_yaw, ease_swim_pitch, ease_swim_roll, move_flags, smoothed_swim_rotation,
-    strafe_body_offset, swim_body_rotation, MovementState,
+    strafe_body_offset, swim_body_rotation, FallStart, MovementState,
 };
 use select::{Mode, Special};
 
@@ -25,8 +24,12 @@ use select::{Mode, Special};
 mod twist;
 pub(crate) use twist::{wrap_pi, BodyTwist};
 
-/// Parks an off-frustum rig's pose while its clocks run, as the reference does not tick one; a
-/// parked unit's events fire only for a `MORE_AUDIBLE` template.
+/// The wheel spin, composed onto the wheel key bones (27-34) as the unit drives.
+mod wheels;
+pub(crate) use wheels::Wheels;
+
+/// Parks an off-frustum rig's pose while its clocks run; the keys follow the scene's culls, not
+/// the park.
 mod lod;
 
 /// Wielded `(item class, subclass)` per hand as worn (the weapon getter's worn read, what the
@@ -122,14 +125,10 @@ impl Wielded {
 }
 
 /// Auto-attacking (`SMSG_ATTACKSTART` to `ATTACKSTOP`), holding the target guid, the reference's
-/// `[+0xc48]`: the Ready idle gates on it, not on sheath; the reference's reach check reads it.
+/// `[+0xa20]` (`0x71afb0`): the Ready idle gates on it, not on sheath; the reference's reach check
+/// reads it.
 #[derive(Component)]
 pub(crate) struct Engaged(pub(crate) u64);
-
-/// Our player's attack starts (`true`) and stops (`false`) in packet order, each one
-/// `PLAYER_ENTER_COMBAT` or `PLAYER_LEAVE_COMBAT` for the UI to fire (`0x756800`).
-#[derive(Resource, Default)]
-pub(crate) struct PlayerCombatEdges(pub(crate) Vec<bool>);
 
 /// The local player's auto-repeat is armed: the reference's `[+0xd58] & 0x200`, set only by the
 /// local cast-send; with the ranged sheath drawn a standing unit idles on the Load clip. Cleared
@@ -157,13 +156,17 @@ pub(crate) struct NockedAmmo {
     pub(crate) display_id: u32,
 }
 
-/// The nock latch `[+0xd58] & 0x4000`: set at `$BWP` (LoadBow ~0.6 s), cleared at `$BWR` (AttackBow
-/// ~0.067 s) and on un-nock; the arrow model shows only while set.
+/// The nock latch, the unit's `[+0xa38] & 0x4000`: set at `$BWP` (`0x75667a`), cleared at `$BWR`
+/// and on un-nock (`0x72afe3`); its edges attach and detach the arrow model.
 #[derive(Component)]
+#[component(
+    on_insert = crate::entities::show_nocked_ammo,
+    on_remove = crate::entities::hide_nocked_ammo
+)]
 pub(crate) struct NockLatch;
 
-/// `$BWP` latches a unit with `NockedAmmo` cached, `$BWR` clears; runs after `fire_anim_events`
-/// so a tag lands the frame it is crossed.
+/// `$BWP` latches a unit with `NockedAmmo` cached (`0x75667a`), `$BWR` clears, inside the scene
+/// walk's key handlers ([`UnitKeyHandlers`]), so the arrow changes in the frame the key fires.
 pub(crate) fn drive_nock_latch(
     mut events: MessageReader<AnimSoundEvent>,
     nocked: Query<Has<NockedAmmo>>,
@@ -192,8 +195,9 @@ pub(crate) fn cancel_auto_repeat_local(
     auto_repeat: &mut crate::spell::AutoRepeatActive,
     commands: &mut Commands,
     net: &crate::net::NetCommands,
+    sink: &mut dyn crate::ui_action::signals::SignalSink,
 ) {
-    if clear_auto_repeat(entity, auto_repeat, commands) {
+    if clear_auto_repeat(entity, auto_repeat, commands, sink) {
         let _ = net.0.send(crate::net::ClientCommand::CancelAutoRepeat);
     }
 }
@@ -204,12 +208,12 @@ pub(crate) fn clear_auto_repeat(
     entity: Option<Entity>,
     auto_repeat: &mut crate::spell::AutoRepeatActive,
     commands: &mut Commands,
+    sink: &mut dyn crate::ui_action::signals::SignalSink,
 ) -> bool {
-    if auto_repeat.0.is_none() {
-        // The reference's early-out: nothing running, nothing sent.
+    // The reference's early-out: nothing running, nothing sent.
+    if !auto_repeat.clear(sink) {
         return false;
     }
-    auto_repeat.0 = None;
     if let Some(e) = entity {
         commands
             .entity(e)
@@ -226,96 +230,242 @@ pub(crate) fn end_ranged_mode(entity: Entity, commands: &mut Commands) {
         .try_remove::<(AutoRepeatArmed, NockedAmmo, NockLatch)>();
 }
 
-/// The dismount ahead of a mounted swing, loot or use (`0x7412e0`): nothing on foot or on a taxi.
-pub(crate) fn dismount_first(own: &crate::net::ObjectStore, net: &crate::net::NetCommands) {
-    if own.0.unit_mount_display_id() > 0
-        && own.0.unit_flags() & crate::player::UNIT_FLAG_TAXI_FLIGHT == 0
-    {
+/// The dismount ahead of a mounted swing, loot or use (`0x51a230`, `0x7412e0`): nothing on foot,
+/// held for passengers or on a taxi. Whether it sent; the sender then queues the copy's drop
+/// ([`crate::entities::queue_drop_own_mount`]), the local dismount's tail.
+#[must_use]
+pub(crate) fn dismount_first(own: &crate::net::ObjectStore, net: &crate::net::NetCommands) -> bool {
+    if own.0.unit_is_mounted() && own.0.unit_flags() & crate::player::UNIT_FLAG_TAXI_FLIGHT == 0 {
         debug!("dismounts first (CMSG_CANCEL_MOUNT_AURA)");
         let _ = net.0.send(crate::net::ClientCommand::CancelMountAura);
+        return true;
+    }
+    false
+}
+
+/// Our player's swing-sent target, `[unit+0xa20]`: written at the melee enter's swing send
+/// (`0x6e281e` -> `0x98e540`), cleared by `SMSG_ATTACKSTOP` (`0x75677c`) and our death
+/// (`0x729241`). The melee test (`0x71af90`) reads it.
+#[derive(Component, Clone, Copy, Debug)]
+pub(crate) struct AttackSent;
+
+/// Our player's attack block past its attack-sent guid: the swing-sent flag `[+0xa28]` and the
+/// stop flag `[+0xa2c]`.
+#[derive(Resource, Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SwingFlags {
+    /// `[+0xa28]`: set with the swing send (`0x98e54e`), cleared by our `SMSG_ATTACKSTART`
+    /// (`0x755009`), `SMSG_ATTACKSTOP` (`0x756788`) and our death (`0x72924d`).
+    pub(crate) sent: bool,
+    /// `[+0xa2c]`: set by the attack stop (`0x755a26`), cleared only by `SMSG_ATTACKSTOP` (`0x75678e`),
+    /// our death (`0x729253`) and the constructor (`0x73f87c`).
+    pub(crate) stop: bool,
+}
+
+impl SwingFlags {
+    /// The swing send's gate (`0x6e27b5`-`0x6e27d2`): a stop went out, or no swing is sent
+    /// (`attacking`, the attack-sent guid `[+0xa20]`) and the swing-sent flag is clear.
+    pub(crate) fn swing_goes(self, attacking: bool) -> bool {
+        self.stop || (!attacking && !self.sent)
     }
 }
 
-/// The local StopAttack, as in the reference: when attacking, `CMSG_ATTACKSTOP`, then the
-/// queued-cast cancel drops a queued on-next-swing spell with `CMSG_CANCEL_CAST`, which is why Auto
-/// Shot darkens a Raptor Strike ring. `Engaged` stays until the `SMSG_ATTACKSTOP` echo, as in the
-/// reference.
+/// What the melee enter (`0x6e2610`) reads of us besides its target, as its caller sees it now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MeleeRead {
+    /// The attack-target test (`0x71af90`): the attack-sent guid `[+0xa20]`.
+    pub(crate) attacking: bool,
+    /// Our flags, read where the caller does not hold them to write.
+    pub(crate) seen: SwingFlags,
+    /// A combat start interrupts our cast (`0x8038f0`).
+    pub(crate) cast_skip: bool,
+}
+
+#[cfg(test)]
+impl MeleeRead {
+    /// The attack-target test alone, no flag set and no cast running.
+    pub(crate) fn attacking(attacking: bool) -> Self {
+        Self {
+            attacking,
+            ..Self::default()
+        }
+    }
+}
+
+/// Write our [`SwingFlags`]: in place when the caller holds them, else once its commands apply.
+fn write_swing(
+    swing: Option<&mut SwingFlags>,
+    ecs: &mut Commands,
+    write: impl FnOnce(&mut SwingFlags) + Send + 'static,
+) {
+    match swing {
+        Some(flags) => write(flags),
+        None => ecs.queue(move |world: &mut World| {
+            if let Some(mut flags) = world.get_resource_mut::<SwingFlags>() {
+                write(&mut flags);
+            }
+        }),
+    }
+}
+
+/// The melee leave (`0x6d5f70`): with `gate`, its callers' test (`0x6d5f8c`-`0x6d5f9c`, the same in
+/// the teardown at `0x6e167c`-`0x6e168c`: the attack-target test `0x71af90` or the swing-sent flag
+/// `[+0xa28]`), the attack stop (`0x7559e0`): `CMSG_ATTACKSTOP` and the stop flag (`0x755a26`), then
+/// the queued-cast cancel (`0x806480`) drops a queued on-next-swing spell with `CMSG_CANCEL_CAST`,
+/// which is why Auto Shot darkens a Raptor Strike ring. `Engaged` stays until the
+/// `SMSG_ATTACKSTOP` echo. The combat mode stays: [`set_combat_mode_local`] leaves it.
 pub(crate) fn stop_attack_local(
-    engaged: bool,
+    gate: bool,
+    swing: Option<&mut SwingFlags>,
+    ecs: &mut Commands,
     queued_melee: &mut crate::spell::QueuedMeleeSpell,
     net: &crate::net::NetCommands,
 ) {
-    if !engaged {
-        // The reference's not-attacking and `[+0xc50] == 0` early-out (`[+0xc50]`, a locally
-        // started attack, is not modelled): nothing sent, a queued strike survives.
+    if !gate {
+        // Nothing sent: a queued strike survives.
         return;
     }
     let _ = net.0.send(crate::net::ClientCommand::AttackStop);
-    if let Some(spell_id) = queued_melee.current() {
+    write_swing(swing, ecs, |f| f.stop = true);
+    if let (Some(spell_id), Some(count)) = (queued_melee.current(), queued_melee.count()) {
+        // The queued strike's record names its own count (`0x8062de`).
         let _ = net
             .0
-            .send(crate::net::ClientCommand::CancelCast { spell_id });
+            .send(crate::net::ClientCommand::CancelCast { spell_id, count });
         queued_melee.clear_if(spell_id);
     }
 }
 
-/// The local StartAttack, as in the reference: the swing send is skipped while attacking unless a
-/// stop is in flight (`[+0xc54]`, which the target switch passes as `stop_in_flight`); the tail,
-/// melee sheath snap then auto-repeat cancel, always runs, so melee and auto-shot are exclusive.
-/// Callers own the entry checks: no call from a cast press while engaged, the attackability walk
+/// The combat-mode teardown (`0x6e1660`): the melee leave's stop under `gate` (`0x6e167a`-`0x6e1695`),
+/// then the auto-ranged combat mode's end ([`crate::auto_combat::leave_mode`]). `modal` is the
+/// auto-ranged spell `0x6d71e0` answers now.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn set_combat_mode_local(
+    gate: bool,
+    swing: Option<&mut SwingFlags>,
+    modal: Option<u32>,
+    entity: Option<Entity>,
+    queued_melee: &mut crate::spell::QueuedMeleeSpell,
+    auto_repeat: &mut crate::spell::AutoRepeatActive,
+    ecs: &mut Commands,
+    net: &crate::net::NetCommands,
+    sink: &mut dyn crate::ui_action::signals::SignalSink,
+) {
+    stop_attack_local(gate, swing, ecs, queued_melee, net);
+    crate::auto_combat::leave_mode(modal, entity, auto_repeat, ecs, net, sink);
+}
+
+/// The combat-mode enter (`0x6e4950`). With an auto-ranged spell (`modal`, `0x6e4995`-`0x6e49a3`)
+/// it takes the auto-ranged path (`0x6e4a94` -> `0x6e4aa7`): no stand, swing or sheath here, its
+/// idle handler decides each frame ([`crate::auto_combat::enter`]); `queue_ranged` is the attack
+/// icon's target-changed flag. Else the melee enter (`0x6e4a99` -> `0x6e2610`): past the stand, a
+/// cast a combat start interrupts ends it with no swing sent (`0x6e2797`-`0x6e27af`); the swing
+/// send is gated by [`SwingFlags::swing_goes`] on the attack-target test (`0x71af90`), our flags
+/// read from `swing` when held, else `read.seen`. The tail, melee sheath snap, the auto-ranged
+/// spell's clear, the auto-repeat cancel and the auto-ranged reason's clear, runs past the cast
+/// test, so melee and auto-shot are exclusive. Callers own the entry checks: the attackability walk
 /// and the world gate.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn start_attack_local(
     entity: Entity,
     target: u64,
-    engaged: bool,
-    stop_in_flight: bool,
+    read: MeleeRead,
+    swing: Option<&mut SwingFlags>,
+    modal: Option<u32>,
+    queue_ranged: bool,
     auto_repeat: &mut crate::spell::AutoRepeatActive,
     sheath: &mut MessageWriter<SheathRequest>,
     commands: &mut Commands,
     net: &crate::net::NetCommands,
+    sink: &mut dyn crate::ui_action::signals::SignalSink,
 ) {
+    if modal.is_some() {
+        commands.queue(move |world: &mut World| {
+            crate::auto_combat::enter(world, target, queue_ranged);
+        });
+        return;
+    }
     // Starting an attack stands you up, after the attackability check but before the range logic
     // and the already-attacking skip, so a re-issued or out-of-reach attack stands you too.
     commands.write_message(crate::player::StandStateRequest { state: 0 });
-    if !engaged || stop_in_flight {
+    // Our cast a combat start interrupts, with no swing sent, ends the enter here (`0x6e2797`-`0x6e27af`).
+    if read.cast_skip && !read.attacking {
+        return;
+    }
+    if swing
+        .as_deref()
+        .copied()
+        .unwrap_or(read.seen)
+        .swing_goes(read.attacking)
+    {
         let _ = net
             .0
             .send(crate::net::ClientCommand::AttackSwing { guid: target });
+        // The swing-sent target and flag (`0x6e281e` -> `0x98e540`).
+        commands.entity(entity).try_insert(AttackSent);
+        write_swing(swing, commands, |f| f.sent = true);
     }
     // Idempotent, matching the reference's unconditional call.
-    sheath.write(SheathRequest {
-        entity,
-        state: 1,
-        ceremony: false,
+    sheath.write(SheathRequest { entity, state: 1 });
+    // The auto-ranged spell's clear (`0x6e283a`), then the auto-repeat cancel (`0x6e285a`).
+    auto_repeat.set_ranged(None, sink);
+    cancel_auto_repeat_local(Some(entity), auto_repeat, commands, net, sink);
+    // The auto-ranged reason's clear (`0x6e2862` -> `0x7fe190`).
+    commands.queue(|world: &mut World| {
+        if let Some(mut last) = world.get_resource_mut::<crate::ui_action::LastFailure>() {
+            last.clear_auto_ranged_reason();
+        }
     });
-    cancel_auto_repeat_local(Some(entity), auto_repeat, commands, net);
 }
 
-/// The Attack toggle, as in the reference (the Attack pseudo-spell): stop when attacking, else
-/// start. Only the start arm cancels auto-repeat, so toggling melee off leaves Auto Shot running.
-/// The stop arm's world gate is not modelled.
+/// The attack icon (`0x72c2b0`), the Attack pseudo-spell: in combat mode (`in_mode`, the melee test
+/// `0x5140e0`: the auto-ranged mode's bit or attacking) the teardown (`0x72c3f3` -> `0x6e1660`),
+/// else the combat-mode enter at `target` (`0x72c406`), `queue_ranged` when the icon's pick moved
+/// the selection (`0x72c2f0`-`0x72c2fa`). Only the enter cancels auto-repeat, so toggling melee
+/// off leaves Auto Shot running. The stop arm's world gate is not modelled. `read` is what the
+/// enter reads; the teardown stops on the attack-target test or the swing-sent flag
+/// (`0x6e167c`-`0x6e168c`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn toggle_attack_local(
     entity: Entity,
     target: u64,
-    engaged: bool,
+    read: MeleeRead,
+    in_mode: bool,
+    swing: Option<&mut SwingFlags>,
+    modal: Option<u32>,
+    queue_ranged: bool,
     queued_melee: &mut crate::spell::QueuedMeleeSpell,
     auto_repeat: &mut crate::spell::AutoRepeatActive,
     sheath: &mut MessageWriter<SheathRequest>,
     commands: &mut Commands,
     net: &crate::net::NetCommands,
+    sink: &mut dyn crate::ui_action::signals::SignalSink,
 ) {
-    if engaged {
-        stop_attack_local(engaged, queued_melee, net);
+    if in_mode {
+        let sent = swing.as_deref().copied().unwrap_or(read.seen).sent;
+        set_combat_mode_local(
+            read.attacking || sent,
+            swing,
+            modal,
+            Some(entity),
+            queued_melee,
+            auto_repeat,
+            commands,
+            net,
+            sink,
+        );
     } else {
         start_attack_local(
             entity,
             target,
-            engaged,
-            false,
+            read,
+            swing,
+            modal,
+            queue_ranged,
             auto_repeat,
             sheath,
             commands,
             net,
+            sink,
         );
     }
 }
@@ -325,6 +475,8 @@ pub(crate) fn toggle_attack_local(
 #[derive(bevy::ecs::system::SystemParam)]
 pub(crate) struct AttackSeam<'w, 's> {
     pub(crate) net: Res<'w, crate::net::NetCommands>,
+    /// The cast records' count, which a cast sent from here takes (`0x8050dc`); a harness without the spell plugin has none.
+    pub(crate) pending: Option<ResMut<'w, crate::spell::PendingCast>>,
     pub(crate) queued_melee: ResMut<'w, crate::spell::QueuedMeleeSpell>,
     pub(crate) auto_repeat: ResMut<'w, crate::spell::AutoRepeatActive>,
     pub(crate) sheath: MessageWriter<'w, SheathRequest>,
@@ -337,6 +489,19 @@ pub(crate) struct AttackSeam<'w, 's> {
     pub(crate) loot_latch: ResMut<'w, crate::ui_loot::LootLatch>,
     /// `stopAutoAttackOnTargetChange`; a harness without it reads the default, off.
     pub(crate) stop_on_change: Option<Res<'w, crate::target::StopAttackOnTargetChange>>,
+    /// The setter's rest held for its tail; a harness without it runs the rest at the commit.
+    pub(crate) setter_rest: Option<ResMut<'w, crate::target::SetterRestHold>>,
+    /// The auto-ranged spell the combat-mode enter and teardown read (`0x6d71e0`).
+    pub(crate) modal: crate::auto_combat::ModalNextSpell<'w>,
+    /// The combat-mode bits (`[player+0x1858]`); a harness without them reads none set.
+    pub(crate) mode: Option<Res<'w, crate::auto_combat::CombatModeFlags>>,
+    /// Our swing-sent and stop flags (`[+0xa28]`, `[+0xa2c]`); a harness without them reads none set.
+    pub(crate) swing: Option<ResMut<'w, SwingFlags>>,
+    /// The server's attack start on us and our swing sent: the attack-sent guid `[+0xa20]`.
+    attack: Query<'w, 's, (Has<Engaged>, Has<AttackSent>), With<crate::net::SelfPlayer>>,
+    /// The spell rows and our channel the enter's cast test reads (`0x8038f0`).
+    spells: Option<Res<'w, crate::ui_action::Spells>>,
+    own: Query<'w, 's, &'static crate::net::ObjectStore, With<crate::net::SelfPlayer>>,
 }
 
 impl AttackSeam<'_, '_> {
@@ -344,7 +509,11 @@ impl AttackSeam<'_, '_> {
     /// `CloseLoot` does, its release ahead of anything the new selection sends. The close's
     /// dead-unit deselect targets the selection already being torn down, so none is asked; the
     /// reference's nested teardown there also sends a `CMSG_SET_SELECTION` 0, which this does not.
-    pub(crate) fn close_loot_on(&mut self, outgoing: u64) {
+    pub(crate) fn close_loot_on(
+        &mut self,
+        outgoing: u64,
+        sink: &mut dyn crate::ui_action::signals::SignalSink,
+    ) {
         if self.loot.source() == Some(outgoing) {
             debug!("target: the selection teardown closes the loot on {outgoing:#x}");
             crate::ui_loot::close_interaction(
@@ -352,6 +521,7 @@ impl AttackSeam<'_, '_> {
                 &mut self.loot_latch,
                 &self.net,
                 true,
+                sink,
             );
         }
     }
@@ -361,29 +531,165 @@ impl AttackSeam<'_, '_> {
         self.stop_on_change.as_deref().is_some_and(|s| s.0)
     }
 
-    /// The auto-repeat cancel (`0x807560`).
-    pub(crate) fn cancel_auto_repeat(&mut self) {
+    /// The auto-repeat cancel (`0x807560`), its stop fired into `sink`.
+    pub(crate) fn cancel_auto_repeat(
+        &mut self,
+        sink: &mut dyn crate::ui_action::signals::SignalSink,
+    ) {
         let me = self.me.single().ok();
-        cancel_auto_repeat_local(me, &mut self.auto_repeat, &mut self.ecs, &self.net);
+        cancel_auto_repeat_local(
+            me,
+            self.auto_repeat.as_mut(),
+            &mut self.ecs,
+            &self.net,
+            sink,
+        );
     }
 
-    /// StopAttack.
-    pub(crate) fn stop(&mut self, engaged: bool) {
-        stop_attack_local(engaged, &mut self.queued_melee, &self.net);
+    /// The setter's targeting-cursor leg (`0x524ce9`): the cursor's click on the held unit, run as the held step returns ([`crate::target::hold_setter_rest`]); with no step held there is no cursor to click.
+    pub(crate) fn cursor_click(&mut self, entity: Entity, guid: u64) {
+        if let Some(hold) = self.setter_rest.as_deref_mut().filter(|h| h.held) {
+            hold.cursor_click = Some((entity, guid));
+        }
     }
 
-    /// StartAttack; a no-op before our own entity streams in.
-    pub(crate) fn start(&mut self, target: u64, engaged: bool, stop_in_flight: bool) {
+    /// The setter's rest: held for the step's tail ([`crate::target::hold_setter_rest`]), else run
+    /// now at `at`, the object at the selection with its attack check; true when it swung.
+    pub(crate) fn setter_rest(
+        &mut self,
+        rest: crate::target::SetterRest,
+        at: Option<(u64, bool)>,
+        engaged: bool,
+        sink: &mut dyn crate::ui_action::signals::SignalSink,
+    ) -> bool {
+        if let Some(hold) = self.setter_rest.as_deref_mut().filter(|h| h.held) {
+            debug_assert!(hold.rest.is_none(), "a held step holds one setter rest");
+            hold.rest = Some(rest);
+            return false;
+        }
+        self.run_setter_rest(rest, at, engaged, sink)
+    }
+
+    /// The setter's rest: the CVar read now (`0x524f59`), on the auto-repeat cancel (`0x524f76`),
+    /// off and in melee the combat enter at the selection's object `at` (`0x524f98`); true when it
+    /// swung.
+    pub(crate) fn run_setter_rest(
+        &mut self,
+        rest: crate::target::SetterRest,
+        at: Option<(u64, bool)>,
+        engaged: bool,
+        sink: &mut dyn crate::ui_action::signals::SignalSink,
+    ) -> bool {
+        if self.stops_on_target_change() {
+            self.cancel_auto_repeat(sink);
+            return false;
+        }
+        let Some((guid, attackable)) = at.filter(|_| rest.melee) else {
+            return false;
+        };
+        self.enter(guid, attackable, engaged, sink)
+    }
+
+    /// The combat-mode enter (`0x6e4950`) at a held object, `attackable` its attack check
+    /// (`0x729a70`): the auto-ranged path checks it itself (`0x6e4b0f`); the melee enter's refusal
+    /// tears the mode down when attacking (`0x6e26a8`-`0x6e26c2`), else does nothing. True when it
+    /// went on to the swing.
+    pub(crate) fn enter(
+        &mut self,
+        guid: u64,
+        attackable: bool,
+        engaged: bool,
+        sink: &mut dyn crate::ui_action::signals::SignalSink,
+    ) -> bool {
+        if self.modal.get().is_none() && !attackable {
+            if self.attacking(engaged) {
+                self.stop(engaged, sink);
+            }
+            return false;
+        }
+        self.start(guid, engaged, sink);
+        true
+    }
+
+    /// Whether the auto-ranged combat mode's bit is set (`[player+0x1858] & 2`), half of the melee
+    /// test `0x5140e0`.
+    pub(crate) fn in_auto_mode(&self) -> bool {
+        self.mode.as_deref().is_some_and(|m| m.auto())
+    }
+
+    /// The attack-target test (`0x71af90`), the attack-sent guid `[+0xa20]`: written by the server's
+    /// attack start (`0x754ff0`; `engaged`, or our `Engaged`) and our swing send (`0x98e540`).
+    pub(crate) fn attacking(&self, engaged: bool) -> bool {
+        engaged
+            || self.swing.as_deref().is_some_and(|f| f.sent)
+            || self.attack.single().is_ok_and(|(e, sent)| e || sent)
+    }
+
+    /// What the melee enter reads of us now: the attack-target test, and whether a combat start
+    /// interrupts our cast (`0x8038f0`).
+    pub(crate) fn melee_read(&self, engaged: bool) -> MeleeRead {
+        let channel = self.own.single().map_or(0, |s| s.0.unit_channel_spell());
+        MeleeRead {
+            attacking: self.attacking(engaged),
+            seen: self.swing.as_deref().copied().unwrap_or_default(),
+            cast_skip: crate::spell::cast_interrupted_by_combat(
+                self.pending.as_deref(),
+                channel,
+                self.spells.as_deref(),
+            ),
+        }
+    }
+
+    /// The melee test (`0x5140e0`): the auto-ranged mode's bit, else [`Self::attacking`].
+    pub(crate) fn in_melee(&self, engaged: bool) -> bool {
+        self.in_auto_mode() || self.attacking(engaged)
+    }
+
+    /// The combat-mode teardown (`0x6e1660`), its stop gated on the attack-target test or the
+    /// swing-sent flag (`0x6e167c`-`0x6e168c`), its signals fired into `sink`.
+    pub(crate) fn stop(
+        &mut self,
+        engaged: bool,
+        sink: &mut dyn crate::ui_action::signals::SignalSink,
+    ) {
+        let me = self.me.single().ok();
+        let gate = self.attacking(engaged);
+        set_combat_mode_local(
+            gate,
+            self.swing.as_deref_mut(),
+            self.modal.get(),
+            me,
+            self.queued_melee.as_mut(),
+            self.auto_repeat.as_mut(),
+            &mut self.ecs,
+            &self.net,
+            sink,
+        );
+    }
+
+    /// The combat-mode enter (`0x6e4950`); a no-op before our own entity streams in. The swing
+    /// reads the attack-target test and our flags now (`0x6e27b5`-`0x6e27d2`); its auto-repeat
+    /// cancel fires into `sink`.
+    pub(crate) fn start(
+        &mut self,
+        target: u64,
+        engaged: bool,
+        sink: &mut dyn crate::ui_action::signals::SignalSink,
+    ) {
         let Ok(e) = self.me.single() else { return };
+        let read = self.melee_read(engaged);
         start_attack_local(
             e,
             target,
-            engaged,
-            stop_in_flight,
-            &mut self.auto_repeat,
+            read,
+            self.swing.as_deref_mut(),
+            self.modal.get(),
+            false,
+            self.auto_repeat.as_mut(),
             &mut self.sheath,
             &mut self.ecs,
             &self.net,
+            sink,
         );
     }
 }
@@ -400,6 +706,15 @@ pub(crate) struct Casting {
     pub(crate) until: Option<Instant>,
     /// Its pending cast is still listed, which `IsCurrentSpell` tests (`0x805f30`).
     pub(crate) listed: bool,
+    /// Set at the send, before the server's start: its pending cast's hidden byte (`0x805344`).
+    pub(crate) hidden: bool,
+}
+
+impl Casting {
+    /// Whether an end of this spell and count ends the state (`0x7fed81`); a sent state keeps no count, so it matches by spell.
+    pub(crate) fn ended_by(&self, spell_id: u32, cast_count: u8) -> bool {
+        self.spell_id == spell_id && (self.hidden || self.cast_count == cast_count)
+    }
 }
 
 /// The reference's animation play order: handlers run in packet order and the later play wins
@@ -431,13 +746,23 @@ pub(crate) struct CastEvent {
 /// Which cast edge fired.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum CastEventKind {
-    /// `SMSG_SPELL_START`: the precast kit persists from here.
-    Start,
-    /// `SMSG_SPELL_GO`: reaps the precast, plays the cast kit.
-    Go,
+    /// `SMSG_SPELL_START`; `visuals` when it set the cast state and so starts the precast kit
+    /// (`0x8053f8`, `0x80547d`).
+    Start { visuals: bool },
+    /// A cast sent with visuals took the free cast state: its precast starts at the press, ahead
+    /// of the server's start (`0x80b573`).
+    Sent,
+    /// `SMSG_SPELL_GO`: reaps the precast, plays the cast kit; `ends_cast` when it ended the
+    /// unit's cast state (`0x7fed81`).
+    Go { ends_cast: bool },
     /// Died without release, through the end-cast (`0x7fecc0`) with the reason byte as sent;
-    /// `interrupt` when `SMSG_SPELL_FAILURE` names the unit's running cast (`0x72ed80`).
-    Fail { interrupt: bool, wire_reason: u8 },
+    /// `interrupt` when `SMSG_SPELL_FAILURE` names the unit's running cast (`0x72ed80`), `ends_cast`
+    /// when it ended the unit's cast state (`0x7fed81`).
+    Fail {
+        interrupt: bool,
+        wire_reason: u8,
+        ends_cast: bool,
+    },
     /// A missile landed: `on_caster` picks the kit (`0x800d00`), `at` is its point (`0x702e5a`);
     /// `caster` is the guid both of its kit plays carry (`0x702f5f`).
     Impact {
@@ -510,6 +835,8 @@ pub(crate) struct SwingMessage {
     /// `0x754fd0`'s display verdict: it gates only the floating number (`0x755a60`); animation,
     /// flinch, blood, sounds and timers run regardless.
     pub(crate) displayed: bool,
+    /// The first sub-damage's school mask, the round's `UNIT_COMBAT` school (`0x5133b0`).
+    pub(crate) school: u32,
     /// `PlaySeq` stamp, in packet order.
     pub(crate) seq: u64,
 }
@@ -543,6 +870,9 @@ impl AnimPlayFlags {
     pub(crate) const NO_SPECIAL: u8 = 0x8;
     /// The clip's WeaponFlags stow is skipped (`0x738180`).
     pub(crate) const KEEP_WEAPONS: u8 = 0x20;
+    /// Not a play flag: a cast kit's play (kit player type 0, `0x7453f2`), whose anim the unit
+    /// latches after it (`0x73b38e`).
+    pub(crate) const LATCHES: u8 = 0x10;
     /// Not a play flag: kit flag `0x40`, which the hold's pick reads at the base anim's end
     /// (`0x7243d4`).
     pub(crate) const HOLD_REPICK: u8 = 0x80;
@@ -589,6 +919,11 @@ impl AnimPlayFlags {
         self.0 & Self::KEEP_WEAPONS != 0
     }
 
+    /// The play latches its anim as the unit's special idle.
+    pub(crate) fn latches(self) -> bool {
+        self.0 & Self::LATCHES != 0
+    }
+
     /// A held kit anim is played again when its clip ends.
     pub(crate) fn hold_repick(self) -> bool {
         self.0 & Self::HOLD_REPICK != 0
@@ -596,16 +931,26 @@ impl AnimPlayFlags {
 }
 
 /// A state kit's `AnimID`: both field-4 callers pass stage 2, which the kit player diverts, and a
-/// mismatch with the armed id recomputes the base, playing the id first only when it is dead or
-/// dying (`0x73b32b`). So it mostly cuts: Charge's Knockdown (121) falls to Stand, since the base
-/// selector never yields its Stun (14). An in-place aura refresh emits nothing.
+/// mismatch with the torso anim recomputes the base, playing the id first only when it is dead or
+/// dying (`0x73b32b`). So it cuts: Charge's Knockdown (121) gives way to the recomputed base,
+/// which the kit's own [`AnimKitEffects`] entry overrides to its Stun (14). An in-place aura
+/// refresh emits nothing.
 #[derive(Message, Clone, Copy)]
 pub(crate) struct BaseAnimRecompute {
     pub(crate) entity: Entity,
-    /// The right side of the reference's armed-id compare.
+    /// The right side of the reference's torso-id compare (`0x73b326`).
     pub(crate) anim_id: u16,
     /// The kit play's flags, which a dead or dying id is played with (`0x73b33e`).
     pub(crate) play: AnimPlayFlags,
+}
+
+/// A cast's end re-picks the caster's base when its precast kit names a start or an anim
+/// (`0x7fec7a`), so the cast kit's anim after it arms from time 0 even when it is the one playing.
+#[derive(Message, Clone, Copy)]
+pub(crate) struct BaseRearm {
+    pub(crate) entity: Entity,
+    /// `PlaySeq` stamp, the cast edge's: the cast kit's anim carries the same and comes after.
+    pub(crate) seq: u64,
 }
 
 /// A live kit effect's `AnimID` and the play flags its own kit flags give (`0x73e79d`).
@@ -626,11 +971,98 @@ impl KitAnim {
     }
 }
 
-/// The anims of the unit's live state kits by spell: a state kit's play adds an anim effect when
-/// no model carries the kit (`0x73b30d`); a model-borne one is the effect instances'.
+/// The flags of an anim-kit effect on a unit's effect list (`0x6f7fd0`, `0x73b140`).
+pub(crate) mod anim_kit_flag {
+    /// The override's play bit, tested alone (`0x71e43e`).
+    pub(crate) const STATE_OVERRIDE: u32 = 0x1000;
+    /// The state stage's play bits (`0x745409`): `0x1000` with the aura-stage `0x20000`.
+    pub(crate) const STATE_STAGE: u32 = 0x2_0000 | STATE_OVERRIDE;
+    /// A spell with a mount aura in any of its three effect slots (`0x74542a`-`0x74544c`).
+    pub(crate) const MOUNT_AURA: u32 = 0x80_0000;
+    /// A kit flagged `0x4` or `0x8` (`0x7453b5`-`0x7453c1`, OR at `0x7453c1`): its anim is used raw.
+    pub(crate) const RAW_ANIM: u32 = 0x100_0000;
+    /// `0x6f802d` ORs this into every anim-kit effect.
+    pub(crate) const ADDED: u32 = 0x800;
+    /// The one-shot kit bits: `0x745402` sets `0x20` (the cast case `0x7453f2` also sets `0x80`,
+    /// the impact path clears `0x1` at `0x7453f8` before it); the spell clear spares these
+    /// (`0x743b7a`).
+    pub(crate) const ONCE: u32 = 0x20;
+}
+
+/// One anim-kit effect on a unit's effect list: the reference's effect object for a kit's anim
+/// (`0x6f7fd0`), carrying the kit, its anim and the effect's flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AnimKitEffect {
+    /// The spell that added it, which the spell-keyed clear compares (`0x743b60`).
+    pub(crate) spell_id: u32,
+    /// The kit that added it, which the kit clear matches (`0x744ca0`).
+    pub(crate) kit_id: u32,
+    /// The kit's anim and its own flags as play flags (`0x73b198`).
+    pub(crate) anim: KitAnim,
+    /// The effect's fade stamp (`[effect+0xa0]`, stored at `0x6f8033`): the targeting kit's flight
+    /// stamp (`0x70292c`), 0 for the plays that carry none; the fade-filtered kit clear reads it
+    /// (`0x744cc8`).
+    pub(crate) fade: u32,
+    /// The effect flags (`0x6f7fd0`), which the override (`0x71e400`) and the clears read.
+    pub(crate) flags: u32,
+}
+
+/// A unit's anim-kit effects in the reference's effect-list order: newest first, as `0x6f76c0`
+/// links a new effect at the head and `0x71e400` walks from the head.
 #[derive(Component, Default, Clone, Debug)]
 #[component(storage = "SparseSet")]
-pub(crate) struct StateKitAnims(pub(crate) Vec<(u32, KitAnim)>);
+pub(crate) struct AnimKitEffects(pub(crate) Vec<AnimKitEffect>);
+
+impl AnimKitEffects {
+    /// Link a new effect at the head of the list (`0x6f76c0`, `0x6f7fd0`), newest first.
+    pub(crate) fn add(&mut self, effect: AnimKitEffect) {
+        self.0.insert(0, effect);
+    }
+
+    /// The spell-keyed clear (`0x743b40`, force 1): `0x743b60` compares the spell id and
+    /// `0x743b7a` spares each effect whose flags carry `0x20`.
+    pub(crate) fn clear_spell(&mut self, spell_id: u32) {
+        self.0
+            .retain(|e| e.spell_id != spell_id || e.flags & anim_kit_flag::ONCE != 0);
+    }
+
+    /// The kit-keyed clear (`0x744bd0`): drops each effect of `kit_id` (`0x744ca0`), optionally
+    /// only those of `spell_id` (`0x744cb3`-`0x744cbf`, when `Some`) and of the fade stamp `fade`
+    /// (`0x744cc1`-`0x744cce`, when `Some`).
+    pub(crate) fn clear_kit(&mut self, kit_id: u32, spell_id: Option<u32>, fade: Option<u32>) {
+        self.0.retain(|e| {
+            e.kit_id != kit_id
+                || spell_id.is_some_and(|s| e.spell_id != s)
+                || fade.is_some_and(|f| e.fade != f)
+        });
+    }
+
+    /// The effect-list clear (`0x744ac0`): drops each effect unless `keep` spares its spell.
+    pub(crate) fn clear_list(&mut self, keep: impl Fn(u32) -> bool) {
+        self.0.retain(|e| keep(e.spell_id));
+    }
+
+    /// The effect the attachment override picks (`0x71e400`): the first without `0x800000`
+    /// (`0x71e423`) whose kit anim is above 0 and whose flags carry `0x1000` (`0x71e43e`).
+    pub(crate) fn override_anim(&self) -> Option<AnimKitEffect> {
+        self.0
+            .iter()
+            .find(|e| {
+                e.flags & anim_kit_flag::MOUNT_AURA == 0
+                    && e.anim.anim_id > 0
+                    && e.flags & anim_kit_flag::STATE_OVERRIDE != 0
+            })
+            .copied()
+    }
+}
+
+/// Adds an anim-kit effect to a unit's list, applied before the driver by
+/// [`spell_visual::apply_anim_kit_effects`].
+#[derive(Message, Clone, Copy, Debug)]
+pub(crate) struct AnimKitEffectAdd {
+    pub(crate) entity: Entity,
+    pub(crate) effect: AnimKitEffect,
+}
 
 /// What a display swap carries to the rebuilt driver (`0x73e410`): a dying anim under half played
 /// restarts, and a falling unit keeps its torso anim.
@@ -807,12 +1239,16 @@ pub(crate) use gesture::{select_gesture, Gesture, GestureQueue};
 
 /// The Bevy systems that execute the state machine `select` picks.
 mod driver;
+// A monster move's anim tier, applied at its effect start.
+mod spline_tier;
 pub(crate) use driver::oneshot_is_live;
 use driver::{drive_animations, drive_hand_grip};
+pub(crate) use spline_tier::{
+    fly_to_ground_ms, landing_start, PendingSplineTier, SplineDrowns, SplineTier,
+};
 
 /// The model event-keyframe scanner.
-mod events;
-use events::fire_anim_events;
+pub(crate) mod events;
 pub(crate) use events::{
     advance_track, footfall_culls, footfall_side, is_footstep_sound, scan_events, AnimSoundEvent,
     EventFrame, TrackMemory,
@@ -823,8 +1259,8 @@ mod breath;
 use breath::{classify_breath, fire_breath};
 
 mod impact;
-use impact::route_swing_impacts;
-pub(crate) use impact::{DefenseAnim, PendingImpacts, SwingFlush, SwingImpact, SwingSlowdown};
+pub(crate) use impact::route_swing_impacts;
+pub(crate) use impact::{DefenseAnim, PendingImpacts, SwingImpact, SwingSlowdown};
 
 /// The melee blood spurt.
 mod blood;
@@ -833,21 +1269,22 @@ pub(crate) mod net;
 pub(crate) mod spell_visual;
 use blood::{blood_spurts, load_blood_tables};
 use env_damage::{hard_landing_dust, load_env_damage_table};
-pub(crate) use env_damage::{EnvDamageTable, HardLanding, HARD_LANDING_DESCENT};
+pub(crate) use env_damage::{lands_hard, EnvDamageTable, HardLanding, HARD_LANDING_DESCENT};
 pub(crate) use spell_visual::area_kit_models;
 use spell_visual::{
-    arm_aura_state_fx, arm_go_loot_fx, arm_level_up_fx, arm_loot_fx, arm_morph_latch,
-    arm_mount_poof_fx, load_spell_visuals, play_delayed_area_kits, play_dest_loc_casts,
-    play_state_done_kits, replay_morph_kit, route_cast_visuals, track_violence_level, MorphLatch,
-    StateDoneKit,
+    apply_anim_kit_effects, arm_aura_state_fx, arm_go_loot_fx, arm_loot_fx, arm_morph_latch,
+    arm_mount_poof_fx, arm_unit_edge_fx, load_spell_visuals, play_delayed_area_kits,
+    play_dest_loc_casts, play_state_done_kits, replay_morph_kit, route_cast_visuals,
+    track_violence_level, MorphLatch, StateDoneKit,
 };
 // `crate::aura_visual`'s tests drive the aura-slot watcher directly.
 #[cfg(test)]
 pub(crate) use spell_visual::arm_aura_state_fx as arm_aura_state_fx_for_test;
 pub(crate) use spell_visual::{
     end_cast_clears_hold, held_strike_sound, BeamKitWaits, ChainProcPlay, ChannelSpellLeft,
-    FxClass, FxStage, KitEffectClear, KitPush, MissileRelease, MissileSpawn, ReleaseKind,
-    SpellEffectClear, SpellKitFx, SpellKitShake, SpellKitSound, SpellVisuals, UnitKitLanes,
+    EffectListClear, FxClass, FxStage, KitEffectClear, KitPush, LoopHold, MissileRelease,
+    MissileSpawn, ReleaseKind, SpellEffectClear, SpellKitFx, SpellKitShake, SpellKitSound,
+    SpellVisuals, UnitEffectClear, UnitKitLanes,
 };
 
 /// The unit's own variation stream ([`benilla_assets::AnimRng::stream`]), cut on its first frame
@@ -878,13 +1315,7 @@ pub(crate) struct AnimDriver {
     gait: Option<u16>,
     /// The movement flags the base was last armed for: the reference has no per-one-shot latch,
     /// so a root landing with a cast one-shot (Ice Block) still lets the base overwrite bone 0.
-    gait_flags: u32,
-    /// Whether the unit was the interact NPC last frame: the interact-NPC setter re-picks its base
-    /// on open and on clear, so a flip cuts a one-shot.
-    interacting: bool,
-    /// Whether the interaction in `interacting` (or the one just cleared) targets a player, whose
-    /// open and clear skip the re-pick (the PLAYER typemask bit).
-    interact_player: bool,
+    gait_flags: move_flags::MoveFlags,
     /// The clear's re-pick runs while the reference's interact-NPC global still names the NPC, so
     /// it picks Stand; the global is zeroed after. The state returns at the next re-pick: the Stand
     /// window's end, a movement-flag edge, or leaving Gait.
@@ -902,6 +1333,9 @@ pub(crate) struct AnimDriver {
     sheath_byte: Option<u8>,
     /// The pending mid-animation weapon swap while a draw/stow one-shot plays.
     sheath_swap: Option<SheathSwap>,
+    /// The state the manual toggle left, committed in its call, whose draw/stow the next display
+    /// update plays (the setter's animate, `0x736b60`).
+    sheath_animate_from: Option<u8>,
     /// Whether any animation started this frame, for the weapon-trail latch: the reference reads
     /// `unit+0xd1c` in the animation play call, its single entry point, locomotion included, so
     /// starting to run starts Charge's trail.
@@ -916,14 +1350,9 @@ pub(crate) struct AnimDriver {
     /// The wound flinch, the reference's secondary blend slot (λ 0.75 to 0 over the clip), apart
     /// from `overlay` so a masked swing and a wound coexist.
     wound: Option<Wound>,
-    /// Whether this arc launched upward (a jump) or is a step-off fall, from vertical speed on
-    /// its first airborne frame; the reference carries it as `MSG_MOVE_JUMP`.
-    jump_arc: bool,
-    /// Last frame's vertical speed: a jump out of a one-frame detachment never toggles FALLING,
-    /// so a rise past `JUMP_ARC_MIN_UP` from below also classifies the arc.
-    last_vertical_speed: f32,
-    /// FALLING last frame: marks takeoff and a step-off fall's landing.
-    was_falling: bool,
+    /// What started last frame's fall, whose change marks a landing or a new jump inside the
+    /// frame.
+    fall: Option<select::FallStart>,
     /// The reference's `unit+0xd60`: a combat clip requested over another doubles the playing
     /// clip's rate and parks here until no one-shot is live; any normal arm clears it.
     deferred: Option<u16>,
@@ -949,12 +1378,26 @@ pub(crate) struct AnimDriver {
     /// The main node, the base id requested for it and the direction mode its fallback gave it
     /// (`0x826350`), so the per-frame rate write re-resolves only on a change.
     base_dir: Option<(bevy::animation::graph::AnimationNodeIndex, u16, u16)>,
-    /// The special idle (`[unit+0xfa4]`): a stage-0 kit's anim, latched after its play
+    /// The special idle (`[unit+0xfa4]`): a type-0 kit's anim, latched after its play
     /// (`0x73b38e`) until neither the key bone nor bone 0 plays it (`0x73bc81`). A model rebuild
     /// drops it with the driver, as the display reset does (`0x73e702`).
     special_idle: Option<u16>,
     /// The [`CastHold::seq`] whose start anim has played out, the cleared start latch.
     start_spent: Option<u64>,
+    /// The seat anims last offered, whose change clears the start flags below (`0x7489c0`).
+    seat: Option<crate::vehicle::SeatPose>,
+    /// The stand state the last pick ran from (`[unit+0x9f8]`, stored at `0x73acf1`): the submerge
+    /// stage's previous state (`0x71dff0`).
+    anim_stand_state: u8,
+    /// The first observation is the create baseline, not a field-update edge (`0x73f460` fires
+    /// nothing on a create block).
+    anim_stand_seen: bool,
+    /// The seat's base start has played out (the passenger's flag `0x2`, `0x7484e0`).
+    seat_lower_spent: bool,
+    /// The seat's torso start has played out (flag `0x4`).
+    seat_upper_spent: bool,
+    /// An exit's end, owed once the seat anims are gone (`0x74b9c0`).
+    seat_end: Option<u16>,
     /// Read dead or dying on the last pass (`0x71f560`), for a display swap's replay.
     dead: bool,
 }
@@ -969,11 +1412,7 @@ impl AnimDriver {
         anims: &ModelAnimations,
         catalog: Option<&AnimDataCatalog>,
     ) -> SwapReplay {
-        let node = self
-            .overlay
-            .map(|o| o.node)
-            .or_else(|| tr.get_main_animation());
-        let Some(clip) = node.and_then(|n| anims.clips.iter().find(|c| c.node == n)) else {
+        let Some(clip) = self.torso_clip(tr, anims) else {
             return SwapReplay::default();
         };
         let progress = player.animation(clip.node).map_or(1.0, |a| {
@@ -990,6 +1429,28 @@ impl AnimDriver {
         }
     }
 
+    /// The torso's clip (`0x717260`): the key bone's sequence (`[+0xb84]`), else the main one.
+    fn torso_clip<'a>(
+        &self,
+        tr: &bevy::animation::transition::AnimationTransitions,
+        anims: &'a ModelAnimations,
+    ) -> Option<&'a AnimClip> {
+        let node = self
+            .overlay
+            .map(|o| o.node)
+            .or_else(|| tr.get_main_animation())?;
+        anims.clips.iter().find(|c| c.node == node)
+    }
+
+    /// The unit's current torso anim id (`0x717260`); `None` with no clip on either.
+    pub(crate) fn torso_anim(
+        &self,
+        tr: &bevy::animation::transition::AnimationTransitions,
+        anims: &ModelAnimations,
+    ) -> Option<u16> {
+        self.torso_clip(tr, anims).map(|c| c.anim_id)
+    }
+
     /// The requested `(base, masked overlay)` ids, for the inspector.
     pub(crate) fn playing(&self) -> (Option<u16>, Option<u16>) {
         let base = match self.mode {
@@ -1003,14 +1464,43 @@ impl AnimDriver {
         (base, self.overlay.map(|o| o.id))
     }
 
+    /// The overlay's armed node, which the key bone plays over the base; the object effects'
+    /// animation feed reads the sequence it plays.
+    pub(crate) fn overlay_node(&self) -> Option<bevy::animation::graph::AnimationNodeIndex> {
+        self.overlay.map(|o| o.node)
+    }
+
     /// The base slot's playback rate, for the inspector.
     pub(crate) fn rate(&self) -> f32 {
         self.gait_rate
     }
 
-    /// The latched special idle, which holds a caster's missiles (`0x73442f`).
+    /// The latched special idle, which holds a caster's missiles (`0x73442f`) and refuses a
+    /// trajectory press of the same kit anim (`0x809f80`).
     pub(crate) fn special_idle(&self) -> Option<u16> {
         self.special_idle
+    }
+
+    /// A driver whose key bone plays `id` on `node`, for a reader's test.
+    #[cfg(test)]
+    pub(crate) fn on_torso(node: bevy::animation::graph::AnimationNodeIndex, id: u16) -> Self {
+        Self {
+            overlay: Some(Overlay {
+                node,
+                id,
+                looping: false,
+            }),
+            ..Self::default()
+        }
+    }
+
+    /// A driver with `anim` latched, for a reader's test.
+    #[cfg(test)]
+    pub(crate) fn latched(anim: u16) -> Self {
+        Self {
+            special_idle: Some(anim),
+            ..Self::default()
+        }
     }
 }
 
@@ -1048,9 +1538,7 @@ impl Default for AnimDriver {
         Self {
             mode: Mode::Gait,
             gait: None,
-            gait_flags: 0,
-            interacting: false,
-            interact_player: false,
+            gait_flags: move_flags::MoveFlags::empty(),
             interact_hold: false,
             base_lock: driver::play::BaseAnimLock::default(),
             sheath_cur: None,
@@ -1058,13 +1546,12 @@ impl Default for AnimDriver {
             sheath_restore: false,
             sheath_byte: None,
             sheath_swap: None,
+            sheath_animate_from: None,
             started_anim: false,
             overlay: None,
             overlay_fade: None,
             wound: None,
-            jump_arc: false,
-            last_vertical_speed: 0.0,
-            was_falling: false,
+            fall: None,
             deferred: None,
             loop_window: None,
             gait_rate: 1.0,
@@ -1075,6 +1562,12 @@ impl Default for AnimDriver {
             base_dir: None,
             special_idle: None,
             start_spent: None,
+            seat: None,
+            anim_stand_state: 0,
+            anim_stand_seen: false,
+            seat_lower_spent: false,
+            seat_upper_spent: false,
+            seat_end: None,
             dead: false,
         }
     }
@@ -1142,39 +1635,93 @@ impl AnimDriver {
         self.started_anim = played;
     }
 
-    /// A draw/stow ceremony is in flight: the toggle's debounce (`ToggleSheath` guards 11, 12).
+    /// A draw/stow ceremony is in flight, or set by a toggle and not yet played: the toggle's
+    /// debounce on the bones' sheath sequences (`0x6e23a0`), which the setter starts in its call.
     pub(crate) fn sheath_ceremony_active(&self) -> bool {
-        self.sheath_swap.is_some()
+        self.sheath_swap.is_some() || self.sheath_animate_from.is_some()
+    }
+
+    /// The manual toggle's set inside its call (`0x736d30`, `bInstant = 0`): the state committed,
+    /// the old one kept for the draw/stow the display update plays.
+    pub(crate) fn toggle_sheath_to(&mut self, state: u8) {
+        let old = self.sheath_cur.unwrap_or(0);
+        self.commit_sheath(state);
+        self.sheath_animate_from = Some(old);
+    }
+
+    /// The draw/stow a toggle set, for the display update to play.
+    fn take_sheath_animate(&mut self) -> Option<u8> {
+        self.sheath_animate_from.take()
     }
 }
 
-/// Drives unit animation after `WorldStage::Net`, so it reads the current frame's movement.
+/// A unit's display in the objects' display update (`0x4d4b30` at `0x4faa74`): its gestures,
+/// emotes, driver and grip, which the objects' later legs read as its walk left it.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct UnitDisplaySet;
+
+/// A unit's pre-animate in the world render's sorted-models pass (`0x73dab0`, from `0x793450` at
+/// `0x79ab2f`), ahead of the time advance that fires its keys.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct UnitPreAnimate;
+
+/// The units' key handlers that run inside the time advance's walk (`0x81c9c0` at `0x79ac08`),
+/// behind the keys and ahead of the render's other readers.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct UnitKeyHandlers;
+
+/// Drives unit animation in the objects' display (`0x4d4b30`), after the frame's movement.
 pub(crate) struct CreatureAnimPlugin;
 
 impl Plugin for CreatureAnimPlugin {
     fn build(&self, app: &mut App) {
+        app.init_resource::<SwingFlags>();
         net::register(app);
         twist::plugin(app);
+        wheels::plugin(app);
         lod::plugin(app);
         breath::register(app);
-        // The breath classifier runs at its own 10 s cadence, outside the chain.
+        // The world render's scene (`0x4f8ea0` at `0x4fb03d`): the unit's pre-animate classifies its
+        // breath (`0x71fa90` at `0x73dadc`, from the sorted-models pass `0x793450` at `0x79ab2f`) off
+        // the area this frame's world update located, ahead of the time advance that fires its
+        // keys (`0x81c9c0` at `0x79ac08`); the keys' handlers run inside that walk, so the ranged
+        // prop's flex, the release key's latch, the nock latch, the breath's puff and the swing
+        // impacts follow it.
         app.add_systems(
-            Update,
-            classify_breath.after(benilla_world::terrain_stream::AreaAuthoritySet),
+            PostUpdate,
+            (
+                classify_breath.in_set(UnitPreAnimate),
+                (
+                    // The ranged prop's clip off the keys: the bow bends on `$BWP` (`0x756631`), ahead
+                    // of the ammo's attach (`0x756675`); `$BWR` relaxes a bow (`0x732ebf`) or plays a
+                    // gun's BowRelease (161) blast (`0x732f28`), ahead of the latch and the un-nock.
+                    crate::ranged_flex::flex_ranged_props,
+                    // `crate::entities`' release latch runs here (`0x715a50` at `0x732f49`).
+                    drive_nock_latch,
+                    // The un-nock reset, off the same `$BWR`: after the arm, or its
+                    // skip-while-releasing guard cancels a gun's blast on its first frame.
+                    crate::ranged_flex::reset_ranged_props_on_unnock,
+                    fire_breath,
+                    // The impact keys' round (`0x755e40` -> `0x755a60`), its `UNIT_COMBAT` raised
+                    // in the walk, after the world update's missile lists logged their misses.
+                    route_swing_impacts,
+                )
+                    .chain()
+                    .in_set(UnitKeyHandlers),
+            ),
         );
         app.add_message::<AnimSoundEvent>()
             .add_message::<SwingMessage>()
             .add_message::<SwingImpact>()
-            .add_message::<SwingFlush>()
             .add_message::<DefenseAnim>()
             .add_message::<SwingSlowdown>()
             .init_resource::<PendingImpacts>()
-            .init_resource::<PlayerCombatEdges>()
             .init_resource::<PlaySeq>()
             .init_resource::<gesture::GestureQueue>()
             .add_message::<EmoteAnim>()
             .add_message::<QueueNpcEmotes>()
             .add_message::<BaseAnimRecompute>()
+            .add_message::<BaseRearm>()
             .add_message::<MountFlourish>()
             .add_message::<WoundAnim>()
             .add_message::<SheathSwapMessage>()
@@ -1193,6 +1740,8 @@ impl Plugin for CreatureAnimPlugin {
             .add_message::<ChannelSpellLeft>()
             .add_message::<SpellEffectClear>()
             .add_message::<KitEffectClear>()
+            .add_message::<UnitEffectClear>()
+            .add_message::<AnimKitEffectAdd>()
             .add_message::<KitPush>()
             // The aura CharProc edges, drained by `crate::aura_visual`.
             .add_message::<crate::aura_visual::AuraProc>()
@@ -1212,8 +1761,7 @@ impl Plugin for CreatureAnimPlugin {
                 )
                     .after(AssetSet::Open),
             )
-            // Ahead of the frame's kit resolves; a `violenceLevel` change applies next frame.
-            .add_systems(First, track_violence_level)
+            .add_observer(track_violence_level)
             .add_systems(
                 Update,
                 (
@@ -1221,17 +1769,19 @@ impl Plugin for CreatureAnimPlugin {
                     (
                         arm_loot_fx,
                         arm_go_loot_fx,
-                        // After the stream stage, whose collider finish is an exclusive system.
-                        play_dest_loc_casts.after(WorldStage::Stream),
+                        play_dest_loc_casts,
                         play_delayed_area_kits,
-                        arm_level_up_fx,
+                        arm_unit_edge_fx,
                         arm_mount_poof_fx,
                     )
                         .chain(),
-                    // The removal core reaps the state kit, then plays the state-done kit.
-                    (arm_aura_state_fx, play_state_done_kits)
-                        .chain()
-                        .before(WorldStage::Present),
+                    // The removal core reaps the state kit, then plays the state-done kit; the
+                    // anim-kit effects apply their adds and clears before the driver reads them.
+                    (
+                        (arm_aura_state_fx, play_state_done_kits).chain(),
+                        apply_anim_kit_effects,
+                    )
+                        .chain(),
                     // The reference arms the latch and replays it on a display swap; arm first,
                     // since the swap crosses from last frame's teardown, armed by the same wire
                     // burst.
@@ -1243,46 +1793,49 @@ impl Plugin for CreatureAnimPlugin {
                     emote_queue::set_emote_queues,
                     emote_queue::drive_emote_queues,
                     // Before the driver, so the flourish lands the frame it arrived.
-                    flourish_to_anim,
+                    // The move's tier and its ToFly/ToGround one-shot, before the driver reads them.
+                    (spline_tier::apply_spline_tiers, flourish_to_anim).chain(),
                     drive_animations,
                     // Right after the driver, which rewrites `AnimDriver::started_anim` each pass.
                     crate::weapon_trail::fire_weapon_trails,
                     drive_hand_grip,
-                    fire_anim_events,
-                    route_swing_impacts,
-                    // Before the entity visuals, so the arrow changes on the keyframe's frame.
-                    drive_nock_latch,
-                    // The ranged prop's clip off the same keys: the bow bends on `$BWP`, a gun's
-                    // BowRelease (161) blast plays on `$BWR`.
-                    crate::ranged_flex::flex_ranged_props
-                        // The material samplers must see the clip armed this frame.
-                        .before(benilla_world::model_render::ModelVisSet),
-                    // The un-nock reset, off the same `$BWR`: after the arm, or its
-                    // skip-while-releasing guard cancels a gun's blast on its first frame.
-                    crate::ranged_flex::reset_ranged_props_on_unnock
-                        .before(benilla_world::model_render::ModelVisSet),
-                    fire_breath,
                 )
                     .chain()
-                    .after(WorldStage::Net)
+                    // The objects' display update (`0x4d4b30` at `0x4faa74`), after the frame's
+                    // packets, presses, movement and `OnUpdate` calls.
+                    .in_set(UnitDisplaySet)
+                    .in_set(crate::game_loop::WorldStep::Objects)
                     // Same frame as the loot kneel: the reference force-plays Loot 50 in the
                     // handler that arms the latch.
                     .after(crate::ui_loot::resolve_loot_kneel)
-                    // `DoEmote`'s local play, written in the chat drain.
-                    .after(crate::ui_chat::ChatDrain)
-                    // After Input so a sheath request (the Z toggle) executes the same frame.
-                    .after(WorldStage::Input)
                     // `VisualSheath` must land before `resolve_equipment` reads it, or a sheath
                     // change double-swaps the weapon placement for a frame.
                     .before(crate::entities::EntityVisualsSet),
             )
-            // The CharProc 11 freeze, after the driver so this frame's arms are in when it holds
-            // the clocks: Ice Block's cast one-shot is armed, then never advances.
+            // The CharProc 11 freeze marks after the driver and the aura layer's tick, in the
+            // world step ahead of the advance whose clocks it holds.
             .add_systems(
                 Update,
                 crate::aura_visual::apply_aura_anim_rate
+                    .in_set(crate::game_loop::WorldStep::World)
                     .after(drive_animations)
+                    // A freeze takes at its effect's start (`0x6f80b0`), ahead of the unit's
+                    // pre-animate that reads the same node list for its tint (`0x73dc1a`).
                     .after(crate::aura_visual::tick_body_procs),
+            )
+            .add_systems(
+                PostUpdate,
+                (
+                    // The scene's time advance (`0x81c9c0` at `0x79ac08`), held for a frozen rig.
+                    crate::aura_visual::hold_frozen_clocks
+                        .in_set(crate::game_loop::PostPaint::Scene)
+                        .in_set(bevy::app::AnimationSystems)
+                        .after(bevy::animation::transition::advance_transitions)
+                        .before(bevy::animation::advance_animations),
+                    // Thawed after the animate posed off the held clock (`0x821a20` at `0x79ac13`).
+                    crate::aura_visual::release_frozen_clocks
+                        .in_set(benilla_world::rig_anim::PosePost),
+                ),
             );
     }
 }
@@ -1318,6 +1871,16 @@ fn find_resolved<'a>(
     anims.find(resolved_id(anims, id, catalog))
 }
 
+/// The clip index in `anims.clips` (and `anims.pose.clips`) for `id` after fallback resolution.
+pub(crate) fn resolved_clip_index(
+    anims: &ModelAnimations,
+    id: u16,
+    catalog: Option<&AnimDataCatalog>,
+) -> Option<usize> {
+    let want = resolved_id(anims, id, catalog);
+    anims.clips.iter().position(|c| c.anim_id == want)
+}
+
 #[cfg(test)]
 mod attack_stand_tests {
     use super::*;
@@ -1332,7 +1895,7 @@ mod attack_stand_tests {
         // A dead-letter net channel: no packet is under test.
         let (tx, _rx) = crossbeam_channel::unbounded();
         app.insert_resource(crate::net::NetCommands(tx));
-        app.insert_resource(crate::spell::AutoRepeatActive(None));
+        app.insert_resource(crate::spell::AutoRepeatActive(None, None));
 
         let me = app.world_mut().spawn_empty().id();
         app.add_systems(
@@ -1344,12 +1907,15 @@ mod attack_stand_tests {
                 start_attack_local(
                     me,
                     0xdead_beef,
-                    true, // already engaged: the skip leg
+                    MeleeRead::attacking(true), // already engaged: the skip leg
+                    None,
+                    None,
                     false,
                     &mut auto_repeat,
                     &mut sheath,
                     &mut commands,
                     &net,
+                    &mut Vec::new(),
                 );
             },
         );
@@ -1366,6 +1932,61 @@ mod attack_stand_tests {
             vec![0],
             "StartAttack asks for stand state 0 exactly once, even on the leg that sends no swing"
         );
+    }
+
+    /// The melee enter past its stand (`0x6e2797`-`0x6e27af`): a cast that combat interrupts, with
+    /// no attack target, ends it before the swing; with none, the swing goes.
+    #[test]
+    fn a_cast_combat_interrupts_skips_the_swing_but_not_the_stand() {
+        let swings = |cast_skip: bool| {
+            let mut app = App::new();
+            app.add_message::<SheathRequest>()
+                .add_message::<crate::player::StandStateRequest>();
+            let (tx, rx) = crossbeam_channel::unbounded();
+            app.insert_resource(crate::net::NetCommands(tx));
+            app.insert_resource(crate::spell::AutoRepeatActive(None, None));
+            let me = app.world_mut().spawn_empty().id();
+            app.add_systems(
+                Update,
+                move |mut commands: Commands,
+                      mut auto_repeat: ResMut<crate::spell::AutoRepeatActive>,
+                      mut sheath: MessageWriter<SheathRequest>,
+                      net: Res<crate::net::NetCommands>| {
+                    let read = MeleeRead {
+                        cast_skip,
+                        ..MeleeRead::attacking(false)
+                    };
+                    start_attack_local(
+                        me,
+                        0xdead_beef,
+                        read,
+                        None,
+                        None,
+                        false,
+                        &mut auto_repeat,
+                        &mut sheath,
+                        &mut commands,
+                        &net,
+                        &mut Vec::new(),
+                    );
+                },
+            );
+            app.update();
+            let stood = app
+                .world_mut()
+                .resource_mut::<bevy::ecs::message::Messages<crate::player::StandStateRequest>>()
+                .drain()
+                .count();
+            assert_eq!(stood, 1, "the stand runs ahead of the skip");
+            let sent = app.world().entity(me).contains::<AttackSent>();
+            let swung = rx
+                .try_iter()
+                .filter(|c| matches!(c, crate::net::ClientCommand::AttackSwing { .. }))
+                .count();
+            (swung, sent)
+        };
+        assert_eq!(swings(true), (0, false));
+        assert_eq!(swings(false), (1, true));
     }
 }
 

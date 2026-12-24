@@ -10,9 +10,9 @@ top of benilla, in a crate of its own or a fork, and both are welcome.
 The [issues](https://github.com/Onixaz/benilla-wotlk/issues) the maintainers file are checked
 against 3.3.5a first: each says what 3.3.5a does, what benilla does instead, and where in the
 code, and any of them is a place to start. One labelled `in progress` is taken: someone is
-working on it or a pull request is open for it, so pick another. Once you start one, open a draft
-pull request that says `Fixes #N` as soon as you have a first commit, so the issue shows it is
-taken.
+working on it or a pull request is open for it, so pick another. To take one, comment `/claim` on
+it: that assigns you and adds the label. `/unclaim` gives it back. Then open a draft pull request
+that says `Fixes #N` as soon as you have a first commit.
 
 ## What gets in
 
@@ -25,8 +25,7 @@ taken.
 
 ## What does not
 
-- Features 3.3.5a does not have, including what client mods add (a new key binding, a spell
-  queue, new Lua functions, graphics past 3.3.5a's), and behaviour changed because it seems better.
+- Features 3.3.5a does not have and behaviour changed because it seems better.
   They live on top of benilla ("Building on top"), so that what benilla does is what 3.3.5a does,
   for everyone who builds on it. A deviation from the reference is the maintainer's call and is
   recorded where it lives; a pull request is not the place to propose one.
@@ -61,7 +60,9 @@ pins the benilla revision it builds on. What a crate cannot reach stays a fork's
    its own tests; the maintainers' own pull requests run that instead.
 2. The reference fact is stated: what 3.3.5a does, and where that is known from (the client's
    behaviour you observed, a DBC field, a FrameXML line, a packet capture). The names and shapes
-   under `reference/` are the surface benilla tracks.
+   under `reference/` are the surface benilla tracks. A function in the client binary is cited
+   by its address alone (`0x7b8c70`), never by a decompiled or community symbol name
+   (`docs/METHOD.md`, "Hard rules").
 3. A comment where it matters, one line, saying what the code does and the reference fact behind
    it.
    No history.
@@ -83,7 +84,8 @@ out of scope is closed with the reason.
   command line tools, which also supply libclang for the audio bindings; on Linux the ALSA and
   udev development packages and pkg-config. Python 3 (`python3`, `py -3` or `python`) runs two
   of the gates.
-- **A 3.3.5a install of your own.** `WOW_DATA=<its Data folder>`, or a `WoW` link at the repo
+- **A 3.3.5a install of your own.** `WOW_INSTALL=<its folder>`, the one `Wow.exe` and `Data` sit
+  in, or a `WoW` link at the repo
   root, which only a dev build sees: the player build looks for `Data/` or `WoW/Data/` beside
   the binary. benilla reads the install and never writes into it, but as the drop-in: the
   `standalone` build `cargo ship` makes goes beside `Wow.exe` in the install root and writes what
@@ -91,12 +93,17 @@ out of scope is closed with the reason.
   means "no install", which is how the no-install boot is tested on a machine that has one.
 - **Without the install, green is hollow.** Well over a thousand tests read the install and skip
   when it is absent, and a few dozen more read a corpus of addons
-  (`BENILLA_ADDON_CORPUS=<a folder of addons>`, or a `wow-addons-vanilla` link at the root),
+  (`BENILLA_ADDON_CORPUS=<a folder of 3.3.5a addons>`, or a `wow-addons-wotlk` link at the root),
   third-party content that is not in this repo. `scripts/check.sh` runs them and prints how many
-  skipped and why. Where the data is, `BENILLA_REQUIRE_DATA=1` turns a skip into a failure, and
-  the check sets it itself when the install and the corpus both resolve; it then runs the tests
+  skipped and why. Where the data is, a skip is a failure: the check sets
+  `BENILLA_REQUIRE_DATA=1` when the install resolves and `BENILLA_REQUIRE_CORPUS=1` when the
+  corpus does, and hands what it found to every test (`WOW_DATA`); it then runs the tests
   and the boot again with neither, as `scripts/gates.sh` always runs (`WOW_DATA=`,
   `BENILLA_ADDON_CORPUS=`).
+  Playing works on any 3.3.5a locale, while the install-gated data tests expect an **enUS** install
+  (English DBC/FrameXML strings, the enUS `reference/3.3.5a-globals.tsv` surface table, and US
+  realm-wizard categories) with `Wow.exe` beside `Data` and outside `benilla-config/`. Contributors
+  without an enUS install should run `scripts/gates.sh` for the data-free CI gate.
 - **A server to test against.** Any 3.3.5a server; `WOW_HOST` names it (default
   `localhost:3724`). A scripted run has no default account: `WOW_USER`, `WOW_PASS` and
   `WOW_CHAR` name a test account on your server whose login kicks nobody, all three, either in
@@ -144,9 +151,9 @@ out of scope is closed with the reason.
     `WOW_GOD=off` leaves it off.
   - A trace is `WOW_MOVE_TRACE=<file>`, filtered with `WOW_MOVE_TRACE_TAGS` (`"move,snd,in"`) and
     ended by `WOW_PROBE_EXIT_AT=<seconds>`; grep it for the `rly` and `snd` lines.
-  - A capture runs through `scripts/visual.sh`, whose recipe is the header of
-    `crates/benilla-app/src/capture/mod.rs`. Pixel questions go through `benilla-visual crop`,
-    `series` and `hotspot`.
+  - A capture (`WOW_CAPTURE=<scenario>`, one world viewpoint to one PNG) has its recipe in the
+    header of `crates/benilla-app/src/capture/mod.rs`. Pixel questions go through
+    `benilla-visual crop`, `series` and `hotspot`.
 - **The loop.** There are two builds. `cargo dev` builds and runs `dev`, the dev build, and a
   probe, every test and both scripts below build the same, so nothing compiles twice. Its debug
   assertions make it no place to read frame time. `release` is the shipped and measured profile,
@@ -156,8 +163,10 @@ out of scope is closed with the reason.
   `cargo play` adds profile-guided optimization when `scripts/pgo-train.sh` has recorded a profile,
   a few minutes of play on the instrumented player build (`rustup component add llvm-tools`
   first); the profile is not in the repository, and is recorded again after a toolchain bump.
-  `BENILLA_PGO_LTO=fat` on both builds `release` instead, with a profile of its own: 3–7% less
-  frame time for a build three times as long.
+  `scripts/pgo-train.sh auto` plays those minutes itself on a GM account, a lap of Dalaran and a
+  battle (`scripts/pgo-train.lua`).
+  `BENILLA_PGO_LTO=fat` on both builds `release` instead, with a profile of its own: about 3% less
+  frame time than thin with its profile, at Dalaran, for a build two to three times as long.
   `scripts/check.sh` verifies a round on the whole workspace,
   with the data and without it; `scripts/gates.sh` is its chain without the data and the player
   build, the one your pull request needs green. Both open a window for the engine boot, so they need a display. `WOW_STOCK_UI=1` boots a dev build on the stock interface alone,

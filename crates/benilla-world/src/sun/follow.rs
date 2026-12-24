@@ -50,7 +50,7 @@ type BodySprites<'w, 's, T> = Query<
         &'static MeshMaterial3d<CelestialMaterial>,
     ),
     // Statically disjoint from the camera query in the same system (both touch GlobalTransform).
-    Without<WorldCamera>,
+    crate::view::SceneObject,
 >;
 
 /// The lens flare's view lerp, growing as the view swings onto the body.
@@ -181,6 +181,8 @@ pub(super) struct FlareGate<'w, 's> {
     submerged: Res<'w, crate::liquid::SubmergedEye>,
     /// The cloud coverage `occ1` samples; as in the reference, the visible clouds draw from it too.
     clouds: Res<'w, CloudCoverage>,
+    /// The skies' glare fade: the target takes `1 − w` of the strongest sky (`0x7ef6e0`).
+    skybox: Res<'w, crate::skybox::SkyboxWeight>,
     env: Local<'s, f32>,
     /// Cached cell verdicts (bit = clear); `primed` falls when the probe is skipped.
     mask: Local<'s, u16>,
@@ -213,7 +215,11 @@ impl FlareGate<'_, '_> {
         half: f32,
         rise: f32,
     ) -> f32 {
-        let base = dn * horizon_gate(dir) * occ1 * submersion_glare_fade(self.submerged.depth);
+        let base = dn
+            * horizon_gate(dir)
+            * occ1
+            * submersion_glare_fade(self.submerged.depth)
+            * (1.0 - self.skybox.glare_weight());
         let target = if base > 0.0 && self.camera_interior.0.is_none() {
             // Resident ADT terrain first, the whole-map WDL surface elsewhere.
             let (streamer, adt_tiles, wdl) = (&self.streamer, &self.adt_tiles, &self.wdl);
@@ -487,7 +493,7 @@ pub(super) fn follow_stars(
             &MeshMaterial3d<StarMaterial>,
             &StarDome,
         ),
-        Without<WorldCamera>,
+        crate::view::SceneObject,
     >,
 ) {
     let Some((cam_gt, proj)) = cam.iter().next() else {
@@ -503,11 +509,15 @@ pub(super) fn follow_stars(
     } else {
         byte / 255.0
     };
+    let eye = cam_gt.translation();
+    let scale = Vec3::splat(far * 0.88);
     for (mut tf, mut gt, mat, dome) in &mut stars {
-        tf.translation = cam_gt.translation();
-        tf.scale = Vec3::splat(far * 0.88);
-        // Propagation already ran, so the direct global write is what renders.
-        *gt = GlobalTransform::from(*tf);
+        if tf.translation != eye || tf.scale != scale {
+            tf.translation = eye;
+            tf.scale = scale;
+            // Propagation already ran, so the direct global write is what renders.
+            *gt = GlobalTransform::from(*tf);
+        }
         // The fade × the patch weight, in 1/255 steps, as the reference's vertex alpha is a byte.
         let color = Color::srgba(
             1.0,
@@ -563,6 +573,8 @@ mod tests {
         app.init_resource::<DebugState>();
         // Dry (depth 0), where the submersion fade is the exact identity.
         app.init_resource::<crate::liquid::SubmergedEye>();
+        // No sky: the glare's skybox fade is the identity.
+        app.init_resource::<crate::skybox::SkyboxWeight>();
         app.insert_resource(WowLighting {
             moon_dir_white: dir,
             moon_disc_scale: 1.0,

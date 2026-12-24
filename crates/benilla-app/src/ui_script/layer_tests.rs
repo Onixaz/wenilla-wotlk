@@ -81,6 +81,7 @@ pub(super) fn production_load_seeded(
         race: Some(("Human".into(), "Human".into())),
         class: Some(("Warrior".into(), "WARRIOR".into())),
         sex: 2,
+        faction_group: Some(("Alliance".into(), "Alliance".into())),
     });
     s.set_unit(
         "player",
@@ -340,12 +341,14 @@ fn the_layers_commands_are_slash_rows_and_convertraid_is_unknown() {
     assert!(failures.is_empty(), "load failures: {failures:#?}");
     assert!(s.eval::<bool>("return SubmitChatInput == nil").unwrap());
 
-    s.take_session_requests();
-    assert_eq!(type_line(&s, "/reload"), 0);
+    let (helps, calls) = s.record_calls(|s| type_line(s, "/reload"));
+    assert_eq!(helps, 0);
     assert_eq!(
-        s.take_session_requests(),
-        [benilla_ui::script::SessionRequest::ReloadUi],
-        "/reload is ReloadUI()"
+        calls,
+        [benilla_ui::script::ScriptCall::Session(
+            benilla_ui::script::SessionRequest::ReloadUi
+        )],
+        "/reload is ReloadUI(), applied inside the call"
     );
     assert!(
         s.take_chat_input().is_empty(),
@@ -427,9 +430,10 @@ fn the_dev_commands_are_host_rows_in_a_dev_build_alone() {
 
 /// The `/errors` log collects off the Lua error handler, ahead of the stock `_ERRORMESSAGE`
 /// (`BasicControls.xml`), which still files each error in `Blizzard_DebugTools`' frame, hidden at
-/// the default `scriptErrors` 0: an addon's runtime error, an error in one of the layer's own
-/// handlers, and one raised in the stock load before the layer loaded (the engine hands caught
-/// errors to the handler after the load).
+/// the default `scriptErrors` 0: an addon's runtime error and an error in one of the layer's own
+/// handlers. An error raised before any error handler is installed (`0x819730` with no handler
+/// slot) stays on the host channel alone and is not replayed once `BasicControls.xml` and the
+/// layer load.
 #[test]
 fn the_error_log_collects_off_the_error_handler() {
     benilla_formats::wow_data_or_skip!();
@@ -471,18 +475,29 @@ fn the_error_log_collects_off_the_error_handler() {
              return out",
         )
         .unwrap();
-    for want in ["before the layer", "an addon boom", "a layer boom"] {
+    for want in ["an addon boom", "a layer boom"] {
         assert!(
             rows.iter().any(|r| r.contains(want)),
             "{want:?} is in the log: {rows:#?}"
         );
     }
+    assert!(
+        rows.iter().all(|r| !r.contains("before the layer")),
+        "an error raised before any error handler is installed stays on the host channel alone: {rows:#?}"
+    );
     let filed: Vec<String> = s.eval("return ScriptErrorsFrame.messages").unwrap();
     assert!(
-        filed
-            .first()
-            .is_some_and(|m| m.contains("before the layer")),
-        "the stock handler still runs after the log, first error first: {filed:#?}"
+        filed.first().is_some_and(|m| m.contains("an addon boom")),
+        "the stock handler still runs after the log, first post-load error first: {filed:#?}"
+    );
+    // Synchronous dispatch (`0x819730`) preserves the real call stack inside `ScriptErrorsFrame`.
+    let text: String = s
+        .eval("return ScriptErrorsFrameScrollFrameText:GetText()")
+        .unwrap();
+    let stack = text.split_once("Stack:").map(|(_, s)| s).unwrap_or("");
+    assert!(
+        stack.contains("err.lua:2:"),
+        "ScriptErrorsFrame captured the live stack of the raising addon handler: {text:?}"
     );
     assert!(
         !s.eval::<bool>("return ScriptErrorsFrame:IsShown()")
@@ -508,6 +523,8 @@ fn the_error_log_collects_off_the_error_handler() {
 /// `ScrollingEdit_OnUpdate` reads a nil `cursorOffset`, as in the reference: the box is hidden at
 /// `scriptErrors` 0 and never flushed. The handler is handed that error in turn (`0x850830`), so
 /// the frame files it as a third entry and the host sees only the faults, here and on a repeat.
+/// The re-entries stay cheap: each one used to walk the deepening stack and search `_G` for every
+/// frame's name, seconds for the pair.
 #[test]
 fn two_errors_in_one_tick_file_through_the_stock_error_frame() {
     benilla_formats::wow_data_or_skip!();
@@ -517,6 +534,7 @@ fn two_errors_in_one_tick_file_through_the_stock_error_frame() {
     let (mut s, failures) = production_load("errtwice", false);
     assert!(failures.is_empty(), "load failures: {failures:#?}");
     s.take_errors();
+    let started = std::time::Instant::now();
     s.run(
         "ZZTwiceA = CreateFrame('Button') ZZTwiceA:SetScript('OnClick', function() error('fault a') end) \
          ZZTwiceB = CreateFrame('Button') ZZTwiceB:SetScript('OnClick', function() error('fault b') end) \
@@ -524,6 +542,13 @@ fn two_errors_in_one_tick_file_through_the_stock_error_frame() {
     )
     .unwrap();
     s.dispatch_script_errors_to_handler();
+    let took = started.elapsed();
+    assert!(
+        took < std::time::Duration::from_millis(500),
+        "the pair and the handler's re-entries took {took:?}"
+    );
+    let reentered: i64 = s.eval("return ScriptErrorsFrame.count[3]").unwrap();
+    assert!(reentered > 90, "re-entered to the limit: {reentered}");
     let filed: Vec<String> = s.eval("return ScriptErrorsFrame.messages").unwrap();
     assert_eq!(filed.len(), 3, "{filed:#?}");
     assert!(filed[0].contains("fault a") && filed[1].contains("fault b"));

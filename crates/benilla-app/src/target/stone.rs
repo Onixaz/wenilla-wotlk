@@ -58,7 +58,12 @@ pub(crate) fn meeting_stone_refusal(
 
 /// The stone's use, run with the click's guid: a refusal line, or `CMSG_GAMEOBJ_USE`. The shared
 /// use's lock arms never apply, as the type has no lock slot.
-pub(crate) fn drain_meeting_stone_uses(
+pub(crate) fn drain_meeting_stone_uses(world: &mut World) {
+    crate::script_calls::raising_step(world, drain_meeting_stone_uses_body);
+}
+
+/// [`drain_meeting_stone_uses`]'s body: what it raises fires as the step returns.
+fn drain_meeting_stone_uses_body(
     mut uses: MessageReader<MeetingStoneUse>,
     group: Option<Res<GroupState>>,
     selection: Res<super::Selection>,
@@ -66,9 +71,10 @@ pub(crate) fn drain_meeting_stone_uses(
     self_q: Query<&ObjectStore, With<SelfPlayer>>,
     stores: Query<&ObjectStore>,
     commands: Res<NetCommands>,
-    mut errors: ResMut<crate::ui_action::UiErrorKeys>,
+    mut signals: crate::ui_action::signals::QueuedSignals,
     spells: Option<Res<crate::ui_action::Spells>>,
     auras: Query<&crate::unit_auras::UnitAuras, With<SelfPlayer>>,
+    mut ecs: Commands,
 ) {
     let Some(level) = self_q.single().ok().and_then(|s| s.0.unit_level()) else {
         uses.clear();
@@ -86,28 +92,46 @@ pub(crate) fn drain_meeting_stone_uses(
         match meeting_stone_refusal(group.as_deref(), target, level, stone) {
             Some(key) => {
                 trace_use(&format!("meeting stone {go_guid:#x} refused: {key}"));
-                errors.0.push(crate::ui_action::UiError::key(key));
+                crate::ui_action::signals::SignalSink::line(
+                    &mut signals,
+                    crate::ui_action::UiError::key(key),
+                );
             }
             None => {
                 // Past its own gates the stone's use is the shared one, dismount first (`0x71190c`).
+                let mut cancels = Vec::new();
                 if let Ok(own) = self_q.single() {
-                    crate::creature_anim::dismount_first(own, &commands);
+                    if crate::creature_anim::dismount_first(own, &commands) {
+                        crate::entities::queue_drop_own_mount(&mut ecs);
+                    }
                     let form = own.0.unit_shapeshift_form();
                     if let (Some(spells), Ok(auras)) = (spells.as_deref(), auras.single()) {
                         let flags = spells.forms.get(&u32::from(form)).map_or(0, |f| f.flags);
                         if crate::spell::validator::form_blocks_interact(form, flags) {
-                            for id in crate::ui_shapeshift::form_auras(form, auras, &spells.catalog)
-                            {
-                                let _ = commands.0.send(ClientCommand::CancelAura { spell_id: id });
-                            }
+                            cancels =
+                                crate::ui_shapeshift::form_auras(form, auras, &spells.catalog);
                         }
                     }
                 }
                 trace_use(&format!("SEND CMSG_GAMEOBJ_USE guid={go_guid:#x}"));
-                let _ = commands.0.send(ClientCommand::GameObjUse { guid: go_guid });
+                let use_go = ClientCommand::GameObjUse { guid: go_guid };
+                if cancels.is_empty() {
+                    let _ = commands.0.send(use_go);
+                } else {
+                    // Each aura cancel's drop and its listeners, its send, then the use (`0x80324d`, `0x803458`).
+                    ecs.queue(move |w: &mut World| {
+                        for id in cancels {
+                            crate::ui_shapeshift::cancel_aura_step(w, id);
+                        }
+                        crate::ui_shapeshift::send_after_raises(w, use_go);
+                        crate::ui_script::live::fire_handler_events(w);
+                    });
+                }
             }
         }
     }
+    // The refusals' lines in the drain's turn, once its commands apply.
+    signals.flush(&mut ecs);
 }
 
 /// A line on the click's own `use` trace tag.
@@ -145,6 +169,7 @@ mod tests {
                 .collect(),
             ..GroupState::default()
         }
+        .reseated()
     }
 
     fn seen(guid: u64, level: u32) -> StoneTarget {

@@ -126,23 +126,6 @@ impl Countdowns {
     pub(crate) fn lifetime_remaining_display_ms(&self) -> Option<u64> {
         self.lifetime_remaining_ms().map(|ms| ms - ms % 1000)
     }
-
-    /// This item's share of [`ItemChanges::countdown_steps`]: `floor(seconds left) + 1` per live
-    /// cell, 0 when unset or elapsed, so the final `Some(0)` to `None` collapse is its own step.
-    fn steps(&self, now: Instant) -> u64 {
-        std::iter::once(self.lifetime)
-            .chain(self.enchants)
-            .flatten()
-            .map(|at| {
-                let left = at.saturating_duration_since(now);
-                if left.is_zero() {
-                    0
-                } else {
-                    left.as_secs() + 1
-                }
-            })
-            .sum()
-    }
 }
 
 /// An item entity whose fields or countdown cells were written since the reader last ran.
@@ -156,7 +139,6 @@ type ItemMoved = (
 pub(crate) struct ItemChanges<'w, 's> {
     changed: Query<'w, 's, (), ItemMoved>,
     removed: RemovedComponents<'w, 's, ItemObject>,
-    countdowns: Query<'w, 's, &'static Countdowns>,
 }
 
 impl ItemChanges<'_, '_> {
@@ -165,23 +147,6 @@ impl ItemChanges<'_, '_> {
         let removed = self.removed.read().count() > 0;
         !self.changed.is_empty() || removed
     }
-
-    /// The sum of every item's [`Countdowns`] steps: it moves exactly when a second-floored read
-    /// can, and each term only falls between landings, so no change masks another.
-    pub(crate) fn countdown_steps(&self) -> u64 {
-        let now = Instant::now();
-        self.countdowns.iter().map(|c| c.steps(now)).sum()
-    }
-}
-
-/// The player's inventory as one read: the self descriptor, the object lookup and the item watch.
-#[derive(SystemParam)]
-pub(crate) struct Inventory<'w, 's> {
-    pub(crate) self_store: Query<'w, 's, &'static ObjectStore, With<crate::net::SelfPlayer>>,
-    pub(crate) self_changed:
-        Query<'w, 's, (), (With<crate::net::SelfPlayer>, Changed<ObjectStore>)>,
-    pub(crate) objects: Objects<'w, 's>,
-    pub(crate) changes: ItemChanges<'w, 's>,
 }
 
 /// The Copy slice of an [`ItemInfo`] that equipment rendering and combat animation read.
@@ -461,8 +426,6 @@ pub(crate) struct Items {
     /// A `None` answer is the server's unknown entry, kept for the polling readers; a reader's own
     /// ask ([`Self::ask_template`]) asks it again.
     templates: QueryCache<u32, ItemInfo>,
-    /// Landed since the last [`Self::take_fresh`]; pushed to the UI unprompted.
-    fresh: Vec<u32>,
     /// The reference's pending item-expiration list (at player object `+0x1cc8`): `(guid, slot,
     /// seconds)` enchant updates for an item not yet held. The reference applies them when the item
     /// is set up, counting seconds from then; they live as long as the player, here the session.
@@ -470,7 +433,124 @@ pub(crate) struct Items {
     pending_enchant_times: Vec<(u64, u32, u32)>,
 }
 
+/// The item cache's callbacks still waiting on their record, every subsystem's on one list: 12340 links each ask's callback to the tail of its record's list (`0x67ca82`, `0x67cab1`, `0x67cb8b`), and the answer runs that list in order.
+#[derive(Default)]
+pub(crate) struct RecordWaits(Vec<(u32, RecordWait)>);
+
+/// A callback an ask left on an item record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecordWait {
+    /// An item's post-init (`0x70af17` -> `0x70ae90`).
+    PostInit(u64),
+    /// An item's entry watch (`0x7079cf` -> `0x7078e0`).
+    Entry(u64),
+    /// A quest log verb's miss (`0x5e4516`, `0x5e46e6` -> `0x5dea40`).
+    QuestLog,
+    /// A turn-in's reward line, with its count (`0x6d102c`, `0x6d106d` -> `0x6cd8c0`).
+    QuestReward(u32),
+    /// The guild bank's slots' or log's count (`0x5a7664` -> `0x5a47a0`, `0x5a489c` -> `0x5a47d0`).
+    GuildBank(crate::ui_guild_bank::Callback),
+    /// The item-text reader's, from its page-id call (`0x707180` -> `0x58a450`).
+    ItemText(u64),
+    /// The merchant rows', from a row's record read (`0x584680` -> `0x5844c0`).
+    Merchant,
+    /// The buyback rows', from a buyback row's record read (`0x58515d` -> `0x5840b0`).
+    Buyback,
+    /// The trainer's, from a recipe's description read (`0x595b02` -> `0x593ca0`).
+    Trainer,
+    /// The tradeskill list's, from a rebuild's product read (`0x5d9f80`).
+    TradeSkillList,
+    /// The tradeskill list's, from a reagent's or tool's read (`0x5de100`).
+    TradeSkillItem,
+    /// The petition vendor's, from a row's read (`0x5a1fb0` -> `0x5a1f30`).
+    PetitionVendor,
+    /// A dressing-room pane's try-on, from its record read (`0x5980fa` -> `0x5980b0`).
+    DressUp(crate::ui_dressup::Pane),
+    /// A callback the UI left inside a verb's call.
+    Ui(benilla_ui::script::ItemRecordWait),
+    /// The bar's item update, linked once by a table put's slot set (`0x5aaee6`-`0x5aaf0f` ->
+    /// `0x5aadb0`).
+    ActionBar,
+    /// The loot window's, from a row's record read at the open or a slot change (`0x589899`,
+    /// `0x589af3` -> `0x589460`), with the window's generation.
+    Loot(u64),
+    /// A group loot roll's start, by roll id (`0x6fb410` -> `0x6fb1f0`).
+    GroupRollStart(u32),
+    /// A group loot roll line's, by line id (`0x6faf04`, `0x6fbc11`, `0x6fb6c6`).
+    GroupRollLine(u32),
+    /// An item push's, from the push handler's miss (`0x52398d` -> `0x512b60`).
+    ItemPush,
+    /// The inbox's, from a mail read's or a list's miss (`0x56e711`, `0x56f672` -> `0x56d4b0`,
+    /// `0x56f4e0`).
+    MailInbox,
+    /// The stationery list's, from the world entry's asks (`0x5715e3` -> `0x571520`).
+    MailStationery,
+    /// A refusal's line that named the item, linked each time (`0x8086bc`, `0x80874e` ->
+    /// `0x7fea80`, `0x7feb50`): it shows again, unlogged.
+    CastFailure(crate::ui_action::CastFail),
+    /// The auction house's: a list row's, a sold row's or a notice's line (`0x59cb70`, `0x59cbb0`,
+    /// `0x59cbe0`, `0x59cc10`, `0x59a400`).
+    Auction(crate::ui_auction::Callback),
+    /// A tradeskill-create line's, by caster (`0x50bdb1` -> `0x4fb970`).
+    TradeskillLine(u64),
+    /// A feed-pet line's, by caster (`0x50bb11` -> `0x4fb950`).
+    FeedPetLine(u64),
+    /// A combat-log entry's item name, by its wait (`0x750210` -> `0x74fe90`).
+    CombatLog(u32),
+    /// An inebriation line's item, by drinker and threshold (`0x6d01f8` -> `0x6cfff0`).
+    Inebriation { player: u64, threshold: u32 },
+}
+
+impl RecordWaits {
+    /// `wait` on `entry`'s record, at the list's tail (`0x67cab1`); a `once` ask whose callback and argument already wait adds none (`0x67cae8`-`0x67cb16`).
+    pub(crate) fn wait(&mut self, entry: u32, wait: RecordWait, once: bool) {
+        if once && self.0.contains(&(entry, wait)) {
+            return;
+        }
+        self.0.push((entry, wait));
+    }
+
+    /// The callbacks waiting on `entry`'s record, in ask order, unlinked.
+    pub(crate) fn take(&mut self, entry: u32) -> Vec<RecordWait> {
+        let mut taken = Vec::new();
+        self.0.retain(|&(e, wait)| {
+            let hit = e == entry;
+            if hit {
+                taken.push(wait);
+            }
+            !hit
+        });
+        taken
+    }
+
+    /// Unlink every callback `cancel` names, on any record (`0x67a0f0`).
+    pub(crate) fn cancel(&mut self, cancel: impl Fn(RecordWait) -> bool) {
+        self.0.retain(|&(_, wait)| !cancel(wait));
+    }
+
+    /// Unlink every callback `cancel` names on `entry`'s record (`0x67a0f0`).
+    pub(crate) fn cancel_on(&mut self, entry: u32, cancel: impl Fn(RecordWait) -> bool) {
+        self.0.retain(|&(e, wait)| e != entry || !cancel(wait));
+    }
+
+    /// The waits, in ask order.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> &[(u32, RecordWait)] {
+        &self.0
+    }
+
+    /// Disconnect: the asks in flight died with the socket.
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
 impl Items {
+    /// The entry watch's drop of the old record (`0x7079bb`): the next read asks again.
+    pub(crate) fn evict_template(&mut self, entry: u32) {
+        self.templates.evict(entry);
+    }
+
     /// Queue an `SMSG_ITEM_ENCHANT_TIME_UPDATE` for an item not held. The caller has checked the
     /// active player resolves: the reference drops the update when none does.
     pub(crate) fn queue_enchant_time(&mut self, guid: u64, slot: u32, seconds: u32) {
@@ -545,9 +625,6 @@ impl Items {
 
     /// Record a template answer (`SMSG_ITEM_QUERY_SINGLE_RESPONSE`); `None` = unknown entry.
     pub(crate) fn insert_template(&mut self, entry: u32, info: Option<ItemInfo>) {
-        if info.is_some() {
-            self.fresh.push(entry);
-        }
         // A negative answer moves the generation too: "still asking" to "answered unknown" is a
         // display transition for the cast-fail redisplay.
         self.templates.insert(entry, info);
@@ -557,25 +634,6 @@ impl Items {
     /// reference's cache-callback redisplay.
     pub(crate) fn template_epoch(&self) -> u64 {
         self.templates.generation()
-    }
-
-    /// Every entry with a cached template.
-    pub(crate) fn cached_template_ids(&self) -> Vec<u32> {
-        self.templates
-            .iter()
-            .filter_map(|(&id, t)| t.is_some().then_some(id))
-            .collect()
-    }
-
-    /// Whether a template landed since the last [`Self::take_fresh`]: read first, so an idle frame
-    /// leaves the cache unmarked for every reader gated on it.
-    pub(crate) fn has_fresh(&self) -> bool {
-        !self.fresh.is_empty()
-    }
-
-    /// Drain the entries whose template landed since the last drain.
-    pub(crate) fn take_fresh(&mut self) -> Vec<u32> {
-        std::mem::take(&mut self.fresh)
     }
 
     /// World enter: release the ask-once latch and keep what the cache learned. An ask is marked
@@ -802,6 +860,7 @@ pub(crate) fn test_template(name: &str) -> ItemInfo {
         material: 0,
         sheath: 0,
         random_property: 0,
+        random_suffix: 0,
         block: 0,
         item_set: 0,
         max_durability: 0,
@@ -815,6 +874,7 @@ pub(crate) fn test_template(name: &str) -> ItemInfo {
         flags2: 0,
         required_disenchant_skill: -1,
         item_limit_category: 0,
+        duration: 0,
         scaling_stat_distribution: 0,
         scaling_stat_value: 0,
         armor_damage_modifier: 0.0,
@@ -877,40 +937,6 @@ mod tests {
         assert_ne!(items.template_epoch(), t0, "a landing is");
     }
 
-    /// The step count is bounded, not exact: the test cannot pin the sub-second phase.
-    #[test]
-    fn countdown_steps_move_by_displayable_seconds() {
-        let now = Instant::now();
-        let mut c = Countdowns::default();
-        assert_eq!(c.steps(now), 0, "no deadlines, no steps");
-
-        assert!(c.set_enchant(1, 90));
-        let steps = c.steps(Instant::now());
-        assert!(
-            (90..=91).contains(&steps),
-            "a 90 s deadline contributes floor(secs)+1, got {steps}"
-        );
-        let shown = c.enchant_remaining_display_ms(1).unwrap();
-        assert_eq!(shown % 1000, 0, "the display read is second-floored");
-        assert!(shown <= 90_000);
-
-        c.set_lifetime(1800);
-        let shown = c.lifetime_remaining_display_ms().expect("parked");
-        assert_eq!(shown % 1000, 0);
-        assert!(shown <= 1_800_000);
-        let steps = c.steps(Instant::now());
-        assert!(
-            (1890..=1892).contains(&steps),
-            "both cells step, got {steps}"
-        );
-
-        assert!(c.set_enchant(1, 0));
-        c.set_lifetime(0);
-        assert_eq!(c.steps(Instant::now()), 0, "cleared cells, terms gone");
-        assert_eq!(c.enchant_remaining_display_ms(1), None);
-        assert_eq!(c.lifetime_remaining_ms(), None);
-    }
-
     #[test]
     fn the_setters_clear_on_signed_non_positive_and_refuse_a_slot_past_the_array() {
         let mut c = Countdowns::default();
@@ -940,15 +966,6 @@ mod tests {
 
         assert_eq!(c.enchant_deadline_ms(0), None, "never set");
         assert!(c.enchant_deadline_ms(11).is_some_and(|ms| ms <= 30_000));
-    }
-
-    #[test]
-    fn landed_templates_drain_as_fresh_once() {
-        let mut items = Items::default();
-        items.insert_template(117, Some(info("Tough Jerky")));
-        items.insert_template(9999, None);
-        assert_eq!(items.take_fresh(), vec![117]);
-        assert!(items.take_fresh().is_empty(), "a drain empties the queue");
     }
 
     /// The tooltip's open line waits for an unlocked instance; the click is the bare template bit,
@@ -1016,7 +1033,10 @@ mod tests {
                     &mut commands,
                     &mut index,
                     GUID,
-                    ObjectFields::from_pairs(&[(3, 117), (14, 5)]),
+                    ObjectFields::from_pairs(&[
+                        (benilla_protocol::field::FIELD_OBJECT_ENTRY, 117),
+                        (benilla_protocol::field::FIELD_ITEM_STACK_COUNT, 5),
+                    ]),
                     false,
                 );
             })
@@ -1049,10 +1069,13 @@ mod tests {
             .get_mut::<ObjectStore>(e)
             .unwrap()
             .0
-            .merge(ObjectFields::from_pairs(&[(14, 4)]));
+            .merge(ObjectFields::from_pairs(&[(
+                benilla_protocol::field::FIELD_ITEM_STACK_COUNT,
+                4,
+            )]));
         assert_eq!(world.run_system(read).unwrap(), (Some(117), Some(4), true));
         assert!(!world.run_system(read).unwrap().2);
-        // A countdown landing is the item's own change, and its cell joins the step sum.
+        // A countdown landing is the item's own change.
         world
             .get_mut::<Countdowns>(e)
             .expect("every item carries its cells")
@@ -1061,10 +1084,6 @@ mod tests {
             world.run_system(read).unwrap().2,
             "a landing moves the watch"
         );
-        let steps = world
-            .run_system_once(|c: ItemChanges| c.countdown_steps())
-            .unwrap();
-        assert!((90..=91).contains(&steps), "got {steps}");
         // The destroy: the index drops the guid, the entity goes, the watch moves once more.
         world.resource_mut::<GuidIndex>().0.remove(&GUID);
         world.despawn(e);
@@ -1159,7 +1178,10 @@ mod tests {
 
     /// One item object with the given `ITEM_FIELD_FLAGS` and enchant slot 0.
     fn item(flags: u32, slot0: u32) -> ObjectFields {
-        ObjectFields::from_pairs(&[(21, flags), (22, slot0)])
+        ObjectFields::from_pairs(&[
+            (benilla_protocol::field::FIELD_ITEM_FLAGS, flags),
+            (benilla_protocol::field::FIELD_ITEM_ENCHANTMENT_1_1, slot0),
+        ])
     }
 
     /// Against the install: a use enchant that asks a skill answers it from its slot; a negative

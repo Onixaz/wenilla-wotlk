@@ -1,6 +1,6 @@
 //! Floating combat text, the reference's WORLDTEXTSTRING engine.
 //!
-//! A combat-log handler picks a category 0-9 and submits a string over the recipient. The text is
+//! A handler picks a category 0-10 and submits a string over the recipient. The text is
 //! world-anchored: the unit's overhead anchor is snapshotted at spawn (slot 18, else
 //! `feet + scale × bbox_z × 1.25`), moved `z − 1/3`, and re-projected every frame, rising and
 //! fading per its row. Numbers are bare `"%d"`, misses localized words; at most 4 texts per unit, a
@@ -66,7 +66,7 @@ use benilla_world::view::WorldCamera;
 pub(crate) struct CombatTextSpawn {
     pub(crate) anchor: Entity,
     pub(crate) text: String,
-    /// Config category 0-9 ([`CATEGORIES`]).
+    /// Config category 0-10 ([`CATEGORIES`]).
     pub(crate) category: u8,
     /// The emitter override ([`damage_color`]); `None` is the row's default.
     pub(crate) color: Option<u32>,
@@ -120,17 +120,30 @@ fn free_slot(texts: &[WorldText], anchor: Entity) -> Option<u8> {
     (0..MAX_PER_UNIT as u8).find(|s| !texts.iter().any(|t| t.anchor == anchor && t.slot == *s))
 }
 
+/// The text's buffer: 64 bytes with the terminator (`0x7e6dc0` copies with length `0x40`), cut
+/// back to a whole character.
+const TEXT_MAX: usize = 63;
+
+fn capped(text: &str) -> &str {
+    let mut end = text.len().min(TEXT_MAX);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 /// The per-frame engine: admit spawns, expire the dead and project the living into quads appended
 /// to [`UiQuads`]. The [`UiQuadAppend`] set keeps the mesh rebuild from landing between the
 /// script's replace and this append.
+#[allow(clippy::type_complexity)] // one Bevy system's full input set
 pub(crate) fn float_combat_text(
     mut spawns: MessageReader<CombatTextSpawn>,
     mut texts: ResMut<WorldTexts>,
     time: Res<Time>,
-    transforms: Query<&Transform>,
+    transforms: Query<&Transform, crate::portrait::NotBooth>,
     // This frame's Transform, not last frame's propagated GlobalTransform, so the text does not
     // lag a moving camera; the world camera is a root entity, so `GlobalTransform::from` is exact.
-    camera: Query<(&Camera, &Transform), With<WorldCamera>>,
+    camera: Query<(&Camera, &Transform), (With<WorldCamera>, crate::portrait::NotBooth)>,
     mut atlas: Option<ResMut<UiFontAtlas>>,
     mut quads: ResMut<UiQuads>,
     // The overhead anchor: the PlayerName attachment, else the bbox fallback.
@@ -143,6 +156,12 @@ pub(crate) fn float_combat_text(
     mut bucket: Local<crate::smart_rect::SmartBucket>,
     // Absent in a bare test world, which draws the default face.
     font: Option<Res<DamageTextFont>>,
+    // The camera's distance and target; absent in a bare test world, which is third person.
+    (rig, subject, body): (
+        Option<Res<crate::player::CameraControl>>,
+        Option<Res<crate::player::ViewSubject>>,
+        Query<Entity, With<crate::net::Embodied>>,
+    ),
 ) {
     let now = time.elapsed_secs_f64();
     // Headless there is no camera: spawns and expiry run, nothing draws.
@@ -151,10 +170,40 @@ pub(crate) fn float_combat_text(
         .ok()
         .map(|(c, pose)| (c, GlobalTransform::from(*pose)));
     let viewport = cam.as_ref().and_then(|(c, _)| c.logical_viewport_size());
+    // The camera's target (`[cam+0x88]`) while in first person: no text is created over it
+    // (`0x7e6049`-`0x7e6063`), and a live one is dropped (`0x7e51da`-`0x7e5214`).
+    let first_person =
+        rig.filter(|r| r.in_first_person())
+            .and_then(|_| match subject.and_then(|s| s.remote) {
+                Some(remote) => Some(remote.entity),
+                None => body.single().ok(),
+            });
     for spawn in spawns.read() {
+        // Category 10 (threat update, `0x71929c` -> `0x7e5100` -> `0x7e50a0`) deletes any prior
+        // category-10 text on the same unit before allocating its slot.
+        if spawn.category == 10 {
+            texts
+                .0
+                .retain(|t| !(t.anchor == spawn.anchor && t.category == 10));
+        }
+        if first_person == Some(spawn.anchor) {
+            continue;
+        }
         let Some(slot) = free_slot(&texts.0, spawn.anchor) else {
             continue; // the 4-slot hard drop
         };
+        if benilla_assets::trace::enabled_for("wtx") {
+            let line = format!(
+                "{:?} cat={} color={:#010x} {:?}",
+                spawn.anchor,
+                spawn.category,
+                spawn.color.unwrap_or_else(|| CATEGORIES
+                    .get(usize::from(spawn.category))
+                    .map_or(0, |c| c.color)),
+                spawn.text
+            );
+            benilla_assets::trace::line("wtx", &line);
+        }
         let Ok(tf) = transforms.get(spawn.anchor) else {
             continue; // anchor despawned before the spawn landed
         };
@@ -195,7 +244,7 @@ pub(crate) fn float_combat_text(
             anchor: spawn.anchor,
             pos,
             born: now,
-            text: spawn.text.clone(),
+            text: capped(&spawn.text).to_owned(),
             category: spawn.category,
             color: spawn
                 .color
@@ -203,9 +252,10 @@ pub(crate) fn float_combat_text(
             slot,
         });
     }
-    texts
-        .0
-        .retain(|t| ((now - t.born) * 1000.0) < CATEGORIES[t.category as usize].dur_ms as f64);
+    texts.0.retain(|t| {
+        first_person != Some(t.anchor)
+            && ((now - t.born) * 1000.0) < CATEGORIES[t.category as usize].dur_ms as f64
+    });
     if texts.0.is_empty() {
         return;
     }
@@ -257,6 +307,7 @@ pub(crate) fn float_combat_text(
                 outline: Outline::None,
                 alpha_gradient: None,
                 spacing: 0.0,
+                wrap: benilla_ui::script::TextWrap::default(),
             },
             // A world overlay with its own seat; the UI grid does not apply.
             crate::ui_text::TextSeat::Exact,
@@ -428,9 +479,12 @@ impl Plugin for CombatTextPlugin {
             .init_resource::<DamageTextGates>()
             .add_message::<CombatTextSpawn>()
             .add_systems(
-                Update,
+                PostUpdate,
+                // The world text render (`0x7e5140` at `0x4fb042`), the lane's bottom band, ahead of
+                // the bubbles' band.
                 (melee_impact_text, float_combat_text)
                     .chain()
+                    .before(crate::chat_bubble::BubbleSet)
                     .in_set(UiQuadAppend),
             );
     }
@@ -438,6 +492,16 @@ impl Plugin for CombatTextPlugin {
 
 #[cfg(test)]
 mod tests {
+    /// A text keeps its first 63 bytes (`0x7e6dc0`), never half a character.
+    #[test]
+    fn a_text_is_cut_to_its_buffer() {
+        let long = "a".repeat(70);
+        assert_eq!(super::capped(&long).len(), 63);
+        let wide = format!("{}é", "a".repeat(62));
+        assert_eq!(super::capped(&wide), "a".repeat(62));
+        assert_eq!(super::capped("HK: Knight"), "HK: Knight");
+    }
+
     use super::law::COLOR_SPELL_GOLD;
     use super::*;
 
@@ -482,6 +546,62 @@ mod tests {
         assert_eq!(gold.color, COLOR_SPELL_GOLD);
     }
 
+    /// The first-person drop (`0x7e6030`, `0x7e5170`) is over the camera's target alone: our body,
+    /// or the far-sight or possessed unit in its place.
+    #[test]
+    fn first_person_drops_the_text_over_the_cameras_target() {
+        use crate::player::{CameraControl, RemoteView, ViewSubject};
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_message::<CombatTextSpawn>()
+            .init_resource::<WorldTexts>()
+            .init_resource::<UiQuads>()
+            .init_resource::<ViewSubject>()
+            .insert_resource(CameraControl::at_distance_for_test(1.8315))
+            .add_systems(Update, float_combat_text);
+        let me = app
+            .world_mut()
+            .spawn((Transform::default(), crate::net::Embodied))
+            .id();
+        let other = app.world_mut().spawn(Transform::default()).id();
+        let float_both = |app: &mut App| {
+            for anchor in [me, other] {
+                app.world_mut().write_message(CombatTextSpawn {
+                    anchor,
+                    text: "7".into(),
+                    category: 4,
+                    color: None,
+                });
+            }
+            app.update();
+        };
+        let over = |app: &App, unit: Entity| {
+            let texts = &app.world().resource::<WorldTexts>().0;
+            texts.iter().filter(|t| t.anchor == unit).count()
+        };
+
+        // The compare is strict: 1.8315 yd is third person.
+        float_both(&mut app);
+        assert_eq!((over(&app, me), over(&app, other)), (1, 1));
+
+        // Zoomed in: the live text over us goes with the new one, the other unit's stay.
+        app.insert_resource(CameraControl::at_distance_for_test(1.8));
+        app.update();
+        assert_eq!((over(&app, me), over(&app, other)), (0, 1));
+        float_both(&mut app);
+        assert_eq!((over(&app, me), over(&app, other)), (0, 2));
+
+        // The camera on the other unit: its text is dropped, ours floats.
+        app.world_mut().resource_mut::<ViewSubject>().remote = Some(RemoteView {
+            entity: other,
+            feet: Vec3::ZERO,
+            pivot_height: 0.0,
+            facing: 0.0,
+        });
+        float_both(&mut app);
+        assert_eq!((over(&app, me), over(&app, other)), (1, 0));
+    }
+
     /// The cull's walk collects indices unsorted, against the list before removal.
     #[test]
     fn drop_indices_takes_exactly_those() {
@@ -507,11 +627,57 @@ mod tests {
                 name: name.into(),
                 old: "0".into(),
                 new: new.into(),
+                from_vm: false,
             });
             *app.world().resource::<DamageTextGates>()
         };
         assert!(set("fctAllSpellMechanics", "1").all_mechanics);
         assert!(!set("fctAllSpellMechanics", "-1").all_mechanics);
         assert!(set("fctSpellMechanics", "-1").mechanics);
+    }
+
+    /// `#690` (`0x71929c` -> `0x7e5100` -> `0x7e50a0`): category 10 uses row colour `0xFFFF_9900`
+    /// and replaces any prior category 10 text on the same unit even when all 4 slots are occupied.
+    #[test]
+    fn category_ten_replaces_prior_threat_text_in_place() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_message::<CombatTextSpawn>()
+            .init_resource::<WorldTexts>()
+            .init_resource::<UiQuads>()
+            .add_systems(Update, float_combat_text);
+        let unit = app.world_mut().spawn(Transform::default()).id();
+        // Fill all 4 slots: 3 damage lines + 1 category-10 threat line.
+        for i in 0..3 {
+            app.world_mut().write_message(CombatTextSpawn {
+                anchor: unit,
+                text: format!("{i}"),
+                category: 0,
+                color: None,
+            });
+        }
+        app.world_mut().write_message(CombatTextSpawn {
+            anchor: unit,
+            text: "High Threat".into(),
+            category: 10,
+            color: None,
+        });
+        app.update();
+        assert_eq!(app.world().resource::<WorldTexts>().0.len(), MAX_PER_UNIT);
+
+        // A second category-10 threat line replaces the prior category-10 line rather than dropping.
+        app.world_mut().write_message(CombatTextSpawn {
+            anchor: unit,
+            text: "Pulling Aggro!".into(),
+            category: 10,
+            color: None,
+        });
+        app.update();
+        let texts = &app.world().resource::<WorldTexts>().0;
+        assert_eq!(texts.len(), MAX_PER_UNIT);
+        let cat10: Vec<_> = texts.iter().filter(|t| t.category == 10).collect();
+        assert_eq!(cat10.len(), 1);
+        assert_eq!(cat10[0].text, "Pulling Aggro!");
+        assert_eq!(cat10[0].color, 0xFFFF_9900);
     }
 }

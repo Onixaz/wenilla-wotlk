@@ -4,32 +4,27 @@
 //! and the floating word or number ([`producers`]). The few chat lines 3.3.5a still prints are
 //! [`chat`]'s.
 //!
-//! The completed swing and the environmental-damage log also drive animation; those handlers
-//! ([`crate::creature_anim::net`]) register after these.
+//! The environmental-damage log also drives animation; that handler
+//! ([`crate::creature_anim::net`]) registers after this one. The completed swing's log runs behind
+//! the round's handler, which registers it (`0x756800` -> `0x7512b0`).
 
 use benilla_protocol::{SessionEvent, SessionEventKind};
 use bevy::prelude::*;
 
 use crate::combat_text::CombatTextSpawn;
 use crate::net::{GuidIndex, NetHandlerApp, ObjectStore, SelfGuid, ServerSoundMessage};
-use crate::ui_chat::ChatLog;
-use crate::ui_unit::CombatTextEvent;
+use crate::ui_chat::ChatSink as _;
 
 pub(crate) mod chat;
 pub(crate) mod entries;
 mod producers;
 mod progress;
+mod store;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use producers::Log;
-
-/// A cast of the player's that failed, with the error the UI showed (`0x808200`).
-#[derive(Message)]
-pub(crate) struct SpellCastFailedLog {
-    pub(crate) spell_id: u32,
-    pub(crate) reason: String,
-}
+pub(crate) use store::{cancel_waits, gameobject_landed, record_landed, CombatLog};
 
 /// The combat log's handler registration. Added ahead of [`crate::creature_anim::CreatureAnimPlugin`]
 /// and [`crate::unit_auras::UnitAurasPlugin`], so the aura handler reads the table before the packet
@@ -39,30 +34,19 @@ pub(crate) struct CombatLogPlugin;
 impl Plugin for CombatLogPlugin {
     fn build(&self, app: &mut App) {
         use SessionEventKind as K;
-        app.init_resource::<entries::PendingEntries>()
+        app.init_resource::<CombatLog>()
             .init_resource::<entries::CombatLogClock>()
             .init_resource::<entries::CombatLogBackdate>()
-            .add_message::<crate::net::EnteredWorldMessage>()
-            .add_message::<entries::CombatLogFired>()
-            .add_message::<SpellCastFailedLog>()
             .add_message::<crate::entities::MissileMiss>()
-            .add_message::<crate::net::FieldChanged>()
+            // The arrivals' misses log in the world update's missile lists (`0x703b00` at
+            // `0x4faa88`), after every object's display (`0x4d4b30` at `0x4faa74`) and ahead of
+            // the world at the camera (`0x7831a0` at `0x4faadf`).
             .add_systems(
                 Update,
-                (
-                    entries::on_world_entry,
-                    log_deaths,
-                    log_missile_misses,
-                    log_cast_failures,
-                    entries::fire_pending,
-                    feed_combat_log,
-                )
-                    .chain()
-                    .after(crate::spell::track_cost_inputs)
-                    .in_set(crate::ui_script::UiFeed),
+                log_missile_misses.in_set(crate::game_loop::WorldStep::Lists),
             );
-        app.net_handler(K::CombatLogBackdate, on_backdate)
-            .net_handler(K::AttackerState, on_attacker_state)
+        app.net_handler(K::Connected, on_login)
+            .net_handler(K::CombatLogBackdate, on_backdate)
             .net_handler(K::SpellDamageLog, on_spell_damage_log)
             .net_handler(K::PeriodicAuraLog, on_periodic_aura_log)
             .net_handler(K::SpellHealLog, on_spell_heal_log)
@@ -77,11 +61,10 @@ impl Plugin for CombatLogPlugin {
             .net_handler(K::DispelFailed, on_dispel_failed)
             .net_handler(K::EnchantmentLog, on_enchantment_log)
             .net_handler(K::SpellLogExecute, on_spell_log_execute)
+            .net_handler(K::EnvironmentalDamageLog, on_environmental_predicted_health)
             .net_handler(K::EnvironmentalDamageLog, on_environmental_damage_log)
             .net_handler(K::BuildingDamage, on_building_damage)
             .net_handler(K::DestroyedOnDeath, on_destroyed_on_death)
-            .net_handler(K::SpellStart, on_spell_start)
-            .net_handler(K::SpellGo, on_spell_go)
             .net_handler(K::AuraUpdate, on_aura_update)
             .net_handler(K::XpGain, on_xp_gain)
             .net_handler(K::ExplorationXp, on_exploration_xp)
@@ -90,15 +73,16 @@ impl Plugin for CombatLogPlugin {
     }
 }
 
-fn on_backdate(In(ev): In<SessionEvent>, mut backdate: ResMut<entries::CombatLogBackdate>) {
-    if let SessionEvent::CombatLogBackdate { ms } = ev {
-        backdate.0 = ms;
+/// A login clears the log and takes its timestamp base (`0x756bd0` -> `0x7538a0`).
+fn on_login(In(ev): In<SessionEvent>, mut ui: ResMut<crate::ui_script::live::UiEvents>) {
+    if let SessionEvent::Connected { .. } = ev {
+        ui.world(store::reset);
     }
 }
 
-fn on_attacker_state(In(ev): In<SessionEvent>, mut log: Log) {
-    if let SessionEvent::AttackerState(s) = ev {
-        log.swing(&s);
+fn on_backdate(In(ev): In<SessionEvent>, mut backdate: ResMut<entries::CombatLogBackdate>) {
+    if let SessionEvent::CombatLogBackdate { ms } = ev {
+        backdate.0 = ms;
     }
 }
 
@@ -199,6 +183,37 @@ fn on_spell_log_execute(In(ev): In<SessionEvent>, mut log: Log) {
     }
 }
 
+/// `SMSG_ENVIRONMENTALDAMAGELOG` (`0x751182`-`0x751187`): lowers the victim's predicted health
+/// through `0x71c260` before plate feedback (`0x75118e`) and the combat-log entry.
+fn on_environmental_predicted_health(
+    In(ev): In<SessionEvent>,
+    index: Res<crate::net::GuidIndex>,
+    mut stores: Query<&mut crate::net::ObjectStore>,
+) {
+    let SessionEvent::EnvironmentalDamageLog(e) = ev else {
+        return;
+    };
+    if e.damage == 0 && e.absorb == 0 && e.resist == 0 {
+        return;
+    }
+    let Some(mut store) = index
+        .0
+        .get(&e.victim)
+        .and_then(|&ent| stores.get_mut(ent).ok())
+        .filter(|s| s.0.is_unit())
+    else {
+        return;
+    };
+    let delta = (e.damage as i32).wrapping_neg();
+    if store
+        .bypass_change_detection()
+        .0
+        .nudge_predicted_health(delta)
+    {
+        store.set_changed();
+    }
+}
+
 fn on_environmental_damage_log(In(ev): In<SessionEvent>, mut log: Log) {
     if let SessionEvent::EnvironmentalDamageLog(e) = ev {
         log.environmental(&e);
@@ -211,50 +226,81 @@ fn on_building_damage(In(ev): In<SessionEvent>, mut log: Log) {
     }
 }
 
-fn on_destroyed_on_death(In(ev): In<SessionEvent>, mut log: Log) {
+fn on_destroyed_on_death(
+    In(ev): In<SessionEvent>,
+    mut log: Log,
+    passengers: Query<&crate::vehicle::Passenger>,
+) {
     if let SessionEvent::DestroyedOnDeath(guid) = ev {
-        log.destroyed_on_death(guid);
+        // The passenger record's seated state (`[unit+0xf60]` == 3, read at `0x729277`).
+        let seated = log
+            .ctx
+            .entity(guid)
+            .and_then(|e| passengers.get(e).ok())
+            .is_some_and(|p| p.state == crate::vehicle::SEATED);
+        log.destroyed_on_death(guid, seated);
     }
 }
 
-/// `OnSpellStartPacket` (`0x806700`): a shown cast logs its start.
-fn on_spell_start(In(ev): In<SessionEvent>, mut log: Log) {
-    if let SessionEvent::SpellStart {
-        caster,
-        spell_id,
-        cast_flags,
-        ..
-    } = ev
-    {
-        if cast_flags & 0x1 == 0 {
-            log.cast_start(caster, spell_id);
-        }
+/// The start handler's log (`0x8069e0`), queued by the cast's handler at its step: after the start's
+/// `UNIT_SPELLCAST_START` (`0x806961`) and ahead of the rest of the handler; a hidden start logs
+/// nothing (`0x8069c4`).
+pub(crate) fn queue_cast_start(
+    ui: &mut crate::ui_script::live::UiEvents,
+    caster: u64,
+    spell_id: u32,
+    cast_flags: u32,
+) {
+    if cast_flags & 0x1 == 0 {
+        ui.world(move |world| run_log(world, log_cast_start, (caster, spell_id)));
     }
 }
 
-fn on_spell_go(In(ev): In<SessionEvent>, mut log: Log) {
-    if let SessionEvent::SpellGo {
-        caster,
-        spell_id,
-        cast_flags,
-        misses,
-        reflects,
-        target,
-        go_target,
-        item_caster,
-        ..
-    } = ev
-    {
-        let object = target.or(go_target).unwrap_or(0);
-        log.spell_go(
-            caster,
-            item_caster,
-            spell_id,
-            cast_flags,
-            object,
-            &misses,
-            &reflects,
-        );
+fn log_cast_start(In((caster, spell_id)): In<(u64, u32)>, mut log: Log) {
+    log.cast_start(caster, spell_id);
+}
+
+/// What the go handler's log reads off the packet (`0x80e9f3`-`0x80ec6c`).
+pub(crate) struct SpellGoLog {
+    pub(crate) caster: u64,
+    pub(crate) item_caster: Option<u64>,
+    pub(crate) spell_id: u32,
+    pub(crate) cast_flags: u32,
+    pub(crate) object: u64,
+    pub(crate) misses: Vec<(u64, u8)>,
+    pub(crate) reflects: Vec<(u64, u8)>,
+}
+
+/// The go handler's log block (`0x80e9f3`: the cast or proc entry, `0x80ec6c` / `0x80ea21`, then
+/// the misses, `0x80ea7f`), queued by the cast's handler at its step: after the end's
+/// `UNIT_SPELLCAST_SUCCEEDED` (`0x80e763`) and ahead of the visuals and the effect loop.
+pub(crate) fn queue_spell_go(ui: &mut crate::ui_script::live::UiEvents, go: SpellGoLog) {
+    ui.world(move |world| run_log(world, log_spell_go, go));
+}
+
+fn log_spell_go(In(go): In<SpellGoLog>, mut log: Log) {
+    log.spell_go(
+        go.caster,
+        go.item_caster,
+        go.spell_id,
+        go.cast_flags,
+        go.object,
+        &go.misses,
+        &go.reflects,
+    );
+}
+
+/// Runs a log step where the combat log is built; a world without it (a handler test) logs nothing.
+fn run_log<I, M, S>(world: &mut World, system: S, input: I::Inner<'_>)
+where
+    I: bevy::ecs::system::SystemInput + 'static,
+    S: IntoSystem<I, (), M> + 'static,
+{
+    if !world.contains_resource::<CombatLog>() {
+        return;
+    }
+    if let Err(e) = world.run_system_cached_with(system, input) {
+        error!("combat log: a cast's log step did not run: {e}");
     }
 }
 
@@ -301,51 +347,60 @@ fn on_aura_update(
     }
 }
 
-/// `OnDeath` (`0x729220`): health falling to zero (the health watcher `0x73f330`) or the dead
-/// flag arriving (`0x740570`).
-fn log_deaths(mut edges: MessageReader<crate::net::FieldChanged>, mut log: Log) {
-    use benilla_protocol::field::{FIELD_UNIT_DYNAMIC_FLAGS, FIELD_UNIT_HEALTH};
-    for e in edges.read() {
-        let died = (e.unit_field(FIELD_UNIT_HEALTH) && e.old > 0 && e.new == 0)
-            || (e.unit_field(FIELD_UNIT_DYNAMIC_FLAGS) && e.old & 0x20 == 0 && e.new & 0x20 != 0);
-        if died {
-            log.unit_dead(e.guid);
-        }
+/// A unit's death log (`0x7561ed` -> `0x752ed0`), at its death's step in the update's field watch.
+pub(crate) fn unit_dead(world: &mut World, guid: u64) {
+    run_producer(world, guid, |log, guid| log.unit_dead(guid));
+}
+
+/// The player's spell failure (`0x751ad0`), logged by the refusal display behind its line
+/// (`0x808200`).
+pub(crate) fn spell_fail(world: &mut World, spell: u32, reason: String) {
+    run_producer(world, (spell, reason), |log, (spell, reason)| {
+        log.spell_fail(spell, &reason);
+    });
+}
+
+/// A producer and its input.
+type Producer<I> = (I, fn(&mut Log, I));
+
+/// Run one producer at the caller's step; what it queues runs in the caller's turn.
+fn run_producer<I: Send + Sync + 'static>(world: &mut World, input: I, producer: fn(&mut Log, I)) {
+    let ran = world.run_system_cached_with(
+        |In((input, producer)): In<Producer<I>>, mut log: Log| producer(&mut log, input),
+        (input, producer),
+    );
+    if let Err(e) = ran {
+        warn!("combat_log: a producer did not run: {e}");
     }
 }
 
-/// A travelling spell's miss on arrival (`0x702fc0`): the word, the feedback and the entry.
-fn log_missile_misses(
-    mut arrivals: MessageReader<crate::entities::MissileMiss>,
+/// The frame's missile arrivals that missed, each logged at its arrival (`0x702fc0`): the word,
+/// the feedback and the entry, whose events fire before the next arrival's.
+pub(crate) fn log_missile_misses(world: &mut World) {
+    let misses = world
+        .run_system_cached(
+            |mut arrivals: MessageReader<crate::entities::MissileMiss>| {
+                arrivals.read().copied().collect::<Vec<_>>()
+            },
+        )
+        .unwrap_or_default();
+    for m in misses {
+        if let Err(e) = world.run_system_cached_with(missile_missed, m) {
+            warn!("combat_log: a missile miss was not logged: {e}");
+        }
+        crate::ui_script::live::fire_handler_events(world);
+    }
+}
+
+fn missile_missed(
+    In(m): In<crate::entities::MissileMiss>,
     guids: Query<&crate::net::Guid>,
     mut log: Log,
 ) {
-    for m in arrivals.read() {
-        let (Ok(caster), Ok(target)) = (guids.get(m.caster), guids.get(m.anchor)) else {
-            continue;
-        };
-        log.cast_missed(caster.0, target.0, m.spell_id, m.code);
-    }
-}
-
-fn log_cast_failures(mut fails: MessageReader<SpellCastFailedLog>, mut log: Log) {
-    for f in fails.read() {
-        log.spell_fail(f.spell_id, &f.reason);
-    }
-}
-
-/// Hand each fired entry to the UI's store, which raises `COMBAT_LOG_EVENT`.
-fn feed_combat_log(
-    script: Option<NonSendMut<benilla_ui::script::UiScript>>,
-    mut fired: MessageReader<entries::CombatLogFired>,
-) {
-    let Some(mut script) = script else {
-        fired.clear();
+    let (Ok(caster), Ok(target)) = (guids.get(m.caster), guids.get(m.anchor)) else {
         return;
     };
-    for entries::CombatLogFired(entry) in fired.read() {
-        script.push_combat_log(entry.clone());
-    }
+    log.cast_missed(caster.0, target.0, m.spell_id, m.code);
 }
 
 /// The XP number and line, off their own sinks.
@@ -355,8 +410,7 @@ struct Progress<'w, 's> {
     self_guid: Res<'w, SelfGuid>,
     stores: Query<'w, 's, &'static ObjectStore>,
     text: MessageWriter<'w, CombatTextSpawn>,
-    chat: ResMut<'w, ChatLog>,
-    center: MessageWriter<'w, CombatTextEvent>,
+    chat: ResMut<'w, crate::ui_script::live::UiEvents>,
 }
 
 fn on_xp_gain(
@@ -404,30 +458,63 @@ fn on_exploration_xp(
     }
 }
 
-fn on_level_up(
-    In(ev): In<SessionEvent>,
-    mut chat: ResMut<ChatLog>,
-    mut tutorials: Option<MessageWriter<crate::tutorial::TutorialEvent>>,
-) {
+fn on_level_up(In(ev): In<SessionEvent>, mut ui: ResMut<crate::ui_script::live::UiEvents>) {
     if let SessionEvent::LevelUp(lv) = ev {
-        progress::level_up(lv, &mut chat, tutorials.as_mut());
+        progress::level_tutorials(lv.level, &mut ui);
+        progress::level_up(lv, &mut ui);
     }
 }
 
-/// An honor award: the line (name-resolved, so it queues) and the `HONOR_GAINED` number. A
-/// dishonorable kill carries negative honor, passed signed.
+/// An honor award: the line (its victim's name read in the call) and the `HONOR_GAINED` number.
+/// A dishonorable kill carries negative honor, passed signed.
 fn on_pvp_credit(In(ev): In<SessionEvent>, mut p: Progress) {
     if let SessionEvent::PvpCredit(credit) = ev {
-        p.chat.push_pvp_credit(
-            credit.honor,
-            credit.victim_guid,
-            u8::try_from(credit.victim_rank).unwrap_or(0),
-        );
-        p.center.write(CombatTextEvent {
-            message_type: "HONOR_GAINED",
-            args: vec![benilla_ui::script::ScriptValue::Int(i64::from(
-                credit.honor,
-            ))],
+        // The line, then its `HONOR_GAINED` combat text when it shows (`0x50b6d0`).
+        p.chat
+            .push_pvp_credit(credit.honor, credit.victim_guid, credit.victim_rank, true);
+    }
+}
+
+#[cfg(test)]
+mod predicted_health_tests {
+    use super::*;
+    use benilla_protocol::{field, messages::EnvironmentalDamageLog, ObjectFields};
+    use bevy::ecs::system::RunSystemOnce;
+
+    /// `#1845` (`0x751182`-`0x751187`): `SMSG_ENVIRONMENTALDAMAGELOG` decrements the unit's
+    /// predicted health before the combat log entry is built, clamping to 1.
+    #[test]
+    fn environmental_damage_updates_predicted_health() {
+        const VICTIM: u64 = 0x10;
+        let mut world = World::new();
+        let e = world
+            .spawn(ObjectStore(ObjectFields::from_pairs(&[
+                (field::FIELD_OBJECT_TYPE, 0x8),
+                (field::FIELD_UNIT_HEALTH, 100),
+                (field::FIELD_UNIT_MAXHEALTH, 100),
+            ])))
+            .id();
+        let mut index = GuidIndex::default();
+        index.0.insert(VICTIM, e);
+        world.insert_resource(index);
+
+        let ev = SessionEvent::EnvironmentalDamageLog(EnvironmentalDamageLog {
+            victim: VICTIM,
+            damage_type: 1, // Falling
+            damage: 40,
+            absorb: 0,
+            resist: 0,
         });
+        world
+            .run_system_once_with(on_environmental_predicted_health, ev)
+            .unwrap();
+        assert_eq!(
+            world
+                .get::<ObjectStore>(e)
+                .unwrap()
+                .0
+                .unit_predicted_health(),
+            Some(60)
+        );
     }
 }

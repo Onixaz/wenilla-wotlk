@@ -36,9 +36,10 @@ use std::time::Duration;
 use benilla_protocol::messages::AttackSwingError;
 use bevy::prelude::*;
 
-use crate::creature_anim::{AttackSeam, Engaged};
+use crate::creature_anim::Engaged;
 use crate::net::SelfPlayer;
-use crate::ui_action::{UiError, UiErrorKeys};
+use crate::ui_action::signals::{QueuedSignals, SignalSink};
+use crate::ui_action::UiError;
 
 /// The reference's re-arm interval.
 const REPEAT: Duration = Duration::from_millis(0xfa0);
@@ -46,11 +47,9 @@ const REPEAT: Duration = Duration::from_millis(0xfa0);
 /// One edge of the swing-refusal seam, off the net drain in packet order.
 #[derive(Message, Clone, Copy, Debug)]
 pub(crate) enum SwingRefusalEdge {
-    /// The server refused our swing (`0x145`/`0x146`/`0x148`/`0x149`).
+    /// The server refused our swing with a latching code (`0x145`/`0x146`); the silent arm and
+    /// `SMSG_CANCEL_COMBAT` tear down in their handler's turn ([`crate::creature_anim`]).
     Refused(AttackSwingError),
-    /// `SMSG_CANCEL_COMBAT` (`0x14e`): the server forced our attack to stop (`Unit::CombatStop`,
-    /// `Unit::StopAttackFaction`, `Unit::InterruptAttacksOnMe`, a resisted feign death).
-    CombatCancelled,
     /// One of our swings landed on a victim we can see. The write site applies both gates: the
     /// attacker is the local player and the victim resolves as a unit; benilla checks presence
     /// only, which is equivalent since the victim is always a unit or player.
@@ -93,14 +92,11 @@ impl SwingRefusal {
     }
 }
 
-/// Consume this frame's edges in packet order: latch a refusal, clear on a landing, and stop the
-/// attack for the silent arm.
+/// Consume this frame's edges in packet order: latch a refusal, clear on a landing.
 fn apply_swing_refusals(
     mut edges: MessageReader<SwingRefusalEdge>,
     time: Res<Time>,
     mut refusal: ResMut<SwingRefusal>,
-    mut seam: AttackSeam,
-    engaged: Query<(), (With<SelfPlayer>, With<Engaged>)>,
 ) {
     for edge in edges.read() {
         match edge {
@@ -112,13 +108,8 @@ fn apply_swing_refusals(
                 debug!("swing refused: bad facing");
                 refusal.latch(Latched::BadFacing, time.elapsed());
             }
-            // No latch, no message, only the stop, whose own engaged guard decides whether it sends
-            // anything.
-            SwingRefusalEdge::Refused(AttackSwingError::DeadOrUnattackable)
-            | SwingRefusalEdge::CombatCancelled => {
-                debug!("swing stopped by the server — silently ({edge:?})");
-                seam.stop(!engaged.is_empty());
-            }
+            // The silent arm never writes an edge: its handler tears down in its turn.
+            SwingRefusalEdge::Refused(AttackSwingError::DeadOrUnattackable) => {}
             SwingRefusalEdge::Landed => refusal.clear(),
         }
     }
@@ -127,11 +118,16 @@ fn apply_swing_refusals(
 /// The reference's per-player tick, gated in its order: an attack target set ([`Engaged`] is
 /// `[+0xc48]`), the cooldown, then the code; it re-arms only when a line shows. It runs once per
 /// rendered frame, as an `Update` system does.
-fn show_swing_refusal(
+fn show_swing_refusal(world: &mut World) {
+    crate::script_calls::raising_step(world, show_swing_refusal_body);
+}
+
+/// [`show_swing_refusal`]'s body: what it raises fires as the step returns.
+fn show_swing_refusal_body(
     time: Res<Time>,
     mut refusal: ResMut<SwingRefusal>,
     engaged: Query<(), (With<SelfPlayer>, With<Engaged>)>,
-    mut errors: ResMut<UiErrorKeys>,
+    mut lines: QueuedSignals,
 ) {
     let Some((code, due)) = refusal.0 else {
         return;
@@ -144,7 +140,8 @@ fn show_swing_refusal(
         return;
     }
     refusal.0 = Some((code, now + REPEAT));
-    errors.0.push(UiError::key(code.key()));
+    // The tick's line shows in the tick, as its message display runs there.
+    lines.line(UiError::key(code.key()));
 }
 
 /// Entering the world drops the latch: the reference clears it from the game's initialization,
@@ -161,12 +158,13 @@ impl Plugin for SwingRefusalPlugin {
             .add_message::<SwingRefusalEdge>()
             .add_systems(
                 Update,
-                // After the drain that writes the edges and before the unit feeds, so a queued
-                // key shows the same frame; chained so a refusal is latched before the tick.
+                // In the poll after the drain that writes the edges and the rank pass, before the
+                // feeds; chained so a refusal latches before the tick.
                 (apply_swing_refusals, show_swing_refusal)
                     .chain()
-                    .after(benilla_world::schedule::WorldStage::Net)
-                    .before(crate::ui_unit::UnitFeed),
+                    .in_set(crate::game_loop::NetStep::Raise)
+                    .after(crate::ui_action::ActionRanks)
+                    .before(crate::ui_script::UiFeed),
             )
             .add_systems(
                 OnEnter(crate::char_select::ClientState::InWorld),

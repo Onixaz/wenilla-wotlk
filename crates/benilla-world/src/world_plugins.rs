@@ -103,7 +103,8 @@ impl PluginGroup for WorldPlugins {
             // The WMO portal PVS: groups reachable from the camera's, applied by `model_render`.
             .add(crate::wmo_portal::WmoPortalPlugin)
             // From inside a building, the exterior draws only through the flood's portal windows.
-            .add(crate::exterior_cull::ExteriorCullPlugin)
+            // What each view draws, filled from the culls' answers in place of Bevy's passes.
+            .add(crate::scene_draw::plugin)
             // Doodad animation: placed M2s loop their first and global sequences while drawn.
             .add(crate::doodad_anim::DoodadAnimPlugin)
             // Ground clutter: the catalog and per-chunk build; the active streamer scatters.
@@ -131,7 +132,7 @@ impl PluginGroup for WorldPlugins {
 /// Any of Bevy's own lights.
 type BevyLight = Or<(With<DirectionalLight>, With<PointLight>, With<SpotLight>)>;
 
-/// Whether any Bevy light exists, the gate on Bevy's light-visibility pass.
+/// Whether any Bevy light exists, the gate on the casters' fill.
 fn bevy_light_exists(lights: Query<(), BevyLight>) -> bool {
     !lights.is_empty()
 }
@@ -141,10 +142,32 @@ struct WorldFoundation;
 
 impl Plugin for WorldFoundation {
     fn build(&self, app: &mut App) {
-        // Bevy's light visibility serves its shadow maps, and the world spawns no Bevy light (its
-        // lights are `WorldPointLight`s on the reference's model). With none, the pass still
-        // queues a fresh `ViewVisibility` query state every frame (~0.1 ms matching this world's
-        // archetypes), so it waits for a light.
+        // Clock-only animation: `boot::tuned_default_plugins` disables `AnimationPlugin` so
+        // `animate_targets`, `thread_animation_graphs` and `trigger_untargeted_animation_events`
+        // never run (`rig_anim::pose::evaluate_rig_poses` poses every M2 rig directly).
+        if app.world().contains_resource::<AssetServer>() {
+            app.init_asset::<bevy::animation::AnimationClip>()
+                .init_asset::<bevy::animation::graph::AnimationGraph>()
+                .init_asset_loader::<bevy::animation::graph::AnimationGraphAssetLoader>();
+        } else {
+            app.init_asset::<bevy::animation::AnimationClip>()
+                .init_asset::<bevy::animation::graph::AnimationGraph>();
+        }
+        app.init_resource::<bevy::animation::graph::ThreadedAnimationGraphs>()
+            .add_systems(
+                PostUpdate,
+                (
+                    bevy::animation::transition::advance_transitions,
+                    bevy::animation::advance_animations,
+                    bevy::animation::transition::expire_completed_transitions,
+                )
+                    .chain()
+                    .in_set(bevy::app::AnimationSystems)
+                    .before(bevy::transform::TransformSystems::Propagate),
+            );
+        // The casters' fill serves the shadow maps, and the world spawns no Bevy light (its
+        // lights are `WorldPointLight`s on the reference's model). With none, there is nothing
+        // to fill, so it waits for a light.
         app.configure_sets(
             PostUpdate,
             bevy::light::SimulationLightSystems::CheckLightVisibility.run_if(bevy_light_exists),
@@ -189,6 +212,8 @@ impl Plugin for WorldFoundation {
         crate::collision::add_moved_position_sync(app, FixedPostUpdate);
         crate::collision::use_change_aware_child_sync(app);
         crate::collision::use_change_aware_aabb_refit(app);
+        // No dynamics, so no collider mass: the update re-walks each attached trimesh's triangles.
+        crate::collision::drop_collider_mass_update(app, FixedPostUpdate);
         // `WOW_PHYS_HZ=<hz>`: the fixed loop's rate, a measurement lever and never a setting (at
         // 8 Hz streamed colliders reach the spatial trees up to 125 ms late).
         if let Some(hz) = std::env::var("WOW_PHYS_HZ")
@@ -234,5 +259,6 @@ impl Plugin for WorldFoundation {
             bevy::pbr::update_mesh_previous_global_transforms,
             bevy::ecs::schedule::ScheduleCleanupPolicy::RemoveSetAndSystems,
         );
+        crate::scene_draw::drop_bevy_passes(app);
     }
 }

@@ -1,5 +1,21 @@
 use super::*;
-use crate::script::UiScript;
+use crate::script::{ScriptCall, UiScript};
+
+/// The dungeon finder sends among `calls`.
+fn lfg(calls: Vec<ScriptCall>) -> Vec<LfgRequest> {
+    calls
+        .into_iter()
+        .filter_map(|c| match c {
+            ScriptCall::Lfg(r) => Some(r),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The dungeon finder sends `src` makes, each inside its call.
+fn sends(s: &mut UiScript, src: &str) -> Vec<LfgRequest> {
+    lfg(s.run_recording(src))
+}
 
 const CLASSIC: i32 = 1;
 const WRATH_NORMAL: i32 = 4;
@@ -244,15 +260,15 @@ fn the_selection_and_collapse_states_live_in_their_cvars() {
 #[test]
 fn join_refuses_an_empty_selection_and_sends_a_valid_one() {
     let mut s = script(WARRIOR);
-    s.run("JoinLFG()").unwrap();
-    assert_eq!(s.take_ui_errors(), ["ERR_LFG_NO_SLOTS_SELECTED"]);
-    s.run("SetLFGDungeon(261) JoinLFG()").unwrap();
-    assert_eq!(s.take_ui_errors(), ["ERR_LFG_NO_ROLES_SELECTED"]);
-    assert!(s.take_lfg_requests().is_empty());
-    s.run("SetLFGRoles(false, true, false, false) JoinLFG() JoinLFG()")
-        .unwrap();
+    assert!(sends(&mut s, "JoinLFG()").is_empty());
+    assert_eq!(s.take_shown(), ["ERR_LFG_NO_SLOTS_SELECTED"]);
+    assert!(sends(&mut s, "SetLFGDungeon(261) JoinLFG()").is_empty());
+    assert_eq!(s.take_shown(), ["ERR_LFG_NO_ROLES_SELECTED"]);
     assert_eq!(
-        s.take_lfg_requests(),
+        sends(
+            &mut s,
+            "SetLFGRoles(false, true, false, false) JoinLFG() JoinLFG()"
+        ),
         [LfgRequest::Join {
             roles: 0x2,
             no_partial_clear: false,
@@ -323,6 +339,19 @@ fn player_info_builds_the_random_list_and_its_rewards() {
         "the name waits for the template"
     );
     assert_eq!(s.take_item_stat_asks(), [29434]);
+    // Each read of the uncached reward left its own callback (`0x557c8d`, no once flag); the record's answer runs both (`0x552950`).
+    s.eval::<()>("GetLFGDungeonRewardInfo(261, 1)").unwrap();
+    s.set_item_template(
+        29434,
+        crate::script::ItemTemplateView {
+            name: "Badge of Justice".into(),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        log(&mut s),
+        ["LFG_UPDATE_RANDOM_INFO", "LFG_UPDATE_RANDOM_INFO"]
+    );
     let (lock, reason): (i32, i32) = s
         .eval(
             "local t = GetLFDChoiceLockedState() return t[202], select(2, GetLFDLockInfo(202, 1))",
@@ -444,9 +473,8 @@ fn a_proposal_shows_once_and_answers() {
         .eval("local n, _, k = GetLFGProposalEncounter(1) return n, k")
         .unwrap();
     assert_eq!(boss, ("Prince Keleseth".into(), true));
-    s.run("AcceptProposal()").unwrap();
     assert_eq!(
-        s.take_lfg_requests(),
+        sends(&mut s, "AcceptProposal()"),
         [LfgRequest::ProposalResult {
             id: 7,
             accept: true
@@ -523,10 +551,11 @@ fn the_teleport_gates_on_the_player() {
     };
     s.set_unit("player", Some(player(true)));
     assert!(!s.eval::<bool>("return LFGTeleport(false)").unwrap());
-    assert_eq!(s.take_ui_errors(), ["ERR_NOT_IN_COMBAT"]);
+    assert_eq!(s.take_shown(), ["ERR_NOT_IN_COMBAT"]);
     s.set_unit("player", Some(player(false)));
-    assert!(s.eval::<bool>("return LFGTeleport(true)").unwrap());
-    assert_eq!(s.take_lfg_requests(), [LfgRequest::Teleport(true)]);
+    let (sent, calls) = s.record_calls(|s| s.eval::<bool>("return LFGTeleport(true)").unwrap());
+    assert!(sent);
+    assert_eq!(lfg(calls), [LfgRequest::Teleport(true)]);
 }
 
 /// The join result picks its line from `0xacdda8`; result 6 keeps the party's locks.
@@ -557,14 +586,17 @@ fn join_results_pick_their_lines() {
     );
 }
 
-/// A dungeon instance answers its `MapDifficulty` row's cap.
+/// A dungeon instance answers its `MapDifficulty` row's cap; the current map has a `Map.dbc` row, as one without answers zeros before any row is read (`0x51aa26`).
 #[test]
 fn instance_info_reads_its_map_difficulty() {
     let mut s = script(WARRIOR);
     s.set_lfg_world(802, 0, 0);
-    let (difficulty, size): (i32, i32) = s
-        .eval("local _, _, d, _, n = GetInstanceInfo() return d, n")
-        .unwrap();
+    let mut view = crate::script::live::TestView::default();
+    view.instance.current_map = Some(crate::script::live::map_of_type(1));
+    let (difficulty, size): (i32, i32) = s.with_live(&mut view, |s| {
+        s.eval("local _, _, d, _, n = GetInstanceInfo() return d, n")
+            .unwrap()
+    });
     assert_eq!((difficulty, size), (1, 5));
 }
 
@@ -618,11 +650,15 @@ fn the_raid_browser_shows_its_first_list_and_refreshes_later_ones() {
         .into(),
     );
     assert_eq!(s.arity("SearchLFGGetJoinedID()").unwrap(), 0);
-    s.run("SearchLFGJoin(2, 159)").unwrap();
-    assert_eq!(s.take_lfg_requests(), [LfgRequest::LfrJoin(NAXX_KEY)]);
+    assert_eq!(
+        sends(&mut s, "SearchLFGJoin(2, 159)"),
+        [LfgRequest::LfrJoin(NAXX_KEY)]
+    );
     assert_eq!(log(&mut s), ["UPDATE_LFG_LIST"]);
-    s.run("SearchLFGJoin(2, 159)").unwrap();
-    assert!(s.take_lfg_requests().is_empty(), "the joined key again");
+    assert!(
+        sends(&mut s, "SearchLFGJoin(2, 159)").is_empty(),
+        "the joined key again"
+    );
 
     s.lfr_list(LfrListView {
         lfg_type: 2,
@@ -689,8 +725,10 @@ fn the_raid_browser_shows_its_first_list_and_refreshes_later_ones() {
     });
     assert!(log(&mut s).is_empty());
 
-    s.run("SearchLFGLeave()").unwrap();
-    assert_eq!(s.take_lfg_requests(), [LfgRequest::LfrLeave(NAXX_KEY)]);
+    assert_eq!(
+        sends(&mut s, "SearchLFGLeave()"),
+        [LfgRequest::LfrLeave(NAXX_KEY)]
+    );
     assert_eq!(log(&mut s), ["UPDATE_LFG_LIST"]);
     assert_eq!(s.arity("SearchLFGGetResults(1)").unwrap(), 0);
 }
@@ -762,6 +800,86 @@ fn the_raid_browser_lists_groups_and_sorts() {
     assert_eq!(names(&s), ["Amy", "Zed", "Lead"], "healers first");
     s.run("SearchLFGSort('group')").unwrap();
     assert_eq!(names(&s), ["Lead", "Amy", "Zed"]);
+}
+
+/// The list's name callbacks count its wait down on any answer, a denial too, and fire at the
+/// last (`0x5528a0`); emptying the list zeroes the wait (`0x558c25`), so a callback still out
+/// fires at once.
+#[test]
+fn a_denied_name_still_counts_the_raid_browser_list_down() {
+    let mut s = script(MAGE);
+    s.run("SearchLFGJoin(2, 159)").unwrap();
+    log(&mut s);
+    s.lfr_list(LfrListView {
+        lfg_type: 2,
+        dungeon: 159,
+        total_players: 2,
+        players: vec![lfr_player(0x10, 80, 0x2), lfr_player(0x11, 79, 0x4)],
+        ..Default::default()
+    });
+    assert_eq!(log(&mut s), ["UPDATE_LFG_LIST"], "the first list shows");
+    s.lfr_name_answered(0x10);
+    assert!(log(&mut s).is_empty(), "one name still out");
+    s.lfr_name_answered(0x77);
+    assert!(log(&mut s).is_empty(), "a player the list never asked");
+    s.lfr_name_answered(0x11);
+    assert_eq!(log(&mut s), ["UPDATE_LFG_LIST"], "the denial is the last");
+
+    s.lfr_list(LfrListView {
+        lfg_type: 2,
+        dungeon: 159,
+        removed: Some(Vec::new()),
+        players: vec![lfr_player(0x12, 80, 0x8)],
+        ..Default::default()
+    });
+    assert!(
+        log(&mut s).is_empty(),
+        "a later list edits the received list alone"
+    );
+    s.run("SearchLFGLeave()").unwrap();
+    log(&mut s);
+    s.lfr_name_answered(0x12);
+    assert_eq!(
+        log(&mut s),
+        ["UPDATE_LFG_LIST"],
+        "the emptied list waits on nothing"
+    );
+}
+
+/// The game shutdown (`0x55af20`) empties the raid browser's lists and keeps its joined key and
+/// the boot vote; the next initialization (`0x55d440`) drops the key and keeps the vote, which
+/// neither touches (`[0xbea858]`).
+#[test]
+fn the_shutdown_and_the_initialization_keep_the_boot_vote() {
+    let mut s = script(MAGE);
+    s.lfg_boot(
+        LfgBootView {
+            in_progress: true,
+            target: 0x30,
+            votes_needed: 3,
+            ..Default::default()
+        },
+        None,
+    );
+    s.run("SearchLFGJoin(2, 159)").unwrap();
+    s.lfr_list(LfrListView {
+        lfg_type: 2,
+        dungeon: 159,
+        total_players: 1,
+        players: vec![lfr_player(0x10, 80, 0x2)],
+        ..Default::default()
+    });
+    assert_eq!(s.eval::<i64>("return SearchLFGGetNumResults()").unwrap(), 1);
+    s.model_mut().fixture_lfg.shutdown_game();
+    assert_eq!(s.eval::<i64>("return SearchLFGGetNumResults()").unwrap(), 0);
+    assert_eq!(s.eval::<i64>("return SearchLFGGetJoinedID()").unwrap(), 159);
+    assert!(s.eval::<bool>("return (GetLFGBootProposal())").unwrap());
+    s.lfg_initialize_game();
+    assert_eq!(s.arity("SearchLFGGetJoinedID()").unwrap(), 0);
+    assert!(
+        s.eval::<bool>("return (GetLFGBootProposal())").unwrap(),
+        "the vote outlives the initialization"
+    );
 }
 
 /// The server dropping the search empties both lists (`0x55c68b`).

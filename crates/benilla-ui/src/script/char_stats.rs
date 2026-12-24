@@ -82,6 +82,12 @@ pub struct UnitCombatStats {
     pub physical_bonus_neg: i32,
     /// The physical damage multiplier (`PLAYER_FIELD_MOD_DAMAGE_DONE_PCT[0]`), 1.0 until streamed.
     pub damage_percent: f32,
+    /// Ranged damage-done bonuses and multiplier for `UnitRangedDamage` (`0x610550`): taken from
+    /// the ranged weapon's first positive damage entry's school for the active player, `(0, 0, 0.0)`
+    /// for another player (`0x61067d`-`0x610721`), and `(0, 0, 1.0)` for a non-player (`0x61073e`).
+    pub ranged_bonus_pos: i32,
+    pub ranged_bonus_neg: i32,
+    pub ranged_damage_percent: f32,
     /// Attack speeds in ms (`UNIT_FIELD_BASEATTACKTIME[0..2]`).
     pub main_attack_time_ms: u32,
     pub offhand_attack_time_ms: u32,
@@ -91,10 +97,15 @@ pub struct UnitCombatStats {
     pub attack_power: i32,
     pub attack_power_pos: i32,
     pub attack_power_neg: i32,
+    /// `UNIT_FIELD_ATTACK_POWER_MULTIPLIER`, the percent bonus less 1.0, which `UnitAttackPower`
+    /// scales all three by (`0x610b60`).
+    pub attack_power_multiplier: f32,
     /// Ranged AP + its split mods.
     pub ranged_attack_power: i32,
     pub ranged_attack_power_pos: i32,
     pub ranged_attack_power_neg: i32,
+    /// `UNIT_FIELD_RANGED_ATTACK_POWER_MULTIPLIER` (`0x610ca0`).
+    pub ranged_attack_power_multiplier: f32,
     /// Ranged attack speed in ms (`UNIT_FIELD_RANGEDATTACKTIME`).
     pub ranged_attack_time_ms: u32,
     /// Ranged damage range (`UNIT_FIELD_MINRANGEDDAMAGE`/`MAXRANGEDDAMAGE`).
@@ -140,6 +151,9 @@ pub struct UnitCombatStats {
     pub combat_rating_bonus: [f32; 25],
     /// Mana regen per second out of casting and while casting, with no mana `None`.
     pub mana_regen: Option<[f32; 2]>,
+    /// Regen per second of the unit's own power type, out of casting and while casting: the
+    /// type's base (`0x4f5300`) plus its flat modifier field (`0x4f5390`).
+    pub power_regen: [f32; 2],
     /// The class's `ChrClasses` damage bonus stat, `None` with no class row.
     pub damage_bonus_stat: Option<u32>,
     /// Whether the form's `SpellShapeshiftForm` flags carry `0x20`: agility adds attack power.
@@ -178,15 +192,20 @@ impl Default for UnitCombatStats {
             physical_bonus_pos: 0,
             physical_bonus_neg: 0,
             damage_percent: 1.0,
+            ranged_bonus_pos: 0,
+            ranged_bonus_neg: 0,
+            ranged_damage_percent: 1.0,
             main_attack_time_ms: 0,
             offhand_attack_time_ms: 0,
             has_offhand: false,
             attack_power: 0,
             attack_power_pos: 0,
             attack_power_neg: 0,
+            attack_power_multiplier: 0.0,
             ranged_attack_power: 0,
             ranged_attack_power_pos: 0,
             ranged_attack_power_neg: 0,
+            ranged_attack_power_multiplier: 0.0,
             ranged_attack_time_ms: 0,
             ranged_min_damage: 0.0,
             ranged_max_damage: 0.0,
@@ -210,6 +229,7 @@ impl Default for UnitCombatStats {
             combat_ratings: [0; 25],
             combat_rating_bonus: [0.0; 25],
             mana_regen: None,
+            power_regen: [0.0; 2],
             damage_bonus_stat: None,
             form_agility_attack_power: false,
             crit_from_agility: 0.0,
@@ -308,8 +328,9 @@ pub(super) fn last_slot_id_by_name(model: &Model, name: &str) -> Option<i64> {
         .map(|r| i64::from(r.slot))
 }
 
-/// The slot reader (`0x5e7c00`), 0-based: a number less one, a slot name's row number as it
-/// stands (`0x5e7c9e`), anything else the callers' 0; `None` off the whitelist.
+/// The slot reader (`0x5e7c00`), 0-based: a number less one (`0x5e7c2c`), a slot name's row
+/// number less one too, where 12340 keeps it a slot higher (`0x5e7c9e`, docs/DEVIATIONS.md),
+/// anything else the callers' 0; `None` off the whitelist.
 pub(super) fn inventory_slot_arg(lua: &Lua, v: &Value) -> mlua::Result<Option<i32>> {
     let slot0 = match lua.coerce_number(v.clone())? {
         Some(n) => (n as i64 as i32).wrapping_sub(1),
@@ -318,7 +339,7 @@ pub(super) fn inventory_slot_arg(lua: &Lua, v: &Value) -> mlua::Result<Option<i3
                 let model = lua
                     .app_data_ref::<crate::script::ModelCell>()
                     .expect("model app_data");
-                slot_info_by_name(&model, &name.to_string_lossy()).map_or(0, |r| r.slot)
+                slot_info_by_name(&model, &name.to_string_lossy()).map_or(0, |r| r.slot - 1)
             }
             _ => 0,
         },
@@ -421,17 +442,32 @@ impl super::UiScript {
     }
 
     /// The pet's snapshot; `None` without a pet, so `Unit*("pet")` reads the absent shape.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn set_pet_combat_stats(&mut self, stats: Option<UnitCombatStats>) {
         set_field!(self, pet_combat_stats, stats);
     }
 
     /// Push the doll snapshot and run the alert recompute with its events.
     pub fn set_inventory_slots(&mut self, slots: InventorySlots) {
-        let changed = {
+        let (changed, tutorials) = {
             let mut model = self.model_mut();
             model.inventory_slots = slots;
             recompute_inventory_alerts(&mut model)
         };
+        for id in tutorials {
+            super::tutorial::trigger(self.lua(), id);
+        }
+        for event in alert_events(changed) {
+            self.fire_event(event, vec![]);
+        }
+    }
+
+    /// The alert recompute over the slots read at the call, `UPDATE_INVENTORY_ALERTS` on a changed status then `UPDATE_INVENTORY_DURABILITY` (`0x5e90d0`).
+    pub fn update_inventory_alerts(&mut self) {
+        let (changed, tutorials) = recompute_inventory_alerts(&mut self.model_mut());
+        for id in tutorials {
+            super::tutorial::trigger(self.lua(), id);
+        }
         for event in alert_events(changed) {
             self.fire_event(event, vec![]);
         }
@@ -445,35 +481,33 @@ impl super::UiScript {
 
     /// Take the `UseInventoryItem` calls out of the call stream; the app sends each as
     /// `CMSG_USE_ITEM`, bag 255 and the 0-based slot.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn take_inventory_uses(&mut self) -> Vec<u32> {
         self.take_calls_where(|c| match c {
             super::ScriptCall::UseInventoryItem(id) => Some(*id),
             _ => None,
         })
     }
-
-    /// Drain equipped slots clicked in repair mode, for `CMSG_REPAIR_ITEM`.
-    pub fn take_inventory_repairs(&mut self) -> Vec<u32> {
-        drain_field!(self, inventory_repairs)
-    }
 }
 
-/// The 12 alert statuses off the doll snapshot (`0x5e90d0`), queuing each region's tutorial;
-/// whether any status changed.
-pub(super) fn recompute_inventory_alerts(model: &mut Model) -> bool {
+/// The 12 alert statuses off the doll snapshot (`0x5e90d0`): whether any status changed, and each
+/// region's tutorial in walk order, for the caller to trigger once it lets go of the model.
+pub(super) fn recompute_inventory_alerts(model: &mut Model) -> (bool, Vec<u32>) {
+    let mut tutorials = Vec::new();
     let mut alerts = [0u8; 12];
     for (i, &slot) in ALERT_SLOTS.iter().enumerate() {
+        let view = model.worn_slot(slot);
         alerts[i] = if i == 11 {
-            ammo_alert_status(&model.inventory_slots[slot])
+            ammo_alert_status(&view)
         } else {
-            let (status, tutorial) = alert_status(&model.inventory_slots[slot]);
-            model.tutorial_triggers.extend(tutorial);
+            let (status, tutorial) = alert_status(&view);
+            tutorials.extend(tutorial);
             status
         };
     }
     let changed = alerts != model.inventory_alerts;
     model.inventory_alerts = alerts;
-    changed
+    (changed, tutorials)
 }
 
 /// The recompute's events (`0x5e90d0`): `UPDATE_INVENTORY_ALERTS` only on a changed status, then
@@ -493,13 +527,53 @@ fn with_unit_stats<T>(
     let model = lua
         .app_data_ref::<crate::script::ModelCell>()
         .expect("model app_data");
-    let absent = UnitCombatStats::default();
-    let pushed = match token.as_deref() {
-        Some("player") => model.player_combat_stats.as_ref(),
-        Some("pet") => model.pet_combat_stats.as_ref(),
-        _ => None,
+    // An unresolved token reads zeros throughout, both damage percents too (`0x610860`;
+    // `0x61075e`-`0x6107b7` for `UnitRangedDamage`).
+    let absent = UnitCombatStats {
+        damage_percent: 0.0,
+        ranged_damage_percent: 0.0,
+        ..UnitCombatStats::default()
     };
-    f(pushed.unwrap_or(&absent))
+    let stats = token.as_deref().and_then(|tok| {
+        let guid = model.token_guid(tok);
+        if let Some(live) = super::read_live(|l| l.unit_combat_stats(guid.unwrap_or(0))).flatten() {
+            return live;
+        }
+        // No live unit store lent (a fixture test): match resolved guid or literal token.
+        let player_guid = model.player_guid();
+        let pet_guid = model.token_guid("pet").unwrap_or(0);
+        if (player_guid != 0 && guid == Some(player_guid)) || tok.eq_ignore_ascii_case("player") {
+            player_combat_stats(&model)
+        } else if (pet_guid != 0 && guid == Some(pet_guid)) || tok.eq_ignore_ascii_case("pet") {
+            pet_combat_stats(&model)
+        } else {
+            None
+        }
+    });
+    f(stats.as_ref().unwrap_or(&absent))
+}
+
+/// The player's sheet figures read off the active player at the call (`0x610300`, `0x60ddb0`); with no view lent, a test's pushed figures.
+pub(super) fn player_combat_stats(model: &Model) -> Option<UnitCombatStats> {
+    match super::read_live(|l| l.player_combat_stats()) {
+        Some(live) => live,
+        None => model.player_combat_stats.clone(),
+    }
+}
+
+/// The pet page's figures read off the `"pet"` token's unit at the call; where no view holds
+/// units, a test's pushed figures.
+pub(super) fn pet_combat_stats(model: &Model) -> Option<UnitCombatStats> {
+    match super::read_live(|l| l.pet_combat_stats()).flatten() {
+        Some(live) => live,
+        #[cfg(any(test, feature = "fixtures"))]
+        None => model.pet_combat_stats.clone(),
+        #[cfg(not(any(test, feature = "fixtures")))]
+        None => {
+            let _ = model;
+            None
+        }
+    }
 }
 
 /// The clamp `UnitDefense` and each hand of `UnitAttackBothHands` apply: a modifier below `-base`
@@ -557,6 +631,18 @@ impl UnitCombatStats {
 /// `token`'s inventory slot, unit-keyed as in the reference so the inspect doll reuses these
 /// bindings: `"player"` reads our own items, the inspected unit its public
 /// `PLAYER_VISIBLE_ITEM_*` entries, which carry no counts or durability.
+/// The ammo record's miss leaves the inventory callback on it (`0x67ca30` with `0x5e7660`), which fires `UNIT_INVENTORY_CHANGED` once it lands.
+fn wait_ammo_record(lua: &Lua, ammo: &InvSlotView) {
+    if ammo.name.is_none() {
+        let mut model = crate::script::model_mut_of(lua);
+        super::item_stats::wait_item_record(
+            &mut model,
+            ammo.item_id,
+            super::ItemRecordWait::Inventory,
+        );
+    }
+}
+
 pub(super) fn player_inv_slot(lua: &Lua, token: &Option<String>, slot: i64) -> Option<InvSlotView> {
     let token = token.as_deref()?;
     let idx = usize::try_from(slot).ok()?;
@@ -593,40 +679,70 @@ impl Model {
             }
             if KEYRING_INV_SLOTS.contains(&slot) {
                 let n = (slot - KEYRING_INV_SLOTS.start() + 1) as u32;
-                let keyring = self.containers.get(&KEYRING_CONTAINER)?;
+                let keyring = super::container::live_bag(self, KEYRING_CONTAINER)?;
                 return keyring.slots.get(&n).map(InvSlotView::from_container_slot);
             }
-            return self.inventory_slots.get(slot)?.clone();
+            return self.worn_slot(slot);
         }
-        self.inspect
-            .as_ref()
-            .filter(|v| v.unit == token)?
-            .slots
-            .get(slot)?
-            .clone()
+        // Another unit answers only as the inspect target, by guid (`0x5e7a00`), read at the call.
+        let Some(target) = super::read_live(|l| l.inspect_target()).flatten() else {
+            return self
+                .fixture_inspect
+                .as_ref()
+                .filter(|v| v.unit == token)?
+                .slots
+                .get(slot)?
+                .clone();
+        };
+        let guid = self.resolve_token(token).ok().flatten()?;
+        if guid == 0 || guid != target {
+            return None;
+        }
+        super::read_live(|l| l.inspect_slot(guid, slot)).flatten()?
     }
 
     /// The player's repair cost at live id `slot`, the vault and keyring bands by their container
     /// slots.
     pub(super) fn inv_repair_cost(&self, slot: usize) -> u32 {
-        let costs = &self.repair_costs;
-        let cost = if BANK_INV_SLOTS.contains(&slot) {
+        let at = if BANK_INV_SLOTS.contains(&slot) {
             let n = (slot - BANK_INV_SLOTS.start() + 1) as u32;
-            costs.bags.get(&(BANK_CONTAINER, n))
+            super::RepairAt::Bag(BANK_CONTAINER, n)
         } else if KEYRING_INV_SLOTS.contains(&slot) {
             let n = (slot - KEYRING_INV_SLOTS.start() + 1) as u32;
-            costs.bags.get(&(KEYRING_CONTAINER, n))
+            super::RepairAt::Bag(KEYRING_CONTAINER, n)
         } else {
-            u32::try_from(slot)
-                .ok()
-                .and_then(|s| costs.equipped.get(&s))
+            let Ok(slot) = u32::try_from(slot) else {
+                return 0;
+            };
+            super::RepairAt::Worn(slot)
         };
-        cost.copied().unwrap_or(0)
+        super::merchant::repair_cost(self, at)
+    }
+
+    /// The player's doll id `slot` (0 the ammo, 1..=23) read at the call through the slot reader (`0x5e7c00`); with no view lent, a test's snapshot.
+    pub(crate) fn worn_slot(&self, slot: usize) -> Option<InvSlotView> {
+        match super::read_live(|l| l.inventory_slot(slot)).flatten() {
+            Some(live) => live,
+            None => self.inventory_slots.get(slot)?.clone(),
+        }
+    }
+
+    /// Every doll id's slot read at the call, as [`Self::worn_slot`] reads one.
+    pub(crate) fn worn_slots(&self) -> InventorySlots {
+        std::array::from_fn(|slot| self.worn_slot(slot))
+    }
+
+    /// The player's bank bag slot `i` (0..7) read at the call (`0x5e7c00`); with no view lent, a test's snapshot.
+    pub(crate) fn bank_bag(&self, i: usize) -> Option<InvSlotView> {
+        match super::read_live(|l| l.bank_bag_slot(i)).flatten() {
+            Some(live) => live,
+            None => self.bank_bag_slots.get(i)?.clone(),
+        }
     }
 
     fn bank_inv_slot(&self, slot: usize) -> Option<InvSlotView> {
         if BANK_INV_SLOTS.contains(&slot) {
-            let vault = self.containers.get(&BANK_CONTAINER)?;
+            let vault = super::container::live_bag(self, BANK_CONTAINER)?;
             let n = (slot - BANK_INV_SLOTS.start() + 1) as u32;
             return vault.slots.get(&n).map(InvSlotView::from_container_slot);
         }
@@ -634,7 +750,7 @@ impl Model {
             // A bank bag is a container, not a slot in one, so this band is its own store; stock
             // picks it up and describes it through this API.
             let i = slot - BANK_BAG_INV_SLOTS.start();
-            return self.bank_bag_slots.get(i)?.clone();
+            return self.bank_bag(i);
         }
         None
     }
@@ -694,12 +810,18 @@ const RESISTANCE_INDEX_ERROR: &str = "Invalid resistance index in UnitResistance
 const STAT_USAGE: &str = "Usage: UnitStat(\"unit\", statIndex)";
 const RESISTANCE_USAGE: &str = "Usage: UnitResistance(\"unit\", resistanceIndex)";
 
+/// An attack-power term as `UnitAttackPower` pushes it: `(multiplier + 1.0) * value` in f32,
+/// stored by `fistp` to nearest even (`0x610b60`).
+fn scaled_power(multiplier: f32, value: i32) -> i64 {
+    ((multiplier + 1.0) * value as f32).round_ties_even() as i64
+}
+
 /// Register the paper-doll stat/slot globals.
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     let g = lua.globals();
 
-    // UnitStat(unit, 1..=5) → (stat, effectiveStat, posBuff, negBuff): `UNIT_FIELD_STAT0+i` raw,
-    // then clamped at zero, then `POSSTAT0+i` and `NEGSTAT0+i` behind a SELF gate. Unlike
+    // UnitStat(unit, 1..=5) (`0x610300`) → (stat, effectiveStat, posBuff, negBuff) of any held
+    // unit: `UNIT_FIELD_STAT0+i` raw, then clamped at zero, then `POSSTAT0+i` and `NEGSTAT0+i`. Unlike
     // `UnitResistance` it is not decomposed: stock subtracts the buffs itself
     // (`PaperDollFrame.lua:152`). A bad index raises.
     g.set(
@@ -723,8 +845,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // UnitResistance(unit, 0..=6) → (base, resistance, positive, negative), school 0 armor:
-    // `base = raw - pos - neg` before the clamp, `resistance = max(raw, 0)`.
+    // UnitResistance(unit, 0..=6) (`0x6101a0`) → (base, resistance, positive, negative), school 0
+    // armor. The active player's is split, `base = raw - pos - neg` before the clamp and
+    // `resistance = max(raw, 0)`; any other unit's is `(max(raw, 0), max(raw, 0), 0, 0)`.
     g.set(
         "UnitResistance",
         lua.create_function(|lua, (token, school): (Value, Value)| {
@@ -734,7 +857,19 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 return Err(mlua::Error::RuntimeError(RESISTANCE_INDEX_ERROR.into()));
             }
             let idx = school as usize;
+            let is_self = {
+                let model = lua
+                    .app_data_ref::<crate::script::ModelCell>()
+                    .expect("model app_data");
+                let me = model.player_guid();
+                token.eq_ignore_ascii_case("player")
+                    || (me != 0 && model.token_guid(&token) == Some(me))
+            };
             Ok(with_unit_stats(lua, &Some(token), |s| {
+                if !is_self {
+                    let total = i64::from(s.resistances[idx].max(0));
+                    return (total, total, 0, 0);
+                }
                 let (raw, pos, neg) = (
                     s.resistances[idx],
                     s.resistance_pos[idx],
@@ -802,56 +937,72 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // UnitAttackPower(unit) → (base, posBuff, negBuff): `UNIT_FIELD_ATTACK_POWER` and the signed
-    // halves of `_MODS` (vmangos `StatSystem.cpp:335-336`).
+    // UnitAttackPower(unit) (`0x610b60`) → (base, posBuff, negBuff): `UNIT_FIELD_ATTACK_POWER`
+    // and the signed halves of `_MODS`, each times `_MULTIPLIER + 1` in f32 and rounded to nearest.
     g.set(
         "UnitAttackPower",
         lua.create_function(|lua, token: Option<String>| {
             Ok(with_unit_stats(lua, &token, |s| {
+                let m = s.attack_power_multiplier;
                 (
-                    i64::from(s.attack_power),
-                    i64::from(s.attack_power_pos),
-                    i64::from(s.attack_power_neg),
+                    scaled_power(m, s.attack_power),
+                    scaled_power(m, s.attack_power_pos),
+                    scaled_power(m, s.attack_power_neg),
                 )
             }))
         })?,
     )?;
 
-    // UnitRangedAttackPower(unit) → (base, posBuff, negBuff), from the ranged fields.
+    // UnitRangedAttackPower(unit) (`0x610ca0`) → (base, posBuff, negBuff), from the ranged fields
+    // and the ranged multiplier.
     g.set(
         "UnitRangedAttackPower",
         lua.create_function(|lua, token: Option<String>| {
             Ok(with_unit_stats(lua, &token, |s| {
+                let m = s.ranged_attack_power_multiplier;
                 (
-                    i64::from(s.ranged_attack_power),
-                    i64::from(s.ranged_attack_power_pos),
-                    i64::from(s.ranged_attack_power_neg),
+                    scaled_power(m, s.ranged_attack_power),
+                    scaled_power(m, s.ranged_attack_power_pos),
+                    scaled_power(m, s.ranged_attack_power_neg),
                 )
             }))
         })?,
     )?;
 
-    // UnitAttackBothHands(unit) → (mainBase, mainMod, offBase, offMod): `[vtbl+0x144]` per hand; a pet's body gives `(level * 5, 0)` twice.
+    // UnitAttackBothHands(unit) (`0x610450`) → (mainBase, mainMod, offBase, offMod): resolves the
+    // token (`0x60c1f0`), gates on self or our summon, then `[vtbl+0x144]` per hand.
     g.set(
         "UnitAttackBothHands",
         lua.create_function(|lua, token: Option<String>| {
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
-            Ok(match token.as_deref() {
-                Some("player") => model
-                    .player_combat_stats
+            let Some(tok) = token.as_deref() else {
+                return Ok((0, 0, 0, 0));
+            };
+            let guid = model.token_guid(tok);
+            let player_guid = model.player_guid();
+            let pet_guid = model.token_guid("pet").unwrap_or(0);
+            if (player_guid != 0 && guid == Some(player_guid)) || tok.eq_ignore_ascii_case("player")
+            {
+                return Ok(player_combat_stats(&model)
                     .as_ref()
                     .map_or((0, 0, 0, 0), |s| {
                         let (mb, mm) = skill_clamped(s.rated_weapon(s.main_weapon_skill, 0));
                         let (ob, om) = skill_clamped(s.rated_weapon(s.offhand_weapon_skill, 1));
                         (mb, mm, ob, om)
-                    }),
-                Some("pet") => {
-                    let base = cgunit_skill(&model, "pet");
-                    (base, 0, base, 0)
-                }
-                _ => (0, 0, 0, 0),
+                    }));
+            }
+            let is_own_summon = guid
+                .and_then(|g| super::read_live(|l| l.unit_summoned_by_active(g)).flatten())
+                .unwrap_or_else(|| {
+                    (pet_guid != 0 && guid == Some(pet_guid)) || tok.eq_ignore_ascii_case("pet")
+                });
+            Ok(if is_own_summon {
+                let base = cgunit_skill(&model, tok);
+                (base, 0, base, 0)
+            } else {
+                (0, 0, 0, 0)
             })
         })?,
     )?;
@@ -867,20 +1018,35 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // UnitDefense(unit) → (base, modifier): self or our summon, then `[vtbl+0x140]`, the player's rated Defense or a unit's `(level * 5, 0)`.
+    // UnitDefense(unit) (`0x610de0`) → (base, modifier): resolves the token (`0x60c1f0`), gates on
+    // self or our summon, then `[vtbl+0x140]`.
     g.set(
         "UnitDefense",
         lua.create_function(|lua, token: Option<String>| {
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
-            Ok(match token.as_deref() {
-                Some("player") => model
-                    .player_combat_stats
+            let Some(tok) = token.as_deref() else {
+                return Ok((0, 0));
+            };
+            let guid = model.token_guid(tok);
+            let player_guid = model.player_guid();
+            let pet_guid = model.token_guid("pet").unwrap_or(0);
+            if (player_guid != 0 && guid == Some(player_guid)) || tok.eq_ignore_ascii_case("player")
+            {
+                return Ok(player_combat_stats(&model)
                     .as_ref()
-                    .map_or((0, 0), |s| skill_clamped(s.rated_defense())),
-                Some("pet") => (cgunit_skill(&model, "pet"), 0),
-                _ => (0, 0),
+                    .map_or((0, 0), |s| skill_clamped(s.rated_defense())));
+            }
+            let is_own_summon = guid
+                .and_then(|g| super::read_live(|l| l.unit_summoned_by_active(g)).flatten())
+                .unwrap_or_else(|| {
+                    (pet_guid != 0 && guid == Some(pet_guid)) || tok.eq_ignore_ascii_case("pet")
+                });
+            Ok(if is_own_summon {
+                (cgunit_skill(&model, tok), 0)
+            } else {
+                (0, 0)
             })
         })?,
     )?;
@@ -898,8 +1064,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 let model = lua
                     .app_data_ref::<crate::script::ModelCell>()
                     .expect("model app_data");
-                Ok(model
-                    .player_combat_stats
+                Ok(player_combat_stats(&model)
                     .as_ref()
                     .map_or(0.0, |s| match pick {
                         0 => f64::from(s.dodge_percent),
@@ -910,8 +1075,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         )?;
     }
 
-    // UnitRangedDamage(unit) → (speed, minDamage, maxDamage, physicalBonusPos, physicalBonusNeg,
-    // percent), with `UnitDamage`'s school-0 mods.
+    // UnitRangedDamage(unit) (`0x610550`) → (speed, minDamage, maxDamage, bonusPos, bonusNeg,
+    // percent), taking the ranged weapon's school mods for the active player, `0, 0, 0` for
+    // another player, and `0, 0, 1` for a non-player.
     g.set(
         "UnitRangedDamage",
         lua.create_function(|lua, token: Option<String>| {
@@ -920,9 +1086,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                     f64::from(s.ranged_attack_time_ms) / 1000.0,
                     f64::from(s.ranged_min_damage),
                     f64::from(s.ranged_max_damage),
-                    i64::from(s.physical_bonus_pos),
-                    i64::from(s.physical_bonus_neg),
-                    f64::from(s.damage_percent),
+                    i64::from(s.ranged_bonus_pos),
+                    i64::from(s.ranged_bonus_neg),
+                    f64::from(s.ranged_damage_percent),
                 )
             }))
         })?,
@@ -936,8 +1102,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
             Ok(flag(
-                model
-                    .player_combat_stats
+                player_combat_stats(&model)
                     .as_ref()
                     .is_some_and(|s| s.has_wand),
             ))
@@ -951,7 +1116,17 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let Some(slot) = live_slot_arg(lua, &slot)? else {
                 return Ok(Value::Nil);
             };
-            match player_inv_slot(lua, &token, slot).and_then(|v| v.icon) {
+            let view = player_inv_slot(lua, &token, slot);
+            // The ammo leg answers only while some of it is carried (`0x5e9c53`), its record asked with the inventory callback (`0x5e9c69`).
+            let view = match view {
+                Some(v) if slot == 0 && v.count == 0 => None,
+                Some(v) if slot == 0 => {
+                    wait_ammo_record(lua, &v);
+                    Some(v)
+                }
+                v => v,
+            };
+            match view.and_then(|v| v.icon) {
                 Some(icon) => Ok(Value::String(lua.create_string(&icon)?)),
                 None => Ok(Value::Nil),
             }
@@ -1004,7 +1179,12 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let Some(slot) = live_slot_arg(lua, &slot)? else {
                 return Ok(Value::Nil);
             };
-            match player_inv_slot(lua, &token, slot) {
+            let view = player_inv_slot(lua, &token, slot);
+            // The ammo leg asks its record with the inventory callback (`0x5ea0ca`).
+            if let Some(v) = view.as_ref().filter(|_| slot == 0) {
+                wait_ammo_record(lua, v);
+            }
+            match view {
                 Some(v) if v.item_id != 0 => Ok(Value::Integer(i64::from(v.quality))),
                 _ => Ok(Value::Nil),
             }
@@ -1073,10 +1253,10 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "OffhandHasWeapon",
         lua.create_function(|lua, (): ()| {
             let model = crate::script::model_mut_of(lua);
-            let is_weapon = model.inventory_slots[17]
-                .as_ref()
+            let is_weapon = model
+                .worn_slot(17)
                 .filter(|v| v.item_id != 0)
-                .and_then(|v| model.item_templates.get(&v.item_id))
+                .and_then(|v| super::item_stats::item_record(&model, v.item_id))
                 .is_some_and(|t| t.class == 2);
             Ok(is_weapon.then_some(1i64))
         })?,
@@ -1136,6 +1316,9 @@ mod tests {
             physical_bonus_pos: 25,
             physical_bonus_neg: -3,
             damage_percent: 1.1,
+            ranged_bonus_pos: 25,
+            ranged_bonus_neg: -3,
+            ranged_damage_percent: 1.1,
             main_attack_time_ms: 2900,
             offhand_attack_time_ms: 1500,
             has_offhand: false,
@@ -1384,18 +1567,18 @@ mod tests {
                 .unwrap(),
             (2.9, 1.5)
         );
-        // Another token, or no snapshot: zeros and percent 1.0.
+        // Another token naming no unit, or no snapshot: seven zeros (`0x610860`).
         assert_eq!(
             s.eval::<(f64, f64, f64, f64, i64, i64, f64)>(r#"return UnitDamage("target")"#)
                 .unwrap(),
-            (0.0, 0.0, 0.0, 0.0, 0, 0, 1.0)
+            (0.0, 0.0, 0.0, 0.0, 0, 0, 0.0)
         );
         let fresh = UiScript::new().unwrap();
         assert_eq!(
             fresh
                 .eval::<(f64, f64, f64, f64, i64, i64, f64)>(r#"return UnitDamage("player")"#)
                 .unwrap(),
-            (0.0, 0.0, 0.0, 0.0, 0, 0, 1.0)
+            (0.0, 0.0, 0.0, 0.0, 0, 0, 0.0)
         );
     }
 
@@ -1428,6 +1611,12 @@ mod tests {
             s.eval::<(f64, f64, f64, i64, i64, f64)>(r#"return UnitRangedDamage("player")"#)
                 .unwrap(),
             (2.8, 31.0, 47.0, 25, -3, f64::from(1.1f32))
+        );
+        // A token naming no unit: six zeros, the percent too (`0x61075e`-`0x6107b7`).
+        assert_eq!(
+            s.eval::<(f64, f64, f64, i64, i64, f64)>(r#"return UnitRangedDamage("target")"#)
+                .unwrap(),
+            (0.0, 0.0, 0.0, 0, 0, 0.0)
         );
         assert_eq!(
             s.eval::<(i64, i64, i64)>(r#"return UnitAttackPower("target")"#)
@@ -1697,7 +1886,7 @@ mod tests {
         assert_eq!(
             s.eval::<(f64, f64, f64, f64, i64, i64, f64)>(r#"return UnitDamage("pet")"#)
                 .unwrap(),
-            (0.0, 0.0, 0.0, 0.0, 0, 0, 1.0)
+            (0.0, 0.0, 0.0, 0.0, 0, 0, 0.0)
         );
         // The player's is untouched by any of it.
         assert_eq!(
@@ -1978,10 +2167,10 @@ mod tests {
             .is_err());
     }
 
-    /// The slot reader's name leg uses the row number 0-based, so a name answers for the slot
-    /// after its own; an unknown name and a non-number read as slot 1.
+    /// The slot reader reads a name as its own slot, as its number (12340 reads the slot after,
+    /// `0x5e7c9e`, docs/DEVIATIONS.md); an unknown name and a non-number read as slot 1.
     #[test]
-    fn a_slot_name_reads_as_its_row_number_zero_based() {
+    fn a_slot_name_reads_as_the_slot_it_names() {
         let mut s = UiScript::new().unwrap();
         s.set_paperdoll_item_frame(crate::script::tests::common::paperdoll_rows());
         let mut slots: crate::script::InventorySlots = Default::default();
@@ -2000,8 +2189,9 @@ mod tests {
         };
         assert_eq!(id("1"), Some(100));
         assert_eq!(id("'1'"), Some(100), "a numeric string is a number");
-        assert_eq!(id("'HeadSlot'"), Some(200));
-        assert_eq!(id("'headslot'"), Some(200));
+        assert_eq!(id("'HeadSlot'"), Some(100));
+        assert_eq!(id("'headslot'"), Some(100));
+        assert_eq!(id("2"), Some(200));
         assert_eq!(id("'NoSuchSlot'"), Some(100));
         assert_eq!(id("{}"), Some(100));
         assert_eq!(id("'Bag12'"), None, "row 75 is off the whitelist");

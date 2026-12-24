@@ -18,17 +18,17 @@ fn mac_ui() -> UiScript {
     s
 }
 
-/// The Mac arms load without a raise: the game menu grows its Mac Options button, and a key with
-/// a Mac name is labelled by it.
+/// The Mac arms load without a raise: the layer hides the Mac Options button so the game menu
+/// matches every other platform (`FrameXMLFixes.xml`), and a key with a Mac name is labelled by it.
 #[test]
 fn the_stock_interface_loads_as_the_mac_client() {
     benilla_formats::wow_data_or_skip!();
     let s = mac_ui();
     assert!(s
         .eval::<bool>(
-            "return GameMenuButtonMacOptions:IsShown() == 1 \
-             and math.abs(GameMenuFrame:GetHeight() - 266) < 0.01 \
-             and select(2, GameMenuButtonUIOptions:GetPoint()) == GameMenuButtonMacOptions"
+            "return not GameMenuButtonMacOptions:IsShown() \
+             and math.abs(GameMenuFrame:GetHeight() - 240) < 0.01 \
+             and select(2, GameMenuButtonUIOptions:GetPoint()) == GameMenuButtonSoundOptions"
         )
         .unwrap());
     for key in ["PRINTSCREEN", "BACKSPACE", "ENTER", "NUMLOCK"] {
@@ -89,7 +89,11 @@ fn the_mac_binding_rows_register_and_run() {
     .unwrap();
     for row in mac_rows {
         assert!(names.iter().any(|n| n == row), "{row}: {names:?}");
-        assert!(s.execute_binding(row, true).unwrap(), "{row} ran nothing");
+        // The GUI key's verb adds its system line inside the call, with a host lent.
+        let ran = super::test_live::lending(&mut super::test_live::View, || {
+            s.execute_binding(row, true).unwrap()
+        });
+        assert!(ran, "{row} ran nothing");
     }
     assert!(s.errors().is_empty(), "script errors: {:?}", s.errors());
     // The recording key showed the requirements warning; the GUI key flipped its CVar.

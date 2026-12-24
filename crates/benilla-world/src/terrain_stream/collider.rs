@@ -65,7 +65,7 @@ impl PendingCollider {
 
 /// Attaches off-thread-built colliders, at most [`ATTACH_BUDGET`] worth per frame. Exclusive, so
 /// the deadline can stop mid-burst where deferred commands would all apply in one block.
-pub(super) fn finish_colliders(
+pub(crate) fn finish_colliders(
     world: &mut World,
     state: &mut SystemState<Query<'static, 'static, (Entity, &mut PendingCollider)>>,
 ) {
@@ -110,10 +110,21 @@ pub(super) fn finish_colliders(
     }
 
     // Pass 2: attach. The deadline is checked after each attach, so an oversized one still lands.
+    // Behind the loading cover (`!focus.paced`) widen the budget so entry and teleports drain
+    // finished colliders in large batches rather than 2 ms slices per VSync; an explicit
+    // `AttachBudget` test override still wins.
     let mut attached = 0u32;
+    let paced = world
+        .get_resource::<super::ViewFocus>()
+        .is_none_or(|f| f.paced);
+    let default_budget = if paced {
+        ATTACH_BUDGET
+    } else {
+        super::COVER_SPAWN_BUDGET
+    };
     let budget = world
         .get_resource::<AttachBudget>()
-        .map_or(ATTACH_BUDGET, |b| b.0);
+        .map_or(default_budget, |b| b.0);
     let deadline = Instant::now() + budget;
     for entity in ready {
         // The entity may have streamed out while its collider was building.
@@ -311,6 +322,8 @@ mod tests {
             env_base: false,
             alpha_map: None,
             shadow: None,
+            mcsh: None,
+            shadow_shift: 0,
             pred_tex: [0; 64],
             no_effect_doodad: [false; 64],
             index_x: ix,
@@ -318,6 +331,12 @@ mod tests {
             area_id: 0,
             impassable,
             liquids: Vec::new(),
+            liquid_grids: Vec::new(),
+            mcvt: Vec::new(),
+            base_z: 0.0,
+            flags: 0,
+            doodad_refs: Vec::new(),
+            wmo_refs: Vec::new(),
         }
     }
 

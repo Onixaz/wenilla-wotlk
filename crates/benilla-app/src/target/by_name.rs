@@ -5,26 +5,24 @@
 //! |---|---|---|---|
 //! | `TargetByName` | 8, creatures and players | 0 | Lua arg 2 |
 //! | `AssistByName` | 0x10, players only | 0 | 0 |
-//! | `FollowByName` | 0x10, players only | 2, assistable and alive | Lua arg 2 |
+//! | `FollowUnit` | 0x10, players only, then 8 | 3, assistable and alive, then 0 | Lua arg 2 |
 //!
 //! Filter mode 0 underflows the reference's jump table into accept-all: no range, facing, reaction,
-//! liveness, visibility or self test. A name matches whole-string first, else by the longest common
-//! prefix, both case-insensitive.
-//!
-//! Deviation: the reference ends the walk at the first whole-string hit, so its pick follows the
-//! object list's order (a tail append); we rank exact, then longer prefix, then nearest
-//! ([`Rank::beats`]), because the nearest namesake is the better pick.
+//! liveness, visibility or self test. A name matches when it starts with the whole query, compared
+//! in UTF-8 without case at the query's length (`0x52029d`, `0x52016d`); exact-only compares the
+//! whole name (`0x520293`). A query holding `-` compares a player from another realm as
+//! `name-realm` (`0x5202a8`, `0x52012d`). The strictly nearest match wins (`0x520151`), whole name
+//! or not, and a dead unit counts 10000 yd farther (`0x5200dd`).
 //!
 //! `/target` and `TargetUnit` also take the reference's group legs ([`target_named`]): a group
 //! member by the whole name first, and a party or raid member the object manager does not hold
 //! behind every visible match. The active player scans at the group's distance (`0x52006a`).
 
-use std::cmp::Ordering;
-
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
 use benilla_protocol::guid;
+use benilla_ui::script::{cmp_utf8i, starts_with_utf8i};
 
 use crate::names::NameCache;
 use crate::net::{Guid, GuidIndex, ObjectStore, SelfPlayer};
@@ -36,7 +34,7 @@ use super::{scan, Selection};
 pub(crate) enum NameSearch {
     /// Typemask 8, creatures and players (a player carries the UNIT bit): `/target`.
     AnyUnit,
-    /// Typemask 0x10, players only: `/assist <name>` and `/follow <name>`.
+    /// Typemask 0x10, players only: `/assist <name>` and `FollowUnit`'s first pass.
     PlayerOnly,
 }
 
@@ -62,40 +60,21 @@ pub(crate) struct AssistRequest {
     pub(crate) name: Option<String>,
 }
 
-/// How well one candidate answered the query, ordered by [`Rank::beats`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Rank {
-    /// A whole-string, case-insensitive match.
-    exact: bool,
-    /// The folded common-prefix length.
-    prefix: usize,
-    /// 3D centre-to-centre squared distance from the active player.
-    dist2: f32,
+/// Whether `dist` displaces the incumbent's: strictly nearer, against a best seeded at `FLT_MAX`
+/// (`0x9ea8fc`), so a tie or a NaN keeps the incumbent, as the `fcomp`/`test ah,0x41` does
+/// (`0x520151`).
+fn nearer(dist: f32, best: Option<f32>) -> bool {
+    dist < best.unwrap_or(f32::MAX)
 }
 
-impl Rank {
-    /// Strictly better than the incumbent: exact, then the longer prefix, then the strictly nearer.
-    /// A tie or a NaN distance keeps the incumbent, as the reference's `fcomp`/`jp` compare does.
-    fn beats(self, other: Rank) -> bool {
-        match (self.exact, other.exact) {
-            (true, false) => true,
-            (false, true) => false,
-            _ => match self.prefix.cmp(&other.prefix) {
-                Ordering::Greater => true,
-                Ordering::Less => false,
-                Ordering::Equal => self.dist2 < other.dist2,
-            },
-        }
+/// A candidate's distance for the walk (`0x520050`): 3D from the active player, plus 10000 for a
+/// unit dead, a ghost, feigning or lying dead (`0x5200a8`-`0x5200e3`).
+pub(crate) fn match_distance(dist: f32, store: Option<&ObjectStore>) -> f32 {
+    if store.is_some_and(|s| s.0.is_dead_or_ghost() || s.0.unit_reads_dead()) {
+        DEAD_EXTRA + dist
+    } else {
+        dist
     }
-}
-
-/// The case-folded common-prefix length, the reference's lockstep walk through the ASCII fold.
-fn common_prefix_len(query: &str, name: &str) -> usize {
-    query
-        .bytes()
-        .zip(name.bytes())
-        .take_while(|(q, n)| q.eq_ignore_ascii_case(n))
-        .count()
 }
 
 /// The follow start gate (the reference's mode-3 chain) as a pure function, its order pinned by
@@ -103,12 +82,12 @@ fn common_prefix_len(query: &str, name: &str) -> usize {
 ///
 /// | check | failure |
 /// |---|---|
-/// | followee is a player (typemask `0x10`) | `0x128` `ERR_INVALID_FOLLOW_TARGET` |
-/// | the followee passes the cooperation check | `0x128`, the same line |
-/// | we are alive | `0x7e` `ERR_PLAYER_DEAD` |
-/// | we are not stunned (`UNIT_FIELD_FLAGS & 0x40000`) | `0x191` `ERR_GENERIC_STUNNED` |
-/// | we are not casting | `0x134` `ERR_TOOBUSYTOFOLLOW` |
-/// | the followee is inside the row's 30 yd (`0x715c70`, 3D) | `0x126` `ERR_AUTOFOLLOW_TOO_FAR` |
+/// | followee is a player (typemask `0x10`) | `0x13b` `ERR_INVALID_FOLLOW_TARGET` |
+/// | the followee passes the cooperation check | `0x13b`, the same line |
+/// | we are alive | `0x87` `ERR_PLAYER_DEAD` |
+/// | we are not stunned (`UNIT_FIELD_FLAGS & 0x40000`) | `0x1b2` `ERR_GENERIC_STUNNED` |
+/// | we are not casting | `0x147` `ERR_TOOBUSYTOFOLLOW` |
+/// | the followee is inside the row's 30 yd (`0x715c70`, 3D) | `0x139` `ERR_AUTOFOLLOW_TOO_FAR` |
 ///
 /// There is no followee-alive check; the distance is the arm's, past its canceller, which ran.
 fn follow_refusal_key(
@@ -138,38 +117,26 @@ fn follow_refusal_key(
 }
 
 /// The arm's refusal, the one past its canceller.
-const FOLLOW_TOO_FAR: &str = "ERR_AUTOFOLLOW_TOO_FAR";
+pub(crate) const FOLLOW_TOO_FAR: &str = "ERR_AUTOFOLLOW_TOO_FAR";
 
-/// Whether the prefix tier is live, the resolver's exact-only argument. The unit popup's Target and
-/// Follow pass 1 (`UnitPopup.lua:557`, `UnitPopup.lua:623`), so a menu naming its unit never lands
-/// on a bystander sharing a first letter; the slash commands pass nothing.
+/// The compare length, the resolver's exact-only argument. The unit popup's Target and Follow pass
+/// 1 (`UnitPopup.lua:557`, `UnitPopup.lua:623`), so a menu naming its unit never lands on a
+/// bystander whose name extends it; the slash commands pass nothing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Match {
-    /// A whole-string hit, else the longest common prefix.
+    /// The name starts with the whole query (`0x52029d`, the query's length in letters).
     PrefixOk,
-    /// Whole-string only.
+    /// The whole name (`0x520293`, length `0x7fffffff`).
     ExactOnly,
 }
 
-/// Score one candidate against the query. The reference's best length seeds at 1, so a zero-length
-/// overlap is no match.
-fn rank(query: &str, name: &str, dist2: f32, mode: Match) -> Option<Rank> {
-    if query.eq_ignore_ascii_case(name) {
-        return Some(Rank {
-            exact: true,
-            prefix: query.len(),
-            dist2,
-        });
+/// Whether `name` answers `query` under `mode`, through the client's UTF-8 case-insensitive
+/// compare (`0x52016d`, `0x5131ad`).
+fn name_matches(query: &str, name: &str, mode: Match) -> bool {
+    match mode {
+        Match::PrefixOk => starts_with_utf8i(name, query),
+        Match::ExactOnly => cmp_utf8i(name, query).is_eq(),
     }
-    if mode == Match::ExactOnly {
-        return None;
-    }
-    let prefix = common_prefix_len(query, name);
-    (prefix >= 1).then_some(Rank {
-        exact: false,
-        prefix,
-        dist2,
-    })
 }
 
 /// Everything a by-name search reads.
@@ -198,6 +165,10 @@ pub(crate) struct ByNameScan<'w, 's> {
     reputations: Res<'w, crate::net::Reputations>,
     /// The group, for the reaction's party rung; none without the party plugin.
     group: Option<Res<'w, crate::ui_party::GroupState>>,
+    /// The form table behind a unit's creature type, for `StartAttack`'s totem skip.
+    spells: Option<Res<'w, crate::ui_action::Spells>>,
+    /// The possessed unit, the search record's unit while we possess one (`0x5201c8`).
+    pub(super) viewer: crate::far_sight::Viewer<'w, 's>,
 }
 
 /// The per-candidate filter, the mode argument the reference hands its filter.
@@ -205,15 +176,19 @@ pub(crate) struct ByNameScan<'w, 's> {
 enum Filter {
     /// Mode 0, which underflows the jump table's bound into accept-all: `/target`, `/assist`.
     AcceptAll,
-    /// Mode 2, the assist check and `UNIT_FIELD_HEALTH > 0`: `/follow`.
+    /// Mode 3, the assist check and `UNIT_FIELD_HEALTH > 0`: `FollowUnit`'s first pass.
     AssistableAlive,
     /// Mode 1, the attack check and alive: `StartAttack`'s name.
     AttackableAlive,
 }
 
 impl ByNameScan<'_, '_> {
-    /// The distance origin, the active player's position; without one the reference resolves
-    /// nothing.
+    /// The active player's guid: the group legs' self and the follow's refusal.
+    fn me(&self) -> Option<u64> {
+        self.self_q.single().ok().map(|(_, g, _, _)| g.0)
+    }
+
+    /// The active player's position, the follow gate's leash origin.
     fn origin(&self) -> Option<Vec3> {
         self.self_q
             .single()
@@ -221,17 +196,37 @@ impl ByNameScan<'_, '_> {
             .map(|(_, _, tf, _)| tf.translation)
     }
 
-    /// The active player's guid.
-    fn me(&self) -> Option<u64> {
-        self.self_q.single().ok().map(|(_, g, _, _)| g.0)
+    /// The search record's unit (`[record+0x14]`): the possessed unit (`0x5201c8`), else the
+    /// active player (`0x5201cd`-`0x5201d3`).
+    fn record_unit(&self) -> Option<(Entity, u64)> {
+        self.viewer
+            .charm_in_view()
+            .or_else(|| self.self_q.single().ok().map(|(e, g, _, _)| (e, g.0)))
     }
 
-    /// The mode-2 arm: alive, and the assist check as a friendly reaction (4+).
+    /// The walk's distance origin, the record unit's position (`0x52004c`-`0x520050`); without one
+    /// the reference resolves nothing.
+    fn record_origin(&self) -> Option<Vec3> {
+        let (entity, _) = self.record_unit()?;
+        self.units
+            .get(entity)
+            .ok()
+            .map(|(_, _, tf, _)| tf.translation)
+    }
+
+    /// The record unit's descriptor, the actor of the per-candidate filter (`0x52002d`-`0x520032`).
+    fn record_store(&self) -> Option<&ObjectStore> {
+        let (entity, _) = self.record_unit()?;
+        self.units.get(entity).ok().and_then(|(_, _, _, s)| s)
+    }
+
+    /// The mode-3 arm: alive, and the assist check as a friendly reaction (4+), the record unit
+    /// acting.
     fn assistable_alive(&self, store: Option<&ObjectStore>) -> bool {
         if store.is_some_and(|s| s.0.unit_is_dead()) {
             return false;
         }
-        let self_store = self.self_q.single().ok().and_then(|(_, _, _, s)| s);
+        let self_store = self.record_store();
         super::ring_reaction(
             self.factions.as_deref(),
             &self.reputations,
@@ -241,12 +236,12 @@ impl ByNameScan<'_, '_> {
         ) >= 4
     }
 
-    /// The mode-1 arm: the reads-dead triple, then the attack check.
+    /// The mode-1 arm: the reads-dead triple, then the attack check, the record unit acting.
     fn attackable_alive(&self, store: Option<&ObjectStore>) -> bool {
         if store.is_some_and(|s| s.0.unit_reads_dead()) {
             return false;
         }
-        let self_store = self.self_q.single().ok().and_then(|(_, _, _, s)| s);
+        let self_store = self.record_store();
         super::can_attack(
             store,
             self.factions.as_deref(),
@@ -254,6 +249,29 @@ impl ByNameScan<'_, '_> {
             super::party_of(self.group.as_deref()),
             self_store,
         )
+    }
+
+    /// `StartAttack`'s totem skip, its last resolver argument (`0x5230f8`): a totem (creature type
+    /// 11) not friendly to us, reaction under 4 (`0x52008a`-`0x5200a2`, `0x514050`), asked of the
+    /// active player itself whoever the record unit is (`0x52007f`).
+    fn hostile_totem(&self, store: Option<&ObjectStore>) -> bool {
+        let Some(store) = store else {
+            return false;
+        };
+        let sources = crate::creature_type::CreatureTypeSources::of_resources(
+            &self.names,
+            self.spells.as_deref(),
+        );
+        let self_store = self.self_q.single().ok().and_then(|(_, _, _, s)| s);
+        skips_as_hostile_totem(sources.of(store), || {
+            super::ring_reaction(
+                self.factions.as_deref(),
+                &self.reputations,
+                super::party_of(self.group.as_deref()),
+                Some(store),
+                self_store,
+            )
+        })
     }
 
     /// The closest attackable unit by name, `StartAttack`'s search (`0x523090`).
@@ -268,7 +286,7 @@ impl ByNameScan<'_, '_> {
     }
 
     /// The follow start gate ([`follow_refusal_key`]): the key of the first refusal, for the UI's
-    /// error display. `FollowUnit` skips the resolver but not this gate.
+    /// error display.
     fn follow_refusal(
         &self,
         followee: u64,
@@ -309,8 +327,8 @@ impl ByNameScan<'_, '_> {
             self.units
                 .iter()
                 .map(|(e, g, tf, store)| (e, g.0, tf.translation, store)),
-            self.origin(),
-            self.me(),
+            self.record_origin(),
+            self.record_unit().map(|(_, g)| g),
             &self.names,
             query,
             search,
@@ -318,15 +336,28 @@ impl ByNameScan<'_, '_> {
             |store| match filter {
                 Filter::AcceptAll => true,
                 Filter::AssistableAlive => self.assistable_alive(store),
-                Filter::AttackableAlive => self.attackable_alive(store),
+                Filter::AttackableAlive => {
+                    self.attackable_alive(store) && !self.hostile_totem(store)
+                }
             },
         )
     }
 }
 
-/// The squared distance the reference gives a group member out of view and the active player, the
-/// float at `0xa02a3c` (`0x520331`, `0x52006a`).
-const GROUP_DIST2: f32 = 2.5e9 * 2.5e9;
+/// The distance the reference gives a group member out of view and the active player, the float at
+/// `0xa02a3c` (`0x520331`, `0x52006a`).
+pub(crate) const GROUP_DIST: f32 = 2.5e9;
+
+/// What a dead unit adds to its distance, the float at `0xac8a74` (`0x5200dd`).
+const DEAD_EXTRA: f32 = 10_000.0;
+
+/// `CreatureType.dbc`'s Totem.
+const CREATURE_TYPE_TOTEM: u32 = 11;
+
+/// The totem skip's test: a totem whose reaction to us is under friendly.
+fn skips_as_hostile_totem(creature_type: u32, reaction: impl FnOnce() -> u8) -> bool {
+    creature_type == CREATURE_TYPE_TOTEM && reaction() < 4
+}
 
 /// One unit query's candidates, shared by [`ByNameScan`] and [`PlayerLookup`].
 type UnitQuery<'w, 's> = Query<
@@ -342,8 +373,9 @@ type UnitQuery<'w, 's> = Query<
 
 /// The resolver's walk: a name to a unit, logging one `by-name:` line per call, ungated since it
 /// runs per command: the candidates counted, the winner and on what. `keep` is the per-candidate
-/// filter mode; `origin` is the active player's position, without which the reference resolves
-/// nothing. The active player `me` ranks at the group's distance, behind every other unit.
+/// filter mode; `origin` is the search record unit's position, without which the reference resolves
+/// nothing. The record unit `me` ranks at the group's distance, behind every other living unit
+/// (`0x520058`-`0x52006a`).
 #[allow(clippy::too_many_arguments)] // the resolver's own argument list
 fn scan_units<'a>(
     units: impl Iterator<Item = (Entity, u64, Vec3, Option<&'a ObjectStore>)>,
@@ -363,9 +395,10 @@ fn scan_units<'a>(
         info!("by-name: \"{query}\" — no active player object; nothing resolves");
         return None;
     };
+    let realm_form = query.contains('-');
     let mut considered = 0usize;
     let mut nameless = 0usize;
-    let mut best: Option<(Entity, u64, Rank, String)> = None;
+    let mut best: Option<(Entity, u64, f32, String)> = None;
     for (entity, guid, pos, store) in units {
         if !search.accepts(guid) || !keep(store) {
             continue;
@@ -375,25 +408,27 @@ fn scan_units<'a>(
             continue;
         };
         considered += 1;
-        let dist2 = if Some(guid) == me {
-            GROUP_DIST2
+        let dist = if Some(guid) == me {
+            GROUP_DIST
         } else {
-            pos.distance_squared(origin)
+            match_distance(pos.distance(origin), store)
         };
-        let Some(r) = rank(query, name, dist2, mode) else {
-            continue;
+        let full;
+        let name = match names.player_realm(guid).filter(|_| realm_form) {
+            Some(realm) => {
+                full = format!("{name}-{realm}");
+                full.as_str()
+            }
+            None => name,
         };
-        if best.as_ref().is_none_or(|(_, _, b, _)| r.beats(*b)) {
-            best = Some((entity, guid, r, name.to_string()));
+        if nearer(dist, best.as_ref().map(|b| b.2)) && name_matches(query, name, mode) {
+            best = Some((entity, guid, dist, name.to_string()));
         }
     }
     match &best {
-        Some((_, guid, r, name)) => info!(
-            "by-name: \"{query}\" ({search:?}) -> \"{name}\" guid {guid:#x} \
-             ({}, prefix {}, {:.1} yd) over {considered} named candidates ({nameless} unnamed)",
-            if r.exact { "exact" } else { "prefix" },
-            r.prefix,
-            r.dist2.sqrt(),
+        Some((_, guid, dist, name)) => info!(
+            "by-name: \"{query}\" ({search:?}) -> \"{name}\" guid {guid:#x} ({dist:.1} yd) \
+             over {considered} named candidates ({nameless} unnamed)"
         ),
         None => info!(
             "by-name: \"{query}\" ({search:?}) -> NO MATCH over {considered} named candidates \
@@ -409,7 +444,16 @@ fn scan_units<'a>(
 pub(crate) struct PlayerLookup<'w, 's> {
     /// World positions, [`GlobalTransform`]: the chat drain already reads it, where `Transform`
     /// would put it in an undeclared order against every system that moves a unit.
-    units: Query<'w, 's, (Entity, &'static Guid, &'static GlobalTransform)>,
+    units: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static Guid,
+            &'static GlobalTransform,
+            Option<&'static ObjectStore>,
+        ),
+    >,
     self_q: Query<'w, 's, &'static GlobalTransform, With<SelfPlayer>>,
 }
 
@@ -422,8 +466,8 @@ impl PlayerLookup<'_, '_> {
         scan_units(
             self.units
                 .iter()
-                .filter(|(_, g, _)| Some(g.0) != me)
-                .map(|(e, g, tf)| (e, g.0, tf.translation(), None)),
+                .filter(|(_, g, _, _)| Some(g.0) != me)
+                .map(|(e, g, tf, store)| (e, g.0, tf.translation(), store)),
             origin,
             None,
             names,
@@ -447,7 +491,7 @@ impl PlayerLookup<'_, '_> {
         scan_units(
             self.units
                 .iter()
-                .map(|(e, g, tf)| (e, g.0, tf.translation(), None)),
+                .map(|(e, g, tf, store)| (e, g.0, tf.translation(), store)),
             origin,
             None,
             names,
@@ -460,10 +504,42 @@ impl PlayerLookup<'_, '_> {
     }
 }
 
-/// `name` starts with the whole of `query`, folded (`0x5131ad`, compared at the query's length).
-fn has_query_prefix(name: &str, query: &str) -> bool {
-    name.len() >= query.len()
-        && name.as_bytes()[..query.len()].eq_ignore_ascii_case(query.as_bytes())
+impl PlayerLookup<'_, '_> {
+    /// The resolver's name scan with typemask `0x10` and filter mode 5 or 6, which keep only
+    /// ourselves and the group (`0x518e40`): the party slots, then the raid rows, held by no
+    /// object and named in the cache, at the group's distance (`0x5202e1`, `0x52035d`); then the
+    /// held players, ourselves at that same distance (`0x51ffe0`), so another held member outbids
+    /// the unheld ones and ourselves loses to them. Nothing without our object (`0x5201b9`).
+    pub(crate) fn find_group_member(
+        &self,
+        names: &NameCache,
+        roster: &crate::spell::group_relation::GroupRoster,
+        me: u64,
+        held: impl Fn(u64) -> bool,
+        query: &str,
+        mode: Match,
+    ) -> Option<u64> {
+        let origin = self.self_q.single().ok().map(|tf| tf.translation())?;
+        let unheld = unheld_group_match(names, roster, held, query, mode);
+        let visible = scan_units(
+            self.units
+                .iter()
+                .filter(|(_, g, _, _)| roster.in_group(Some(me), g.0))
+                .map(|(e, g, tf, store)| (e, g.0, tf.translation(), store)),
+            Some(origin),
+            Some(me),
+            names,
+            query,
+            NameSearch::PlayerOnly,
+            mode,
+            |_| true,
+        )
+        .map(|(_, g, _)| g);
+        match visible {
+            Some(g) if g != me => Some(g),
+            _ => unheld.or(visible),
+        }
+    }
 }
 
 /// `DoEmote`'s name search past the token words, which needs only a guid. The token resolver's name
@@ -481,7 +557,11 @@ pub(crate) fn emote_name_match(
 ) -> Option<u64> {
     whole_name_in_group(names, roster, me, query).or_else(|| {
         streamed
-            .filter(|&g| names.peek(g).is_some_and(|n| has_query_prefix(n, query)))
+            .filter(|&g| {
+                names
+                    .peek(g)
+                    .is_some_and(|n| name_matches(query, n, Match::PrefixOk))
+            })
             .or_else(|| unheld_group_match(names, roster, held, query, Match::PrefixOk))
     })
 }
@@ -499,25 +579,24 @@ fn whole_name_in_group(
     } else {
         &roster.raid
     };
-    me.into_iter()
-        .chain(group.iter().copied())
-        .find(|&g| names.peek(g).is_some_and(|n| n.eq_ignore_ascii_case(query)))
+    me.into_iter().chain(group.iter().copied()).find(|&g| {
+        names
+            .peek(g)
+            .is_some_and(|n| name_matches(query, n, Match::ExactOnly))
+    })
 }
 
 /// The group scans (`0x5202e1`, `0x52035d`): the party slots, then the raid rows, each member the
 /// object manager does not hold with a cached name matching over the compare length; all share one
 /// distance (`0x520331`), so the first wins.
-fn unheld_group_match(
+pub(crate) fn unheld_group_match(
     names: &NameCache,
     roster: &crate::spell::group_relation::GroupRoster,
     held: impl Fn(u64) -> bool,
     query: &str,
     mode: Match,
 ) -> Option<u64> {
-    let matches = |name: &str| match mode {
-        Match::PrefixOk => has_query_prefix(name, query),
-        Match::ExactOnly => name.eq_ignore_ascii_case(query),
-    };
+    let matches = |name: &str| name_matches(query, name, mode);
     roster
         .party
         .iter()
@@ -542,6 +621,7 @@ pub(super) fn target_named(
     commit: &mut SelectCommit,
     name: &str,
     exact: bool,
+    sink: &mut dyn crate::ui_action::signals::SignalSink,
 ) -> bool {
     let query = name.trim();
     if query.is_empty() {
@@ -563,20 +643,20 @@ pub(super) fn target_named(
         .unwrap_or_default();
     if let Some(guid) = whole_name_in_group(&scan_params.names, &roster, Some(me), query) {
         info!("by-name: \"{query}\" -> the group's whole name, guid {guid:#x}");
-        return commit.target_if_valid(guid);
+        return commit.target_if_valid(guid, sink);
     }
     let visible = scan_params.resolve(query, NameSearch::AnyUnit, Filter::AcceptAll, mode);
     if let Some((entity, guid, _)) = visible.as_ref().filter(|(_, g, _)| *g != me) {
-        commit.commit(*entity, *guid);
+        commit.commit(*entity, *guid, sink);
         return false;
     }
     let held = |g: u64| commit.index.0.contains_key(&g);
     if let Some(guid) = unheld_group_match(&scan_params.names, &roster, held, query, mode) {
         info!("by-name: \"{query}\" -> group member guid {guid:#x}, not held");
-        return commit.target_if_valid(guid);
+        return commit.target_if_valid(guid, sink);
     }
     if let Some((entity, guid, _)) = visible {
-        commit.commit(entity, guid);
+        commit.commit(entity, guid, sink);
     }
     false
 }
@@ -589,6 +669,7 @@ pub(super) fn assist_named(
     commit: &mut SelectCommit,
     name: Option<&str>,
     how: &str,
+    sink: &mut dyn crate::ui_action::signals::SignalSink,
 ) -> bool {
     let basis = match name {
         Some(name) => scan_params
@@ -606,93 +687,128 @@ pub(super) fn assist_named(
         return false;
     };
     // From here on this is `AssistUnit`'s tail too, one function as in the reference.
-    commit.assist(basis, how)
+    commit.assist(basis, how, sink)
 }
 
-/// Drain `/follow [name]` into [`crate::player`]; follow sends nothing on the wire. The followee's
-/// name is latched here for `AUTOFOLLOW_BEGIN` ([`crate::ui_follow`]).
-pub(super) fn follow_requests(
-    mut requests: MessageReader<crate::player::FollowRequest>,
+/// `FollowUnit`'s subject (`0x5224c0`): the resolver's players-only pass with filter mode 3, the
+/// assist check and alive, then its any-unit pass with mode 0, both with the exact flag. Each pass
+/// takes a unit token first, the empty string naming the target, and a token naming nobody falls
+/// to the name scan; the subject must be a held unit. A miss is the error key the binding shows.
+fn follow_subject(
+    scan_params: &ByNameScan,
+    tokens: &crate::ui_unit::UnitTokens,
+    selection: &Selection,
+    vm: crate::ui_unit::VmUnits<'_>,
+    name: &str,
+    exact: bool,
+) -> Result<u64, &'static str> {
+    let token = if name.is_empty() { "target" } else { name };
+    let found = match tokens.guid_of(token, selection, vm) {
+        // A player the first pass filters out the second takes, so a token's subject is any held
+        // unit; one the object manager does not hold is no subject.
+        Some(guid) => tokens
+            .held(guid)
+            .map(|(_, guid)| guid)
+            .filter(|&guid| NameSearch::AnyUnit.accepts(guid)),
+        None if name.is_empty() => None,
+        None => {
+            let mode = if exact {
+                Match::ExactOnly
+            } else {
+                Match::PrefixOk
+            };
+            scan_params
+                .resolve(name, NameSearch::PlayerOnly, Filter::AssistableAlive, mode)
+                .or_else(|| scan_params.resolve(name, NameSearch::AnyUnit, Filter::AcceptAll, mode))
+                .map(|(_, guid, _)| guid)
+        }
+    };
+    found.ok_or_else(|| super::script::unit_miss_key(name))
+}
+
+/// What `FollowUnit`'s arm did (`0x5224c0` -> `0x72b4a0`), for its caller to show and fire in
+/// 12340's order.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FollowArm {
+    /// Nothing named: the miss line (`0x5225ad`, `0x5225c2`).
+    Miss(&'static str),
+    /// Ourselves: refused with nothing shown (`0x72b4b8`).
+    Silent,
+    /// The gate's line ahead of the arm's cancel (`0x729bd0`, `0x72b552`, `0x72b576`, `0x72b594`).
+    Refused(&'static str),
+    /// The leash, after the arm's cancel: whether a follow was armed (`0x727439`), then the line
+    /// (`0x715cd0`).
+    TooFar { ended: bool },
+    /// Armed: whether a follow was armed before (its `END` first), then `BEGIN` with the name
+    /// (`0x72b62a`).
+    Started { ended: bool, name: String },
+}
+
+/// `FollowUnit`'s arm, inside its call: resolve, gate, cancel what runs, arm, stand up. Follow
+/// sends nothing on the wire.
+#[allow(clippy::too_many_arguments)] // one system, the arm's whole read set
+pub(crate) fn arm_follow(
+    In((name, exact)): In<(String, bool)>,
     scan_params: ByNameScan,
+    tokens: crate::ui_unit::UnitTokens,
+    // The focus and the names a token reads, which the VM owns.
+    vm: crate::ui_unit::UnitVm,
     selection: Res<Selection>,
-    group: Res<crate::ui_party::GroupState>,
     index: Res<GuidIndex>,
     stores: Query<&ObjectStore>,
     places: Query<&Transform>,
-    cast: Res<crate::spell::PendingCast>,
-    mut errors: ResMut<crate::ui_action::UiErrorKeys>,
+    cast: Option<Res<crate::spell::PendingCast>>,
     mut follow: ResMut<crate::player::FollowState>,
     mut approach: ResMut<crate::player::Approach>,
     mut stand: MessageWriter<crate::player::StandStateRequest>,
-) {
-    for request in requests.read() {
-        let resolved = match request {
-            crate::player::FollowRequest::Name { name, exact } => scan_params
-                .resolve(
-                    name,
-                    NameSearch::PlayerOnly,
-                    Filter::AssistableAlive,
-                    if *exact {
-                        Match::ExactOnly
-                    } else {
-                        Match::PrefixOk
-                    },
-                )
-                .map(|(_, guid, name)| (guid, name)),
-            // `"target"` skips `player_token_guid`, whose players-only filter would make a
-            // creature a silent miss: the start gate must refuse it with its error line.
-            crate::player::FollowRequest::Unit(token) => match token.as_str() {
-                "target" => selection.guid,
-                tok => crate::ui_unit::player_token_guid(tok, &selection, &group),
-            }
-            .map(|guid| {
-                let name = scan_params.names.peek(guid).unwrap_or_default().to_string();
-                (guid, name)
-            }),
-        };
-        // The start gate, whichever way the subject was found.
-        if let Some((guid, _)) = &resolved {
-            let entity = index.0.get(guid);
-            let followee = entity.and_then(|e| stores.get(*e).ok());
-            let at = entity.and_then(|e| places.get(*e).ok().map(|t| t.translation));
-            if let Some(key) = scan_params.follow_refusal(
-                *guid,
-                followee,
-                // `PendingCast::in_flight` wants the cooldown-clock `Instant`
-                // (`bevy::platform::time::Instant`, not `bevy::platform::time::Instant` — see
-                // `crate::ui_script::UiClock::anchor`'s doc for why they differ on wasm32).
-                cast.in_flight(bevy::platform::time::Instant::now()),
-                at,
-            ) {
-                info!("follow: refused — {key}");
-                errors.0.push(crate::ui_action::UiError::key(key));
-                if key == FOLLOW_TOO_FAR {
-                    approach.stop();
-                    follow.stop();
-                }
-                continue;
-            }
+    clock: crate::async_clock::AsyncClock,
+) -> FollowArm {
+    let guid = match follow_subject(&scan_params, &tokens, &selection, vm.view(), &name, exact) {
+        Ok(guid) => guid,
+        Err(key) => {
+            // A follow in progress is left alone.
+            info!("follow: \"{name}\" names no unit — {key}");
+            return FollowArm::Miss(key);
         }
-        match resolved {
-            Some((guid, name)) => {
-                info!("follow: now following \"{name}\" guid {guid:#x}");
-                // The arm cancels what runs first, one auto-move cell, and stands us up.
-                approach.stop();
-                follow.start(guid, name);
-                let seated = scan_params
-                    .self_q
-                    .single()
-                    .is_ok_and(|(_, _, _, s)| s.is_some_and(|s| s.0.unit_stand_state() != 0));
-                if seated {
-                    stand.write(crate::player::StandStateRequest { state: 0 });
-                }
-            }
-            None => {
-                // No subject by name or token: a follow in progress is left alone.
-                info!("follow: nothing to follow");
-            }
-        }
+    };
+    // Ourselves: the arm refuses silently (`0x72b4a0`).
+    if scan_params.me() == Some(guid) {
+        info!("follow: refused — the subject is ourselves");
+        return FollowArm::Silent;
     }
+    // The start gate.
+    let entity = index.0.get(&guid);
+    let followee = entity.and_then(|e| stores.get(*e).ok());
+    let at = entity.and_then(|e| places.get(*e).ok().map(|t| t.translation));
+    if let Some(key) = scan_params.follow_refusal(
+        guid,
+        followee,
+        cast.as_deref().is_some_and(|c| c.in_flight()),
+        at,
+    ) {
+        info!("follow: refused — {key}");
+        if key == FOLLOW_TOO_FAR {
+            approach.stop();
+            return FollowArm::TooFar {
+                ended: follow.stop(),
+            };
+        }
+        return FollowArm::Refused(key);
+    }
+    let name = scan_params.names.peek(guid).unwrap_or_default().to_string();
+    info!("follow: now following \"{name}\" guid {guid:#x}");
+    // The arm cancels what runs first, one auto-move cell, and stands us up.
+    approach.stop();
+    let ended = follow.stop();
+    follow.start(guid, clock.now());
+    let seated = scan_params
+        .self_q
+        .single()
+        .is_ok_and(|(_, _, _, s)| s.is_some_and(|s| s.0.unit_stand_state() != 0));
+    if seated {
+        stand.write(crate::player::StandStateRequest { state: 0 });
+    }
+    FollowArm::Started { ended, name }
 }
 
 /// Everything [`scan::commit`], the one selection-set path, needs.
@@ -721,6 +837,8 @@ pub(crate) struct SelectCommit<'w, 's> {
     group: Option<Res<'w, crate::ui_party::GroupState>>,
     /// `assistAttack`, the assist tail's second leg.
     assist_attack: Res<'w, super::AssistAttack>,
+    /// The setter's head.
+    setter: scan::SetterInputs<'w, 's>,
 }
 
 impl SelectCommit<'_, '_> {
@@ -730,7 +848,12 @@ impl SelectCommit<'_, '_> {
     /// other miss is silent and deselects nothing: a basis targeting nothing, or a stranger out of
     /// view. With `assistAttack` set, the tail then opens the swing on an attackable unit. True when
     /// an unheld guid was newly selected, which the caller sounds (`0x524eef`).
-    pub(super) fn assist(&mut self, basis: Entity, how: &str) -> bool {
+    pub(super) fn assist(
+        &mut self,
+        basis: Entity,
+        how: &str,
+        sink: &mut dyn crate::ui_action::signals::SignalSink,
+    ) -> bool {
         let Some(guid) = self
             .stores
             .get(basis)
@@ -744,27 +867,26 @@ impl SelectCommit<'_, '_> {
         let Some(entity) = self.index.0.get(&guid).copied() else {
             // An unheld guid: a group member or pet by guid alone, else a no-op; never attackable.
             info!("assist ({how}): the basis is targeting guid {guid:#x}, which is not held");
-            return self.target_if_valid(guid);
+            return self.target_if_valid(guid, sink);
         };
         info!("assist ({how}) -> the basis unit's target, guid {guid:#x}");
-        // `engaged` and attackability are read before the selection: the selection set may re-point
-        // a swing we already had, and the swing start then skips the send but still runs its tail,
-        // a sheath snap; not yet fighting, the second leg opens a fresh swing.
-        let me = self.me.single().ok();
-        let engaged = me.is_some_and(|(_, _, engaged)| engaged);
-        let attackable = super::relations::can_attack(
-            self.stores.get(entity).ok(),
-            self.factions.as_deref(),
-            &self.reputations,
-            super::party_of(self.group.as_deref()),
-            me.and_then(|(_, store, _)| store),
-        );
-        self.commit(entity, guid);
-        // The second leg. The swing start's attackability test is the caller's here, so a friendly
-        // target is selected, not swung at.
-        if self.assist_attack.0 && attackable {
-            info!("assist ({how}): assistAttack is on -> opening the swing");
-            self.seam.start(guid, engaged, false);
+        self.commit(entity, guid, sink);
+        // The attack leg runs after the whole setter, its event and rest (`0x525f25`): held for the
+        // step's tail, else now, `assistAttack` read then (`0x525f2a`).
+        if let Some(hold) = self.seam.setter_rest.as_deref_mut().filter(|h| h.held) {
+            hold.assist = Some(guid);
+        } else if self.assist_attack.0 {
+            info!("assist ({how}): assistAttack is on -> the combat enter");
+            let me = self.me.single().ok();
+            let engaged = me.is_some_and(|(_, _, engaged)| engaged);
+            let attackable = super::relations::can_attack(
+                self.stores.get(entity).ok(),
+                self.factions.as_deref(),
+                &self.reputations,
+                super::party_of(self.group.as_deref()),
+                me.and_then(|(_, store, _)| store),
+            ) && me.is_none_or(|(g, ..)| g.0 != guid);
+            self.seam.enter(guid, attackable, engaged, sink);
         }
         false
     }
@@ -775,27 +897,35 @@ impl SelectCommit<'_, '_> {
     }
 
     /// Deselect, a no-op with nothing selected; see [`super::click::clear`].
-    pub(super) fn clear(&mut self) {
+    pub(super) fn clear(&mut self, sink: &mut dyn crate::ui_action::signals::SignalSink) {
         let engaged = self.engaged();
-        super::click::deselect(&mut self.selection, &mut self.seam, engaged);
+        super::click::deselect(self.selection.as_mut(), &mut self.seam, engaged, sink);
     }
 
     /// The reference's select on a looted object, which tests `TYPEMASK_UNIT` first.
-    pub(crate) fn select_unit(&mut self, guid: u64) {
+    pub(crate) fn select_unit(
+        &mut self,
+        guid: u64,
+        sink: &mut dyn crate::ui_action::signals::SignalSink,
+    ) {
         let Some(&entity) = self.index.0.get(&guid) else {
             return;
         };
         if self.stores.get(entity).is_ok_and(ObjectStore::is_unit) {
-            self.commit(entity, guid);
+            self.commit(entity, guid, sink);
         }
     }
 
     /// The script verbs' select (`0x5259e0`): a held unit, else a group member or pet by guid alone;
     /// anything else is a no-op. True when an unheld guid was newly selected, which the caller
     /// sounds (`0x524eef`).
-    pub(super) fn target_if_valid(&mut self, guid: u64) -> bool {
+    pub(super) fn target_if_valid(
+        &mut self,
+        guid: u64,
+        sink: &mut dyn crate::ui_action::signals::SignalSink,
+    ) -> bool {
         if let Some(&entity) = self.index.0.get(&guid) {
-            self.commit(entity, guid);
+            self.commit(entity, guid, sink);
             return false;
         }
         let me = self.me.single().ok();
@@ -812,20 +942,26 @@ impl SelectCommit<'_, '_> {
             return false;
         }
         scan::commit_at(
-            &mut self.selection,
+            self.selection.as_mut(),
             &mut self.seam,
             None,
             guid,
             None,
             me.is_some_and(|(_, _, engaged)| engaged),
-            me.map(|(g, _, _)| g.0),
+            self.setter.head(me.map(|(g, _, _)| g.0)),
             false,
+            sink,
         )
         .changed
     }
 
     /// Select a resolved guid, the reference's arm 1, through [`scan::commit`].
-    pub(super) fn commit(&mut self, entity: Entity, guid: u64) {
+    pub(super) fn commit(
+        &mut self,
+        entity: Entity,
+        guid: u64,
+        sink: &mut dyn crate::ui_action::signals::SignalSink,
+    ) {
         let me = self.me.single().ok();
         // The re-swing's gate is `StartAttack`'s on the new target: alive, then the attack check,
         // so a body is switched to and never swung at.
@@ -837,35 +973,244 @@ impl SelectCommit<'_, '_> {
             me.and_then(|(_, store, _)| store),
         );
         scan::commit(
-            &mut self.selection,
+            self.selection.as_mut(),
             &mut self.seam,
             entity,
             guid,
             self.stores.get(entity).ok(),
             me.is_some_and(|(_, _, engaged)| engaged),
-            me.map(|(g, _, _)| g.0),
+            self.setter.head(me.map(|(g, _, _)| g.0)),
             attackable,
+            sink,
         );
     }
+
+    /// The setter (`0x524bf0`) on any guid, as `TargetTotem` (`0x526340`) calls it: a held object
+    /// through [`Self::commit`], an unheld guid selected by guid alone (the setter's no-object arm,
+    /// with no group check). True when an unheld guid was newly selected, which the caller sounds.
+    pub(super) fn commit_guid(
+        &mut self,
+        guid: u64,
+        sink: &mut dyn crate::ui_action::signals::SignalSink,
+    ) -> bool {
+        if let Some(&entity) = self.index.0.get(&guid) {
+            self.commit(entity, guid, sink);
+            return false;
+        }
+        let me = self.me.single().ok();
+        scan::commit_at(
+            self.selection.as_mut(),
+            &mut self.seam,
+            None,
+            guid,
+            None,
+            me.is_some_and(|(_, _, engaged)| engaged),
+            self.setter.head(me.map(|(g, _, _)| g.0)),
+            false,
+            sink,
+        )
+        .changed
+    }
+}
+
+/// Resolution result for `InteractUnit(unitToken[, exactMatch])` (`0x527f00`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InteractResolve {
+    /// Active player object is absent (`0x5277ce` returns 1 without interacting).
+    NoActivePlayer,
+    /// Active player is held; `Some(entity)` is the resolved held object, `None` a miss.
+    Target(Option<Entity>),
+}
+
+/// `InteractUnit` (`0x527f00`) object lookup: `"mouseover"` reads `[0xbd07a0]`; any other string
+/// runs the closest object match (`0x520190`, typemask `0x1`, filter 0, `exact`): the token first
+/// (`0x5201e5`), then the out-of-view party and raid members, then every held object by name.
+pub(crate) fn resolve_interact_unit(
+    world: &mut World,
+    vm: benilla_ui::script::UiScript,
+    unit: String,
+    exact: bool,
+) -> InteractResolve {
+    world
+        .run_system_cached_with(resolve_interact_unit_step, (vm, unit, exact))
+        .unwrap_or(InteractResolve::Target(None))
+}
+
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn resolve_interact_unit_step(
+    In((vm, unit, exact)): In<(benilla_ui::script::UiScript, String, bool)>,
+    self_q: Query<(Entity, &Guid, Option<&Transform>), With<SelfPlayer>>,
+    viewer: crate::far_sight::Viewer,
+    objects: Query<(
+        Entity,
+        &Guid,
+        Option<&Transform>,
+        Option<&ObjectStore>,
+        Option<&crate::net::NetEntity>,
+    )>,
+    tokens: crate::ui_unit::UnitTokens,
+    selection: Res<Selection>,
+    mouseover: Option<Res<super::MouseoverGuid>>,
+    index: Res<GuidIndex>,
+    names: Res<NameCache>,
+    go_templates: Option<Res<crate::go_templates::GameObjectTemplates>>,
+    group: Option<Res<crate::ui_party::GroupState>>,
+) -> InteractResolve {
+    use benilla_protocol::messages::ObjectType;
+    use benilla_protocol::EntityKind;
+
+    let Ok((self_entity, self_guid, self_tf)) = self_q.single() else {
+        return InteractResolve::NoActivePlayer;
+    };
+    // `0x527f44`: case-insensitive `"mouseover"` reads `[0xbd07a0]` directly.
+    if unit.eq_ignore_ascii_case("mouseover") {
+        let entity = mouseover
+            .as_deref()
+            .and_then(|m| m.0)
+            .and_then(|g| index.0.get(&g).copied());
+        return InteractResolve::Target(entity);
+    }
+    // The empty name is the target: the match asks the resolver to default to it (`0x5201d8`,
+    // `0x60ac15`-`0x60ac20`); no target is guid 0, no match (`0x520209`).
+    if unit.is_empty() {
+        return InteractResolve::Target(selection.target);
+    }
+    // `0x5201e5`: a token naming a unit is the match, held or not (an unheld one finds no object at
+    // `0x5277fa`). `"none"` reads guid all-ones, no object either. Any other token naming nobody
+    // resolves to the sentinel (`0x60b00a`), which the match takes as a name (`0x5201f5`-`0x520203`).
+    match tokens.token_guid_or_unknown(&unit, &selection, crate::ui_unit::VmUnits::of(&vm)) {
+        Ok(Some(guid)) => {
+            return InteractResolve::Target(index.0.get(&guid).copied());
+        }
+        Ok(None) if unit.eq_ignore_ascii_case("none") => return InteractResolve::Target(None),
+        Ok(None) | Err(()) => {}
+    }
+    // `0x52027e`: the name as given, untrimmed (`0x52029d`).
+    let query = unit.as_str();
+    let mode = if exact {
+        Match::ExactOnly
+    } else {
+        Match::PrefixOk
+    };
+    // The party and raid members the object manager does not hold, at the group distance, before
+    // the visible walk; such a match has no object, so the right-click finds none (`0x5277fa`).
+    let roster = group
+        .as_deref()
+        .map(|g| crate::spell::group_relation::GroupRoster::of(g, Some(self_guid.0)))
+        .unwrap_or_default();
+    let mut best: Option<(f32, Option<Entity>)> =
+        unheld_group_match(&names, &roster, |g| index.0.contains_key(&g), query, mode)
+            .map(|_| (GROUP_DIST, None));
+    let realm_form = query.contains('-');
+    let (record_entity, record_guid) = viewer.charm_in_view().unwrap_or((self_entity, self_guid.0));
+    let origin = objects
+        .get(record_entity)
+        .ok()
+        .and_then(|(_, _, tf, ..)| tf.map(|t| t.translation))
+        .or_else(|| self_tf.map(|t| t.translation))
+        .unwrap_or(Vec3::ZERO);
+
+    for (entity, guid_c, tf, store, net) in &objects {
+        let g = guid_c.0;
+        let kind = net.map(|n| n.kind);
+        let is_unit = matches!(kind, Some(EntityKind::Unit | EntityKind::Player))
+            || guid::is_player(g)
+            || guid::is_creature_or_pet(g)
+            || store.is_some_and(ObjectStore::is_unit);
+        let is_go = matches!(kind, Some(EntityKind::GameObject))
+            || store.is_some_and(|s| matches!(s.0.object_type(), Some(ObjectType::GameObject)));
+        // A corpse or dynamic object names nothing (the name getter's null), so never matches.
+        let raw_name = if is_unit {
+            names.peek_unit(g, store)
+        } else if is_go {
+            go_templates.as_deref().and_then(|t| t.peek_name(g, store))
+        } else {
+            None
+        };
+        let Some(base_name) = raw_name else {
+            continue;
+        };
+        let full;
+        let name = if is_unit && realm_form {
+            match names.player_realm(g) {
+                Some(realm) => {
+                    full = format!("{base_name}-{realm}");
+                    full.as_str()
+                }
+                None => base_name,
+            }
+        } else {
+            base_name
+        };
+        if !name_matches(query, name, mode) {
+            continue;
+        }
+        let raw_dist = tf.map_or(0.0, |t| origin.distance(t.translation));
+        let dist = if g == record_guid {
+            GROUP_DIST
+        } else if is_unit {
+            match_distance(raw_dist, store)
+        } else {
+            raw_dist
+        };
+        if nearer(dist, best.map(|(d, _)| d)) {
+            best = Some((dist, Some(entity)));
+        }
+    }
+    InteractResolve::Target(best.and_then(|(_, e)| e))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn exact(dist2: f32) -> Rank {
-        Rank {
-            exact: true,
-            prefix: 3,
-            dist2,
+    /// One player candidate for [`scan_units`]: guid, name, distance along x, store.
+    type Candidate = (u64, &'static str, f32, Option<ObjectStore>);
+
+    /// Run the walk over `candidates` from the origin, players only, and return the winner's guid.
+    fn pick(
+        query: &str,
+        mode: Match,
+        candidates: &[Candidate],
+        realms: &[(u64, &str)],
+    ) -> Option<u64> {
+        let mut names = NameCache::default();
+        for &(guid, name, _, _) in candidates {
+            names.insert_player(guid, name.to_string(), None);
         }
+        for &(guid, realm) in realms {
+            names.set_player_realm(guid, realm.to_string());
+        }
+        scan_units(
+            candidates.iter().map(|(guid, _, x, store)| {
+                (
+                    Entity::PLACEHOLDER,
+                    *guid,
+                    Vec3::new(*x, 0.0, 0.0),
+                    store.as_ref(),
+                )
+            }),
+            Some(Vec3::ZERO),
+            Some(ME),
+            &names,
+            query,
+            NameSearch::PlayerOnly,
+            mode,
+            |_| true,
+        )
+        .map(|(_, g, _)| g)
     }
-    fn prefix(prefix: usize, dist2: f32) -> Rank {
-        Rank {
-            exact: false,
-            prefix,
-            dist2,
-        }
+
+    /// The active player's guid in [`pick`].
+    const ME: u64 = 0x99;
+
+    /// A unit at 0 health of 100.
+    fn dead() -> Option<ObjectStore> {
+        use benilla_protocol::field::{FIELD_UNIT_HEALTH, FIELD_UNIT_MAXHEALTH};
+        Some(ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[
+            (FIELD_UNIT_HEALTH, 0),
+            (FIELD_UNIT_MAXHEALTH, 100),
+        ])))
     }
 
     /// The scan's order: a member's whole name first, a visible player over an unstreamed member,
@@ -995,36 +1340,209 @@ mod tests {
         );
     }
 
+    /// While we possess a unit the search record's unit is that unit (`0x5201c8`): the walk measures
+    /// from it (`0x52004c`), it ranks at the group's distance (`0x520058`-`0x52006a`) and our body
+    /// at its real one. The bit clear (`0x6dd06a`) or another charmer keeps the player.
     #[test]
-    fn prefix_length_folds_case_and_stops_at_the_shorter_string() {
-        assert_eq!(common_prefix_len("rag", "Ragnaros"), 3);
-        assert_eq!(common_prefix_len("RAG", "ragnaros"), 3);
+    fn a_charm_in_view_is_the_searchs_origin() {
+        use benilla_protocol::field::{
+            FIELD_OBJECT_TYPE, FIELD_PLAYER_FARSIGHT, FIELD_UNIT_CHARMEDBY, FIELD_UNIT_FLAGS,
+        };
+        use bevy::ecs::system::RunSystemOnce;
+
+        const ME: u64 = 1;
+        const MC: u64 = 2;
+        let run = |engaged: bool, charmer: u64, query: &'static str| {
+            let mut world = World::new();
+            world.init_resource::<NameCache>();
+            world.init_resource::<crate::net::Reputations>();
+            let fields = |pairs: &[(u16, u32)]| {
+                Some(ObjectStore(benilla_protocol::ObjectFields::from_pairs(
+                    pairs,
+                )))
+            };
+            let at = |x: f32| Transform::from_xyz(x, 0.0, 0.0);
+            let me = world
+                .spawn((
+                    SelfPlayer,
+                    Guid(ME),
+                    at(0.0),
+                    fields(&[
+                        (FIELD_OBJECT_TYPE, 0x19),
+                        (FIELD_PLAYER_FARSIGHT, MC as u32),
+                        (FIELD_PLAYER_FARSIGHT + 1, 0),
+                    ])
+                    .unwrap(),
+                ))
+                .id();
+            let mc = world
+                .spawn((
+                    Guid(MC),
+                    at(100.0),
+                    fields(&[
+                        (FIELD_OBJECT_TYPE, 0x9),
+                        (FIELD_UNIT_FLAGS, super::super::UNIT_FLAG_POSSESSED),
+                        (FIELD_UNIT_CHARMEDBY, charmer as u32),
+                        (FIELD_UNIT_CHARMEDBY + 1, 0),
+                    ])
+                    .unwrap(),
+                ))
+                .id();
+            let mut index = crate::net::GuidIndex::default();
+            index.0.insert(ME, me);
+            index.0.insert(MC, mc);
+            for (guid, name, x) in [
+                (ME, "Mira", 0.0),
+                (MC, "Mirage", 100.0),
+                (3, "Bobby", 5.0),
+                (4, "Bob", 90.0),
+                (5, "Mirabel", 250.0),
+            ] {
+                if guid > MC {
+                    let e = world.spawn((Guid(guid), at(x))).id();
+                    index.0.insert(guid, e);
+                }
+                world
+                    .resource_mut::<NameCache>()
+                    .insert_player(guid, name.into(), None);
+            }
+            world.insert_resource(index);
+            world.insert_resource(crate::net::SelfGuid(Some(ME)));
+            world.insert_resource(crate::auto_combat::CombatModeFlags(
+                u32::from(engaged) * crate::auto_combat::MODE_FAR_SIGHT,
+            ));
+            world
+                .run_system_once(move |scan: ByNameScan| {
+                    scan.resolve(
+                        query,
+                        NameSearch::PlayerOnly,
+                        Filter::AcceptAll,
+                        Match::PrefixOk,
+                    )
+                    .map(|(_, g, _)| g)
+                })
+                .expect("the resolve runs as a one-shot system")
+        };
+        assert_eq!(run(false, ME, "bob"), Some(3), "from our body");
+        assert_eq!(run(true, ME, "bob"), Some(4), "from the possessed unit");
+        assert_eq!(run(true, 9, "bob"), Some(3), "another charmer");
         assert_eq!(
-            common_prefix_len("Ragnarosx", "Ragnaros"),
-            8,
-            "capped by the candidate"
+            run(false, ME, "mira"),
+            Some(2),
+            "our body at the group's distance"
         );
         assert_eq!(
-            common_prefix_len("zzz", "Ragnaros"),
-            0,
-            "no shared first letter"
+            run(true, ME, "mira"),
+            Some(1),
+            "our body at its real distance, the possessed unit at the group's"
         );
     }
 
+    /// The compare runs to the query's length: a shared first letter is no match, and a query
+    /// longer than the name fails.
     #[test]
-    fn a_match_needs_one_folded_character() {
-        // The reference seeds its best length at 1: zero overlap is no match.
-        assert!(rank("zzz", "Ragnaros", 1.0, Match::PrefixOk).is_none());
+    fn a_prefix_match_must_cover_the_whole_query() {
+        assert!(!name_matches("Bob", "Brian", Match::PrefixOk));
+        assert!(name_matches("Bob", "Bobby", Match::PrefixOk));
+        assert!(name_matches("bOB", "Bobby", Match::PrefixOk), "case folded");
+        assert!(!name_matches("Bobby", "Bob", Match::PrefixOk));
+        assert!(!name_matches("zzz", "Ragnaros", Match::PrefixOk));
+    }
+
+    /// The fold is the client's UTF-8 one, not ASCII's: a Latin-1 capital matches its small letter.
+    #[test]
+    fn the_compare_folds_accented_letters() {
+        assert!(name_matches("élu", "Élune", Match::PrefixOk));
+        assert!(name_matches("ÉLUNE", "élune", Match::ExactOnly));
+    }
+
+    /// `/target Bob` with Brian alone in view leaves the target alone.
+    #[test]
+    fn a_shared_first_letter_resolves_nobody() {
         assert_eq!(
-            rank("rag", "Ragnaros", 1.0, Match::PrefixOk).map(|r| r.prefix),
-            Some(3)
+            pick("Bob", Match::PrefixOk, &[(1, "Brian", 2.0, None)], &[]),
+            None
+        );
+        assert_eq!(
+            pick("Bob", Match::PrefixOk, &[(1, "Bobby", 2.0, None)], &[]),
+            Some(1)
         );
     }
 
+    /// One tier: the nearest match wins, a whole-name hit included (`0x520151`).
     #[test]
-    fn whole_string_match_is_case_insensitive_and_ranks_exact() {
-        let r = rank("kobold vermin", "Kobold Vermin", 9.0, Match::PrefixOk).expect("matches");
-        assert!(r.exact, "tier 1 is case-insensitive whole-string");
+    fn the_nearest_match_wins_over_a_farther_whole_name() {
+        let near_prefix = (1, "Bobby", 5.0, None);
+        let far_exact = (2, "Bob", 20.0, None);
+        assert_eq!(
+            pick(
+                "bob",
+                Match::PrefixOk,
+                &[far_exact.clone(), near_prefix.clone()],
+                &[]
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            pick("bob", Match::ExactOnly, &[far_exact, near_prefix], &[]),
+            Some(2),
+            "exact-only skips the nearer prefix"
+        );
+    }
+
+    /// A dead unit counts 10000 yd farther (`0x5200dd`): behind any living match, ahead of the
+    /// active player at the group's distance.
+    #[test]
+    fn a_dead_match_ranks_behind_the_living() {
+        let corpse = (1, "Bobby", 1.0, dead());
+        let living = (2, "Bobbins", 900.0, None);
+        assert_eq!(
+            pick("bob", Match::PrefixOk, &[corpse.clone(), living], &[]),
+            Some(2)
+        );
+        let me = (ME, "Bobo", 0.0, None);
+        assert_eq!(pick("bob", Match::PrefixOk, &[me, corpse], &[]), Some(1));
+    }
+
+    /// A tie keeps the incumbent, and a NaN never displaces.
+    #[test]
+    fn ties_keep_the_incumbent_and_nan_never_displaces() {
+        assert_eq!(
+            pick(
+                "bob",
+                Match::PrefixOk,
+                &[(1, "Bob", 4.0, None), (2, "Bob", 4.0, None)],
+                &[]
+            ),
+            Some(1)
+        );
+        assert!(!nearer(4.0, Some(4.0)));
+        assert!(!nearer(f32::NAN, Some(4.0)));
+        assert!(!nearer(f32::NAN, None));
+        assert!(nearer(1.0e30, None));
+    }
+
+    /// A query holding `-` matches a player from another realm by `name-realm`, and only then.
+    #[test]
+    fn a_dashed_query_matches_the_realm_form() {
+        let visitor = [(1, "Bob", 3.0, None)];
+        let realms = [(1, "Outland")];
+        assert_eq!(pick("bob-out", Match::PrefixOk, &visitor, &realms), Some(1));
+        assert_eq!(
+            pick("Bob-Outland", Match::ExactOnly, &visitor, &realms),
+            Some(1)
+        );
+        assert_eq!(pick("Bob", Match::ExactOnly, &visitor, &realms), Some(1));
+        assert_eq!(pick("Bob-Outland", Match::PrefixOk, &visitor, &[]), None);
+    }
+
+    /// `StartAttack` skips a totem not friendly to us, and only a totem.
+    #[test]
+    fn the_attack_search_skips_a_hostile_totem() {
+        assert!(skips_as_hostile_totem(CREATURE_TYPE_TOTEM, || 1));
+        assert!(skips_as_hostile_totem(CREATURE_TYPE_TOTEM, || 3));
+        assert!(!skips_as_hostile_totem(CREATURE_TYPE_TOTEM, || 4));
+        assert!(!skips_as_hostile_totem(7, || 1));
     }
 
     /// A dead player following a creature sees `ERR_INVALID_FOLLOW_TARGET`, not `ERR_PLAYER_DEAD`:
@@ -1081,39 +1599,8 @@ mod tests {
     }
 
     #[test]
-    fn exact_only_skips_the_prefix_tier_but_keeps_the_case_fold() {
-        assert!(rank("rag", "Ragnaros", 1.0, Match::ExactOnly).is_none());
-        assert!(
-            rank("RAGNAROS", "Ragnaros", 1.0, Match::ExactOnly)
-                .expect("whole-string still matches")
-                .exact
-        );
-    }
-
-    #[test]
-    fn exact_beats_any_prefix_and_nearest_breaks_the_tie() {
-        // The deviation: exact ranks first, whatever the reference's walk order.
-        assert!(exact(100.0).beats(prefix(3, 1.0)));
-        assert!(!prefix(3, 1.0).beats(exact(100.0)));
-        // Among same-named exact matches, the nearest wins.
-        assert!(exact(4.0).beats(exact(9.0)));
-        assert!(!exact(9.0).beats(exact(4.0)));
-    }
-
-    #[test]
-    fn longer_prefix_beats_nearer_shorter_one() {
-        // The reference's `jg` accept: a longer prefix wins at any distance.
-        assert!(prefix(5, 900.0).beats(prefix(3, 1.0)));
-        assert!(!prefix(3, 1.0).beats(prefix(5, 900.0)));
-        // Equal prefix length falls through to strictly-nearest.
-        assert!(prefix(3, 4.0).beats(prefix(3, 9.0)));
-    }
-
-    #[test]
-    fn ties_keep_the_incumbent_and_nan_never_displaces() {
-        // The reference's `jp` reject edge makes the accept a strict `<`.
-        assert!(!prefix(3, 4.0).beats(prefix(3, 4.0)));
-        assert!(!exact(4.0).beats(exact(4.0)));
-        assert!(!prefix(3, f32::NAN).beats(prefix(3, 4.0)));
+    fn exact_only_compares_the_whole_name_but_keeps_the_case_fold() {
+        assert!(!name_matches("rag", "Ragnaros", Match::ExactOnly));
+        assert!(name_matches("RAGNAROS", "Ragnaros", Match::ExactOnly));
     }
 }

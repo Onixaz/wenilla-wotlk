@@ -71,6 +71,17 @@ fn track_constant(track: &benilla_m2::M2ScalarTrack) -> Option<f32> {
     track.constant()
 }
 
+/// Whether a batch's constant alpha factors (`None` where the track animates) hold
+/// `colorAlpha · weight ≤ 0` for good. One constant factor ≤ 0 culls even beside an animated one,
+/// which the bake cannot hold (`FlameShock_Impact_Chest.m2`'s glows: weight 0, colour animated).
+fn constant_invisible(color_alpha: Option<f32>, weight: Option<f32>) -> bool {
+    match (color_alpha, weight) {
+        (Some(c), Some(w)) => c * w <= 0.0,
+        (Some(f), None) | (None, Some(f)) => f <= 0.0,
+        (None, None) => false,
+    }
+}
+
 /// The 4 raw `u8` weights as `f32` summing to 1; a weightless vertex binds wholly to bone 0.
 fn normalize_weights(w: [u8; 4]) -> [f32; 4] {
     let sum = w.iter().map(|&x| f32::from(x)).sum::<f32>();
@@ -149,13 +160,15 @@ pub fn load_m2_mesh_skinned(
         .with_context(|| format!("parsing M2 {path}"))
 }
 
-/// [`crate::m2_bone_spins`] for a model read from the chain.
-pub fn load_m2_bone_spins(
+/// A sky model's render batches and its [`crate::SkyRig`], read once from the chain (`0x7f30c0`).
+pub fn load_sky_model(
     chain: &mut Chain,
     raw_path: &str,
-) -> Result<std::collections::HashMap<u16, crate::BoneSpin>> {
-    let (_, model) = read_model(chain, raw_path)?;
-    Ok(crate::m2_bone_spins(&model))
+) -> Result<(Vec<RenderSubmesh>, crate::SkyRig)> {
+    let (path, model) = read_model(chain, raw_path)?;
+    let subs = parse_m2_render_submeshes(&model, parent_dir(&path), &[])
+        .with_context(|| format!("parsing M2 {path}"))?;
+    Ok((subs, crate::SkyRig::new(&model)))
 }
 
 /// The billboard bones the card split declines as not rigidly separable.
@@ -299,16 +312,28 @@ pub fn parse_m2_render_submeshes(
             continue;
         }
         let tex_record = model
-            .raw_data
-            .texture_lookup_table
-            .get(batch.texture_combo_index as usize)
-            .and_then(|&ti| model.textures.get(ti as usize));
+            .texture_index(batch.texture_combo_index as usize)
+            .and_then(|ti| model.textures.get(ti as usize));
         // The record's address mode (`flags & 0x1/0x2`); repeat without a record.
         let (wrap_x, wrap_y) = tex_record.map_or((true, true), |t| (t.wrap_x, t.wrap_y));
         let (texture, skin_slot, char_slot, icon_slot) = tex_record
             .map(|t| resolve_texture(t, dir, skins))
             .unwrap_or((None, None, None, false));
         let material = model.materials.get(batch.material_index as usize);
+        // A layered batch's transparent pick reads the material its layer count below its own
+        // (`0x821f32`-`0x821f47`); a base blending above AlphaKey is transparent at every alpha
+        // (`0x821f4c`-`0x821f68`).
+        let base_material = if batch.material_layer == 0 {
+            material
+        } else {
+            // 12340 subtracts unchecked (`0x821f3e`); a layer count above the index reads its own.
+            batch
+                .material_index
+                .checked_sub(batch.material_layer)
+                .and_then(|i| model.materials.get(i as usize))
+                .or(material)
+        };
+        let always_transparent = base_material.is_some_and(|m| m.blend_mode.bits() > 1);
         // The one-stage modulate on the first UV set, and an opaque batch's `Combiners_Opaque`,
         // are the plain textured draw; any other effect rides a [`Combiner`].
         let plain = !effect.stage0_t2
@@ -341,9 +366,13 @@ pub fn parse_m2_render_submeshes(
                         || uv.rot_seq.is_some()
                         || uv.scale_seq.is_some()
                 });
+            let (texture2, skin_slot2, _, _) = record
+                .map(|t| resolve_texture(t, dir, skins))
+                .unwrap_or((None, None, None, false));
             Combiner {
                 shader: effect.shader,
-                texture2: record.and_then(|t| resolve_texture(t, dir, skins).0),
+                texture2,
+                skin_slot2,
                 wrap2: record.map_or((true, true), |t| (t.wrap_x, t.wrap_y)),
                 stage0_t2: effect.stage0_t2,
                 stage1_env: effect.stage1_env,
@@ -362,9 +391,10 @@ pub fn parse_m2_render_submeshes(
             Some(6) => ModelBlend::Mod2x,
             Some(_) => ModelBlend::Blend,
         };
+        // The mouse trace's every-mode skip (`0x81daf0`): a layer above 0 or batch flag 0x08.
+        let hit_skip = batch.material_layer != 0 || batch.flags & 0x08 != 0;
         // The mouse trace's mode-1 batch filter (`0x81db2d`-`0x81db81`).
-        let hit_test = batch.material_layer == 0
-            && batch.flags & 0x08 == 0
+        let hit_test = !hit_skip
             && material.is_none_or(|m| m.blend_mode.bits() == 0 || m.flags.bits() & 0x20 != 0);
         // Blend modes 3 (NoAlphaAdd) and 4 (Add) add the batch's colour (glow cards, coronae).
         let additive = matches!(material.map(|m| m.blend_mode.bits()), Some(3) | Some(4));
@@ -408,10 +438,8 @@ pub fn parse_m2_render_submeshes(
         } else {
             Some(1.0) // textureCount 0: no transparency factor
         };
-        if let (Some(c), Some(w)) = (color_alpha, weight) {
-            if c * w <= 0.0 {
-                continue; // constant-invisible: the reference never draws it
-            }
+        if constant_invisible(color_alpha, weight) {
+            continue; // the reference never draws it
         }
         // What the static cull cannot fold away bakes to an `AlphaAnim`, one per sequence, as the
         // reference reads the playing sequence's key window each frame.
@@ -569,10 +597,13 @@ pub fn parse_m2_render_submeshes(
             sub.rgb_seq = rgb_seq.clone();
             sub.combiner = combiner.clone();
             sub.hit_test = hit_test;
+            sub.hit_skip = hit_skip;
+            sub.always_transparent = always_transparent;
             sub.sort = Some(BatchSort {
                 model_depth: model.global_flags & 0x10 != 0,
                 priority_plane: batch.priority_plane(),
                 center: section.sort_center,
+                billboard_pivot: spherical_pivot(model, section.center_bone),
                 radius: section.sort_radius,
                 push: match batch.flags & 3 {
                     0 => 0,
@@ -587,7 +618,12 @@ pub fn parse_m2_render_submeshes(
                 sub.uvs2 = globals
                     .iter()
                     .map(|&g| {
-                        let t = &model.vertices[g as usize].tex_coords2;
+                        let v = &model.vertices[g as usize];
+                        let t = if effect.stage1_t1 {
+                            &v.tex_coords
+                        } else {
+                            &v.tex_coords2
+                        };
                         [t.x, t.y]
                     })
                     .collect();
@@ -622,6 +658,13 @@ fn is_white1_placeholder(bbox_min: [f32; 3], bbox_max: [f32; 3], subs: &[RenderS
                     .as_deref()
                     .is_some_and(|t| t.to_ascii_lowercase().ends_with("white1.blp"))
         })
+}
+
+/// A bone's pivot where the bone is a spherical billboard (`0x08`), else `None`.
+fn spherical_pivot(model: &M2Model, bone: u16) -> Option<[f32; 3]> {
+    let b = model.bones.get(usize::from(bone))?;
+    (BillboardKind::from_bone_flags(b.flags.bits()) == Some(BillboardKind::Spherical))
+        .then_some([b.pivot.x, b.pivot.y, b.pivot.z])
 }
 
 /// How far a model's transparent batches sort from its origin, yards: the reference draws a
@@ -721,10 +764,8 @@ pub fn m2_sequence_visible_textures(model: &M2Model, anim_id: u16) -> Option<Vec
             continue;
         }
         let Some(tex) = model
-            .raw_data
-            .texture_lookup_table
-            .get(b.texture_combo_index as usize)
-            .and_then(|&t| model.textures.get(t as usize))
+            .texture_index(b.texture_combo_index as usize)
+            .and_then(|t| model.textures.get(t as usize))
         else {
             continue;
         };
@@ -755,6 +796,52 @@ mod tests {
         }
         // The snap-up scan relies on the set ascending.
         assert!(OWNER_RUNG_BUCKETS.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    /// A constant factor at or below 0 culls alone; two animated factors never cull statically.
+    #[test]
+    fn one_constant_zero_factor_culls_the_batch() {
+        assert!(constant_invisible(Some(1.0), Some(0.0)));
+        assert!(
+            constant_invisible(None, Some(0.0)),
+            "weight 0 beside a colour fade"
+        );
+        assert!(
+            constant_invisible(Some(0.0), None),
+            "colour 0 beside a weight loop"
+        );
+        assert!(!constant_invisible(None, None));
+        assert!(!constant_invisible(Some(0.5), None));
+        assert!(!constant_invisible(None, Some(1.0)));
+    }
+
+    /// `FlameShock_Impact_Chest.m2` keeps its six `YELLOW_GLOW3` glow cards (up to 4.15 yd) on
+    /// transparency weight 2, a constant 0, beside an animated colour alpha: never drawn. Its star
+    /// cards hold colour alpha 1 (step keys) until 1.034 s, then cull.
+    #[test]
+    fn flame_shock_impact_never_draws_its_zero_weight_glows() {
+        let data = crate::wow_data_or_skip!();
+        let mut chain = crate::open_chain(&data).expect("open chain");
+        let subs = load_m2_mesh(&mut chain, "Spells\\FlameShock_Impact_Chest.m2")
+            .expect("parse FlameShock_Impact_Chest");
+        let tex = |s: &RenderSubmesh| s.texture.as_deref().unwrap_or("").to_ascii_uppercase();
+        assert!(
+            !subs.iter().any(|s| tex(s).ends_with("YELLOW_GLOW3.BLP")),
+            "a weight-0 batch is culled whatever its colour does"
+        );
+        let stars: Vec<_> = subs
+            .iter()
+            .filter(|s| s.billboard.is_some() && tex(s).contains("STAR"))
+            .collect();
+        assert_eq!(stars.len(), 3, "the three star cards on bones 32-34 remain");
+        for s in stars {
+            let a = s
+                .alpha_anim
+                .as_ref()
+                .expect("the stars' colour alpha animates");
+            assert_eq!(a.sample(Some(0), 0.36, 0.0), 1.0, "a step key holds 1");
+            assert_eq!(a.sample(Some(0), 1.04, 0.0), 0.0, "and drops at 1.034 s");
+        }
     }
 
     /// `TaurenMale.m2`'s type-8 fur, opaque core and alpha-cut two-sided fringe alike, surfaces as

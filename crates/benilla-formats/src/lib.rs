@@ -1,4 +1,4 @@
-//! `benilla-formats`: the schema layer over the 1.12.1 (build 5875) asset formats, the patch chain
+//! `benilla-formats`: the schema layer over the 3.3.5a (build 12340) asset formats, the patch chain
 //! ([`Chain`]) and the `benilla-extract` CLI. Data stays in raw WoW coordinates; the Bevy transform
 //! lives in `benilla`.
 
@@ -27,8 +27,12 @@ pub mod web;
 pub mod web_deps;
 pub use install::{
     addon_corpus, addon_corpus_candidates, candidates, drop_in_install, project_folder,
-    set_drop_in_install, set_project_folder, skipped, wow_data,
+    set_drop_in_install, set_project_folder, skipped, skipped_corpus, wow_data, wow_exe,
+    wow_exe_candidates, wow_install,
 };
+/// The reference executable's sections, mapped read-only from disk.
+mod pe;
+pub use pe::ExeImage;
 mod characters;
 pub use characters::{
     equip_blits, equip_column, equip_region_candidates, equip_tex_dir, equip_tile, forearm_dressed,
@@ -39,6 +43,8 @@ pub use characters::{
 mod camera_shakes;
 mod cinematics;
 mod creatures;
+mod screen_effect;
+pub use screen_effect::{load_screen_effects, ScreenEffectCatalog, ScreenEffectEntry};
 mod dbc;
 mod dbc_layout;
 mod dbc_tables;
@@ -72,8 +78,8 @@ pub use summon_properties::{
     load_summon_properties, SummonPropertiesCatalog, SUMMON_CONTROL_POSSESSED,
 };
 pub use vehicle::{
-    load_vehicles, IndicatorSeat, OverrideSpellsRec, VehicleCatalog, VehicleRec, VehicleSeatRec,
-    VehicleUiIndicator, OVERRIDE_SPELLS, VEHICLE_SEATS,
+    load_vehicles, IndicatorSeat, MissileTargeting, OverrideSpellsRec, VehicleCatalog, VehicleRec,
+    VehicleSeatRec, VehicleUiIndicator, OVERRIDE_SPELLS, VEHICLE_SEATS,
 };
 mod glyphs;
 pub use glyphs::{load_glyph_catalog, GlyphCatalog, GlyphProperty, GlyphSlot};
@@ -120,7 +126,9 @@ mod creature_types;
 pub use creature_types::{load_creature_type_flags, CreatureTypeFlags};
 /// The chat language scramble, as the reference does it.
 mod garble;
-pub use garble::{garble, garble_chat, Garble, FLUENT_SKILL};
+pub use garble::{garble, garble_chat, sstr_hash, Garble, FLUENT_SKILL};
+mod declined_words;
+pub use declined_words::{load_declined_words, DeclinedWordRows};
 mod languages;
 pub use languages::{
     load_default_languages, load_language_words, load_languages, DefaultLanguages, LanguagePool,
@@ -129,6 +137,14 @@ pub use languages::{
 mod creature_families;
 pub use creature_families::{
     load_creature_families, load_pet_food_names, CreatureFamilies, CreatureFamily, PetFoodNames,
+};
+mod destructible_model_data;
+pub use destructible_model_data::{
+    load_destructible_models, DestructibleModel, DestructibleModels, DESTRUCTIBLE_STATES,
+};
+mod gameobject_art_kit;
+pub use gameobject_art_kit::{
+    load_gameobject_art_kits, ArtKit, GameObjectArtKits, ART_KIT_MODELS, ART_KIT_TEXTURES,
 };
 mod gameobjects;
 pub use gameobjects::{
@@ -142,12 +158,20 @@ pub use exhaustion::{load_exhaustion, ExhaustionRow};
 mod movie;
 pub use movie::{load_movies, MovieCatalog, MovieFile};
 mod bank_bag_slot_prices;
+mod creature_movement_info;
+mod object_effects;
+pub use creature_movement_info::{load_creature_movement_info, CreatureMovementInfo};
+pub use object_effects::{
+    load_object_effects, EffectGroup, EffectModifier, ObjectEffect, ObjectEffectCatalog,
+    EFFECT_SOUND,
+};
 mod currency;
 pub use bank_bag_slot_prices::{load_bank_bag_slot_prices, BankBagSlotPrices};
 pub use currency::{load_currency_tables, CurrencyCategory, CurrencyTables, CurrencyType};
 mod item_extended_cost;
 pub use item_extended_cost::{
-    load_item_extended_costs, ExtendedCostRow, ItemExtendedCosts, EXTENDED_COST_ITEMS,
+    load_item_extended_costs, load_item_purchase_groups, ExtendedCostRow, ItemExtendedCosts,
+    ItemPurchaseGroups, PurchaseGroupRow, EXTENDED_COST_ITEMS, PURCHASE_GROUP_ITEMS,
 };
 mod stable_slot_prices;
 pub use stable_slot_prices::{load_stable_slot_prices, StableSlotPrices};
@@ -166,7 +190,7 @@ pub use stationery::{
 mod lock;
 pub use lock::{
     load_lock_catalog, LockCatalog, LockSlot, GO_STATE_ACTIVE, GO_STATE_ACTIVE_ALTERNATIVE,
-    GO_STATE_READY, LOCK_KEY_ITEM, LOCK_KEY_NONE, LOCK_KEY_SKILL, MAX_LOCK_SLOTS,
+    GO_STATE_READY, LOCK_KEY_ITEM, LOCK_KEY_NONE, LOCK_KEY_SKILL, LOCK_KEY_SPELL, MAX_LOCK_SLOTS,
 };
 mod lock_type;
 pub use lock_type::{load_lock_type_catalog, LockTypeCatalog};
@@ -189,7 +213,7 @@ pub use item_visuals::{
 };
 mod item_random_properties;
 pub use item_random_properties::{
-    load_random_property_catalog, RandomProperty, RandomPropertyCatalog,
+    load_random_property_catalog, RandPropPointsRow, RandomProperty, RandomPropertyCatalog,
     RANDOM_PROPERTY_FIRST_SLOT, RANDOM_PROPERTY_SLOTS,
 };
 mod ground_effects;
@@ -199,14 +223,23 @@ pub use ground_effects::{
 };
 mod light;
 pub use light::{
-    Atmosphere, LightCatalog, LightOverride, Submersion, ZERO_KEY_COLOR, ZERO_KEY_SCALAR,
+    fog_rate, rate_law_map, Atmosphere, FogLaw, LightCatalog, LightOverride, SkyboxDraw,
+    Submersion, SKYBOX_FLAG_COMBINE, SKYBOX_FLAG_SYNC_TIME, ZERO_KEY_COLOR, ZERO_KEY_SCALAR,
 };
 mod loading_screen;
 pub use loading_screen::{load_loading_screens, LoadingScreenCatalog};
+// The ship loading screen's route (`LoadingScreenTaxiSplines.dbc`).
+mod ship_route;
+pub use ship_route::{
+    continent_position, lit_dots, load_taxi_splines, ship_route, DockLegs, ShipRoute,
+    TaxiSplineRow, TaxiSplines,
+};
 mod liquid;
 pub use liquid::{mclq_liquid_type, LiquidKind, LiquidMesh};
 mod liquid_type;
-pub use liquid_type::{load_liquid_types, DepthRamp, LiquidTypeRow, LiquidTypes, VertexFormat};
+pub use liquid_type::{
+    load_liquid_types, DepthRamp, DepthTexture, LiquidTypeRow, LiquidTypes, VertexFormat,
+};
 mod maps;
 pub use maps::{load_map_catalog, MapCatalog};
 mod anim_data;
@@ -305,7 +338,7 @@ pub use spell_visual::{
     WEAPON_EFFECT_TAGS, WORLD_EFFECT_TAG,
 };
 mod emit_timing;
-pub use emit_timing::{EmitParams, EmitTiming, ParamsNow};
+pub use emit_timing::{EmitParams, EmitTiming, ParamsNow, TrackClock};
 mod particles;
 mod power_display;
 pub use particles::{
@@ -315,43 +348,49 @@ pub use particles::{
 };
 pub use power_display::{load_power_displays, PowerDisplay, PowerDisplayCatalog};
 mod ribbons;
-pub use ribbons::{parse_m2_ribbon_emitters, RibbonEmitterDef, RibbonVisibility};
+pub use ribbons::{parse_m2_ribbon_emitters, RibbonEmitterDef, RibbonTrack, RibbonVisibility};
 mod value_track;
 pub use value_track::{TrackValue, ValueTrack};
 mod models;
+pub use models::{parse_m2_light_anims, LightAnim, LightSample};
+
 pub use models::{
-    accumulate_wmo_group_camera_collision, accumulate_wmo_group_camera_only_collision,
-    accumulate_wmo_group_collision, anim_paths, authored_half_height, batch_footprint,
-    glue_art_extent, hand_grip_finger_poses, load_m2_animation_summary, load_m2_bone_spins,
-    load_m2_bounds, load_m2_collision_hull, load_m2_mesh, load_m2_mesh_skinned, load_object_model,
-    load_wmo, load_wmo_collision_tris, m2_bone_spins, m2_owner_reach, m2_ribbon_emitter_count,
+    accumulate_wmo_group_camera_collision, accumulate_wmo_group_collision,
+    accumulate_wmo_group_detail_faces, accumulate_wmo_group_link_faces,
+    accumulate_wmo_group_pick_collision, anim_paths, authored_half_height, batch_footprint,
+    glue_art_extent, hand_grip_finger_poses, load_m2_animation_summary, load_m2_bounds,
+    load_m2_collision_hull, load_m2_mesh, load_m2_mesh_skinned, load_object_model, load_sky_model,
+    load_wmo, load_wmo_collision_tris, m2_owner_reach, m2_ribbon_emitter_count,
     m2_sequence_visible_textures, m2_texture_transform_count, md20_version,
     non_separable_billboard_bones, owner_last_rung, owner_last_rung_bucket, parse_m2,
     parse_m2_animation_lookup, parse_m2_animation_summary, parse_m2_animations,
-    parse_m2_attachments, parse_m2_bounds, parse_m2_camera, parse_m2_cch_marker,
-    parse_m2_collision_hull, parse_m2_event_markers, parse_m2_global_sequence_bones,
-    parse_m2_lights, parse_m2_pane_cameras, parse_m2_portrait_camera, parse_m2_render_submeshes,
-    parse_m2_skeleton, parse_m2_string_anchors, parse_wmo_fogs, parse_wmo_lights,
-    parse_wmo_portals, parse_wmo_root, read_m2, rotation_2x2, shipped_glue_art_extent, skin_path,
-    uv_transform, wmo_group_doodad_refs, wmo_group_fixed_colors, wmo_group_footprint_tris,
-    wmo_group_has_liquid_grid, wmo_group_header, wmo_group_light_refs, wmo_group_liquid_mesh,
-    wmo_group_raw_colors, wmo_group_submeshes, wmo_root_bbox, wmo_root_id, AlphaAnim, AlphaMap,
-    AlphaSeq, AnimEvent, AnimFiles, ArtExtent, BatchFootprint, BatchSort, Billboard, BillboardKind,
-    BoneKeys, BoneScaleAnim, BoneSpin, CharSkinSlot, CollisionMesh, Combiner, CombinerOp,
-    CombinerShader, Coverage, CoverageReader, EmitterBoneLink, EventMarker, FogPolicy,
+    parse_m2_attachment_visibility, parse_m2_attachments, parse_m2_bounds, parse_m2_camera,
+    parse_m2_cch_marker, parse_m2_collision_hull, parse_m2_event_markers,
+    parse_m2_global_sequence_bones, parse_m2_lights, parse_m2_pane_camera, parse_m2_pane_cameras,
+    parse_m2_portrait_camera, parse_m2_render_submeshes, parse_m2_skeleton,
+    parse_m2_string_anchors, parse_wmo_fogs, parse_wmo_lights, parse_wmo_portals, parse_wmo_root,
+    read_m2, rotation_2x2, shipped_glue_art_extent, skin_path, skin_point, sky_band_time,
+    sync_sky_anim, uv_transform, wmo_group_antiportal_segments, wmo_group_doodad_refs,
+    wmo_group_fixed_colors, wmo_group_footprint_tris, wmo_group_has_liquid_grid, wmo_group_header,
+    wmo_group_light_refs, wmo_group_liquid_mesh, wmo_group_raw_colors, wmo_group_submeshes,
+    wmo_root_bbox, wmo_root_convex_volume, wmo_root_id, AlphaAnim, AlphaMap, AlphaSeq, AnimEvent,
+    AnimFiles, ArtExtent, AttachmentVisibility, BatchFootprint, BatchSort, Billboard,
+    BillboardKind, BoneKeys, BoneMatrix, BoneScaleAnim, CharSkinSlot, CollisionMesh, Combiner,
+    CombinerOp, CombinerShader, Coverage, CoverageReader, EmitterBoneLink, EventMarker, FogPolicy,
     FootprintTris, GlobalSeqBone, GlobalSeqChannel, GroundQuad, KeyAnim, M2AnimSummary,
-    M2Attachment, M2Bounds, M2CameraTracks, M2Light, M2Model, M2PaneCamera, M2PortraitCamera,
-    ModelAnimation, ModelBlend, ParentArm, ParentBasis, PlayableAnim, RenderSubmesh, RgbAnim,
-    ScalarAnim, SeqLoops, ShippedGlueScene, Skeleton, SkeletonBone, StageUv, StringAnchors, UvAnim,
-    UvRotAnim, WmoBatchClass, WmoDoodad, WmoDoodadSet, WmoFog, WmoGroupHeader, WmoGroupInfo,
-    WmoLight, WmoLightLaw, WmoLiquidRule, WmoPortalInfo, WmoPortalRef, WmoPortals, WmoRoot,
-    ALPHA_KEY_REF, DEGENERATE_RING_FOOTPRINT, GLUE_AUTHORED_ASPECT, NO_GROUP_LIQUID,
-    OWNER_RUNG_BUCKETS, SHIPPED_GLUE_SCENES, VERSION_264,
+    M2Attachment, M2Bounds, M2CameraPick, M2CameraTracks, M2Light, M2Model, M2PaneCamera,
+    M2PortraitCamera, ModelAnimation, ModelBlend, ParentArm, ParentBasis, PlayableAnim,
+    RenderSubmesh, RgbAnim, ScalarAnim, SeqLoops, ShippedGlueScene, Skeleton, SkeletonBone, SkyRig,
+    SkySync, StageUv, StringAnchors, UvAnim, UvRotAnim, WmoBatchClass, WmoDoodad, WmoDoodadSet,
+    WmoEffect, WmoFog, WmoGroupHeader, WmoGroupInfo, WmoLight, WmoLightLaw, WmoLiquidRule,
+    WmoPortalInfo, WmoPortalRef, WmoPortals, WmoRoot, ALPHA_KEY_REF, DEGENERATE_RING_FOOTPRINT,
+    GLUE_AUTHORED_ASPECT, NO_GROUP_LIQUID, OWNER_RUNG_BUCKETS, SHIPPED_GLUE_SCENES, VERSION_264,
 };
 mod terrain;
 pub use terrain::{
-    adt_to_tile_mesh, area_id_at, find_tile_near, ground_effect_at, impassable_at, load_tile_mesh,
-    load_tile_mesh_with, load_tiles_around, mcsh_shadowed_at, terrain_height_at, triangle_z_at,
+    adt_to_tile_mesh, area_id_at, chunk_tile_of, find_tile_near, ground_effect_at,
+    ground_effect_tile_of, impassable_at, load_tile_mesh, load_tile_mesh_with, load_tiles_around,
+    mcsh_shadowed_at, terrain_height_at, terrain_tile_of, triangle_z_at, ChunkLiquidGrid,
     ChunkMesh, Doodad, MapTiles, TerrainLiquid, TileMesh, WmoInstance, ALPHA_MAP_SIZE, CHUNK_SIZE,
     MCCV_NEUTRAL, SHADOW_MAP_SIZE, STORMWIND_XY, TERRAIN_LAYER_TILES, TILE_SIZE,
 };
@@ -360,7 +399,7 @@ mod wdl;
 pub use benilla_wdt::{
     tile_to_world, world_to_chunk, world_to_tile, GlobalWmo, WdtFile, WdtReader, WowVersion,
 };
-pub use wdl::{WdlFile, WdlTileMesh};
+pub use wdl::{horizon_walk, HorizonWalk, WdlFile, WdlTileMesh};
 
 // The minimap tile hash catalog and the world-map DBCs.
 mod minimap_translate;
@@ -418,7 +457,7 @@ mod race_sound;
 pub use race_sound::{load_exploration_sound_catalog, ExplorationSoundCatalog};
 
 mod race_creature_type;
-pub use race_creature_type::load_race_creature_types;
+pub use race_creature_type::{load_race_creature_types, load_race_res_sickness_spells};
 mod race_pvp_team;
 pub use race_pvp_team::load_race_pvp_teams;
 mod zone_map;
@@ -429,11 +468,15 @@ mod taxi;
 pub use taxi::{load_taxi_path_nodes, TaxiPathNode, TaxiPathNodes};
 mod transport_period;
 mod transports;
-pub use transports::{TransportSample, TransportTimetable};
-// Type-11 elevator and lift keyframe paths.
+pub use transports::{
+    load_transport_physics, Rocking, TransportPhysics, TransportPhysicsTable, TransportSample,
+    TransportTimetable, SHIP_MOVING, SHIP_STAND, SHIP_START, SHIP_STOP,
+};
+// Type-11 elevator and tram keyframe paths and orientation keys.
 mod elevators;
 pub use elevators::{
-    elevator_period_ms, elevator_sample, load_elevator_paths, ElevatorKeyframe, ElevatorPaths,
+    elevator_period_ms, elevator_rotation, elevator_sample, elevator_sequence, load_elevator_paths,
+    load_rotation_paths, ElevatorKeyframe, ElevatorPaths, LiftStops, RotationKey, RotationPaths,
 };
 
 // The flight-master catalogs: nodes (`TaxiNodes.dbc`) and direct-hop fares (`TaxiPath.dbc`).

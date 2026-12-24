@@ -684,6 +684,7 @@ fn a_looted_roll_shows_its_lines_and_never_the_placeholder() {
         },
     );
     s.set_loot(Some(LootState {
+        coin_slot: false,
         source_unit: false,
         source_level: 0,
         master_candidates: Vec::new(),
@@ -693,6 +694,7 @@ fn a_looted_roll_shows_its_lines_and_never_the_placeholder() {
             quantity: 1,
             quality: Some(2),
             is_coin: false,
+            coins: 0,
             item_id: 8888,
             link: Some(
                 "|cff1eff00|Hitem:8888:0:0:0:0:0:584:0:0|h[Bloodrazor of the Monkey]|h|r".into(),
@@ -703,8 +705,8 @@ fn a_looted_roll_shows_its_lines_and_never_the_placeholder() {
         })],
         fishing: false,
     }));
-    s.set_random_properties(
-        [(
+    let mut tables_v = lend_tables(ItemTables {
+        random_properties: [(
             584,
             RandomPropertyView {
                 suffix: "of the Monkey".into(),
@@ -724,8 +726,10 @@ fn a_looted_roll_shows_its_lines_and_never_the_placeholder() {
         )]
         .into_iter()
         .collect(),
-    );
-    s.run(
+        ..Default::default()
+    });
+    crate::script::live::lending(&mut tables_v, || {
+        s.run(
         r#"
         local a = CreateFrame("Button", "Slot"); a:SetPoint("CENTER", 0, 0); a:SetWidth(10); a:SetHeight(10)
         local tt = CreateFrame("GameTooltip", "TT")
@@ -734,28 +738,134 @@ fn a_looted_roll_shows_its_lines_and_never_the_placeholder() {
     "#,
     )
     .unwrap();
-    let lines = super::lines_of(&mut s);
-    let texts: Vec<&str> = lines.iter().map(|(t, _)| t.as_str()).collect();
-    assert!(
-        !texts.contains(&"[ITEM_RANDOM_ENCHANT]"),
-        "a block source never reaches the placeholder arm — got {texts:?}"
+        let lines = super::lines_of(&mut s);
+        let texts: Vec<&str> = lines.iter().map(|(t, _)| t.as_str()).collect();
+        assert!(
+            !texts.contains(&"[ITEM_RANDOM_ENCHANT]"),
+            "a block source never reaches the placeholder arm — got {texts:?}"
+        );
+        assert_eq!(
+            texts.first(),
+            Some(&"Bloodrazor of the Monkey"),
+            "the plate takes the roll's suffixed name — got {texts:?}"
+        );
+        for line in ["|cffffffffAgility +7|r", "|cffffffffStamina +7|r"] {
+            let l = lines
+                .iter()
+                .find(|(t, _)| t == line)
+                .unwrap_or_else(|| panic!("the roll's slot line {line} — got {texts:?}"));
+            assert_eq!(
+                l.1,
+                [1.0, 210.0 / 255.0, 0.0, 1.0],
+                "{line} carries its white over the gold line"
+            );
+        }
+    });
+}
+
+/// The class 10 bind gate (`0x627ef7`): a token prints its bind line only when the requester is
+/// the loot source `[0xbfa8d8]`, as `SetLootItem` passes (`0x62e638`); a bound non-token prints it
+/// from every source.
+#[test]
+fn a_token_binds_only_for_the_loot_source_and_a_non_token_always() {
+    let mut s = script();
+    let template = |name: &str, class| ItemTemplateView {
+        name: name.into(),
+        class,
+        bonding: 1,
+        ..Default::default()
+    };
+    s.set_item_template(49426, template("Emblem of Frost", 10));
+    s.set_item_template(5000, template("Signet", 4));
+    let row = |item_id, name: &str| LootRow {
+        name: Some(name.into()),
+        quantity: 1,
+        quality: Some(4),
+        item_id,
+        ..Default::default()
+    };
+    s.set_loot(Some(LootState {
+        coin_slot: false,
+        source_unit: true,
+        source_level: 80,
+        master_candidates: Vec::new(),
+        rows: vec![
+            Some(row(49426, "Emblem of Frost")),
+            Some(row(5000, "Signet")),
+        ],
+        fishing: false,
+    }));
+    s.set_loot_source(0xF130_0000_0000_0001);
+    s.run(
+        r#"
+        local a = CreateFrame("Button", "Slot"); a:SetPoint("CENTER", 0, 0); a:SetWidth(10); a:SetHeight(10)
+        CreateFrame("GameTooltip", "TT"):SetOwner(Slot, "ANCHOR_RIGHT")
+    "#,
+    )
+    .unwrap();
+    let mut texts = |call: &str| -> Vec<String> {
+        s.run(call).unwrap();
+        super::lines_of(&mut s)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect()
+    };
+    let bop = "[ITEM_BIND_ON_PICKUP]".to_string();
+    assert_eq!(
+        texts("TT:SetLootItem(1)"),
+        ["Emblem of Frost".to_string(), bop.clone()]
     );
     assert_eq!(
-        texts.first(),
-        Some(&"Bloodrazor of the Monkey"),
-        "the plate takes the roll's suffixed name — got {texts:?}"
+        texts("TT:SetLootItem(2)"),
+        ["Signet".to_string(), bop.clone()]
     );
-    for line in ["|cffffffffAgility +7|r", "|cffffffffStamina +7|r"] {
-        let l = lines
-            .iter()
-            .find(|(t, _)| t == line)
-            .unwrap_or_else(|| panic!("the roll's slot line {line} — got {texts:?}"));
-        assert_eq!(
-            l.1,
-            [1.0, 210.0 / 255.0, 0.0, 1.0],
-            "{line} carries its white over the gold line"
-        );
-    }
+    // A template source's requester is an object, never the loot source.
+    assert_eq!(texts("SetItemByIdForTest(TT, 49426)"), ["Emblem of Frost"]);
+    assert_eq!(
+        texts("SetItemByIdForTest(TT, 5000)"),
+        ["Signet".to_string(), bop]
+    );
+}
+
+/// A chat link builds with a zero requester (`0x62dbbc`), and a token's link shows its bind line
+/// beside an open loot window too, where 12340 drops it (`0x627f02`, docs/DEVIATIONS.md).
+#[test]
+fn a_linked_token_binds_whether_or_not_loot_is_open() {
+    let mut s = script();
+    s.set_item_template(
+        49426,
+        ItemTemplateView {
+            name: "Emblem of Frost".into(),
+            class: 10,
+            bonding: 1,
+            ..Default::default()
+        },
+    );
+    s.run(
+        r#"
+        local a = CreateFrame("Button", "Slot"); a:SetPoint("CENTER", 0, 0); a:SetWidth(10); a:SetHeight(10)
+        CreateFrame("GameTooltip", "TT"):SetOwner(Slot, "ANCHOR_RIGHT")
+    "#,
+    )
+    .unwrap();
+    let link = "TT:SetHyperlink('item:49426:0:0:0:0:0:0:0:80')";
+    let texts = |s: &mut UiScript| -> Vec<String> {
+        s.run(link).unwrap();
+        super::lines_of(s).into_iter().map(|(t, _)| t).collect()
+    };
+    assert_eq!(
+        texts(&mut s),
+        ["Emblem of Frost", "[ITEM_BIND_ON_PICKUP]"],
+        "no loot open"
+    );
+    s.set_loot_source(0xF130_0000_0000_0001);
+    s.run("TT:Hide() TT:SetOwner(Slot, 'ANCHOR_RIGHT')")
+        .unwrap();
+    assert_eq!(
+        texts(&mut s),
+        ["Emblem of Frost", "[ITEM_BIND_ON_PICKUP]"],
+        "a loot window open"
+    );
 }
 
 /// A loot row with no roll shows neither enchant lines nor the placeholder, though the template can
@@ -774,6 +884,7 @@ fn a_looted_item_with_no_roll_shows_neither_line_nor_placeholder() {
         },
     );
     s.set_loot(Some(LootState {
+        coin_slot: false,
         source_unit: false,
         source_level: 0,
         master_candidates: Vec::new(),
@@ -820,8 +931,8 @@ fn a_linked_roll_shows_its_lines_and_never_the_placeholder() {
             ..Default::default()
         },
     );
-    s.set_random_properties(
-        [(
+    let mut tables_v = lend_tables(ItemTables {
+        random_properties: [(
             584,
             RandomPropertyView {
                 suffix: "of the Monkey".into(),
@@ -834,8 +945,10 @@ fn a_linked_roll_shows_its_lines_and_never_the_placeholder() {
         )]
         .into_iter()
         .collect(),
-    );
-    s.run(
+        ..Default::default()
+    });
+    crate::script::live::lending(&mut tables_v, || {
+        s.run(
         r#"
         local a = CreateFrame("Button", "Slot"); a:SetPoint("CENTER", 0, 0); a:SetWidth(10); a:SetHeight(10)
         ITEM_SUFFIX_TEMPLATE = "%s %s"
@@ -845,23 +958,24 @@ fn a_linked_roll_shows_its_lines_and_never_the_placeholder() {
     "#,
     )
     .unwrap();
-    let texts: Vec<String> = super::lines_of(&mut s)
-        .into_iter()
-        .map(|(t, _)| t)
-        .collect();
-    assert!(
-        !texts.iter().any(|t| t == "[ITEM_RANDOM_ENCHANT]"),
-        "a link never reaches the placeholder arm — got {texts:?}"
-    );
-    assert_eq!(
-        texts.first().map(String::as_str),
-        Some("Bloodrazor of the Monkey"),
-        "the plate takes the link's own suffixed name — got {texts:?}"
-    );
-    assert!(
-        texts.iter().any(|t| t == "|cffffffffAgility +7|r"),
-        "the roll's slot line — got {texts:?}"
-    );
+        let texts: Vec<String> = super::lines_of(&mut s)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(
+            !texts.iter().any(|t| t == "[ITEM_RANDOM_ENCHANT]"),
+            "a link never reaches the placeholder arm — got {texts:?}"
+        );
+        assert_eq!(
+            texts.first().map(String::as_str),
+            Some("Bloodrazor of the Monkey"),
+            "the plate takes the link's own suffixed name — got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "|cffffffffAgility +7|r"),
+            "the roll's slot line — got {texts:?}"
+        );
+    });
 }
 
 /// `ITEM_RANDOM_ENCHANT` prints, green, only for a random-property item with no instance to read a
@@ -955,19 +1069,20 @@ fn a_linked_suffix_fills_its_amount_and_its_enchant_prints() {
             },
         )
     };
-    s.set_enchant_rows(HashMap::from([
-        row(2802, "+$i Stamina"),
-        row(1900, "Crusader"),
-    ]));
-    s.set_random_suffixes(HashMap::from([(
-        39,
-        RandomSuffixView {
-            name: "of the Bear".into(),
-            enchants: [2802, 0, 0, 0, 0],
-            allocation: [6666, 0, 0, 0, 0],
-        },
-    )]));
-    s.run(
+    let mut tables_v = lend_tables(ItemTables {
+        enchant_rows: HashMap::from([row(2802, "+$i Stamina"), row(1900, "Crusader")]),
+        random_suffixes: HashMap::from([(
+            39,
+            RandomSuffixView {
+                name: "of the Bear".into(),
+                enchants: [2802, 0, 0, 0, 0],
+                allocation: [6666, 0, 0, 0, 0],
+            },
+        )]),
+        ..Default::default()
+    });
+    crate::script::live::lending(&mut tables_v, || {
+        s.run(
         r#"
         ITEM_SUFFIX_TEMPLATE = "%s %s"
         local a = CreateFrame("Button", "Slot"); a:SetPoint("CENTER", 0, 0); a:SetWidth(10); a:SetHeight(10)
@@ -977,15 +1092,284 @@ fn a_linked_suffix_fills_its_amount_and_its_enchant_prints() {
     "#,
     )
     .unwrap();
-    let texts: Vec<String> = super::lines_of(&mut s)
-        .into_iter()
-        .map(|(t, _)| t)
-        .collect();
-    assert_eq!(texts[0], "Outlander's Leggings of the Bear");
-    assert!(texts.iter().any(|t| t.contains("+18 Stamina")), "{texts:?}");
-    assert!(texts.iter().any(|t| t.contains("Crusader")), "{texts:?}");
-    let link: String = s.eval("return select(2, TT:GetItem())").unwrap();
-    assert!(link.contains("|Hitem:8889:1900:0:0:0:0:-39:28:"), "{link}");
+        let texts: Vec<String> = super::lines_of(&mut s)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert_eq!(texts[0], "Outlander's Leggings of the Bear");
+        assert!(texts.iter().any(|t| t.contains("+18 Stamina")), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("Crusader")), "{texts:?}");
+        let link: String = s.eval("return select(2, TT:GetItem())").unwrap();
+        assert!(link.contains("|Hitem:8889:1900:0:0:0:0:-39:28:"), "{link}");
+    });
+}
+
+/// `ITEM_RANDOM_ENCHANT` prints when either `RandomProperty` (`+0x19c`) or `RandomSuffix`
+/// (`+0x1a0`) is nonzero, and not when both are zero (`0x62a872`–`0x62a882`).
+#[test]
+fn random_enchant_placeholder_checks_property_and_suffix() {
+    let mut s = script();
+    s.set_item_template(
+        9001,
+        ItemTemplateView {
+            name: "Property Only".into(),
+            random_property: 10,
+            ..Default::default()
+        },
+    );
+    s.set_item_template(
+        9002,
+        ItemTemplateView {
+            name: "Suffix Only".into(),
+            random_suffix: 20,
+            ..Default::default()
+        },
+    );
+    s.set_item_template(
+        9003,
+        ItemTemplateView {
+            name: "Neither".into(),
+            ..Default::default()
+        },
+    );
+    s.run(
+        r#"
+        local a = CreateFrame("Button", "SlotRS"); a:SetPoint("CENTER", 0, 0); a:SetWidth(10); a:SetHeight(10)
+        local tt = CreateFrame("GameTooltip", "TT")
+        tt:SetOwner(SlotRS, "ANCHOR_RIGHT")
+    "#,
+    )
+    .unwrap();
+    for (id, expect) in [(9001, true), (9002, true), (9003, false)] {
+        s.run(&format!("SetItemByIdForTest(TT, {id})")).unwrap();
+        let has = super::lines_of(&mut s)
+            .iter()
+            .any(|(t, _)| t == "[ITEM_RANDOM_ENCHANT]");
+        assert_eq!(has, expect, "item {id}");
+    }
+}
+
+/// An `ItemRandomSuffix` row with an empty name still prints its enchant line (`0x6277f0`), and
+/// allocation 4000 at seed 50 rounds once in 53-bit precision to 20, not 19 (`0x707650`).
+#[test]
+fn empty_name_suffix_prints_and_single_rounding_hits_twenty() {
+    let mut s = script();
+    s.set_item_template(
+        9004,
+        ItemTemplateView {
+            name: "Silent Ring".into(),
+            quality: 2,
+            class: 4,
+            ..Default::default()
+        },
+    );
+    let mut tables_v = lend_tables(ItemTables {
+        enchant_rows: HashMap::from([(
+            2802,
+            EnchantRowView {
+                line: Some(EnchantView {
+                    id: 2802,
+                    name: "+$i Stamina".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )]),
+        random_suffixes: HashMap::from([(
+            94,
+            RandomSuffixView {
+                name: String::new(),
+                enchants: [2802, 0, 0, 0, 0],
+                allocation: [4000, 0, 0, 0, 0],
+            },
+        )]),
+        ..Default::default()
+    });
+    crate::script::live::lending(&mut tables_v, || {
+        s.run(
+            r#"
+            ITEM_SUFFIX_TEMPLATE = "%s %s"
+            local a = CreateFrame("Button", "SlotEmpty"); a:SetPoint("CENTER", 0, 0); a:SetWidth(10); a:SetHeight(10)
+            local tt = CreateFrame("GameTooltip", "TT")
+            tt:SetOwner(SlotEmpty, "ANCHOR_RIGHT")
+            tt:SetHyperlink("item:9004:0:0:0:0:0:-94:50:80")
+        "#,
+        )
+        .unwrap();
+        let texts: Vec<String> = super::lines_of(&mut s)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(
+            texts.iter().any(|t| t.contains("+20 Stamina")),
+            "empty-name suffix row 94 with alloc 4000 @ seed 50 must print +20: {texts:?}"
+        );
+    });
+}
+
+/// Carried item objects compute random-suffix amounts from `RandPropPoints.dbc` (`0x7089b0` ->
+/// `0x7075a0`, `0x707500`), while links use their seed (`0x6298dd`).
+#[test]
+fn carried_suffix_item_uses_rand_prop_points_while_link_uses_seed() {
+    let mut s = script();
+    let mut tables_v = lend_tables(ItemTables {
+        enchant_rows: HashMap::from([(
+            2802,
+            EnchantRowView {
+                line: Some(EnchantView {
+                    id: 2802,
+                    name: "+$i Stamina".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )]),
+        random_suffixes: HashMap::from([(
+            39,
+            RandomSuffixView {
+                name: "of the Bear".into(),
+                enchants: [2802, 0, 0, 0, 0],
+                allocation: [5000, 0, 0, 0, 0],
+            },
+        )]),
+        rand_prop_points: HashMap::from([(
+            60,
+            crate::script::RandPropPointsView {
+                epic: [100, 80, 60, 40, 20],
+                superior: [80, 64, 48, 32, 16],
+                good: [60, 48, 36, 24, 12],
+            },
+        )]),
+        ..Default::default()
+    });
+    // Templates covering quality 4/3/2, quality 1 (outside 2..=4), unmapped slot (18 = bag), and
+    // missing RandPropPoints row (item_level 999).
+    let cases = [
+        (9101, 60, 4, 1, "+50 Stamina"), // epic, head (slot 0) -> 100 * 0.5 = 50
+        (9102, 60, 3, 3, "+32 Stamina"), // superior, shoulder (slot 1) -> 64 * 0.5 = 32
+        (9103, 60, 2, 11, "+18 Stamina"), // good, finger (slot 2) -> 36 * 0.5 = 18
+        (9104, 60, 1, 1, "+0 Stamina"),  // common (outside 2..=4) -> 0
+        (9105, 60, 4, 18, "+0 Stamina"), // bag (slot -1 / past 4) -> 0
+        (9106, 999, 4, 1, "+0 Stamina"), // missing RandPropPoints row -> 0
+    ];
+    let mut slots = HashMap::new();
+    for (idx, &(id, item_level, quality, inventory_type, _)) in cases.iter().enumerate() {
+        s.set_item_template(
+            id,
+            ItemTemplateView {
+                name: format!("Item {id}"),
+                item_level,
+                quality,
+                inventory_type,
+                class: 4,
+                ..Default::default()
+            },
+        );
+        slots.insert(
+            (idx + 1) as u32,
+            ContainerSlot {
+                count: 1,
+                quality: Some(quality),
+                item_id: id,
+                // Deliberately different seed (200 -> 100) to prove object path ignores seed.
+                link: Some(format!("|Hitem:{id}:0:0:0:0:0:-39:200:80|h[Item {id}]|h")),
+                enchants: vec![EnchantView {
+                    id: 2802,
+                    slot: 7,
+                    name: "+$i Stamina".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+    }
+    s.set_container(
+        0,
+        Some(ContainerState {
+            bag_family: 0,
+            name: Some("Backpack".into()),
+            num_slots: 16,
+            slots,
+        }),
+    );
+    crate::script::live::lending(&mut tables_v, || {
+        s.run(
+            r#"
+            ITEM_SUFFIX_TEMPLATE = "%s %s"
+            local a = CreateFrame("Button", "SlotRPP"); a:SetPoint("CENTER", 0, 0); a:SetWidth(10); a:SetHeight(10)
+            local tt = CreateFrame("GameTooltip", "TT")
+            tt:SetOwner(SlotRPP, "ANCHOR_RIGHT")
+        "#,
+        )
+        .unwrap();
+        for (idx, &(id, _, _, _, expected)) in cases.iter().enumerate() {
+            s.run(&format!("TT:SetBagItem(0, {})", idx + 1)).unwrap();
+            let texts: Vec<String> = super::lines_of(&mut s)
+                .into_iter()
+                .map(|(t, _)| t)
+                .collect();
+            assert!(
+                texts.iter().any(|t| t.contains(expected)),
+                "carried item {id} expected {expected:?}, got {texts:?}"
+            );
+        }
+        // Link path on the same item uses the link's seed (200 * 0.5 = 100), not RandPropPoints.
+        s.run(r#"TT:SetHyperlink("item:9101:0:0:0:0:0:-39:200:80")"#)
+            .unwrap();
+        let texts: Vec<String> = super::lines_of(&mut s)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(
+            texts.iter().any(|t| t.contains("+100 Stamina")),
+            "link path must keep using seed, got {texts:?}"
+        );
+
+        // `SetInventoryItem`: `"player"` is an item object (`RandPropPoints` -> +50), while an
+        // inspected unit has no item object (`0x62e050`) and uses the seed (+100).
+        let mut inv: InventorySlots = std::array::from_fn(|_| None);
+        inv[1] = Some(InvSlotView {
+            item_id: 9101,
+            count: 1,
+            quality: 4,
+            name: Some("Item 9101 of the Bear".into()),
+            link: Some("|Hitem:9101:0:0:0:0:0:-39:200:80|h[Item 9101]|h".into()),
+            enchants: vec![EnchantView {
+                id: 2802,
+                slot: 7,
+                name: "+$i Stamina".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        s.set_inventory_slots(inv.clone());
+        s.set_inspect(Some(InspectView {
+            unit: "target".into(),
+            guid: 0x42,
+            slots: inv,
+            gem_counts: [0; 4],
+        }));
+        s.run(r#"assert(TT:SetInventoryItem("player", 1))"#)
+            .unwrap();
+        let texts: Vec<String> = super::lines_of(&mut s)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(
+            texts.iter().any(|t| t.contains("+50 Stamina")),
+            "player worn item must use RandPropPoints, got {texts:?}"
+        );
+        s.run(r#"assert(TT:SetInventoryItem("target", 1))"#)
+            .unwrap();
+        let texts: Vec<String> = super::lines_of(&mut s)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(
+            texts.iter().any(|t| t.contains("+100 Stamina")),
+            "inspected unit item must use seed, got {texts:?}"
+        );
+    });
 }
 
 /// A clicked link closes a tooltip already showing it, and each builder runs its script before
@@ -1048,4 +1432,12 @@ fn a_retrieving_link_fires_and_its_landing_does_not_toggle() {
         s.eval::<String>("return TTTextLeft1:GetText()").unwrap(),
         "Late Loop"
     );
+}
+
+/// Lend `tables` as the client's item tables.
+fn lend_tables(tables: ItemTables) -> crate::script::live::TestView {
+    crate::script::live::TestView {
+        item_tables: Some(tables),
+        ..Default::default()
+    }
 }

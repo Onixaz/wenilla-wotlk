@@ -8,9 +8,7 @@
 
 use mlua::Lua;
 
-use crate::script::Model;
-
-use super::{queue_cursor_update, CursorPayload, CursorPetAction};
+use super::{CursorPayload, CursorPetAction};
 
 /// Pet bar slots (`NUM_PET_ACTION_SLOTS`, vmangos `MAX_UNIT_ACTION_BAR_INDEX`). Deviation: slot 11
 /// is refused, because the reference's gate (`cmp esi,0xa; jbe`) admits it and neither nor
@@ -91,91 +89,113 @@ fn assign(slots: &mut [u32], target: usize, source: u32, passive: bool) -> Optio
     })
 }
 
-/// `PickupPetAction(slot)`, 1-based. A pet whose object does not resolve or is
-/// `UNIT_FLAG_POSSESSED` blocks both ends, the gate sitting above the cursor fork, so the cursor is
-/// left as it was. Another payload stays held here, where the reference clears it and picks the
-/// slot up. A pickup blanks only a spell slot, so a dragged token is copied, not moved.
-pub(super) fn pickup_pet_action(model: &mut Model, slot: u32) -> bool {
-    if !model.pet_bar.pickup_allowed {
+/// The pet bar as one `PickupPetAction` call reads it: the bar-wide state and the ten slots, both read live at the call's start (`0x5d6020` reads the words in place).
+struct BarRead {
+    bar: crate::script::pet::PetBarLive,
+    slots: Vec<crate::script::PetActionView>,
+}
+
+/// The held pet action (`0xbd07e4`), read before the clear.
+fn held_pet_action(lua: &Lua) -> Option<CursorPetAction> {
+    let model = lua
+        .app_data_ref::<crate::script::ModelCell>()
+        .expect("model app_data");
+    match &model.cursor {
+        Some(CursorPayload::PetAction(held)) => Some(held.clone()),
+        _ => None,
+    }
+}
+
+/// `PickupPetAction(slot)` (`0x5d65c0`), 1-based. A pet whose object does not resolve or is `UNIT_FLAG_POSSESSED` blocks both ends, the gate sitting above the cursor fork. Past it the cursor clears whatever it held (`0x5d6692`): a pet action held before drops on the slot (`0x5d66a0`), else the slot's action goes up through its setter (`0x5d66bf`) and a spell slot blanks, sent and signalled (`0x5d66d5`), so a dragged token is copied, not moved. Returns whether it took or placed.
+fn pickup_pet_action(lua: &Lua, read: &mut BarRead, slot: u32) -> bool {
+    if !read.bar.pickup_allowed {
         return false;
     }
-    match &model.cursor {
-        Some(CursorPayload::PetAction(_)) => return place_pet_action(model, slot),
-        Some(_) => return false,
-        None => {}
+    let held = held_pet_action(lua);
+    super::clear_cursor(&mut crate::script::model_mut_of(lua));
+    if let Some(held) = held {
+        return place_pet_action(lua, read, slot, held);
     }
-    let Some(index) = slot_index(model, slot) else {
+    // The pickup's setter refuses without player control (`0x520a80`, `0x520a89`); the clear and
+    // a held action's drop above still run. Deviates: 12340 still empties a spell slot after the
+    // refused set (`0x5d66c4`-`0x5d66d5`), losing the action with nothing on the cursor; benilla
+    // leaves the slot.
+    if !crate::script::live::has_control() {
+        return false;
+    }
+    let Some(index) = slot_index(read, slot) else {
         return false;
     };
-    let view = model.pet_bar.slots[index].view.clone();
+    let view = read.slots[index].clone();
     let Some(packed) = payload_word(view.packed) else {
         return false;
     };
-
-    model.cursor = Some(CursorPayload::PetAction(CursorPetAction {
-        src_slot: slot,
-        packed,
-        passive: view.passive,
-        texture: view.texture.clone(),
-    }));
-    // A spell slot keeps its type and autocast bits with id 0, and the server is told. `false` is
-    // right: the passive gate reads the source's spell record, and id 0 has none.
-    if kind(packed) == 1 {
-        write_slot(model, index, packed & 0xFFFF_0000, false);
-    }
-    queue_cursor_update(model);
-    true
-}
-
-/// The drop: the cursor always empties, and only a homeless occupant refills it. Returns whether
-/// anything was written; the cursor empties on `false` too.
-fn place_pet_action(model: &mut Model, slot: u32) -> bool {
-    let Some(CursorPayload::PetAction(held)) = model.cursor.clone() else {
-        return false;
-    };
-    // `ClearCursor(1,1)`, unconditionally, before anything is decided.
-    model.cursor = None;
-    let Some(index) = slot_index(model, slot) else {
-        queue_cursor_update(model);
-        return false;
-    };
-    // Read before the write: a displaced word's passive bit and icon are its slot's.
-    let occupant_view = model.pet_bar.slots[index].view.clone();
-    let Some(assigned) = write_slot(model, index, held.packed, held.passive) else {
-        queue_cursor_update(model);
-        return false;
-    };
-
-    model.cursor = assigned.displaced.map(|packed| {
+    let texture = token_icon(lua, packed, view.texture.clone());
+    super::set_cursor(
+        &mut crate::script::model_mut_of(lua),
         CursorPayload::PetAction(CursorPetAction {
             src_slot: slot,
             packed,
-            passive: occupant_view.passive,
-            texture: occupant_view.texture.clone(),
-        })
-    });
-    queue_cursor_update(model);
+            passive: view.passive,
+            texture,
+        }),
+    );
+    // A spell slot keeps its type and autocast bits with id 0, and the server is told. `false` is
+    // right: the passive gate reads the source's spell record, and id 0 has none.
+    if kind(packed) == 1 {
+        if let Some((_, entries)) = write_slot(read, index, packed & 0xFFFF_0000, false) {
+            apply_write(lua, &entries);
+        }
+    }
+    true
+}
+
+/// The drop of the pet action held before the caller's clear (`0x5d6020`): the bar is written, sent and signalled (`0x5d6257`), then a homeless occupant goes up through the setter. Returns whether anything was written.
+fn place_pet_action(lua: &Lua, read: &mut BarRead, slot: u32, held: CursorPetAction) -> bool {
+    let Some(index) = slot_index(read, slot) else {
+        return false;
+    };
+    // Read before the write: a displaced word's passive bit and icon are its slot's.
+    let occupant_view = read.slots[index].clone();
+    let Some((assigned, entries)) = write_slot(read, index, held.packed, held.passive) else {
+        return false;
+    };
+    apply_write(lua, &entries);
+    if let Some(packed) = assigned.displaced {
+        let texture = token_icon(lua, packed, occupant_view.texture.clone());
+        super::set_cursor(
+            &mut crate::script::model_mut_of(lua),
+            CursorPayload::PetAction(CursorPetAction {
+                src_slot: slot,
+                packed,
+                passive: occupant_view.passive,
+                texture,
+            }),
+        );
+    }
     true
 }
 
 /// The 0-based index of a 1-based slot on a bar that exists.
-fn slot_index(model: &Model, slot: u32) -> Option<usize> {
-    if !model.pet_bar.has_bar || slot == 0 || slot > PET_SLOTS {
+fn slot_index(read: &BarRead, slot: u32) -> Option<usize> {
+    if !read.bar.has_bar || slot == 0 || slot > PET_SLOTS {
         return None;
     }
     let index = slot as usize - 1;
-    (index < model.pet_bar.slots.len()).then_some(index)
+    (index < read.slots.len()).then_some(index)
 }
 
-/// Run [`assign`] on the engine's optimistic mirror of the ten words and queue the send; the
-/// pickup's blank goes through it too, as in the reference. The reference takes its send flag from
-/// both callers as 1, which makes it ask before anything else; the app's answer, the one the bar's
-/// `GetPetActionsUsable` reads, is `PetBarState::actions_usable`.
-fn write_slot(model: &mut Model, target: usize, source: u32, passive: bool) -> Option<Assigned> {
-    if !model.pet_bar.actions_usable {
+/// Run [`assign`] on the ten words as read, for the caller's write and send, the pickup's blank too; it asks the usability predicate first, as both callers' send flag makes it (`0x5d5af5`).
+fn write_slot(
+    read: &mut BarRead,
+    target: usize,
+    source: u32,
+    passive: bool,
+) -> Option<(Assigned, Vec<(u32, u32)>)> {
+    if !read.bar.actions_usable {
         return None;
     }
-    let mut words: Vec<u32> = model.pet_bar.slots.iter().map(|s| s.view.packed).collect();
+    let mut words: Vec<u32> = read.slots.iter().map(|s| s.packed).collect();
     let assigned = assign(&mut words, target, source, passive)?;
 
     // One `CMSG_PET_SET_ACTION`: the relocation pair first whenever there was one, changed or not,
@@ -185,34 +205,48 @@ fn write_slot(model: &mut Model, target: usize, source: u32, passive: bool) -> O
         entries.push((j as u32, words[j]));
     }
     entries.push((target as u32, words[target]));
-    model.pet_set_actions.push(entries);
 
     for (i, word) in words.into_iter().enumerate() {
-        model.pet_bar.slots[i].view.packed = word;
+        read.slots[i].packed = word;
     }
-    Some(assigned)
+    Some((assigned, entries))
 }
 
 /// A token's texture is a global's name (`GetPetActionInfo`), which the bar resolves with
-/// `getglobal` (`PetActionBarFrame.lua:102`); the cursor needs the path, resolved here.
-fn resolve_token_icon(lua: &Lua) {
-    let name = {
-        let model = lua
-            .app_data_ref::<crate::script::ModelCell>()
-            .expect("model app_data");
-        match &model.cursor {
-            Some(CursorPayload::PetAction(p)) if is_token(p.packed) => p.texture.clone(),
-            _ => None,
-        }
-    };
-    let Some(name) = name else {
-        return;
-    };
-    let path: Option<String> = lua.globals().get(name.as_str()).unwrap_or_default();
-    let mut model = crate::script::model_mut_of(lua);
-    if let Some(CursorPayload::PetAction(p)) = &mut model.cursor {
-        p.texture = path;
+/// `getglobal` (`PetActionBarFrame.lua:102`); the cursor holds the path, resolved here.
+fn token_icon(lua: &Lua, packed: u32, texture: Option<String>) -> Option<String> {
+    if !is_token(packed) {
+        return texture;
     }
+    lua.globals().get(texture?.as_str()).unwrap_or_default()
+}
+
+/// The bar as one call reads it at its start.
+fn bar_read(lua: &Lua) -> BarRead {
+    BarRead {
+        bar: crate::script::pet::live_bar(),
+        slots: (1..=PET_SLOTS)
+            .map_while(|i| crate::script::pet::live_slot(lua, i))
+            .collect(),
+    }
+}
+
+/// Land a bar write in the pet's words inside the call and signal the bar there (the pickup's `0x5d5ce6`, the drop's `0x5d6257`).
+fn apply_write(lua: &Lua, entries: &[(u32, u32)]) {
+    crate::script::live::write_live(|l| l.pet_place_action(entries));
+    crate::script::tick::fire_event_into(lua, "PET_BAR_UPDATE", Vec::new());
+}
+
+/// `TogglePetAutocast`'s cursor fork (`0x5d6763`-`0x5d6781`): the cursor clears whatever it held, and a pet action held before drops on `slot` with no pickup gate; whether one was held.
+pub(crate) fn toggle_cursor_fork(lua: &Lua, slot: u32) -> bool {
+    let held = held_pet_action(lua);
+    super::clear_cursor(&mut crate::script::model_mut_of(lua));
+    let Some(held) = held else {
+        return false;
+    };
+    let mut read = bar_read(lua);
+    place_pet_action(lua, &mut read, slot, held);
+    true
 }
 
 /// Register the pet bar's one cursor global.
@@ -220,13 +254,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     lua.globals().set(
         "PickupPetAction",
         lua.create_function(|lua, slot: u32| {
-            let took = {
-                let mut model = crate::script::model_mut_of(lua);
-                pickup_pet_action(&mut model, slot)
-            };
-            // Both the pickup and a drop's displaced occupant can put a token on the cursor.
-            resolve_token_icon(lua);
-            Ok(took)
+            let mut read = bar_read(lua);
+            Ok(pickup_pet_action(lua, &mut read, slot))
         })?,
     )?;
     Ok(())
@@ -330,52 +359,56 @@ mod tests {
         ]
     }
 
-    fn bar_script() -> UiScript {
-        let mut s = UiScript::new().unwrap();
-        s.set_pet_actions(true, true, true, hunter_bar());
-        s
+    fn bar_script() -> (UiScript, crate::script::live::TestView) {
+        let s = UiScript::new().unwrap();
+        let pets = crate::script::live::lend_pets(true, true, true, hunter_bar());
+        (s, pets)
     }
 
     #[test]
     fn picking_up_a_spell_blanks_its_slot_and_sends() {
-        let mut s = bar_script();
-        assert!(s.eval::<bool>("return PickupPetAction(4)").unwrap());
-        assert!(
-            matches!(s.cursor_payload(), Some(crate::script::CursorPayload::PetAction(c)) if c.src_slot == 4),
-            "{:?}",
-            s.cursor_payload()
-        );
-        assert_eq!(
-            s.take_pet_set_actions(),
-            vec![vec![(3, CLAW & 0xFFFF_0000)]],
-            "one pair, 0-based, the id zeroed and everything else kept"
-        );
+        let (s, mut pets_v) = bar_script();
+        crate::script::live::lending(&mut pets_v, || {
+            assert!(s.eval::<bool>("return PickupPetAction(4)").unwrap());
+            assert!(
+                matches!(s.cursor_payload(), Some(crate::script::CursorPayload::PetAction(c)) if c.src_slot == 4),
+                "{:?}",
+                s.cursor_payload()
+            );
+            assert_eq!(
+                crate::script::live::take_test_pet_writes(),
+                vec![vec![(3, CLAW & 0xFFFF_0000)]],
+                "one pair, 0-based, the id zeroed and everything else kept"
+            );
+        });
     }
 
     #[test]
     fn a_dragged_token_carries_a_resolved_icon_path() {
-        let mut s = UiScript::new().unwrap();
-        s.set_pet_actions(true, true, true, hunter_bar());
-        s.run(r#"PET_ATTACK_TEXTURE = "Interface\\Icons\\Ability_GhoulFrenzy""#)
-            .unwrap();
+        let s = UiScript::new().unwrap();
+        let mut pets_v = crate::script::live::lend_pets(true, true, true, hunter_bar());
+        crate::script::live::lending(&mut pets_v, || {
+            s.run(r#"PET_ATTACK_TEXTURE = "Interface\\Icons\\Ability_GhoulFrenzy""#)
+                .unwrap();
 
-        s.run("PickupPetAction(1)").unwrap();
-        let Some(CursorPayload::PetAction(p)) = s.cursor_payload() else {
-            panic!("the command word is on the cursor")
-        };
-        assert_eq!(
-            p.texture.as_deref(),
-            Some("Interface\\Icons\\Ability_GhoulFrenzy"),
-            "the global was resolved, not carried as a name"
-        );
+            s.run("PickupPetAction(1)").unwrap();
+            let Some(CursorPayload::PetAction(p)) = s.cursor_payload() else {
+                panic!("the command word is on the cursor")
+            };
+            assert_eq!(
+                p.texture.as_deref(),
+                Some("Interface\\Icons\\Ability_GhoulFrenzy"),
+                "the global was resolved, not carried as a name"
+            );
 
-        // An unset global resolves to no icon, not to its own name.
-        s.run("ClearCursor() PET_ATTACK_TEXTURE = nil PickupPetAction(1)")
-            .unwrap();
-        let Some(CursorPayload::PetAction(p)) = s.cursor_payload() else {
-            panic!("still picked up")
-        };
-        assert_eq!(p.texture, None);
+            // An unset global resolves to no icon, not to its own name.
+            s.run("ClearCursor() PET_ATTACK_TEXTURE = nil PickupPetAction(1)")
+                .unwrap();
+            let Some(CursorPayload::PetAction(p)) = s.cursor_payload() else {
+                panic!("still picked up")
+            };
+            assert_eq!(p.texture, None);
+        });
     }
 
     /// The write asks the pet's usability predicate first, and the app's answer is the one the bar
@@ -384,160 +417,178 @@ mod tests {
     /// write refills nothing.
     #[test]
     fn an_unusable_bar_writes_nothing_at_either_end() {
-        let mut s = UiScript::new().unwrap();
-        s.set_pet_actions(true, false, true, hunter_bar());
-
-        assert!(s.eval::<bool>("return PickupPetAction(4)").unwrap());
-        assert!(
-            matches!(s.cursor_payload(), Some(crate::script::CursorPayload::PetAction(c))
+        let s = UiScript::new().unwrap();
+        let mut pets_v = crate::script::live::lend_pets(true, false, true, hunter_bar());
+        crate::script::live::lending(&mut pets_v, || {
+            assert!(s.eval::<bool>("return PickupPetAction(4)").unwrap());
+            assert!(
+                matches!(s.cursor_payload(), Some(crate::script::CursorPayload::PetAction(c))
                 if c.src_slot == 4 && c.packed == CLAW),
-            "the pickup lifted Claw: {:?}",
-            s.cursor_payload()
-        );
-        assert!(
-            s.take_pet_set_actions().is_empty(),
-            "but its blank was refused, so nothing is sent"
-        );
+                "the pickup lifted Claw: {:?}",
+                s.cursor_payload()
+            );
+            assert!(
+                crate::script::live::take_test_pet_writes().is_empty(),
+                "but its blank was refused, so nothing is sent"
+            );
 
-        s.run("PickupPetAction(5)").unwrap();
-        assert!(
-            s.cursor_payload().is_none(),
-            "the drop cleared the cursor and nothing refilled it"
-        );
-        assert!(s.take_pet_set_actions().is_empty(), "and wrote nothing");
+            s.run("PickupPetAction(5)").unwrap();
+            assert!(
+                s.cursor_payload().is_none(),
+                "the drop cleared the cursor and nothing refilled it"
+            );
+            assert!(
+                crate::script::live::take_test_pet_writes().is_empty(),
+                "and wrote nothing"
+            );
 
-        // Slot 4 was never blanked: a second pickup lifts the whole word, autocast bits and all,
-        // where a blanked slot would give the type with id 0.
-        s.run("PickupPetAction(4)").unwrap();
-        assert!(
-            matches!(s.cursor_payload(), Some(crate::script::CursorPayload::PetAction(c))
+            // Slot 4 was never blanked: a second pickup lifts the whole word, autocast bits and all,
+            // where a blanked slot would give the type with id 0.
+            s.run("PickupPetAction(4)").unwrap();
+            assert!(
+                matches!(s.cursor_payload(), Some(crate::script::CursorPayload::PetAction(c))
                 if c.packed == CLAW),
-            "{:?}",
-            s.cursor_payload()
-        );
-        // Growl kept its slot too: the refused drop never displaced it.
-        s.run("ClearCursor() PickupPetAction(5)").unwrap();
-        assert!(matches!(
-            s.cursor_payload(),
-            Some(crate::script::CursorPayload::PetAction(c)) if c.packed == GROWL
-        ));
-        assert!(s.take_pet_set_actions().is_empty());
+                "{:?}",
+                s.cursor_payload()
+            );
+            // Growl kept its slot too: the refused drop never displaced it.
+            s.run("ClearCursor() PickupPetAction(5)").unwrap();
+            assert!(matches!(
+                s.cursor_payload(),
+                Some(crate::script::CursorPayload::PetAction(c)) if c.packed == GROWL
+            ));
+            assert!(crate::script::live::take_test_pet_writes().is_empty());
+        });
     }
 
     /// The same bar made usable takes the same two writes, which is what the test above stops.
     #[test]
     fn a_usable_bar_takes_both_writes() {
-        let mut s = bar_script();
-        s.run("PickupPetAction(4) PickupPetAction(5)").unwrap();
-        assert_eq!(
-            s.take_pet_set_actions().len(),
-            2,
-            "the pickup's blank and the drop"
-        );
+        let (s, mut pets_v) = bar_script();
+        crate::script::live::lending(&mut pets_v, || {
+            s.run("PickupPetAction(4) PickupPetAction(5)").unwrap();
+            assert_eq!(
+                crate::script::live::take_test_pet_writes().len(),
+                2,
+                "the pickup's blank and the drop"
+            );
+        });
     }
 
     #[test]
     fn picking_up_a_token_leaves_the_slot_alone() {
-        let mut s = bar_script();
-        assert!(s.eval::<bool>("return PickupPetAction(1)").unwrap());
-        assert!(
-            s.take_pet_set_actions().is_empty(),
-            "nothing was written, so nothing is sent"
-        );
+        let (s, mut pets_v) = bar_script();
+        crate::script::live::lending(&mut pets_v, || {
+            assert!(s.eval::<bool>("return PickupPetAction(1)").unwrap());
+            assert!(
+                crate::script::live::take_test_pet_writes().is_empty(),
+                "nothing was written, so nothing is sent"
+            );
+        });
     }
 
     #[test]
     fn a_drag_between_two_spell_slots_sends_twice_and_carries_the_occupant() {
-        let mut s = bar_script();
-        s.run("PickupPetAction(4) PickupPetAction(5)").unwrap();
-        assert_eq!(
-            s.take_pet_set_actions(),
-            vec![vec![(3, CLAW & 0xFFFF_0000)], vec![(4, CLAW)]]
-        );
-        assert!(
-            matches!(s.cursor_payload(), Some(crate::script::CursorPayload::PetAction(c)) if c.src_slot == 5),
-            "Growl was displaced and is now held, addressed as the slot it came from: {:?}",
-            s.cursor_payload()
-        );
+        let (s, mut pets_v) = bar_script();
+        crate::script::live::lending(&mut pets_v, || {
+            s.run("PickupPetAction(4) PickupPetAction(5)").unwrap();
+            assert_eq!(
+                crate::script::live::take_test_pet_writes(),
+                vec![vec![(3, CLAW & 0xFFFF_0000)], vec![(4, CLAW)]]
+            );
+            assert!(
+                matches!(s.cursor_payload(), Some(crate::script::CursorPayload::PetAction(c)) if c.src_slot == 5),
+                "Growl was displaced and is now held, addressed as the slot it came from: {:?}",
+                s.cursor_payload()
+            );
+        });
     }
 
     /// The relocation and the write share one send: the server counts the pairs by body size
     /// (vmangos `Server/Packets/Pet.cpp:56`).
     #[test]
     fn dropping_onto_a_token_relocates_it_in_one_send() {
-        let mut s = bar_script();
-        s.run("PickupPetAction(4) PickupPetAction(1)").unwrap();
-        let sends = s.take_pet_set_actions();
-        assert_eq!(sends.len(), 2, "the pickup's blank, then the drop");
-        assert_eq!(
+        let (s, mut pets_v) = bar_script();
+        crate::script::live::lending(&mut pets_v, || {
+            s.run("PickupPetAction(4) PickupPetAction(1)").unwrap();
+            let sends = crate::script::live::take_test_pet_writes();
+            assert_eq!(sends.len(), 2, "the pickup's blank, then the drop");
+            assert_eq!(
             sends[1],
             vec![(3, ATTACK), (0, CLAW)],
             "the relocation pair FIRST, then the write — the binary's own order. And the slot the \
              spell was just picked OUT of is the first candidate, so Attack lands there."
         );
-        assert!(s.cursor_payload().is_none());
+            assert!(s.cursor_payload().is_none());
+        });
     }
 
     /// The reachable refusal is a passive spell, which the pickup does not gate; its blank
     /// already went to the server, which is how a pet spell is taken off the bar.
     #[test]
     fn a_refused_drop_eats_the_payload() {
-        let mut s = UiScript::new().unwrap();
+        let s = UiScript::new().unwrap();
         let mut bar = hunter_bar();
         bar[3] = PetActionView {
             passive: true,
             ..view(CLAW, "Claw")
         };
-        s.set_pet_actions(true, true, true, bar);
-
-        s.run("PickupPetAction(4) PickupPetAction(5)").unwrap();
-        assert_eq!(
-            s.take_pet_set_actions(),
-            vec![vec![(3, CLAW & 0xFFFF_0000)]],
-            "the pickup's own blank went through; the drop wrote and sent nothing"
-        );
-        assert!(
-            s.cursor_payload().is_none(),
-            "and the cursor is empty — the reference cleared it before it ever decided"
-        );
+        let mut pets_v = crate::script::live::lend_pets(true, true, true, bar);
+        crate::script::live::lending(&mut pets_v, || {
+            s.run("PickupPetAction(4) PickupPetAction(5)").unwrap();
+            assert_eq!(
+                crate::script::live::take_test_pet_writes(),
+                vec![vec![(3, CLAW & 0xFFFF_0000)]],
+                "the pickup's own blank went through; the drop wrote and sent nothing"
+            );
+            assert!(
+                s.cursor_payload().is_none(),
+                "and the cursor is empty — the reference cleared it before it ever decided"
+            );
+        });
     }
 
     #[test]
     fn slot_eleven_is_refused_rather_than_written_past_the_array() {
-        let mut s = bar_script();
-        assert!(!s.eval::<bool>("return PickupPetAction(11)").unwrap());
-        assert!(!s.eval::<bool>("return PickupPetAction(0)").unwrap());
-        assert!(s.take_pet_set_actions().is_empty());
-        assert!(s.cursor_payload().is_none());
+        let (s, mut pets_v) = bar_script();
+        crate::script::live::lending(&mut pets_v, || {
+            assert!(!s.eval::<bool>("return PickupPetAction(11)").unwrap());
+            assert!(!s.eval::<bool>("return PickupPetAction(0)").unwrap());
+            assert!(crate::script::live::take_test_pet_writes().is_empty());
+            assert!(s.cursor_payload().is_none());
+        });
     }
 
     /// The third flag, `pickup_allowed`, is false for a pet that is out of view or possessed.
     #[test]
     fn a_possessed_bar_takes_no_drag_at_all() {
-        let mut s = UiScript::new().unwrap();
-        s.set_pet_actions(true, true, false, hunter_bar());
-        assert!(!s.eval::<bool>("return PickupPetAction(4)").unwrap());
-        assert!(s.take_pet_set_actions().is_empty());
+        let s = UiScript::new().unwrap();
+        let mut pets_v = crate::script::live::lend_pets(true, true, false, hunter_bar());
+        crate::script::live::lending(&mut pets_v, || {
+            assert!(!s.eval::<bool>("return PickupPetAction(4)").unwrap());
+            assert!(crate::script::live::take_test_pet_writes().is_empty());
+        });
     }
 
     #[test]
     fn the_pet_payload_and_the_action_bar_refuse_each_other() {
-        let mut s = bar_script();
-        s.set_action(
-            1,
-            Some(crate::script::ActionSlot {
-                texture: Some("Interface\\Icons\\Spell_A".into()),
-                kind: 0,
-                action: 133,
-                count: 0,
-                consumable: false,
-                stackable: false,
-                pet_spell: None,
-            }),
-        );
+        let (mut s, mut pets_v) = bar_script();
+        crate::script::live::lending(&mut pets_v, || {
+            s.set_action(
+                1,
+                Some(crate::script::ActionSlot {
+                    texture: Some("Interface\\Icons\\Spell_A".into()),
+                    kind: 0,
+                    action: 133,
+                    count: 0,
+                    consumable: false,
+                    stackable: false,
+                    pet_spell: None,
+                }),
+            );
 
-        s.run(
-            r#"
+            s.run(
+                r#"
             petshows, barshows = 0, 0
             local f = CreateFrame("Frame", "PetGridListener")
             f:RegisterEvent("PET_BAR_SHOWGRID")
@@ -547,26 +598,27 @@ mod tests {
                 if event == "ACTIONBAR_SHOWGRID" then barshows = barshows + 1 end
             end)
             "#,
-        )
-        .unwrap();
+            )
+            .unwrap();
 
-        s.run("PickupPetAction(4)").unwrap();
-        s.tick(0.01);
-        assert_eq!(s.eval::<i64>("return petshows").unwrap(), 1);
-        assert_eq!(
-            s.eval::<i64>("return barshows").unwrap(),
-            0,
-            "the action bar's grid stays down — nothing can land there"
-        );
-        // PlaceAction refuses it outright and leaves it held.
-        assert!(!s.eval::<bool>("return PlaceAction(1)").unwrap());
-        assert!(matches!(
-            s.cursor_payload(),
-            Some(crate::script::CursorPayload::PetAction(_))
-        ));
-        assert!(
-            s.take_action_sets().is_empty(),
-            "and writes nothing to the action bar"
-        );
+            s.run("PickupPetAction(4)").unwrap();
+            s.tick(0.01);
+            assert_eq!(s.eval::<i64>("return petshows").unwrap(), 1);
+            assert_eq!(
+                s.eval::<i64>("return barshows").unwrap(),
+                0,
+                "the action bar's grid stays down — nothing can land there"
+            );
+            // PlaceAction refuses it outright and leaves it held.
+            assert!(!s.eval::<bool>("return PlaceAction(1)").unwrap());
+            assert!(matches!(
+                s.cursor_payload(),
+                Some(crate::script::CursorPayload::PetAction(_))
+            ));
+            assert!(
+                s.take_action_sets().is_empty(),
+                "and writes nothing to the action bar"
+            );
+        });
     }
 }

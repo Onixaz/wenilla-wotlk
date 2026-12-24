@@ -52,6 +52,13 @@ fn write_under(dir: &std::path::Path, file: &str, writes: Vec<LogWrite>) {
         if lines.is_empty() {
             continue;
         }
+        // The page has no log folder; its console holds the lines.
+        if cfg!(target_arch = "wasm32") {
+            for line in &lines {
+                debug!("{file}: {line}");
+            }
+            continue;
+        }
         let mut body = String::new();
         for line in &lines {
             body.push_str(&crate::ui_chat::logging::stamp());

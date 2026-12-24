@@ -9,9 +9,7 @@ use bevy::prelude::*;
 use avian3d::prelude::{SpatialQuery, SpatialQueryFilter};
 
 use crate::lighting::WowLighting;
-use crate::particles::buffer::{
-    begin_effect_frame, EffectBlend, EffectDrawSpec, EffectFog, EffectQuads,
-};
+use crate::particles::buffer::{EffectBlend, EffectDrawSpec, EffectFog, EffectQuads};
 use crate::view::WorldCamera;
 use crate::wmo_portal::{CameraInteriorClaim, WmoPvsSet};
 
@@ -413,6 +411,7 @@ fn push_precip(
         lighting: crate::particles::buffer::EffectLighting::None,
         anchor: cam_pos,
         bias: 0.0,
+        sort: None,
         raster_bias: 0,
         raster_slope: 0.0,
         // Absolute verts suit centimetre-scale geometry; the flakes override this.
@@ -478,8 +477,13 @@ pub(super) fn register(app: &mut App) {
                 simulate_precip
                     .after(WeatherTick)
                     .after(gate_weather_indoors),
-            ),
+            )
+                // The world at the camera (`0x7831a0` at `0x4faadf`).
+                .in_set(crate::schedule::WorldWork::Update),
         )
         // The stream push: PostUpdate after the frame's clear (the sim ran in Update).
-        .add_systems(PostUpdate, push_precip.after(begin_effect_frame));
+        .add_systems(
+            PostUpdate,
+            push_precip.in_set(crate::schedule::WorldWork::Render),
+        );
 }

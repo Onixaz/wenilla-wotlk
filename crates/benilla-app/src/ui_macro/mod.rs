@@ -1,42 +1,48 @@
 //! The app half of `benilla_ui::script::macros`: the icon chooser's catalog, the two
 //! `macros-cache.txt` files (account-data slots 4 and 5, [`crate::account_data`]), the runner, and
-//! the bound spell the action bar reads. The files load with the in-game UI and are written at its
-//! shutdown when a macro was created, edited or deleted (`0x566a30`).
+//! the spell or item each macro is bound to, which the action bar reads. Each file loads at the UI
+//! init or when the server frees its slot (`0x567fd0`), and both are written at the UI shutdown
+//! when a macro was created, edited or deleted (`0x566a30`).
 
 use bevy::prelude::*;
 
-use benilla_ui::script::{MacroState, UiScript};
+use benilla_ui::script::UiScript;
 
-use crate::char_select::InWorldGated;
 use benilla_assets::{LockRecover, WorldAssets};
 
+mod bind;
 pub(crate) mod run;
 mod store;
 #[cfg(test)]
 mod tests;
 
-/// The macro files' state: whether this VM has loaded them, and whether a save is owed.
+/// Macro index to what it is bound to, which an action-bar macro slot's state reads through, and
+/// the parses behind it. A missing entry names no macro, which the bar greys, unlike a macro that
+/// binds nothing.
 #[derive(Resource, Default)]
-pub(crate) struct MacroFiles {
-    /// Loaded into this VM: a relog meets a fresh VM with an empty macro table.
-    loaded: crate::ui_script::VmMemo<bool>,
-    dirty: bool,
-}
+pub(crate) struct MacroBoundSpells(
+    pub(crate) std::collections::HashMap<u32, BoundSpell>,
+    pub(crate) MacroParses,
+);
 
-/// Macro index to its bound spell, the reference's `[rec+0x564]`, which an action-bar macro slot's
-/// state reads through. A missing entry names no macro, which the bar greys, unlike a macro that
-/// casts nothing.
-#[derive(Resource, Default)]
-pub(crate) struct MacroBoundSpells(pub(crate) std::collections::HashMap<u32, BoundSpell>);
-
+pub(crate) use bind::{
+    apply_change, book_rebind, drop_spell_names, dynamic_on_bar, find_one, find_unresolved_on_bar,
+    parse_all, update_dynamic, Held, MacroParses,
+};
 pub(crate) use run::BoundSpell;
 
-/// The icon chooser's list, built once for the process: 12340 keeps it in globals
-/// (`[0xbeaf94]` count, `[0xbeaf98]` paths) that outlive every login and reload.
+/// The icon chooser's list (12340's `[0xbeaf94]` count, `[0xbeaf98]` paths), built on the first ask
+/// and kept for the process.
+///
+/// Deviation: 12340 builds both choosers' lists in each UI init (`0x52adf1` -> `0x566140` ->
+/// `0x565840`) and frees them at the UI shutdown (`0x528f00` -> `0x566530`); here the listing walks
+/// every archive's listfile, ~0.6 s, so it waits for the first `GetNumMacroIcons` and lives on.
+/// The lists are the install's and cannot change between sessions, so no verb tells them apart.
 #[derive(Resource, Default)]
 struct MacroIconList(std::sync::Arc<std::sync::OnceLock<Vec<String>>>);
 
-/// The guild bank tab chooser's `INV_` list, built beside it by the macro icon build (`0x565840`).
+/// The guild bank tab chooser's `INV_` list (`[0xbeafa4]` count, `[0xbeafa8]` paths), built beside
+/// it by the macro icon build (`0x565840`), under the same deviation.
 #[derive(Resource, Default)]
 struct MacroItemIconList(std::sync::Arc<std::sync::OnceLock<Vec<String>>>);
 
@@ -44,50 +50,36 @@ pub(crate) struct UiMacroPlugin;
 
 impl Plugin for UiMacroPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<MacroFiles>()
-            .init_resource::<MacroBoundSpells>()
+        app.init_resource::<MacroBoundSpells>()
             .init_resource::<MacroIconList>()
             .init_resource::<MacroItemIconList>()
+            // The UI idle's dynamic macros (`0x52b22e` -> `0x566660`), after its power regen and
+            // watch timers (`0x52b21a`, `0x52b229`) and ahead of its unique signals (`0x52b247`).
             .add_systems(
-                Update,
-                (
-                    // Once per VM, in `Update`: it needs both the patch chain and the VM, and each
-                    // login builds a fresh VM.
-                    load_icon_catalog.in_set(crate::ui_script::UiFeed),
-                    // Before the action feeds read it (they run in `UnitFeed`), so a macro edited
-                    // this frame reports its new spell's cooldown the same frame.
-                    rebind_macro_spells
-                        .in_set(crate::ui_script::UiFeed)
-                        .before(crate::ui_unit::UnitFeed),
-                    // In-world only: the per-character file needs the character.
-                    load_macros
-                        .in_set(crate::ui_script::UiFeed)
-                        .in_set(InWorldGated),
-                    // After the script tick that dirtied the table.
-                    note_dirty_macros.after(crate::ui_script::UiInput),
-                ),
+                crate::game_loop::IdleWork(crate::game_loop::IdleHandler::Ui),
+                update_dynamic
+                    .in_set(crate::game_loop::UiIdleStep::Rest)
+                    .after(crate::ui_rune::tick_runes)
+                    .before(crate::ui_script::live::flush_unique_signals)
+                    .run_if(crate::ui_script::ingame_ui_up)
+                    .run_if(dynamic_on_bar),
             );
     }
 }
 
-/// Give each VM the icon chooser's builder: the `Spell_` and `Ability_` files under
+/// Give a new VM the icon chooser's builder at its birth: the `Spell_` and `Ability_` files under
 /// `Interface\Icons\` ([`benilla_formats::load_macro_icons`]), listed on the first
 /// `GetNumMacroIcons` into [`MacroIconList`]. The listing walks every archive's listfile, ~0.6 s,
 /// so no VM builds it unasked. A failed load leaves it empty, and `MacroPopupOkayButton_Update`
 /// then keeps OKAY disabled.
-fn load_icon_catalog(
-    script: Option<NonSendMut<UiScript>>,
-    assets: Option<Res<WorldAssets>>,
-    list: Res<MacroIconList>,
-    item_list: Res<MacroItemIconList>,
-    mut seeded: Local<crate::ui_script::VmMemo<bool>>,
-) {
-    let (Some(mut script), Some(assets)) = (script, assets) else {
+pub(crate) fn seat_icon_sources(world: &World, script: &mut UiScript) {
+    let (Some(assets), Some(list), Some(item_list)) = (
+        world.get_resource::<WorldAssets>(),
+        world.get_resource::<MacroIconList>(),
+        world.get_resource::<MacroItemIconList>(),
+    ) else {
         return;
     };
-    if !seeded.claim(&script) {
-        return;
-    }
     let chain = assets.chain.clone();
     let built = std::sync::Arc::clone(&list.0);
     let item_chain = chain.clone();
@@ -142,55 +134,71 @@ pub(crate) fn identity(roster: &crate::char_select::Roster) -> Option<(String, S
     Some((realm, name))
 }
 
-/// Seed the engine's macro table from the two slots once per VM, when both have heard from the
-/// server (the reference's macro read `0x567c10` runs from the deferred load).
-fn load_macros(
-    script: Option<NonSendMut<UiScript>>,
-    data: Res<crate::account_data::AccountData>,
-    mut files: ResMut<MacroFiles>,
-) {
+/// The macros' load in the UI init (`0x567fd0`, at `0x52adf6`): slot 4 then slot 5, each now or
+/// when the server frees it ([`slot_loaded`]).
+pub(crate) fn load_macros(world: &mut World, script: &mut UiScript) {
     use crate::account_data::store::{MACROS_ACCOUNT, MACROS_CHARACTER};
-    let Some(mut script) = script else { return };
-    if *files.loaded.get(&script) {
-        return;
+    // The item names go with the item objects, at the world's end.
+    if let Some(mut bound) = world.get_resource_mut::<MacroBoundSpells>() {
+        bound.1.forget_items();
     }
-    let (Some(account), Some(character)) = (data.read(MACROS_ACCOUNT), data.read(MACROS_CHARACTER))
-    else {
-        return; // waiting for the server's times
-    };
-    *files.loaded.get(&script) = true;
-    files.dirty = false;
-    let state = MacroState {
-        account: store::parse(&String::from_utf8_lossy(&account), 0),
-        character: store::parse(&String::from_utf8_lossy(&character), store::CHARACTER_BASE),
-    };
-    info!(
-        "ui_macro: {} account + {} character macros",
-        state.account.len(),
-        state.character.len()
-    );
-    script.set_macros(state);
-    // `UPDATE_MACROS`: the macro frame redraws on it, as after an edit.
-    script.fire_event("UPDATE_MACROS", vec![]);
+    for slot in [MACROS_ACCOUNT, MACROS_CHARACTER] {
+        let Some(bytes) = world
+            .get_resource_mut::<crate::account_data::AccountData>()
+            .and_then(|mut data| data.load(slot))
+        else {
+            continue;
+        };
+        slot_loaded(world, script, slot, &bytes);
+    }
 }
 
-/// An edit fires `UPDATE_MACROS` and owes the shutdown's save.
-fn note_dirty_macros(script: Option<NonSendMut<UiScript>>, mut files: ResMut<MacroFiles>) {
-    let Some(mut script) = script else { return };
-    if !script.take_macros_dirty() {
-        return;
-    }
-    files.dirty = true;
-    script.fire_event("UPDATE_MACROS", vec![]);
+/// One macro file in (`0x567c10`): its set replaced, each macro bound as its body's parse
+/// looks it up (`0x567f2e` -> `0x5663a0` -> `0x5650c0`), then the sort's `UPDATE_MACROS`
+/// (`0x567f88`), and in the world the whole bar signalled, `ACTIONBAR_SLOT_CHANGED` 0
+/// (`0x567f97`-`0x567fac`, the entered-world byte `0xbd0792`). The retry of the unresolved after
+/// the sort (`0x567f8d`) finds nothing more: the book has not moved since the bind.
+pub(crate) fn slot_loaded(world: &mut World, script: &mut UiScript, slot: usize, bytes: &[u8]) {
+    use crate::account_data::store::MACROS_CHARACTER;
+    let per_character = slot == MACROS_CHARACTER;
+    let base = if per_character {
+        store::CHARACTER_BASE
+    } else {
+        0
+    };
+    let list = store::parse(&String::from_utf8_lossy(bytes), base);
+    info!(
+        "ui_macro: {} {} macros",
+        list.len(),
+        if per_character {
+            "character"
+        } else {
+            "account"
+        }
+    );
+    script.load_macro_set(per_character, list);
+    let state = script.macros();
+    parse_all(world, script, &state);
+    let in_world = world
+        .get_resource::<crate::ui_script::LeavingWorldArmed>()
+        .is_some_and(crate::ui_script::LeavingWorldArmed::is_armed);
+    crate::ui_script::live::lend_world(world, script, |script| {
+        script.fire_event("UPDATE_MACROS", vec![]);
+        if in_world {
+            script.fire_event(
+                "ACTIONBAR_SLOT_CHANGED",
+                vec![benilla_ui::script::ScriptValue::Int(0)],
+            );
+        }
+    });
 }
 
 /// The macro save (`0x566a30`) at the UI shutdown: both files, if anything moved.
 pub(crate) fn save_to_account_data(world: &mut World) {
     use crate::account_data::store::{MACROS_ACCOUNT, MACROS_CHARACTER};
-    let dirty = world.get_resource::<MacroFiles>().is_some_and(|f| f.dirty)
-        || world
-            .get_non_send_resource_mut::<UiScript>()
-            .is_some_and(|mut s| s.take_macros_dirty());
+    let dirty = world
+        .get_non_send_resource_mut::<UiScript>()
+        .is_some_and(|mut s| s.take_macros_dirty());
     if !dirty {
         return;
     }
@@ -209,70 +217,59 @@ pub(crate) fn save_to_account_data(world: &mut World) {
             (MACROS_CHARACTER, character.into_bytes()),
         ],
     );
-    if let Some(mut files) = world.get_resource_mut::<MacroFiles>() {
-        files.dirty = false;
-    }
 }
 
-/// Recompute every macro's bound spell when the macro table or the spell book changes: gated on
-/// the engine's macro generation and on change detection over the action store.
-fn rebind_macro_spells(
-    script: Option<NonSendMut<UiScript>>,
-    actions: Res<crate::ui_action::PlayerActions>,
-    table: Option<Res<crate::ui_chat::commands::SlashCommands>>,
-    mut bound: ResMut<MacroBoundSpells>,
-    mut last_generation: Local<crate::ui_script::VmMemo<Option<u64>>>,
-) {
-    let (Some(mut script), Some(table)) = (script, table) else {
+/// The VM's copy of `bound`, which `GetActionAutocast` reads (`[rec+0x568]`, `[rec+0x56c]`).
+pub(crate) fn vm_bindings(
+    bound: &std::collections::HashMap<u32, BoundSpell>,
+) -> std::collections::HashMap<u32, benilla_ui::script::MacroBinding> {
+    bound
+        .iter()
+        .map(|(&index, b)| {
+            let (spell, pet_book) = match *b {
+                BoundSpell::None | BoundSpell::Item(_) => (0, false),
+                BoundSpell::Unresolved => (-1, false),
+                BoundSpell::Spell(id) => (id as i32, false),
+                BoundSpell::PetSpell(id) => (id as i32, true),
+            };
+            (index, benilla_ui::script::MacroBinding { spell, pet_book })
+        })
+        .collect()
+}
+
+/// The rank replace's macro leg (`0x5aafd0`): a bar macro on a `replaces` spell re-points at `new`, no slot signal (`0x5ab0e2`-`0x5ab0f3`).
+pub(crate) fn replace_rank(
+    bound: &mut std::collections::HashMap<u32, BoundSpell>,
+    bar: &crate::ui_action::ActionSlots,
+    new: u32,
+    replaces: impl Fn(u32) -> bool,
+) -> bool {
+    let mut moved = false;
+    for b in bar
+        .buttons
+        .values()
+        .filter(|b| b.kind == benilla_protocol::messages::ACTION_KIND_MACRO)
+    {
+        if let Some(spell) = bound.get_mut(&b.action) {
+            if let BoundSpell::Spell(old) = *spell {
+                if old != 0 && replaces(old) {
+                    *spell = BoundSpell::Spell(new);
+                    moved = true;
+                }
+            }
+        }
+    }
+    moved
+}
+
+/// The VM's copy of [`MacroBoundSpells`] written from it, in turn with the handler's events.
+pub(crate) fn sync_vm_bindings(world: &mut World) {
+    let Some(bound) = world.get_resource::<MacroBoundSpells>() else {
         return;
     };
-    // Per VM: a fresh VM restarts its generation at 0, which a bare memo would gate off for good.
-    let last_generation = last_generation.get(&script);
-    let generation = script.macros_generation();
-    if *last_generation == Some(generation) && !actions.is_changed() {
-        return;
-    }
-    *last_generation = Some(generation);
-
-    let (macros, book) = (script.macros(), script.spellbook());
-    let mut fresh = std::collections::HashMap::new();
-    for index in 1..=benilla_ui::script::MAX_MACRO_INDEX as u32 {
-        let Some(m) = macros.get(index as usize) else {
-            continue;
-        };
-        fresh.insert(index, run::bound_spell(&table, &m.body, &book));
-    }
-    // The engine's copy, for `GetActionAutocast`, re-pushed on every recompute so a fresh VM has
-    // it. The book flag stays the player's: `run::bound_spell` resolves the player's book only.
-    script.set_macro_bindings(
-        fresh
-            .iter()
-            .map(|(&index, b)| {
-                let spell = match *b {
-                    BoundSpell::None => 0,
-                    BoundSpell::Unresolved => -1,
-                    BoundSpell::Spell(id) => id as i32,
-                };
-                (
-                    index,
-                    benilla_ui::script::MacroBinding {
-                        spell,
-                        pet_book: false,
-                    },
-                )
-            })
-            .collect(),
-    );
-    if fresh != bound.0 {
-        let spells = fresh
-            .values()
-            .filter(|b| matches!(b, BoundSpell::Spell(_)))
-            .count();
-        debug!(
-            "ui_macro: {} macro(s), {spells} bound to a spell",
-            fresh.len()
-        );
-        bound.0 = fresh;
+    let vm = vm_bindings(&bound.0);
+    if let Some(mut script) = world.get_non_send_resource_mut::<UiScript>() {
+        script.set_macro_bindings(vm);
     }
 }
 
@@ -289,6 +286,6 @@ pub(crate) fn run_macro(script: &mut UiScript, index: u32) -> bool {
         return false;
     }
     debug!("ui_macro: running macro {index}");
-    script.run_macro_body(&body);
+    script.run_macro_index(index as usize, &body);
     true
 }

@@ -53,8 +53,6 @@ pub(in crate::ui_chat) enum ParsedChat {
     Help,
     /// An `EmotesText` command (`/wave` is 101), sent as `CMSG_TEXT_EMOTE` at the selection.
     TextEmote { text_id: u32, arg: Option<String> },
-    /// A channel verb the stock handler parsed and the VM queued; never from [`parse_line`].
-    Channel(benilla_ui::script::ChannelCommand),
     /// `/castvis`: a locally synthesized [`crate::creature_anim::CastEvent`], at the selection
     /// or self.
     CastVis {
@@ -89,8 +87,8 @@ pub(in crate::ui_chat) enum ParsedChat {
     /// synthetic, the popup's group-mutating rows apply locally
     /// ([`crate::ui_party::GroupState::test`]).
     PartyTest { arg: String },
-    /// `/target [name]` (`TargetByName`): creatures and players, case-insensitive, whole name or
-    /// longest common prefix, with no range, cone, liveness or hostility gate.
+    /// `/target [name]` (`TargetByName`): creatures and players whose name starts with the whole
+    /// query, case-insensitive, the nearest first, with no range, cone, liveness or hostility gate.
     Target { name: Option<String> },
     /// `/assist [name]`: a named basis is a player (typemask `0x10`); bare assists the target.
     Assist { name: Option<String> },
@@ -280,15 +278,14 @@ fn slash_command(index: SlashIndex, args: &str) -> ParsedChat {
                 }
             }
         }
-        // `SlashCmdList["MACRO"]` (`ChatFrame.lua:1112`): `ShowMacroFrame()`. Its `RunMacro`
-        // branch is commented out, and the 1.12 client registers no `RunMacro`.
+        // `SlashCmdList["MACRO"]` (`ChatFrame.lua:2074`): `ShowMacroFrame()`, whatever follows.
         S::MacroUi => ParsedChat::Lua {
             body: "ShowMacroFrame()".into(),
         },
         S::MacroHelp => ParsedChat::MacroHelp,
         // `SlashCmdList["CONSOLE"]` (`ChatFrame.lua:671`) is `ConsoleExec(msg)`. A typed line runs
         // it; one that skipped the edit box calls the same verb, so a CVar line writes the CVar
-        // and anything else comes back through `engine_verbs`.
+        // and anything else executes in the verb's call (`0x6082a9`).
         S::Console => ParsedChat::Lua {
             body: format!("ConsoleExec({})", lua_quoted_string(args)),
         },
@@ -317,13 +314,18 @@ fn dev_command(dev: DevCmd, args: &str) -> ParsedChat {
                 return ParsedChat::Unknown;
             };
             let (kind, ground) = match words.next() {
-                None => (CastEventKind::Start, false),
-                Some(w) if w.eq_ignore_ascii_case("go") => (CastEventKind::Go, false),
-                Some(w) if w.eq_ignore_ascii_case("ground") => (CastEventKind::Go, true),
+                None => (CastEventKind::Start { visuals: true }, false),
+                Some(w) if w.eq_ignore_ascii_case("go") => {
+                    (CastEventKind::Go { ends_cast: true }, false)
+                }
+                Some(w) if w.eq_ignore_ascii_case("ground") => {
+                    (CastEventKind::Go { ends_cast: true }, true)
+                }
                 Some(w) if w.eq_ignore_ascii_case("fail") => (
                     CastEventKind::Fail {
                         interrupt: false,
                         wire_reason: 0,
+                        ends_cast: true,
                     },
                     false,
                 ),

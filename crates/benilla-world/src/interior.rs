@@ -29,6 +29,22 @@ use benilla_assets::materials::WowModelMaterial;
 /// classify and footprint chain every tick, so the MOCV light must never step.
 const RESAMPLE_DIST_SQ: f32 = 1e-4;
 
+/// Where a node stands now: an object 12340 creates this world update holds its position for the
+/// light step that follows (`0x7816f0` at `0x783394`, after `0x4d4b30` at `0x4faa74`), but a node
+/// spawned since this system last ran has no propagated `GlobalTransform` yet, so its hierarchy is
+/// composed here.
+pub(crate) fn placed_now(
+    node: Entity,
+    global: &Ref<GlobalTransform>,
+    helper: &bevy::transform::helper::TransformHelper,
+) -> GlobalTransform {
+    if global.is_added() {
+        helper.compute_global_transform(node).unwrap_or(**global)
+    } else {
+        **global
+    }
+}
+
 /// The resident WMO placements, as a change signal: a building streaming in under a standing NPC
 /// must re-light it. Rebuilt each frame by [`crate::terrain_stream`].
 #[derive(Resource, Default)]
@@ -44,7 +60,7 @@ impl WmoResidency {
     }
 
     /// Bumps the generation only on a real change, so the per-frame rebuild keeps anchors settled.
-    pub(crate) fn update(&mut self, next: impl IntoIterator<Item = AssetId<WmoModel>>) {
+    pub fn update(&mut self, next: impl IntoIterator<Item = AssetId<WmoModel>>) {
         let next_ids: HashSet<AssetId<WmoModel>> = next.into_iter().collect();
         if next_ids != self.resident {
             self.resident = next_ids;
@@ -310,6 +326,26 @@ pub struct BakeState {
     ref_point: Vec3,
 }
 
+/// The character ambient on `anchor`, `None` unless it is a unit body.
+fn unit_factor(
+    units: &Query<&crate::world_unit::WorldUnit>,
+    anchor: Entity,
+    character_ambient: &crate::lighting::CharacterAmbient,
+) -> Option<f32> {
+    units
+        .get(anchor)
+        .is_ok_and(|u| u.character_light)
+        .then_some(character_ambient.factor)
+}
+
+/// The bake fold's ambient word: the node's, times the character ambient on a unit (`0x7c1968`).
+fn bake_ambient(ambient: Vec3, unit_factor: Option<f32>) -> [f32; 3] {
+    match unit_factor {
+        Some(k) => crate::lighting::unit_ambient(ambient.to_array(), k),
+        None => ambient.to_array(),
+    }
+}
+
 /// Lights each entity part by where its anchor stands: outside, the global SH × the ramped
 /// intensity byte; in a room, the footprint bake folded into the anchor's own SH probe, or the
 /// day/night matte. An anchor rays again only when it moves or a building streams; its parts are
@@ -323,14 +359,22 @@ pub fn classify_entity_interior(
     instances: Query<(Entity, &WmoPortalInstance)>,
     streamer: Res<TerrainStreamer>,
     adt_tiles: Res<Assets<AdtTile>>,
-    lighting: Res<crate::lighting::WowLighting>,
+    // The resolved scene light, and the character ambient a unit's baked ambient takes, as its
+    // exterior ambient does.
+    (lighting, character_ambient, units, placer): (
+        Res<crate::lighting::WowLighting>,
+        Option<Res<crate::lighting::CharacterAmbient>>,
+        Query<&crate::world_unit::WorldUnit>,
+        // A node spawned this frame, placed before propagation ([`placed_now`]).
+        bevy::transform::helper::TransformHelper,
+    ),
     mut probes: ResMut<PropProbes>,
     // Light nodes with a consumer, a lit mesh part or a lit emitter ([`EmitterLitBy`]): any other
     // node would still ray and take a slot from a bounded probe table.
     mut anchors: Query<
         (
             Entity,
-            &GlobalTransform,
+            Ref<GlobalTransform>,
             Option<&LitParts>,
             Option<&mut InteriorAnchor>,
             Has<ContainmentAttach>,
@@ -355,6 +399,8 @@ pub fn classify_entity_interior(
     mut parts: PartWrite,
 ) {
     let _t0 = bevy::platform::time::Instant::now();
+    let factor_changed = character_ambient.as_ref().is_some_and(|c| c.is_changed());
+    let character_ambient = character_ambient.as_deref().copied().unwrap_or_default();
     let (mut n_anchors, mut n_resolved, mut n_written) = (0usize, 0usize, 0usize);
     // Anchors with no part to ask, the tripwire for a fade lockout creeping back.
     let mut n_fade_blocked = 0usize;
@@ -368,11 +414,13 @@ pub fn classify_entity_interior(
     {
         let due: Vec<(Entity, crate::wmo_portal::LightAttach, Vec3)> = anchors
             .iter()
-            .filter(|(_, anchor_t, _, state, .., parked)| {
+            .filter(|(anchor, anchor_t, _, state, .., parked)| {
                 !state.as_deref().is_some_and(|s| {
                     *parked
                         || s.generation == residency.generation
-                            && anchor_t.translation().distance_squared(s.last_pos)
+                            && placed_now(*anchor, anchor_t, &placer)
+                                .translation()
+                                .distance_squared(s.last_pos)
                                 < RESAMPLE_DIST_SQ
                 })
             })
@@ -380,7 +428,8 @@ pub fn classify_entity_interior(
                 anchor_bake(*lit_parts, lit_emitters.is_some(), *bake_center, &parts).is_some()
             })
             .map(|(anchor, anchor_t, _, _, containment, bake_center, ..)| {
-                let (attach, at) = attach_anchor(containment, bake_center, anchor_t);
+                let anchor_t = placed_now(anchor, &anchor_t, &placer);
+                let (attach, at) = attach_anchor(containment, bake_center, &anchor_t);
                 (anchor, attach, at)
             })
             .collect();
@@ -401,11 +450,17 @@ pub fn classify_entity_interior(
                 (anchor, v)
             };
             if due.len() >= PAR_VERDICTS_MIN {
-                use bevy::tasks::{ComputeTaskPool, ParallelSlice};
-                let rayed = due.par_chunk_map(ComputeTaskPool::get(), VERDICT_CHUNK, |_, c| {
-                    c.iter().map(ray).collect::<Vec<_>>()
+                let mut rayed: Vec<_> = due.iter().map(|&item| (item, None)).collect();
+                crate::fanout::for_each_chunk_mut(&mut rayed, VERDICT_CHUNK, |chunk| {
+                    for (item, slot) in chunk.iter_mut() {
+                        *slot = Some(ray(item).1);
+                    }
                 });
-                verdicts.extend(rayed.into_iter().flatten());
+                verdicts.extend(
+                    rayed
+                        .into_iter()
+                        .filter_map(|((anchor, _, _), v)| v.map(|v| (anchor, v))),
+                );
             } else {
                 verdicts.extend(due.iter().map(ray));
             }
@@ -425,6 +480,7 @@ pub fn classify_entity_interior(
     ) in &mut anchors
     {
         n_anchors += 1;
+        let anchor_t = placed_now(anchor, &anchor_t, &placer);
         let pos = anchor_t.translation();
         let had_state = state.is_some();
         // A settled anchor skips the ray. On the Bake law it refolds from the cached products while
@@ -439,9 +495,11 @@ pub fn classify_entity_interior(
                         nodes.get(anchor),
                         held.get(anchor).ok().and_then(|(b, _)| b).ok_or(()),
                     ) {
-                        if !node.ramps_settled() {
+                        let unit_factor = unit_factor(&units, anchor, &character_ambient);
+                        let factor_moved = unit_factor.is_some() && factor_changed;
+                        if !node.ramps_settled() || factor_moved {
                             let words = (
-                                node.ambient.to_array(),
+                                bake_ambient(node.ambient, unit_factor),
                                 (bake.word * node.intensity()).to_array(),
                             );
                             probes.update_owned(
@@ -490,7 +548,7 @@ pub fn classify_entity_interior(
         let seated = held.get(anchor).ok().and_then(|(_, s)| s).map(|s| s.0);
         n_resolved += 1;
         let _r = bevy::platform::time::Instant::now();
-        let (attach, attach_at) = attach_anchor(containment, bake_center, anchor_t);
+        let (attach, attach_at) = attach_anchor(containment, bake_center, &anchor_t);
         // Rayed in the pre-pass; a miss (none expected) rays here.
         let verdict = verdicts.remove(&anchor).unwrap_or_else(|| {
             crate::wmo_portal::indoor_verdict_among(
@@ -513,9 +571,10 @@ pub fn classify_entity_interior(
             &mut probes,
             verdict,
             &lighting,
+            unit_factor(&units, anchor, &character_ambient),
             &mut nodes,
             anchor,
-            anchor_t,
+            &anchor_t,
             bake,
             seated,
         );
@@ -677,7 +736,7 @@ fn write_anchor_parts(
     let mut written = 0;
     for part in lit_parts.into_iter().flat_map(LitParts::iter) {
         if let Ok((mut lit, mut material, mut tag, fm, ramping, pending)) = parts.get_mut(part) {
-            let fade = fm.filter(|_| ramping || pending);
+            let fade = fm.filter(|fm| ramping || pending || fm.always_transparent);
             written += usize::from(write_part_law(
                 law,
                 fog,
@@ -798,6 +857,8 @@ fn resolve_anchor_law(
     probes: &mut PropProbes,
     (verdict, claimed): (IndoorVerdict, Option<(Entity, usize)>),
     lighting: &crate::lighting::WowLighting,
+    // The character ambient when the anchor is a unit body ([`unit_factor`]).
+    character_factor: Option<f32>,
     nodes: &mut Query<&mut crate::entity_shade::GroundShade>,
     anchor: Entity,
     anchor_t: &GlobalTransform,
@@ -842,7 +903,10 @@ fn resolve_anchor_law(
                         // No `GroundShade` yet: the settled words.
                         Err(_) => (Vec3::from_array(cap96(mocv)), 1.0),
                     };
-                    let words = (ambient.to_array(), (word * intensity).to_array());
+                    let words = (
+                        bake_ambient(ambient, character_factor),
+                        (word * intensity).to_array(),
+                    );
                     let coeffs = fold_interior_probe(words.0, words.1, ref_point, &lobes);
                     let emitter_light = interior_light_up(words.0, words.1, ref_point, &lobes);
                     let slot = match seated {
@@ -1053,6 +1117,44 @@ mod tests {
         );
     }
 
+    /// A node the objects' display spawns this frame is classified where it stands, as 12340's
+    /// light step (`0x7816f0` at `0x783394`) reads an object already placed by its update
+    /// (`0x4d4b30` at `0x4faa74`), though its `GlobalTransform` propagates only after.
+    #[test]
+    fn a_node_spawned_this_frame_is_classified_where_it_stands() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let mut world = classifier_world();
+        let lit_node = |world: &mut World, t: Transform| {
+            let node = world
+                .spawn((
+                    t,
+                    GlobalTransform::default(),
+                    ContainmentAttach,
+                    BodyBakeCenter(Vec3::ZERO),
+                ))
+                .id();
+            world.spawn(EmitterLitBy(node));
+            node
+        };
+        let root = lit_node(&mut world, Transform::from_xyz(-604.2, 650.3, -5884.5));
+        // A passenger: its place composes its parent's.
+        let parent = world
+            .spawn((
+                Transform::from_xyz(10.0, 0.0, 0.0),
+                GlobalTransform::default(),
+            ))
+            .id();
+        let child = lit_node(&mut world, Transform::from_xyz(0.0, 2.0, 0.0));
+        world.entity_mut(child).insert(ChildOf(parent));
+
+        world.run_system_once(classify_entity_interior).unwrap();
+
+        let at = |e| world.get::<InteriorAnchor>(e).expect("classified").last_pos;
+        assert_eq!(at(root), Vec3::new(-604.2, 650.3, -5884.5));
+        assert_eq!(at(child), Vec3::new(10.0, 2.0, 0.0));
+    }
+
     /// A one-group placement whose interior-fog gate is `gate`.
     fn placement_with_gate(world: &mut World, gate: bool) -> Entity {
         world
@@ -1063,6 +1165,7 @@ mod tests {
                 visible: vec![true],
                 interior_fog: vec![gate],
                 liquid_visited: vec![false],
+                views: Vec::new(),
                 flooded: vec![None],
             })
             .id()
@@ -1312,7 +1415,7 @@ mod tests {
                     duration: 2.0,
                     from: 0.0,
                     to: 1.0,
-                    curve: crate::model_fade::FadeCurve::Cubic,
+                    curve: crate::model_fade::FadeCurve::Linear,
                 },
             ))
             .id();
@@ -1380,13 +1483,15 @@ mod tests {
                     blend: exterior_blend.clone(),
                     bake_blend: Some(bake_blend.clone()),
                     zfill: None,
+                    always_transparent: false,
+                    instance_alpha: 1.0,
                 },
                 crate::model_fade::RenderFade {
                     started: 0.0,
                     duration: 2.0,
                     from: 0.0,
                     to: 1.0,
-                    curve: crate::model_fade::FadeCurve::Cubic,
+                    curve: crate::model_fade::FadeCurve::Linear,
                 },
             ))
             .id();
@@ -1438,7 +1543,7 @@ mod tests {
                 duration: 1.0,
                 from: 0.0,
                 to: 1.0,
-                curve: crate::model_fade::FadeCurve::Cubic,
+                curve: crate::model_fade::FadeCurve::Linear,
             });
         world
             .entity_mut(part)

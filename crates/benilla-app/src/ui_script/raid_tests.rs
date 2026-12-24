@@ -47,8 +47,8 @@ fn row(
     }
 }
 
-/// Pushes a roster, its `raidN` snapshots and its event, as `ui_party`'s `feed_party` does. Row 1
-/// is us: the player snapshot takes its guid, so `raid1` and `"player"` are one unit.
+/// Pushes a roster, its `raidN` snapshots and its event, as the group list and the units feed do.
+/// Row 1 is us: the player snapshot takes its guid, so `raid1` and `"player"` are one unit.
 fn push_raid(s: &mut UiScript, raid: Vec<RaidMemberInfo>) {
     if let Some(me) = raid.first() {
         s.set_unit(
@@ -84,6 +84,19 @@ fn push_raid(s: &mut UiScript, raid: Vec<RaidMemberInfo>) {
         });
         s.set_unit(&format!("raid{i}"), snap);
     }
+    // The resolver's tables, which the aura feed pushes beside the snapshots: the rows, and the
+    // own subgroup's slots.
+    let mut party = [0; 4];
+    for (slot, r) in party.iter_mut().zip(raid.iter().skip(1)) {
+        *slot = r.guid;
+    }
+    s.set_unit_guids(&benilla_ui::script::UnitGuids {
+        player: raid.first().map_or(0, |r| r.guid),
+        party,
+        raid: raid.iter().map(|r| r.guid).collect(),
+        raid_pets: vec![0; raid.len()],
+        ..Default::default()
+    });
     // `members` is our own subgroup's slice; non-empty, it makes `IsPartyLeader()` and
     // `IsRaidLeader()` answer 1 for `leader_index` 0.
     let members = raid
@@ -108,8 +121,10 @@ fn push_raid(s: &mut UiScript, raid: Vec<RaidMemberInfo>) {
         loot_threshold: 2,
         real_party_members: 0,
         real_raid_members: 0,
+        real_leader_guid: 0,
         loot_master_guid: 0,
         member_assignments: [0; 4],
+        opt_out_of_loot: false,
     });
     s.fire_event("RAID_ROSTER_UPDATE", Vec::new());
 }
@@ -206,7 +221,7 @@ fn convert_to_raid_is_live_only_for_a_party_leader() {
         "and no raid verbs"
     );
 
-    // A party we lead: `leader_index == 0` with members.
+    // A party we lead: the leader guid against ours (`0x52ccd4`).
     s.set_party(PartyState {
         members: vec![PartyMemberInfo {
             name: "Alice".into(),
@@ -214,6 +229,8 @@ fn convert_to_raid_is_live_only_for_a_party_leader() {
             online: true,
         }],
         leader_index: 0,
+        leader_guid: 0x5E1F,
+        own_guid: 0x5E1F,
         ..Default::default()
     });
     s.fire_event("PARTY_MEMBERS_CHANGED", Vec::new());
@@ -237,6 +254,8 @@ fn convert_to_raid_is_live_only_for_a_party_leader() {
             online: true,
         }],
         leader_index: 1,
+        leader_guid: 0xA,
+        own_guid: 0x5E1F,
         ..Default::default()
     });
     s.fire_event("PARTY_LEADER_CHANGED", Vec::new());

@@ -150,81 +150,6 @@ impl BoneScaleAnim {
     }
 }
 
-/// A parentless bone whose armed sequence keys rotation only: geometry wholly on it turns rigidly,
-/// `T(pivot) · R(t) · T(−pivot)`, with no palette (`CavernsOfTimeSky.m2`'s asteroid belts). Whole
-/// weighting is the caller's check.
-#[derive(Debug, Clone, PartialEq)]
-pub struct BoneSpin {
-    /// The rotation centre, WoW model space.
-    pub pivot: [f32; 3],
-    /// The armed sequence's length in seconds.
-    pub duration: f32,
-    /// `false` steps (`interp_type == 0`), read from the track header as `BoneKeys` lacks it.
-    pub interp: bool,
-    /// `(seconds, [x, y, z, w])`, time-ascending, raw WoW model space.
-    pub keys: Vec<(f32, [f32; 4])>,
-}
-
-impl BoneSpin {
-    /// The rotation at `time` mod the duration, slerped as [`BoneScaleAnim::sample`] lerps. Past
-    /// the last key it clamps, so a loop snaps back as authored (`CavernsOfTimeSky` bone 1).
-    pub fn sample(&self, time: f32) -> [f32; 4] {
-        const IDENTITY: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
-        let n = self.keys.len();
-        if n == 0 {
-            return IDENTITY;
-        }
-        // `rem_euclid`, not `%`: a cursor read before the anchor must land inside the loop.
-        let t = if self.duration > 0.0 {
-            time.rem_euclid(self.duration)
-        } else {
-            0.0
-        };
-        if t <= self.keys[0].0 {
-            return self.keys[0].1;
-        }
-        let mut k = 0;
-        while k + 1 < n && self.keys[k + 1].0 <= t {
-            k += 1;
-        }
-        if !self.interp || k + 1 >= n {
-            return self.keys[k].1; // step, or clamp past the final key
-        }
-        let (t0, q0) = self.keys[k];
-        let (t1, q1) = self.keys[k + 1];
-        let frac = if t1 > t0 { (t - t0) / (t1 - t0) } else { 0.0 };
-        slerp(q0, q1, frac)
-    }
-}
-
-/// Shortest-arc slerp on plain arrays (`benilla-formats` carries no math crate).
-fn slerp(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
-    let mut dot = (0..4).map(|i| a[i] * b[i]).sum::<f32>();
-    let mut b = b;
-    if dot < 0.0 {
-        b = [-b[0], -b[1], -b[2], -b[3]];
-        dot = -dot;
-    }
-    let (w0, w1) = if dot > 0.9995 {
-        (1.0 - t, t) // near-parallel: lerp, then renormalise below
-    } else {
-        let theta = dot.clamp(-1.0, 1.0).acos();
-        let sin = theta.sin();
-        (((1.0 - t) * theta).sin() / sin, (t * theta).sin() / sin)
-    };
-    let mut q = [0.0f32; 4];
-    for i in 0..4 {
-        q[i] = a[i] * w0 + b[i] * w1;
-    }
-    let len = q.iter().map(|c| c * c).sum::<f32>().sqrt();
-    if len > 0.0 {
-        for c in &mut q {
-            *c /= len;
-        }
-    }
-    q
-}
-
 /// A batch on an M2 billboard bone, turned to the camera about `pivot` (WoW model space).
 #[derive(Debug, Clone)]
 pub struct Billboard {
@@ -356,18 +281,29 @@ pub struct RenderSubmesh {
     /// The second UV set (`T2`), per vertex like [`Self::uvs`]; empty unless [`Self::combiner`]
     /// reads it.
     pub uvs2: Vec<[f32; 2]>,
+    /// The Composite effect's per-vertex blend between its textures, the second MOCV's alpha;
+    /// empty elsewhere.
+    pub layer_blend: Vec<f32>,
     /// The M2 batch's transparent sort key ([`BatchSort`]); `None` on WMO.
     pub sort: Option<BatchSort>,
     /// The mouse trace's doodad test takes this batch (`0x81daf0`, mode 1): material layer 0, batch
     /// flag `0x08` clear, and an opaque material or one flagged `0x20`. M2 only.
     pub hit_test: bool,
+    /// The mouse trace skips this batch in every mode (`0x81daf0`): a material layer above 0, or
+    /// batch flag `0x08`. An entity pick's modes 0 and 4 apply no blend filter, so this, not
+    /// [`Self::hit_test`], is all a GameObject's or unit's part is judged by. M2 only.
+    pub hit_skip: bool,
+    /// The reference's transparent pick's base-material term: the batch draws in the transparent
+    /// pass at every alpha when the material its layer count below its own (`0x821f32`-`0x821f47`)
+    /// blends above AlphaKey (`0x821f4c`-`0x821f68`).
+    pub always_transparent: bool,
 }
 
 /// An M2 batch's place in the transparent order. The scene animate (`0x821a20`) fills each
 /// element's depths and the transparent sort (`0x81ef30`) orders by them: sort depth farther first,
 /// then the priority plane, then the element depth farther first, then the material layer and the
 /// batch index.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct BatchSort {
     /// Global flag `0x10`: every batch's sort depth is the model's, so the plane decides within
     /// it. Without it a batch sorts by its own section depth.
@@ -376,6 +312,9 @@ pub struct BatchSort {
     pub priority_plane: i8,
     /// The section's sort centre (`+0x20`), model space, carried by its centre bone.
     pub center: [f32; 3],
+    /// The pivot [`Self::center`] turns about with the view, on a spherical billboard bone: its
+    /// model X then points at the eye, so a centre ahead of the pivot sorts nearer from anywhere.
+    pub billboard_pivot: Option<[f32; 3]>,
     /// The section's sort radius (`+0x2c`), the push along the view ray.
     pub radius: f32,
     /// Batch flags `& 3`: 1 pushes the centre toward the eye, 2 away, 0 not at all.
@@ -404,6 +343,27 @@ pub enum CombinerShader {
     OpaqueAddAlpha,
     /// `0x8003`, `Combiners_Opaque_AddAlpha_Alpha`.
     OpaqueAddAlphaAlpha,
+    /// A WMO batch's MOMT effect where it is not Diffuse ([`WmoEffect`]).
+    Wmo(WmoEffect),
+}
+
+/// The MapObj effects whose pixel program is not `MapObjDiffuse`'s `2·P·tex`, alpha `P.a·tex.a`
+/// (`shaders\Pixel\*\MapObj*.bls`). Stage 1, where there is one, is MOMT texture 2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WmoEffect {
+    /// Specular, Metal and Opaque (MOMT shaders 1, 2, 4), and 3, 5, 6 naming no texture 2:
+    /// `2·P·tex` with alpha `P.a` alone, the texture's dropped. Specular and Metal's vertex
+    /// program writes a highlight to the secondary colour, which none of the pixel programs reads.
+    Opaque,
+    /// Env (3): `2·P·tex0 + tex0.a·tex1`, stage 1 on the view-space reflection
+    /// (`MapObjDiffuse_T1_Refl`); alpha `P.a`.
+    Env,
+    /// EnvMetal (5): `2·P·tex0 + tex0.rgb·tex0.a·tex1`, stage 1 as Env's; alpha `P.a`.
+    EnvMetal,
+    /// Composite (6, the unified drawer's alone): `2·P·lerp(tex1, tex0, w)`, alpha
+    /// `P.a·lerp(tex1, tex0, w).a`, `w` the second MOCV's alpha and stage 1 on the second MOTV
+    /// (`MapObjUDiffuse_Comp`, `MapObjComposite`).
+    Composite,
 }
 
 /// A texture stage's op, the shader word's 3-bit field (`0xaf5a08`).
@@ -426,12 +386,17 @@ pub struct Combiner {
     pub shader: CombinerShader,
     /// Stage 1's texture, `None` for one stage or an unfilled skin slot.
     pub texture2: Option<String>,
+    /// Stage 1's creature skin slot (`0/1/2` for `Monster1/2/3`), filled at spawn like
+    /// [`RenderSubmesh::skin_slot`]: each stage fetches its texture from the instance's filled
+    /// texture array (`0x81f450`).
+    pub skin_slot2: Option<u8>,
     /// Stage 1's address mode from its texture record's flags.
     pub wrap2: (bool, bool),
     /// Stage 0 reads the second UV set (`Diffuse_T2`).
     pub stage0_t2: bool,
-    /// Stage 1 reads the generated sphere map (`Diffuse_T1_Env`), else the second UV set
-    /// (`Diffuse_T1_T2`).
+    /// Stage 1 reads the generated sphere map (`Diffuse_T1_Env`), else [`RenderSubmesh::uvs2`]: the
+    /// second UV set (`Diffuse_T1_T2`), or the first over a sphere-mapped stage 0
+    /// (`Diffuse_Env_T2`).
     pub stage1_env: bool,
     /// Stage 1's texture transform, `None` where it holds still or reads the sphere map.
     pub uv1: Option<StageUv>,
@@ -459,12 +424,19 @@ impl CombinerShader {
             CombinerShader::OpaqueMod2xNaAlpha => 64,
             CombinerShader::OpaqueAddAlpha => 65,
             CombinerShader::OpaqueAddAlphaAlpha => 66,
+            CombinerShader::Wmo(WmoEffect::Opaque) => 80,
+            CombinerShader::Wmo(WmoEffect::Env) => 81,
+            CombinerShader::Wmo(WmoEffect::EnvMetal) => 82,
+            CombinerShader::Wmo(WmoEffect::Composite) => 83,
         }
     }
 
     /// Whether the shader samples a second texture.
     pub fn two_stages(self) -> bool {
-        !matches!(self, CombinerShader::One(_))
+        !matches!(
+            self,
+            CombinerShader::One(_) | CombinerShader::Wmo(WmoEffect::Opaque)
+        )
     }
 }
 
@@ -484,8 +456,8 @@ impl CombinerOp {
 
 /// A flat ground-plane quad: four vertices on one horizontal plane at or just above z = 0 (hover
 /// ≤ [`GROUND_HOVER_MAX`]), an axis-aligned XY rectangle wholly on one bone, as ground-ring spells
-/// author them (Battle Shout's crescents). The reference draws them as geometry slopes bury.
-/// Deviation: the fx lane redraws them as projected decals (`ground_fx`) so they drape the terrain.
+/// author them (Battle Shout's crescents). The fx lane (`ground_fx`) redraws them as projected
+/// decals, which 12340 does for a batch with flag `0x4` alone ([`BatchSort::projected`]).
 #[derive(Debug, Clone, Copy)]
 pub struct GroundQuad {
     /// Posed through the joint's matrix × the bone's inverse bind pose, as a skinned vertex.
@@ -549,8 +521,11 @@ impl Default for RenderSubmesh {
             section: None,
             combiner: None,
             uvs2: Vec::new(),
+            layer_blend: Vec::new(),
             sort: None,
             hit_test: false,
+            hit_skip: false,
+            always_transparent: false,
         }
     }
 }

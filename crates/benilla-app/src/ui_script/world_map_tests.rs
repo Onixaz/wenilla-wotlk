@@ -2,7 +2,9 @@
 //! catalog: it loads, opens on the player's zone, and the stock buttons walk zone, continent,
 //! the Azeroth sheet and the cosmic one.
 
-use benilla_ui::script::{UiScript, WorldMapFeed, WorldMapPlayer, WorldMapPoint};
+use benilla_ui::script::{WorldMapPlayer, WorldMapPoint};
+
+use super::test_live::Lent;
 
 /// Errors from the map's own code; the production load carries unrelated 3.3.5a gaps.
 fn map_errors(errors: impl IntoIterator<Item = String>) -> Vec<String> {
@@ -13,8 +15,9 @@ fn map_errors(errors: impl IntoIterator<Item = String>) -> Vec<String> {
 }
 
 /// The production load with the real catalog and the player at Goldshire, Elwynn Forest.
-fn session() -> (UiScript, Vec<String>) {
-    let (mut s, failures) = super::layer_tests::production_load_with("worldmap", false, "", |_| {});
+fn session() -> (Lent, Vec<String>) {
+    let (s, failures) = super::layer_tests::production_load_with("worldmap", false, "", |_| {});
+    let mut s = Lent::new(s);
     let data = benilla_formats::wow_data().expect("install");
     let mut chain = benilla_formats::open_chain(&data).unwrap();
     let areas = benilla_formats::load_area_table_catalog(&mut chain).unwrap();
@@ -23,21 +26,19 @@ fn session() -> (UiScript, Vec<String>) {
     let pois = benilla_formats::load_area_poi_catalog(&mut chain).unwrap();
     let catalog =
         crate::ui_world_map::build_catalog(&mut chain, &areas, &maps, Some(&pois)).unwrap();
-    s.set_world_map_catalog(catalog);
-    s.set_world_map_feed(WorldMapFeed {
-        player: Some(WorldMapPlayer {
+    s.set_map_world(|w| {
+        w.player = Some(WorldMapPlayer {
             pos: WorldMapPoint {
                 map: 0,
                 x: -9464.0,
                 y: 62.0,
                 z: 0.0,
             },
-            facing: 0.0,
             zone: 12,
             wmo_group: 0,
-        }),
-        ..Default::default()
+        });
     });
+    s.set_world_map_catalog(catalog);
     s.sync_world_map_to_player_zone();
     s.tick(0.01);
     (s, failures)
@@ -60,7 +61,7 @@ fn the_stock_map_loads_and_opens_on_the_players_zone() {
         r#"
         assert(WorldMapFrame.numQuests == 0, "OnLoad ran to its last line")
         assert(math.abs(WorldMapDetailFrame:GetScale() - WORLDMAP_QUESTLIST_SIZE) < 1e-6)
-        assert(PlayerArrowFrame and math.abs(PlayerArrowEffectFrame:GetAlpha() - 0.65) < 1e-3)
+        assert(PlayerArrowFrame and math.abs(PlayerArrowEffectFrame:GetAlpha() - 165 / 255) < 1e-6)
         assert(WorldMapBlobFrame:GetObjectType() == "QuestPOIFrame")
         -- `WorldMapFrame_ResetFrameLevels` lifts the window to 87; its buttons ride along above
         -- its art, as `SetFrameLevel` carries the children (`0x49ea50`).
@@ -126,11 +127,11 @@ fn the_stock_buttons_walk_every_level() {
     let (mut s, _) = session();
     s.run("ToggleFrame(WorldMapFrame)").unwrap();
     let _ = s.take_errors();
-    let at = |s: &mut UiScript| -> (Option<String>, i64, i64) {
+    let at = |s: &mut Lent| -> (Option<String>, i64, i64) {
         s.eval("return GetMapInfo(), GetCurrentMapContinent(), GetCurrentMapZone()")
             .unwrap()
     };
-    let zoom_out = |s: &mut UiScript| s.run("WorldMapZoomOutButton_OnClick()").unwrap();
+    let zoom_out = |s: &mut Lent| s.run("WorldMapZoomOutButton_OnClick()").unwrap();
 
     assert_eq!(at(&mut s).0.as_deref(), Some("Elwynn"));
     zoom_out(&mut s);
@@ -168,6 +169,88 @@ fn the_stock_buttons_walk_every_level() {
     assert!(errors.is_empty(), "map errors: {errors:#?}");
 }
 
+/// Quest 33's POI lines at the call, for the stock map's quest pass.
+struct PoiLines(benilla_ui::script::QuestPoiLines);
+
+impl benilla_ui::script::LiveState for PoiLines {
+    fn unit_flags(&self, _: u64) -> Option<u32> {
+        None
+    }
+
+    fn unit_health(&self, _: u64) -> Option<u32> {
+        None
+    }
+
+    fn active_player(&self) -> Option<u64> {
+        None
+    }
+
+    fn has_control(&self) -> bool {
+        true
+    }
+
+    fn far_sight(&self) -> bool {
+        false
+    }
+
+    fn quest_poi_lines(
+        &self,
+        quest_id: u32,
+        _get: &dyn Fn(&str) -> Option<String>,
+    ) -> Option<Option<benilla_ui::script::QuestPoiLines>> {
+        Some((quest_id == 33).then(|| self.0.clone()))
+    }
+
+    fn active_player_held(&self) -> bool {
+        super::test_live::map_active_player_held()
+    }
+
+    fn unit_base(&self, base: benilla_ui::script::UnitBase) -> Option<u64> {
+        super::test_live::map_unit_base(base)
+    }
+
+    fn unit_token(
+        &self,
+        base: benilla_ui::script::UnitBase,
+        hops: benilla_ui::script::Hops<'_>,
+        focus: u64,
+    ) -> Option<Option<u64>> {
+        super::test_live::map_unit_token(base, hops, focus)
+    }
+
+    fn unit_tables(&self) -> Option<benilla_ui::script::UnitGuids> {
+        super::test_live::map_unit_tables()
+    }
+
+    fn world_map_unit_position(&self, guid: u64) -> Option<WorldMapPoint> {
+        super::test_live::map_unit_position(guid)
+    }
+
+    fn world_map_player(&self) -> Option<WorldMapPlayer> {
+        super::test_live::map_player()
+    }
+
+    fn world_map_wmo_group(&self) -> u32 {
+        super::test_live::map_wmo_group()
+    }
+
+    fn world_map_explored_words(&self) -> Option<Vec<u32>> {
+        super::test_live::map_explored_words()
+    }
+
+    fn world_map_corpse(&self) -> Option<WorldMapPoint> {
+        super::test_live::map_corpse()
+    }
+
+    fn world_map_release(&self) -> Option<WorldMapPoint> {
+        super::test_live::map_release()
+    }
+
+    fn world_map_gossip_poi(&self) -> Option<benilla_ui::script::WorldMapPoiView> {
+        super::test_live::map_gossip_poi()
+    }
+}
+
 /// The stock map's quest pass and its Show Map path: `WorldMapFrame_UpdateQuests` places the
 /// quest's icon through `QuestPOIUpdateIcons` and reads it back, and `WorldMap_OpenToQuest` asks
 /// `GetQuestWorldMapAreaID`; neither raises, and the icon sits on Elwynn.
@@ -183,8 +266,7 @@ fn the_stock_map_places_and_opens_a_quest_poi() {
     let (mut s, _) = session();
     let _ = s.take_errors();
     const QUEST: u32 = 33;
-    s.set_quest_log(QuestLogState {
-        num_quests: 1,
+    s.seed_quest_log(QuestLogState {
         entries: vec![
             QuestLogEntryView {
                 title: "Elwynn Forest".into(),
@@ -215,43 +297,39 @@ fn the_stock_map_places_and_opens_a_quest_poi() {
             priority: 0,
         }],
     }]);
-    s.set_quest_poi_lines(
-        [(
-            QUEST,
-            QuestPoiLines {
-                top_area: 12,
-                ..Default::default()
-            },
-        )]
-        .into(),
-    );
-    s.run("ToggleFrame(WorldMapFrame) WorldMapFrame_UpdateQuests()")
-        .unwrap();
-    let errors = map_errors(s.take_errors());
-    assert!(errors.is_empty(), "quest pass errors: {errors:#?}");
-    let (complete, u, v, objective) = s
-        .eval::<(bool, f64, f64, i64)>(&format!("return QuestPOIGetIconInfo({QUEST})"))
-        .unwrap();
-    assert!(complete, "an all-ones mask is the turn-in icon");
-    assert!(
-        u > 0.0 && u < 1.0 && v > 0.0 && v < 1.0,
-        "on Elwynn: {u} {v}"
-    );
-    assert_eq!(objective, -1);
-    assert_eq!(
-        s.eval::<(i64, i64)>(&format!("return GetQuestWorldMapAreaID({QUEST})"))
-            .unwrap(),
-        (30, 0),
-        "the turn-in region's own row"
-    );
-    s.run(&format!("WorldMap_OpenToQuest({QUEST})")).unwrap();
-    let errors = map_errors(s.take_errors());
-    assert!(errors.is_empty(), "open-to-quest errors: {errors:#?}");
-    assert!(
-        s.eval::<bool>("return WorldMapFrame.blockWorldMapUpdate == nil")
-            .unwrap(),
-        "the open finished, so later map updates are not dropped"
-    );
+    let mut lines_v = PoiLines(QuestPoiLines {
+        top_area: 12,
+        ..Default::default()
+    });
+    crate::ui_script::test_live::lending(&mut lines_v, || {
+        s.run("ToggleFrame(WorldMapFrame) WorldMapFrame_UpdateQuests()")
+            .unwrap();
+        let errors = map_errors(s.take_errors());
+        assert!(errors.is_empty(), "quest pass errors: {errors:#?}");
+        let (complete, u, v, objective) = s
+            .eval::<(bool, f64, f64, i64)>(&format!("return QuestPOIGetIconInfo({QUEST})"))
+            .unwrap();
+        assert!(complete, "an all-ones mask is the turn-in icon");
+        assert!(
+            u > 0.0 && u < 1.0 && v > 0.0 && v < 1.0,
+            "on Elwynn: {u} {v}"
+        );
+        assert_eq!(objective, -1);
+        assert_eq!(
+            s.eval::<(i64, i64)>(&format!("return GetQuestWorldMapAreaID({QUEST})"))
+                .unwrap(),
+            (30, 0),
+            "the turn-in region's own row"
+        );
+        s.run(&format!("WorldMap_OpenToQuest({QUEST})")).unwrap();
+        let errors = map_errors(s.take_errors());
+        assert!(errors.is_empty(), "open-to-quest errors: {errors:#?}");
+        assert!(
+            s.eval::<bool>("return WorldMapFrame.blockWorldMapUpdate == nil")
+                .unwrap(),
+            "the open finished, so later map updates are not dropped"
+        );
+    });
 }
 
 /// A selected quest's blob draws from its cached mesh, the cursor over it answers its quest and
@@ -268,8 +346,7 @@ fn the_stock_map_draws_and_hovers_a_quest_blob() {
     let (mut s, _) = session();
     let _ = s.take_errors();
     const QUEST: u32 = 54;
-    s.set_quest_log(QuestLogState {
-        num_quests: 1,
+    s.seed_quest_log(QuestLogState {
         entries: vec![
             QuestLogEntryView {
                 title: "Elwynn Forest".into(),
@@ -307,7 +384,7 @@ fn the_stock_map_draws_and_hovers_a_quest_blob() {
     let errors = map_errors(s.take_errors());
     assert!(errors.is_empty(), "blob errors: {errors:#?}");
     s.resolve();
-    let blobs = |s: &UiScript| {
+    let blobs = |s: &Lent| {
         s.extract().into_iter().find_map(|q| match q.content {
             QuadContent::QuestBlobs(p) => Some(p),
             _ => None,
@@ -381,8 +458,7 @@ fn the_quest_log_show_map_button_leaves_the_map_updating() {
     let (mut s, _) = session();
     let _ = s.take_errors();
     const QUEST: u32 = 60;
-    s.set_quest_log(QuestLogState {
-        num_quests: 1,
+    s.seed_quest_log(QuestLogState {
         entries: vec![
             QuestLogEntryView {
                 title: "Elwynn Forest".into(),

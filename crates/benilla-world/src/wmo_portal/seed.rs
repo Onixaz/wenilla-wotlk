@@ -1,33 +1,32 @@
 //! The current-group down-ray: which room the camera is in, and which flood roots follow.
 //!
-//! The 1.12 client's per-frame probe casts 1760 yd down from the eye, and the nearest crossing
-//! wins:
+//! The client locates the viewer each frame (`0x795d40`) by casting 1760 yd down from the camera's
+//! own position (stored at `0x795400`), and the nearest crossing wins:
 //!
-//! - Leg A, walking-collision faces (the collision BSP, MOPY mask `0x84`): every non-DETAIL face,
-//!   with no orientation filter.
+//! - Leg A, faces: every face of the group, whatever its MOPY bits, with no orientation filter. The
+//!   room search (`0x7d59b0`) hands the group's segment query (`0x7cb0c0`) an ignore mask of 0, to
+//!   which the query adds only its visited bit, so a DETAIL rim or pit floor counts as much as a
+//!   walkable floor. Stored as the walking set (non-DETAIL) and the DETAIL set, each with its
+//!   column index.
 //! - Leg B, portal crossings: the eye's side of the portal plane picks the group
 //!   (`group_a iff (signed_dist ≥ 0) == (side > 0)`). A near-parallel portal (`|denom| < 1e-4`)
 //!   counts only within the 0.1 yd snap of its plane, and a crossing within about 1e-4 of the
 //!   nearest face hit still wins.
-//! - The terrain race: the WMO hit is dropped only when terrain on the same segment is strictly
-//!   nearer (the area lookup arbitrates alike). Terrain above the eye is off the segment, so a
-//!   tunnel under a hill stays inside.
+//! - The terrain race: terrain is tested first (`0x7a39f0` with `0x100`) and its hit bounds the
+//!   room search's segment, so the WMO hit is dropped only when terrain on the same segment is
+//!   strictly nearer. Terrain above the eye is off the segment, so a tunnel under a hill stays
+//!   inside.
 //!
 //! The verdict is the in-group plus, for a portal win, the across-group: the containing-group set,
 //! each flooded as its own root. An exterior winner or no crossing is outside.
-//!
-//! Deviation: when legs A and B both miss and no terrain lies at or below the eye, Leg C runs the
-//! same race over the camera-only faces (DETAIL without NOCAMCOLLIDE), because the 1.12 client
-//! blanks the whole building from a pocket floored only with DETAIL faces, as at the Deadmines
-//! entrance.
 
 use benilla_assets::column_grid::ColumnGrid;
-use benilla_assets::{WmoGroupNav, WmoModel, WmoPortalInfo, WmoPortalRef};
+use benilla_assets::{WmoGroupNav, WmoLinkFaces, WmoModel, WmoPortalInfo, WmoPortalRef};
 pub use benilla_formats::triangle_z_at as floor_z_at;
 
 use super::{
-    point_in_poly_2d, portal_poly, EXTERIOR, MAX_FLOOR_DROP, NEAREST_TIE_EPS, PORTAL_NEAR_PARALLEL,
-    PORTAL_PLANE_SNAP,
+    point_in_poly_2d, portal_poly, EXTERIOR, LINK_GROUP_SKIP, MAX_FLOOR_DROP, NEAREST_TIE_EPS,
+    PORTAL_NEAR_PARALLEL, PORTAL_PLANE_SNAP,
 };
 
 /// The down-ray's verdict: the camera's group and, when the nearest crossing was a portal, the
@@ -38,12 +37,27 @@ pub struct DownRaySeeds {
     pub(crate) across: Option<usize>,
 }
 
+/// One face set Leg A casts on: per-group triangles and their per-group column index (`None`, or a
+/// short slice, scans the group's triangles).
+#[derive(Clone, Copy)]
+pub(crate) struct FaceSet<'a> {
+    pub(crate) tris: &'a [Vec<[[f32; 3]; 3]>],
+    pub(crate) grids: &'a [Option<ColumnGrid>],
+}
+
 /// [`down_ray_pick`] over the asset's stored pieces; `terrain_z` is in this model's local space.
 pub fn down_ray_seeds(model: &WmoModel, eye: [f32; 3], terrain_z: Option<f32>) -> DownRaySeeds {
     down_ray_pick(
-        &model.group_collision_tris,
-        &model.group_collision_grids,
-        &model.group_camera_only_tris,
+        [
+            FaceSet {
+                tris: &model.group_collision_tris,
+                grids: &model.group_collision_grids,
+            },
+            FaceSet {
+                tris: &model.group_detail_tris,
+                grids: &model.group_detail_grids,
+            },
+        ],
         &model.group_nav,
         &model.portal_vertices,
         &model.portal_infos,
@@ -57,9 +71,7 @@ pub fn down_ray_seeds(model: &WmoModel, eye: [f32; 3], terrain_z: Option<f32>) -
 /// the eye in WMO model space, or `None` where there is none to hit: off the streamed tiles, or a
 /// hole cut through the ground into this interior.
 pub(crate) fn down_ray_pick(
-    tris: &[Vec<[[f32; 3]; 3]>],
-    grids: &[Option<ColumnGrid>],
-    camera_only_tris: &[Vec<[[f32; 3]; 3]>],
+    faces: [FaceSet<'_>; 2],
     nav: &[WmoGroupNav],
     portal_vertices: &[[f32; 3]],
     portal_infos: &[WmoPortalInfo],
@@ -76,7 +88,7 @@ pub(crate) fn down_ray_pick(
             && g.bbox_min[2] <= eye[2]
     };
 
-    // Leg A, walking-collision faces: the highest crossing at or below the eye.
+    // Leg A, every face: the highest crossing at or below the eye.
     let mut best_z = f32::NEG_INFINITY;
     let mut best: Option<usize> = None;
     for (gi, g) in nav.iter().enumerate() {
@@ -92,16 +104,18 @@ pub(crate) fn down_ray_pick(
                 }
             }
         };
-        let group_tris = tris.get(gi).map(Vec::as_slice).unwrap_or_default();
-        match grids.get(gi).and_then(Option::as_ref) {
-            Some(grid) => {
-                for i in grid.candidates(eye[0], eye[1]) {
-                    if let Some(tri) = group_tris.get(i) {
-                        consider(tri);
+        for set in &faces {
+            let group_tris = set.tris.get(gi).map(Vec::as_slice).unwrap_or_default();
+            match set.grids.get(gi).and_then(Option::as_ref) {
+                Some(grid) => {
+                    for i in grid.candidates(eye[0], eye[1]) {
+                        if let Some(tri) = group_tris.get(i) {
+                            consider(tri);
+                        }
                     }
                 }
+                None => group_tris.iter().for_each(&mut consider),
             }
-            None => group_tris.iter().for_each(&mut consider),
         }
     }
 
@@ -113,7 +127,8 @@ pub(crate) fn down_ray_pick(
         }
         let start = g.ref_start as usize;
         let end = (start + g.ref_count as usize).min(portal_refs.len());
-        for r in &portal_refs[start..end] {
+        // A start past the table (a portal-less group's) reads no refs, not a panic.
+        for r in portal_refs.get(start..end).unwrap_or(&[]) {
             let Some(info) = portal_infos.get(r.portal as usize) else {
                 continue;
             };
@@ -161,33 +176,7 @@ pub(crate) fn down_ray_pick(
 
     // Outside: nothing within the ray, or an exterior winner; the client appends no seeds.
     let Some(in_group) = best else {
-        // Leg C, the camera-void fallback (the module doc's deviation): only when both legs missed
-        // and no terrain lies at or below the eye. Leg A's rules; one root, no `across`.
-        if terrain_z.is_some_and(|tz| tz <= eye[2]) {
-            return DownRaySeeds::default();
-        }
-        let mut fb_z = f32::NEG_INFINITY;
-        let mut fb: Option<usize> = None;
-        for (gi, g) in nav.iter().enumerate() {
-            if !in_column(g) {
-                continue;
-            }
-            for tri in camera_only_tris.get(gi).into_iter().flatten() {
-                if let Some(z) = floor_z_at(tri, eye[0], eye[1]) {
-                    if z <= eye[2] && z > fb_z {
-                        fb_z = z;
-                        fb = Some(gi);
-                    }
-                }
-            }
-        }
-        let named = fb.filter(|&g| {
-            eye[2] - fb_z <= MAX_FLOOR_DROP && nav.get(g).is_some_and(|n| n.flags & EXTERIOR == 0)
-        });
-        return DownRaySeeds {
-            in_group: named,
-            across: None,
-        };
+        return DownRaySeeds::default();
     };
     if eye[2] - best_z > MAX_FLOOR_DROP || nav.get(in_group).is_none_or(|g| g.flags & EXTERIOR != 0)
     {
@@ -214,8 +203,8 @@ const ZONE_RAY_LEN: f32 = 1000.0;
 /// - zone-text (`[node+0x90]` bit 0): [`EXTERIOR`] alone, so a `0x40`-only street is indoors;
 /// - unit lighting (`[node+0xc]`): `EXTERIOR | EXTERIOR_LIT`, the fork on `MOGI & 0x48`.
 ///
-/// The portal leg belongs to the camera's render seed alone: a doorway plane under the eye must
-/// not claim the interior. `None` is outdoors; [`down_ray_claim`] keeps an outdoor-class winner,
+/// The portal leg belongs to the camera's render seed and the object link ([`link_ray`]), never
+/// to a position cast: a doorway plane under the eye must not claim the interior. `None` is outdoors; [`down_ray_claim`] keeps an outdoor-class winner,
 /// which every live caller reads, so the collapse serves the audits alone.
 #[cfg(test)]
 pub(crate) fn area_down_ray(
@@ -250,27 +239,206 @@ pub fn standing_group(model: &WmoModel, eye: [f32; 3], terrain_z: Option<f32>) -
 /// [`down_ray_claim`]'s interior winner for linking a world object to a group (the map's object
 /// link, `0x7c25d0`): an interior group takes part only when the object's own point `mid` lies in
 /// its authored box, so a cast through a hole in an exterior floor cannot claim a room beneath it.
+/// It casts on the link query's faces ([`WmoLinkFaces`], not the walking set): the nearest
+/// interior-class hit, else the nearest ground-only hit (`0x7c2700`), and only then the terrain race
+/// (`0x7c28f0`). The room claim runs [`link_ray`] itself, for the retry's hit test; this is the
+/// one-placement form its tests and the audit read.
+#[cfg(test)]
 pub(crate) fn link_down_ray(
-    tris: &[Vec<[[f32; 3]; 3]>],
-    bounds: &[Option<([f32; 3], [f32; 3])>],
-    grids: &[Option<ColumnGrid>],
+    links: &WmoLinkFaces,
     nav: &[WmoGroupNav],
     eye: [f32; 3],
     mid: [f32; 3],
     terrain_z: Option<f32>,
 ) -> Option<usize> {
-    ray_claim(
-        tris,
-        bounds,
-        grids,
-        nav,
-        eye,
-        terrain_z,
-        EXTERIOR,
-        false,
-        Some(mid),
-    )
-    .and_then(|c| (!c.outdoor).then_some(c.group))
+    let hit = link_ray(links, nav, LinkPortals::NONE, eye, mid, false)?;
+    // Strictly nearer terrain wins the column, as in [`ray_claim`].
+    if terrain_z.is_some_and(|tz| tz <= eye[2] && eye[2] - tz < hit.depth) {
+        return None;
+    }
+    hit.interior.then_some(hit.group)
+}
+
+/// A placement's portal graph, for the link cast's portal leg ([`link_ray`]).
+#[derive(Clone, Copy)]
+pub(crate) struct LinkPortals<'a> {
+    pub(crate) vertices: &'a [[f32; 3]],
+    pub(crate) infos: &'a [WmoPortalInfo],
+    pub(crate) refs: &'a [WmoPortalRef],
+}
+
+impl LinkPortals<'_> {
+    /// No portals: the face legs alone.
+    #[cfg(test)]
+    pub(crate) const NONE: LinkPortals<'static> = LinkPortals {
+        vertices: &[],
+        infos: &[],
+        refs: &[],
+    };
+
+    /// The model's own portal graph.
+    pub(crate) fn of(model: &WmoModel) -> LinkPortals<'_> {
+        LinkPortals {
+            vertices: &model.portal_vertices,
+            infos: &model.portal_infos,
+            refs: &model.portal_refs,
+        }
+    }
+}
+
+/// The link cast's accept window for a portal crossing past the interior face hit: the group
+/// query's `portal_t - face_t < 0.0001` (`0x7c1dc0`), in fractions of the 1000 yd cast.
+const LINK_PORTAL_TIE: f32 = 1.0e-4 * ZONE_RAY_LEN;
+
+/// One link cast on a placement, before the terrain race, split by face class (`0x7c2700`): the
+/// face-interior hit the link prefers (render/collision faces or a portal crossing) and the
+/// ground-only (detail) hit it takes only with no interior-class hit anywhere.
+///
+/// The interior slot also takes portal crossings: each interior group the cast admits intersects
+/// its own portals with the segment (`0x7af520`), and a crossing no further than
+/// [`LINK_PORTAL_TIE`] past the interior face hit links the group on the cast start's side of the
+/// plane (`0x7c1dc0`). A body standing on a floor-hole portal links into the room it stands in
+/// even when the floor face under it belongs to the group below, whose box does not hold it.
+pub(crate) fn link_legs(
+    links: &WmoLinkFaces,
+    nav: &[WmoGroupNav],
+    portals: LinkPortals<'_>,
+    eye: [f32; 3],
+    mid: [f32; 3],
+    up: bool,
+) -> LinkLegs {
+    let cast = |tris: &[Vec<[[f32; 3]; 3]>], bounds: &[_], grids: &[_]| {
+        ray_claim(tris, bounds, grids, nav, eye, None, EXTERIOR, up, Some(mid))
+    };
+    let interior = cast(
+        &links.interior,
+        &links.interior_bounds,
+        &links.interior_grids,
+    );
+    let face_depth = interior.map_or(f32::INFINITY, |c| c.depth);
+    let face = match link_portal_crossing(nav, portals, eye, mid, up)
+        .filter(|&(_, depth)| depth - face_depth < LINK_PORTAL_TIE)
+    {
+        Some((group, depth)) => Some(LinkHit {
+            group,
+            depth,
+            interior: nav.get(group).is_none_or(|g| g.flags & EXTERIOR == 0),
+        }),
+        None => interior.map(|c| LinkHit {
+            group: c.group,
+            depth: c.depth,
+            interior: !c.outdoor,
+        }),
+    };
+    let ground = cast(&links.ground, &links.ground_bounds, &links.ground_grids).map(|c| LinkHit {
+        group: c.group,
+        depth: c.depth,
+        interior: !c.outdoor,
+    });
+    LinkLegs { face, ground }
+}
+
+/// A placement's link hit before the terrain race: the face-interior leg, else the ground leg.
+#[cfg(test)]
+pub(crate) fn link_ray(
+    links: &WmoLinkFaces,
+    nav: &[WmoGroupNav],
+    portals: LinkPortals<'_>,
+    eye: [f32; 3],
+    mid: [f32; 3],
+    up: bool,
+) -> Option<LinkHit> {
+    let legs = link_legs(links, nav, portals, eye, mid, up);
+    legs.face.or(legs.ground)
+}
+
+/// A placement's two link-cast classes ([`link_legs`]): the face-interior hit first, the
+/// ground-only hit behind it (`0x7c2700`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LinkLegs {
+    pub(crate) face: Option<LinkHit>,
+    pub(crate) ground: Option<LinkHit>,
+}
+
+/// The link cast's portal leg (`0x7af520` per group, `0x7c1dc0`): the nearest crossing of an
+/// admitted interior group's own portals within the cast, and the group on the cast start's side of
+/// that portal, with its depth. A group takes part as in the face legs: its box spans the segment
+/// and, interior, holds `mid`. A near-parallel portal counts only within the 0.1 yd snap, as in the
+/// camera seed.
+fn link_portal_crossing(
+    nav: &[WmoGroupNav],
+    portals: LinkPortals<'_>,
+    eye: [f32; 3],
+    mid: [f32; 3],
+    up: bool,
+) -> Option<(usize, f32)> {
+    let (lo, hi) = if up {
+        (eye[2], eye[2] + ZONE_RAY_LEN)
+    } else {
+        (eye[2] - ZONE_RAY_LEN, eye[2])
+    };
+    let mut best: Option<(usize, f32)> = None;
+    for (gi, g) in nav.iter().enumerate() {
+        let spans = eye[0] >= g.bbox_min[0]
+            && eye[0] <= g.bbox_max[0]
+            && eye[1] >= g.bbox_min[1]
+            && eye[1] <= g.bbox_max[1]
+            && g.bbox_min[2] <= hi
+            && g.bbox_max[2] >= lo;
+        if g.flags & (EXTERIOR | LINK_GROUP_SKIP) != 0 || !spans || !admits_link(Some(g), mid) {
+            continue;
+        }
+        let start = g.ref_start as usize;
+        let end = (start + g.ref_count as usize).min(portals.refs.len());
+        for r in portals.refs.get(start..end).unwrap_or(&[]) {
+            let Some(info) = portals.infos.get(r.portal as usize) else {
+                continue;
+            };
+            let [nx, ny, nz, d] = info.plane;
+            let signed = nx * eye[0] + ny * eye[1] + nz * eye[2] + d;
+            let z = if nz.abs() < PORTAL_NEAR_PARALLEL {
+                if signed.abs() > PORTAL_PLANE_SNAP {
+                    continue;
+                }
+                eye[2]
+            } else {
+                -(nx * eye[0] + ny * eye[1] + d) / nz
+            };
+            let depth = if up { z - eye[2] } else { eye[2] - z };
+            // The intersect runs to the group query's initial `t` of 1.05 of the cast.
+            if !(0.0..=1.05 * ZONE_RAY_LEN).contains(&depth)
+                || best.is_some_and(|(_, b)| depth >= b)
+            {
+                continue;
+            }
+            let Some(verts) = portal_poly(portals.vertices, info) else {
+                continue;
+            };
+            if !point_in_poly_dominant(verts, info.plane, [eye[0], eye[1], z]) {
+                continue;
+            }
+            // The start's side of the plane, oriented by `side`, picks the walked group or the
+            // neighbour; a dead neighbour ref (`0xffff`) is no room.
+            let chosen = if (signed >= 0.0) == (r.side > 0) {
+                gi
+            } else {
+                r.group as usize
+            };
+            if nav.get(chosen).is_some() {
+                best = Some((chosen, depth));
+            }
+        }
+    }
+    best
+}
+
+/// A link cast's hit ([`link_ray`]): the group, its depth along the cast, and whether the group is
+/// interior (no `0x8`), the class that links the object into rooms.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LinkHit {
+    pub(crate) group: usize,
+    pub(crate) depth: f32,
+    pub(crate) interior: bool,
 }
 
 /// Whether a group can take a link from an object at `mid`: an exterior one always, an interior
@@ -356,7 +524,7 @@ fn ray_claim(
     terrain_z: Option<f32>,
     outdoor_mask: u32,
     up: bool,
-    // An object link's own point ([`link_down_ray`]); `None` for the position casts.
+    // An object link's own point ([`link_ray`]); `None` for the position casts.
     link_mid: Option<[f32; 3]>,
 ) -> Option<DownRayClaim> {
     // Candidates are per face: the client's query has no bbox, portals or camera. The broad phase
@@ -378,7 +546,13 @@ fn ray_claim(
     let mut best_z = if up { f32::INFINITY } else { f32::NEG_INFINITY };
     let mut best: Option<usize> = None;
     for (gi, group_tris) in tris.iter().enumerate() {
-        if !column_owned(gi) || link_mid.is_some_and(|m| !admits_link(nav.get(gi), m)) {
+        // The object link skips `0x410080` groups (`0x7c2664`) and admits an interior group only
+        // when its box holds the cast's own point (`0x7c26a1`); the position casts do neither.
+        let link_skip = link_mid.is_some_and(|m| {
+            nav.get(gi).is_some_and(|g| g.flags & LINK_GROUP_SKIP != 0)
+                || !admits_link(nav.get(gi), m)
+        });
+        if !column_owned(gi) || link_skip {
             continue;
         }
         // Narrow phase: the column index, else every face. The index keeps ascending order, so an
@@ -483,9 +657,16 @@ mod tests {
         eye: [f32; 3],
     ) -> Option<usize> {
         down_ray_pick(
-            tris,
-            &benilla_assets::collision_tri_grids(tris),
-            &[],
+            [
+                FaceSet {
+                    tris,
+                    grids: &benilla_assets::collision_tri_grids(tris),
+                },
+                FaceSet {
+                    tris: &[],
+                    grids: &[],
+                },
+            ],
             nav,
             &[],
             &[],
@@ -506,9 +687,16 @@ mod tests {
         eye: [f32; 3],
     ) -> DownRaySeeds {
         down_ray_pick(
-            tris,
-            &benilla_assets::collision_tri_grids(tris),
-            &[],
+            [
+                FaceSet {
+                    tris,
+                    grids: &benilla_assets::collision_tri_grids(tris),
+                },
+                FaceSet {
+                    tris: &[],
+                    grids: &[],
+                },
+            ],
             nav,
             portal_vertices,
             portal_infos,
@@ -677,6 +865,35 @@ mod tests {
     }
 
     #[test]
+    fn the_tie_window_is_a_fraction_of_the_ray_not_a_yard() {
+        // The client's `1e-4` compares hit fractions of the 1760 yd ray, 0.176 yd: a slab face
+        // 0.05 yd over the floor-hole portal (the Gundrak landing) still loses to it, one 0.3 yd
+        // over wins.
+        let refs = [
+            WmoPortalRef {
+                portal: 0,
+                group: 1,
+                side: -1,
+            },
+            WmoPortalRef {
+                portal: 0,
+                group: 0,
+                side: 1,
+            },
+        ];
+        let (pverts, pinfo) = horizontal_portal(10.0, 5.0);
+        for (lift, room) in [(0.05, Some(1)), (0.3, Some(0))] {
+            let (groups, mut tris) = stairwell();
+            tris[0].extend(quad(10.0 + lift, 5.0));
+            assert_eq!(
+                no_terrain(&tris, &groups, &pverts, &[pinfo], &refs, [0.0, 0.0, 18.0]).in_group,
+                room,
+                "slab {lift} yd over the portal"
+            );
+        }
+    }
+
+    #[test]
     fn vertical_doorway_snaps_only_within_the_window() {
         // A vertical doorway in the x=0 plane between room A (x<0) and room B (x>0), with room A's
         // floor running past it to x=0.5: the face under the column lags the room boundary.
@@ -746,36 +963,6 @@ mod tests {
         let (bounds, _) = benilla_assets::collision_tri_bounds(tris);
         let grids = benilla_assets::collision_tri_grids(tris);
         area_down_ray(tris, &bounds, &grids, nav, eye, terrain_z, EXTERIOR)
-    }
-
-    /// A body planted under its floor is invisible to the position cast; `room_at`'s lifted second
-    /// pass finds the same floor, and reaches no further than the tolerance.
-    #[test]
-    fn an_under_floor_origin_is_found_only_by_the_lifted_cast() {
-        let floor = [quad(0.0, 20.0)];
-        let nav = [nav(0, [-20.0, -20.0, 0.0], [20.0, 20.0, 0.0], 0, 0)];
-        let lift = super::super::interior::POSITION_PROBE_LIFT;
-        let tol = super::super::interior::ROOM_UNDER_FLOOR_TOLERANCE;
-        // Orgrimmar's measured burials, 1.16 yd the worst (bonfire 177026).
-        for buried in [0.45_f32, 1.16] {
-            let feet = -buried;
-            assert_eq!(
-                area_ray(&floor, &nav, [0.0, 0.0, feet + lift], None),
-                None,
-                "the position cast must miss a floor above the origin ({buried} yd)"
-            );
-            assert_eq!(
-                area_ray(&floor, &nav, [0.0, 0.0, feet + lift + tol], None),
-                Some(0),
-                "the under-floor fallback must find it ({buried} yd)"
-            );
-        }
-        // A floor further above than the tolerance stays unclaimed: no reach to the storey above.
-        assert_eq!(
-            area_ray(&floor, &nav, [0.0, 0.0, -(tol + 1.0) + lift + tol], None),
-            None,
-            "a floor beyond the tolerance must stay unclaimed"
-        );
     }
 
     /// The column index never changes a down-ray claim: group, depth and outdoor class all match
@@ -871,6 +1058,28 @@ mod tests {
         assert_eq!(area_ray(&tris, &navs, [10.0, 0.0, 1.0], None), None);
     }
 
+    /// `0x7c2664`: a link skips a group flagged `0x410080`; the position cast has no such skip.
+    #[test]
+    fn a_link_skips_a_group_flagged_410080() {
+        let tris = [quad(0.0, 10.0)];
+        let links = WmoLinkFaces::new(tris.to_vec(), vec![Vec::new()]);
+        let eye = [0.0, 0.0, 1.0];
+        let flagged = nav(0x80, [-10.0, -10.0, 0.0], [10.0, 10.0, 10.0], 0, 0);
+        assert_eq!(link_down_ray(&links, &[flagged], eye, eye, None), None);
+        assert_eq!(
+            link_ray(&links, &[flagged], LinkPortals::NONE, eye, eye, false),
+            None
+        );
+        let open = nav(0, [-10.0, -10.0, 0.0], [10.0, 10.0, 10.0], 0, 0);
+        assert_eq!(link_down_ray(&links, &[open], eye, eye, None), Some(0));
+        // A position cast still claims the same flagged group's face.
+        let (bounds, _) = benilla_assets::collision_tri_bounds(&tris);
+        assert_eq!(
+            area_down_ray(&tris, &bounds, &[], &[flagged], eye, None, EXTERIOR),
+            Some(0)
+        );
+    }
+
     #[test]
     fn a_link_cast_through_a_floor_hole_skips_the_room_below() {
         // Dalaran's fountain: the plaza (exterior) has a hole under the basin, so the cast from
@@ -882,27 +1091,103 @@ mod tests {
         let tris = [vec![hole], quad(5.0, 30.0)];
         let navs = [plaza, sewer];
         let (bounds, _) = benilla_assets::collision_tri_bounds(&tris);
+        let links = WmoLinkFaces::new(tris.to_vec(), vec![Vec::new(); 2]);
         let feet = [0.0, 0.0, 40.1];
         assert_eq!(
             area_down_ray(&tris, &bounds, &[], &navs, feet, None, EXTERIOR),
             Some(1),
             "the position cast falls through to the sewer"
         );
-        assert_eq!(
-            link_down_ray(&tris, &bounds, &[], &navs, feet, feet, None),
-            None
-        );
+        assert_eq!(link_down_ray(&links, &navs, feet, feet, None), None);
         // A candle in the sewer stands inside its box and links to it.
         let candle = [0.0, 0.0, 5.1];
-        assert_eq!(
-            link_down_ray(&tris, &bounds, &[], &navs, candle, candle, None),
-            Some(1)
-        );
+        assert_eq!(link_down_ray(&links, &navs, candle, candle, None), Some(1));
         // On the plaza's own face the exterior group wins, box or no box.
         let street = [0.0, 10.0, 40.1];
+        assert_eq!(link_down_ray(&links, &navs, street, street, None), None);
+    }
+
+    /// Gundrak's top landing: the stairwell (group 0) owns the landing face at z 10, level with the
+    /// floor-hole portal into the hall (group 1), and its box tops out 0.08 yd above it. A body on the
+    /// landing is outside the stairwell's box, and the hall has no face under it: only the portal
+    /// leg links it, into the hall on its side of the plane.
+    #[test]
+    fn a_link_cast_over_a_floor_hole_portal_links_the_room_above() {
+        let stair = nav(0, [-5.0, -5.0, 0.0], [5.0, 5.0, 10.08], 0, 1);
+        let hall = nav(0, [-20.0, -20.0, 9.99], [20.0, 20.0, 30.0], 1, 1);
+        let navs = [stair, hall];
+        let links = WmoLinkFaces::new(vec![quad(10.0, 5.0), Vec::new()], vec![Vec::new(); 2]);
+        let (pverts, pinfo) = horizontal_portal(10.0, 5.0);
+        let infos = [pinfo];
+        let refs = [
+            WmoPortalRef {
+                portal: 0,
+                group: 1,
+                side: -1,
+            },
+            WmoPortalRef {
+                portal: 0,
+                group: 0,
+                side: 1,
+            },
+        ];
+        let portals = LinkPortals {
+            vertices: &pverts,
+            infos: &infos,
+            refs: &refs,
+        };
+        let probe = [0.0, 0.0, 10.1];
+        let hit = link_ray(&links, &navs, portals, probe, probe, false).map(|h| h.group);
+        assert_eq!(hit, Some(1), "the portal leg links the hall");
         assert_eq!(
-            link_down_ray(&tris, &bounds, &[], &navs, street, street, None),
+            link_ray(&links, &navs, LinkPortals::NONE, probe, probe, false),
+            None,
+            "without it the landing face is refused and the body reads outdoors"
+        );
+        // Down in the stairwell, under the portal plane, the cast never crosses it: its own floor.
+        let links = WmoLinkFaces::new(vec![quad(0.0, 5.0), Vec::new()], vec![Vec::new(); 2]);
+        let low = [0.0, 0.0, 5.1];
+        let hit = link_ray(&links, &navs, portals, low, low, false).map(|h| h.group);
+        assert_eq!(hit, Some(0));
+    }
+
+    /// The Utgarde forge fire: it sits on a render-only `DETAIL` coal face (MOPY `0x24`) with nothing
+    /// under it, in an interior room. The walking set has no face there; the link set links it.
+    #[test]
+    fn a_link_takes_a_render_detail_face_the_walking_set_lacks() {
+        let room = nav(0, [-10.0, -10.0, 0.0], [10.0, 10.0, 50.0], 0, 0);
+        let coals = quad(11.5, 2.0);
+        let fire = [0.0, 0.0, 11.5];
+        let walking = WmoLinkFaces::new(vec![Vec::new()], vec![Vec::new()]);
+        assert_eq!(link_down_ray(&walking, &[room], fire, fire, None), None);
+        let links = WmoLinkFaces::new(vec![coals], vec![Vec::new()]);
+        assert_eq!(link_down_ray(&links, &[room], fire, fire, None), Some(0));
+        // Terrain strictly nearer than the coals still wins the column.
+        assert_eq!(
+            link_down_ray(&links, &[room], [0.0, 0.0, 12.0], fire, Some(11.8)),
             None
+        );
+    }
+
+    /// A ground-only `DETAIL` hit counts only when no interior-class face lies under the object,
+    /// however near it is (`0x7c2700`).
+    #[test]
+    fn a_link_prefers_any_interior_class_hit_over_a_nearer_ground_hit() {
+        let upper = nav(0, [-10.0, -10.0, 0.0], [10.0, 10.0, 50.0], 0, 0);
+        let lower = nav(0, [-10.0, -10.0, 0.0], [10.0, 10.0, 50.0], 0, 0);
+        let eye = [0.0, 0.0, 20.0];
+        let links = WmoLinkFaces::new(
+            vec![Vec::new(), quad(2.0, 5.0)],
+            vec![quad(19.0, 5.0), Vec::new()],
+        );
+        assert_eq!(
+            link_down_ray(&links, &[upper, lower], eye, eye, None),
+            Some(1)
+        );
+        let only_ground = WmoLinkFaces::new(vec![Vec::new(); 2], vec![quad(19.0, 5.0), Vec::new()]);
+        assert_eq!(
+            link_down_ray(&only_ground, &[upper, lower], eye, eye, None),
+            Some(0)
         );
     }
 
@@ -1047,9 +1332,16 @@ mod tests {
         // A camera 2 yd over the tunnel floor, no terrain: inside.
         assert_eq!(
             down_ray_pick(
-                &tris,
-                &[],
-                &[],
+                [
+                    FaceSet {
+                        tris: &tris,
+                        grids: &[],
+                    },
+                    FaceSet {
+                        tris: &[],
+                        grids: &[],
+                    },
+                ],
                 &[mine],
                 &[],
                 &[],
@@ -1063,9 +1355,16 @@ mod tests {
         // Hillside terrain at z=8 is above the eye, off the segment: the tunnel stays inside.
         assert_eq!(
             down_ray_pick(
-                &tris,
-                &[],
-                &[],
+                [
+                    FaceSet {
+                        tris: &tris,
+                        grids: &[],
+                    },
+                    FaceSet {
+                        tris: &[],
+                        grids: &[],
+                    },
+                ],
                 &[mine],
                 &[],
                 &[],
@@ -1079,9 +1378,16 @@ mod tests {
         // A camera 12 yd up over ground at z=8, above the tunnel floor: the terrain wins, outside.
         assert_eq!(
             down_ray_pick(
-                &tris,
-                &[],
-                &[],
+                [
+                    FaceSet {
+                        tris: &tris,
+                        grids: &[],
+                    },
+                    FaceSet {
+                        tris: &[],
+                        grids: &[],
+                    },
+                ],
                 &[mine],
                 &[],
                 &[],
@@ -1095,9 +1401,16 @@ mod tests {
         // Terrain exactly at the WMO floor keeps the WMO (the client's strict `<`).
         assert_eq!(
             down_ray_pick(
-                &tris,
-                &[],
-                &[],
+                [
+                    FaceSet {
+                        tris: &tris,
+                        grids: &[],
+                    },
+                    FaceSet {
+                        tris: &[],
+                        grids: &[],
+                    },
+                ],
                 &[mine],
                 &[],
                 &[],
@@ -1111,9 +1424,16 @@ mod tests {
         // Terrain just above the floor steals the column.
         assert_eq!(
             down_ray_pick(
-                &tris,
-                &[],
-                &[],
+                [
+                    FaceSet {
+                        tris: &tris,
+                        grids: &[],
+                    },
+                    FaceSet {
+                        tris: &[],
+                        grids: &[],
+                    },
+                ],
                 &[mine],
                 &[],
                 &[],
@@ -1126,99 +1446,80 @@ mod tests {
         );
     }
 
+    /// `down_ray_pick` with the walking set and the DETAIL set, no portals.
+    fn both_sets(
+        walk: &[Vec<[[f32; 3]; 3]>],
+        detail: &[Vec<[[f32; 3]; 3]>],
+        nav: &[WmoGroupNav],
+        eye: [f32; 3],
+        terrain_z: Option<f32>,
+    ) -> DownRaySeeds {
+        down_ray_pick(
+            [
+                FaceSet {
+                    tris: walk,
+                    grids: &benilla_assets::collision_tri_grids(walk),
+                },
+                FaceSet {
+                    tris: detail,
+                    grids: &benilla_assets::collision_tri_grids(detail),
+                },
+            ],
+            nav,
+            &[],
+            &[],
+            &[],
+            eye,
+            terrain_z,
+        )
+    }
+
     #[test]
-    fn camera_void_fallback_names_the_detail_floored_room() {
-        // The Deadmines pocket: an interior group floored only with DETAIL faces, which are in the
-        // camera-only set and not the walking set.
+    fn a_detail_floor_names_its_room() {
+        // The Deadmines pocket: an interior group floored only with DETAIL faces, which the walking
+        // set skips and the room search (`0x7d59b0`, ignore mask 0) does not.
         let pocket = nav(0, [-10.0, -10.0, 0.0], [10.0, 10.0, 12.0], 0, 0);
         let walk: [Vec<[[f32; 3]; 3]>; 1] = [Vec::new()];
         let detail = [quad(0.0, 10.0)];
-        // Legs A and B miss, no terrain below: Leg C names the room, a single root.
-        let s = down_ray_pick(
-            &walk,
-            &[],
-            &detail,
-            &[pocket],
-            &[],
-            &[],
-            &[],
-            [0.0, 0.0, 2.0],
-            None,
-        );
+        let s = both_sets(&walk, &detail, &[pocket], [0.0, 0.0, 2.0], None);
         assert_eq!(s.in_group, Some(0));
         assert_eq!(s.across, None);
-        // Terrain above the eye is off the segment: Leg C still fires.
+        // Terrain above the eye is off the segment.
         assert_eq!(
-            down_ray_pick(
-                &walk,
-                &[],
-                &detail,
-                &[pocket],
-                &[],
-                &[],
-                &[],
-                [0.0, 0.0, 2.0],
-                Some(8.0)
-            )
-            .in_group,
+            both_sets(&walk, &detail, &[pocket], [0.0, 0.0, 2.0], Some(8.0)).in_group,
             Some(0)
         );
     }
 
     #[test]
-    fn camera_void_fallback_defers_to_terrain_and_to_the_walking_leg() {
+    fn a_detail_face_races_the_terrain_and_the_walking_set_like_any_face() {
         let pocket = nav(0, [-10.0, -10.0, 0.0], [10.0, 10.0, 12.0], 0, 0);
         let detail = [quad(0.0, 10.0)];
-        // Any terrain at or below the eye keeps the client's outside verdict.
+        let none: [Vec<[[f32; 3]; 3]>; 1] = [Vec::new()];
+        // Terrain strictly nearer than the DETAIL floor is open ground: outside.
         assert_eq!(
-            down_ray_pick(
-                &[Vec::new()],
-                &[],
-                &detail,
-                &[pocket],
-                &[],
-                &[],
-                &[],
-                [0.0, 0.0, 2.0],
-                Some(1.9)
-            )
-            .in_group,
+            both_sets(&none, &detail, &[pocket], [0.0, 0.0, 2.0], Some(1.9)).in_group,
             None
         );
-        // A walking-leg answer, even a lower floor of another group, pre-empts Leg C.
+        // A DETAIL floor above the terrain keeps the room: Azjol-Nerub's Brood Pit rim and pit
+        // floor over the map's flat ground plane.
+        assert_eq!(
+            both_sets(&none, &detail, &[pocket], [0.0, 0.0, 2.0], Some(-5.0)).in_group,
+            Some(0)
+        );
+        // The nearest face wins whichever set holds it: the pocket's DETAIL floor over another
+        // group's lower walking floor.
         let hall = nav(0, [-30.0, -30.0, -5.0], [30.0, 30.0, 12.0], 0, 0);
         let walk = [Vec::new(), quad(-5.0, 30.0)];
         let det2: [Vec<[[f32; 3]; 3]>; 2] = [quad(0.0, 10.0), Vec::new()];
         assert_eq!(
-            down_ray_pick(
-                &walk,
-                &[],
-                &det2,
-                &[pocket, hall],
-                &[],
-                &[],
-                &[],
-                [0.0, 0.0, 2.0],
-                None
-            )
-            .in_group,
-            Some(1)
+            both_sets(&walk, &det2, &[pocket, hall], [0.0, 0.0, 2.0], None).in_group,
+            Some(0)
         );
-        // An EXTERIOR group's detail surface reads as outside, as in Leg A.
+        // An EXTERIOR group's DETAIL surface reads as outside, as any exterior winner does.
         let ext = nav(EXTERIOR, [-10.0, -10.0, 0.0], [10.0, 10.0, 12.0], 0, 0);
         assert_eq!(
-            down_ray_pick(
-                &[Vec::new()],
-                &[],
-                &detail,
-                &[ext],
-                &[],
-                &[],
-                &[],
-                [0.0, 0.0, 2.0],
-                None
-            )
-            .in_group,
+            both_sets(&none, &detail, &[ext], [0.0, 0.0, 2.0], None).in_group,
             None
         );
     }

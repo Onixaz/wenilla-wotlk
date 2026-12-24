@@ -10,7 +10,7 @@ use benilla_ui::script::{
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
-use super::entries::{self, CombatLogClock, FlagInputs, NewEntry, PendingEntries};
+use super::entries::{self, FlagInputs, NewEntry};
 use crate::combat_text::{
     damage_color, miss_word, CombatTextSpawn, DamageSource, DamageTextGates, COLOR_PET_MELEE_ORANGE,
 };
@@ -19,7 +19,7 @@ use crate::net::{GuidIndex, NetCommands, ObjectStore, Reputations, SelfGuid};
 use crate::target::ring::Factions;
 use crate::ui_action::Spells;
 use crate::ui_party::GroupState;
-use crate::ui_unit::{CombatTextEvent, UnitCombatFeedback};
+use crate::ui_unit::CombatText;
 
 /// `Attributes & 0x180`: the spell is neither displayed nor logged.
 const ATTR_NOT_LOGGED: u32 = 0x180;
@@ -90,6 +90,8 @@ pub(crate) struct LogCtx<'w, 's> {
     reputations: Res<'w, Reputations>,
     selection: Option<Res<'w, crate::target::Selection>>,
     script: Option<NonSend<'w, UiScript>>,
+    /// The client's combat log, whose combat-text unit the centre text reads.
+    log: Option<Res<'w, super::store::CombatLog>>,
     spell_mods: Option<Res<'w, crate::spell::SpellModifiers>>,
     enchants: Option<Res<'w, crate::items::Enchants>>,
     objects: Option<Res<'w, crate::go_templates::GameObjectTemplates>>,
@@ -128,9 +130,12 @@ impl LogCtx<'_, '_> {
         self.store(guid).is_some_and(ObjectStore::is_unit)
     }
 
-    /// The combat-text unit (`0x74d430`): the player.
+    /// The combat-text unit (`0x74d430`): the guid `CombatTextSetActiveUnit` last named, the
+    /// player or its vehicle; none before Blizzard_CombatText names one.
     fn is_text_unit(&self, guid: u64) -> bool {
-        self.me() == Some(guid)
+        self.log
+            .as_ref()
+            .is_some_and(|l| l.store.text_unit() == guid)
     }
 
     /// The name by GUID: the name now, or empty while it is asked.
@@ -141,7 +146,7 @@ impl LogCtx<'_, '_> {
             .to_owned()
     }
 
-    fn flag_inputs(&self) -> FlagInputs<'_> {
+    pub(super) fn flag_inputs(&self) -> FlagInputs<'_> {
         FlagInputs {
             me: self.me(),
             group: &self.group,
@@ -207,29 +212,16 @@ impl LogCtx<'_, '_> {
 /// The write side: the entry queue, its clock and every event a producer fires.
 #[derive(SystemParam)]
 pub(crate) struct LogOut<'w> {
-    pending: ResMut<'w, PendingEntries>,
-    clock: Res<'w, CombatLogClock>,
     backdate: Res<'w, super::entries::CombatLogBackdate>,
-    time: Option<Res<'w, Time<bevy::time::Real>>>,
     gates: Res<'w, DamageTextGates>,
     text: MessageWriter<'w, CombatTextSpawn>,
-    feedback: MessageWriter<'w, UnitCombatFeedback>,
-    center: MessageWriter<'w, CombatTextEvent>,
-    pub(crate) chat: ResMut<'w, crate::ui_chat::ChatLog>,
+    pub(crate) chat: ResMut<'w, crate::ui_script::live::UiEvents>,
 }
 
 impl LogOut<'_> {
-    /// The entry's time: now, less a batched entry's offset.
-    fn now_ms(&self) -> u64 {
-        let now = self
-            .time
-            .as_ref()
-            .map_or(0, |t| t.elapsed().as_millis() as u64);
-        now.saturating_add_signed(-i64::from(self.backdate.0))
-    }
-
+    /// The combat-text send (`0x74d460`-`0x74d550`): `COMBAT_TEXT_UPDATE` at this step.
     fn center(&mut self, message_type: &'static str, args: Vec<ScriptValue>) {
-        self.center.write(CombatTextEvent { message_type, args });
+        CombatText { message_type, args }.fire(&mut self.chat);
     }
 }
 
@@ -267,22 +259,20 @@ impl Log<'_, '_> {
             name: rec.map(|d| d.name.clone()),
             school: rec.map_or(0, |d| d.school_mask),
         });
-        let now = (self.out.now_ms(), *self.out.clock);
-        let inputs = self.ctx.flag_inputs();
-        let ctx = &self.ctx;
-        self.out.pending.queue(
-            NewEntry {
-                event,
-                source,
-                dest,
-                spell,
-                hide_source,
-                info,
-            },
-            now,
-            &inputs,
-            |g| ctx.store(g),
-        );
+        // The entry's allocation, naming and queue run at this step, in turn with the events
+        // around it (`0x750400`, `0x74ff20`).
+        let new = NewEntry {
+            event,
+            source,
+            dest,
+            spell,
+            hide_source,
+            info,
+            backdate_ms: self.out.backdate.0,
+        };
+        self.out
+            .chat
+            .world(move |world| super::store::queue(world, new));
     }
 
     /// The spell's record when it logs (`Attributes & 0x180` clear and named).
@@ -302,46 +292,23 @@ impl Log<'_, '_> {
         }
     }
 
-    /// The `UNIT_COMBAT` signal (`0x5132c0`): the descriptor by the amount's sign and the flags.
-    fn unit_combat(&mut self, guid: u64, action: &'static str, amount: i32, school: u32, f: u32) {
-        let flags = if amount <= 0 {
-            if f & 0x20 != 0 {
-                "ABSORB"
-            } else if f & 0x2000 != 0 {
-                "BLOCK"
-            } else if f & 0x80 != 0 {
-                "RESIST"
-            } else {
-                ""
-            }
-        } else if f & 0x200 != 0 {
-            "CRITICAL"
-        } else if f & 0x10000 != 0 {
-            "GLANCING"
-        } else if f & 0x20000 != 0 {
-            "CRUSHING"
-        } else {
-            ""
-        };
-        self.out.feedback.write(UnitCombatFeedback {
-            guid,
-            action,
-            flags,
-            amount,
-            school,
-        });
+    /// A hit's plate feedback (`0x715d60`): the unit's plate name red for 5 s, if it holds a plate.
+    fn plate_feedback(&mut self, guid: u64) {
+        self.out
+            .chat
+            .write(move |script| script.nameplate_damage_feedback(guid));
     }
 
-    /// The spell-miss feedback (`0x513410`): the miss word, no amount, physical school.
+    /// The `UNIT_COMBAT` signal (`0x5132c0`), at this step.
+    fn unit_combat(&mut self, guid: u64, action: &'static str, amount: i32, school: u32, f: u32) {
+        crate::ui_unit::signal_unit_combat(&mut self.out.chat, guid, action, amount, school, f);
+    }
+
+    /// The spell-miss feedback (`0x513410`): the miss word, no amount, physical school, no
+    /// descriptor; a code past 11 signals nothing.
     pub(crate) fn miss_feedback(&mut self, guid: u64, code: u8) {
         if let Some(action) = miss_action(code) {
-            self.out.feedback.write(UnitCombatFeedback {
-                guid,
-                action,
-                flags: "",
-                amount: 0,
-                school: 1,
-            });
+            self.unit_combat(guid, action, 0, 1, 0);
         }
     }
 
@@ -572,6 +539,10 @@ impl Log<'_, '_> {
         else {
             return;
         };
+        // A hit on a streamed unit reddens its plate ahead of the entry (`0x751c94`-`0x751cc2`).
+        if damage != 0 && self.ctx.unit(dest) {
+            self.plate_feedback(dest);
+        }
         if damage != 0 {
             let event = if periodic {
                 CombatLogEvent::SpellPeriodicDamage
@@ -812,14 +783,16 @@ impl Log<'_, '_> {
     /// The environmental entry (`0x751150`) behind `SMSG_ENVIRONMENTALDAMAGELOG` (`0x755270`): a
     /// streamed unit, some amount, a known type.
     pub(crate) fn environmental(&mut self, e: &benilla_protocol::messages::EnvironmentalDamageLog) {
+        if !self.ctx.unit(e.victim) || (e.damage == 0 && e.absorb == 0 && e.resist == 0) {
+            return;
+        }
+        // The victim's plate reddens for any type, ahead of the school read (`0x75118e`, `0x7511b2`).
+        self.plate_feedback(e.victim);
         // `0xa2d394`: fatigue, drowning and falling are physical, lava and fire fire, slime nature.
         const SCHOOLS: [u32; 6] = [0, 0, 0, 2, 3, 2];
         let Some(&shift) = SCHOOLS.get(usize::from(e.damage_type)) else {
             return;
         };
-        if !self.ctx.unit(e.victim) || (e.damage == 0 && e.absorb == 0 && e.resist == 0) {
-            return;
-        }
         let school = 1 << shift;
         let (damage, absorbed, resisted) = (e.damage as i32, e.absorb as i32, e.resist as i32);
         self.queue(
@@ -1211,13 +1184,21 @@ impl Log<'_, '_> {
     }
 
     /// `SMSG_DESTROY_OBJECT`'s death byte (`0x4d7661`-`0x4d7682`): a unit still above 0 health
-    /// dies before it goes, which logs its death.
-    pub(crate) fn destroyed_on_death(&mut self, guid: u64) {
-        let alive = self
+    /// dies before it goes (`0x729220`): a party member's line (`0x72923a`), then its death logs in
+    /// the death anim behind its seated gate (`0x729277`-`0x729299`).
+    pub(crate) fn destroyed_on_death(&mut self, guid: u64, seated: bool) {
+        let Some(flags2) = self
             .ctx
             .store(guid)
-            .is_some_and(|s| s.is_unit() && s.0.unit_health().unwrap_or(0) > 0);
-        if alive {
+            .filter(|s| s.is_unit() && s.0.unit_health().unwrap_or(0) > 0)
+            .map(|s| s.0.unit_flags2())
+        else {
+            return;
+        };
+        self.out
+            .chat
+            .world(move |world| crate::death::party_member_died(world, guid));
+        if crate::death::runs_death_anim(seated, flags2) {
             self.unit_dead(guid);
         }
     }
@@ -1227,6 +1208,7 @@ impl Log<'_, '_> {
     /// and a gas cloud dissipates.
     pub(crate) fn unit_dead(&mut self, guid: u64) {
         let Some(store) = self.ctx.store(guid) else {
+            debug!("combat_log: {guid:#x}'s death has no unit to log");
             return;
         };
         let is_player =
@@ -1236,6 +1218,10 @@ impl Log<'_, '_> {
             .object_entry()
             .and_then(|e| self.ctx.names.creature_record(e));
         if !is_player && record.is_none_or(|r| r.type_flags & 0x400 != 0) {
+            debug!(
+                "combat_log: {guid:#x}'s death is not logged (record {:?})",
+                record.map(|r| r.type_flags)
+            );
             return;
         }
         // 12340 tests the summon slot only when the spell lookup fails (`0x752f3e`), so a summon

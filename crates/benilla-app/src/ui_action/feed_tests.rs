@@ -1,15 +1,15 @@
-//! [`super::feed::feed_actions`] as a registered system through a real Lua VM. Not
-//! `run_system_once`: the feed's memory is a `Local`, which that helper rebuilds per call.
+//! The error lines through a real Lua VM: a cast
+//! refusal's display ([`super::show_refusal`]) and a handler's line in its turn.
 
 use std::collections::HashMap;
 
 use benilla_formats::{ItemDisplay, ItemDisplayCatalog};
 use benilla_protocol::messages::{ActionButton, ItemSpellEntry, ACTION_KIND_ITEM};
+use benilla_ui::messages::MsgKind;
 use benilla_ui::script::UiScript;
 use bevy::prelude::*;
 
-use super::feed::{feed_actions, MISSING_ITEM_ICON};
-use super::{CastErrors, MountErrors, PetTameFailures, PlayerActions, UiErrorKeys, UiErrorTexts};
+use super::{CastFail, PlayerActions, TextSink};
 use crate::entities::ItemDisplays;
 use crate::items::{test_template, Items};
 use crate::net::{ClientCommand, NetCommands};
@@ -18,16 +18,16 @@ use crate::net::{ClientCommand, NetCommands};
 /// slot 83, the Battle Stance page.
 const JERKY: u32 = 117;
 const JERKY_SLOT: u8 = 83;
-const JERKY_ACTION: u32 = JERKY_SLOT as u32 + 1;
 /// Tough Jerky's display id and its `ItemDisplayInfo.dbc` icon.
 const JERKY_DISPLAY: u32 = 2473;
 const JERKY_ICON: &str = "Interface\\Icons\\INV_Misc_Food_16";
 
-/// The feed with the food button on the bar and a cold template cache, as at login.
+/// The feed with the food button on the bar and a cold template cache, as at login: the error
+/// drains' rig.
 fn app_with_food_on_the_bar() -> (App, crossbeam_channel::Receiver<ClientCommand>) {
     let (tx, rx) = crossbeam_channel::unbounded();
     let mut app = App::new();
-    let mut actions = PlayerActions::default();
+    let mut actions = crate::ui_action::ActionSlots::default();
     actions.buttons.insert(
         JERKY_SLOT,
         ActionButton {
@@ -48,115 +48,16 @@ fn app_with_food_on_the_bar() -> (App, crossbeam_channel::Receiver<ClientCommand
     )]);
 
     app.insert_resource(actions)
+        .init_resource::<PlayerActions>()
         .init_resource::<Items>()
         .init_resource::<crate::net::GuidIndex>()
-        .init_resource::<CastErrors>()
-        .init_resource::<MountErrors>()
-        .init_resource::<PetTameFailures>()
-        .init_resource::<UiErrorKeys>()
-        .init_resource::<UiErrorTexts>()
-        // The cast-failure combat-log line rides the same drain.
         .init_resource::<crate::ui_chat::ChatLog>()
-        .init_resource::<crate::sound::MessageSounds>()
         .insert_resource(ItemDisplays::icons_for_tests(
             ItemDisplayCatalog::from_displays(displays),
         ))
         .insert_resource(NetCommands(tx));
     app.insert_non_send_resource(UiScript::new().unwrap());
-    app.add_systems(Update, feed_actions);
     (app, rx)
-}
-
-/// The food button's `GetActionTexture`, as `ActionButton_Update` reads it
-/// (`ActionButton.lua:157`); a nil hides the icon.
-fn fed_texture(app: &mut App) -> Option<String> {
-    app.world_mut()
-        .non_send_resource::<UiScript>()
-        .eval::<Option<String>>(&format!("return GetActionTexture({JERKY_ACTION})"))
-        .unwrap()
-}
-
-/// The food button's `IsConsumableAction`, the count gate in `ActionButton_UpdateCount`
-/// (`ActionButton.lua:287`): 1 or nil.
-fn fed_consumable(app: &mut App) -> Option<i64> {
-    app.world_mut()
-        .non_send_resource::<UiScript>()
-        .eval::<Option<i64>>(&format!("return IsConsumableAction({JERKY_ACTION})"))
-        .unwrap()
-}
-
-/// The first resolve asks for the template and shows the placeholder; the answer re-resolves.
-#[test]
-fn a_landed_item_template_redisplays_the_action_slot() {
-    let (mut app, rx) = app_with_food_on_the_bar();
-
-    app.update();
-    assert_eq!(
-        fed_texture(&mut app).as_deref(),
-        Some(MISSING_ITEM_ICON),
-        "the first resolve of a cold entry IS the ask, so it can only show the reference's own \
-         placeholder — and never nil, since ref FrameXML HIDES the icon on a nil texture"
-    );
-    assert!(
-        rx.try_iter()
-            .any(|c| matches!(c, ClientCommand::ItemQuery { entry, .. } if entry == JERKY)),
-        "…and it must have asked the server for the template"
-    );
-
-    let mut info = test_template("Tough Jerky");
-    info.display_info_id = JERKY_DISPLAY;
-    app.world_mut()
-        .resource_mut::<Items>()
-        .insert_template(JERKY, Some(info));
-
-    app.update();
-    assert_eq!(
-        fed_texture(&mut app).as_deref(),
-        Some(JERKY_ICON),
-        "the landed template redisplays the slot — the fresh character's food loses its question mark"
-    );
-}
-
-/// `IsConsumableAction` reads only the item template, so it rides the icon's push: the
-/// `ACTIONBAR_SLOT_CHANGED` repaint reads both.
-#[test]
-fn a_landed_item_template_also_lands_the_consumable_gate() {
-    let (mut app, _rx) = app_with_food_on_the_bar();
-
-    app.update();
-    assert_eq!(
-        fed_consumable(&mut app),
-        None,
-        "a cold template cannot answer the gate — the ask is still in flight"
-    );
-
-    // Tough Jerky's row (vmangos `item_template` 117): one ON_USE block, spell 433, charges -1.
-    let mut info = test_template("Tough Jerky");
-    info.display_info_id = JERKY_DISPLAY;
-    info.spells = vec![ItemSpellEntry {
-        index: 0,
-        spell_id: 433,
-        trigger: 0,
-        charges: -1,
-        cooldown_ms: -1,
-        category: 0,
-        category_cooldown_ms: -1,
-    }];
-    app.world_mut()
-        .resource_mut::<Items>()
-        .insert_template(JERKY, Some(info));
-
-    app.update();
-    assert_eq!(
-        fed_texture(&mut app).as_deref(),
-        Some(JERKY_ICON),
-        "the icon lands (the control — this half never broke)"
-    );
-    assert_eq!(
-        fed_consumable(&mut app),
-        Some(1),
-        "…and the gate lands with it, on the same push, so the repaint that follows paints a count"
-    );
 }
 
 /// `IsConsumableAction`'s two clauses; the item class is neither.
@@ -203,172 +104,7 @@ fn is_consumable_is_ammo_thrown_or_a_negative_charge_use_block() {
     assert!(!proc_item.is_consumable());
 }
 
-#[test]
-fn a_quiet_frame_after_the_answer_re_resolves_nothing() {
-    let (mut app, _rx) = app_with_food_on_the_bar();
-    app.update();
-    let mut info = test_template("Tough Jerky");
-    info.display_info_id = JERKY_DISPLAY;
-    app.world_mut()
-        .resource_mut::<Items>()
-        .insert_template(JERKY, Some(info));
-    app.update();
-
-    let before = app.world().resource::<Items>().template_epoch();
-    app.update();
-    assert_eq!(
-        app.world().resource::<Items>().template_epoch(),
-        before,
-        "an idle frame lands no template, so the gate stays shut"
-    );
-    assert_eq!(
-        fed_texture(&mut app).as_deref(),
-        Some(JERKY_ICON),
-        "…and the fed icon is unchanged"
-    );
-}
-
-/// A negative answer advances the epoch once and keeps the placeholder.
-#[test]
-fn an_unknown_entry_answers_once_and_settles() {
-    let (mut app, _rx) = app_with_food_on_the_bar();
-    app.update();
-    app.world_mut()
-        .resource_mut::<Items>()
-        .insert_template(JERKY, None);
-    app.update();
-
-    assert_eq!(
-        fed_texture(&mut app).as_deref(),
-        Some(MISSING_ITEM_ICON),
-        "an unknown entry has no display, which is the resolver's OTHER route to the placeholder"
-    );
-    assert!(
-        app.world()
-            .resource::<Items>()
-            .template_answered_unknown(JERKY),
-        "the negative is cached — the feed must not re-ask on the next resolve"
-    );
-}
-
-/// `GetActionTexture`'s macro arm shows the macro's own icon, never the bound spell's; the
-/// macro-table generation, beside `dirty` and the template epoch, re-resolves it.
-#[test]
-fn a_macro_slot_shows_the_macros_own_icon_and_follows_an_edit() {
-    use benilla_protocol::messages::ACTION_KIND_MACRO;
-    use benilla_ui::script::{MacroState, MacroView};
-
-    const SLOT: u8 = 0;
-    const ACTION: u32 = 1;
-    let (tx, _rx) = crossbeam_channel::unbounded();
-    let mut app = App::new();
-    let mut actions = PlayerActions::default();
-    actions.buttons.insert(
-        SLOT,
-        ActionButton {
-            slot: SLOT,
-            action: 1, // macro index 1
-            kind: ACTION_KIND_MACRO,
-        },
-    );
-    actions.dirty = true;
-    app.insert_resource(actions)
-        .init_resource::<Items>()
-        .init_resource::<crate::net::GuidIndex>()
-        .init_resource::<CastErrors>()
-        .init_resource::<MountErrors>()
-        .init_resource::<PetTameFailures>()
-        .init_resource::<UiErrorKeys>()
-        .init_resource::<UiErrorTexts>()
-        // The cast-failure combat-log line rides the same drain.
-        .init_resource::<crate::ui_chat::ChatLog>()
-        .init_resource::<crate::sound::MessageSounds>()
-        .insert_resource(NetCommands(tx));
-    let mut script = UiScript::new().unwrap();
-    script.set_macros(MacroState {
-        account: vec![MacroView {
-            name: "Ambush".into(),
-            texture: Some("Interface\\Icons\\Ability_Ambush".into()),
-            // The bound spell is not what the icon shows.
-            body: "/cast Ambush".into(),
-        }],
-        character: Vec::new(),
-    });
-    app.insert_non_send_resource(script);
-    app.add_systems(Update, feed_actions);
-
-    app.update();
-    let icon = |app: &mut App| {
-        app.world_mut()
-            .non_send_resource::<UiScript>()
-            .eval::<Option<String>>(&format!("return GetActionTexture({ACTION})"))
-            .unwrap()
-    };
-    assert_eq!(
-        icon(&mut app).as_deref(),
-        Some("Interface\\Icons\\Ability_Ambush"),
-        "the MACRO's own icon"
-    );
-
-    app.world_mut()
-        .non_send_resource_mut::<UiScript>()
-        .run(r#"EditMacro(1, nil, "Interface\\Icons\\Spell_Fire_FlameBolt")"#)
-        .unwrap();
-    assert!(
-        !app.world().resource::<PlayerActions>().dirty,
-        "the precondition: the bar table is UNtouched by a macro edit"
-    );
-
-    app.update();
-    assert_eq!(
-        icon(&mut app).as_deref(),
-        Some("Interface\\Icons\\Spell_Fire_FlameBolt"),
-        "the generation gate re-resolved the slot"
-    );
-
-    // A rename leaves the slot's texture, kind and id unchanged, so a value diff alone would
-    // fire nothing; the feed must re-fire the slot anyway.
-    let events = |app: &mut App| {
-        app.world_mut()
-            .non_send_resource::<UiScript>()
-            .eval::<i64>("return BENILLA_TEST_SLOT_EVENTS or 0")
-            .unwrap()
-    };
-    app.world_mut()
-        .non_send_resource_mut::<UiScript>()
-        .run(
-            r#"
-            local f = CreateFrame("Frame")
-            f:RegisterEvent("ACTIONBAR_SLOT_CHANGED")
-            f:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9)
-                if arg1 == 1 then BENILLA_TEST_SLOT_EVENTS = (BENILLA_TEST_SLOT_EVENTS or 0) + 1 end
-            end)
-            EditMacro(1, "Shadowstep", nil)
-            "#,
-        )
-        .unwrap();
-    app.update();
-    assert_eq!(
-        events(&mut app),
-        1,
-        "a rename re-fires ACTIONBAR_SLOT_CHANGED for the slot"
-    );
-    assert_eq!(
-        app.world_mut()
-            .non_send_resource::<UiScript>()
-            .eval::<Option<String>>(&format!("return GetActionText({ACTION})"))
-            .unwrap()
-            .as_deref(),
-        Some("Shadowstep"),
-        "and the repaint reads the new name"
-    );
-    // A frame with nothing moved fires nothing more.
-    app.update();
-    assert_eq!(events(&mut app), 1);
-}
-
-/// `UiErrorTexts` end to end into the stock `UIErrorsFrame`: an `SMSG_NOTIFICATION` draws red,
-/// an `SMSG_AREA_TRIGGER_MESSAGE` yellow.
+/// A resolved line ([`TextSink`]) end to end into the stock `UIErrorsFrame`, in the handler's turn: an `SMSG_NOTIFICATION` draws red, an `SMSG_AREA_TRIGGER_MESSAGE` yellow.
 #[test]
 fn pre_resolved_lines_land_on_the_errors_frame_in_the_arms_colour() {
     benilla_formats::wow_data_or_skip!();
@@ -385,16 +121,15 @@ fn pre_resolved_lines_land_on_the_errors_frame_in_the_arms_colour() {
         }
     }
 
-    // What the net drain queues for one `.gm on`, plus a refused portal.
-    let mut texts = app.world_mut().resource_mut::<UiErrorTexts>();
-    texts.error("GM mode is ON".to_string());
-    texts.info("You must be at least level 58 to enter.".to_string());
-    app.update();
-
-    assert!(
-        app.world().resource::<UiErrorTexts>().0.is_empty(),
-        "the feed drains the queue"
+    // What the handlers show for one `.gm on`, plus a refused portal, fired in their turn.
+    let mut ui = crate::ui_script::live::UiEvents::default();
+    ui.text_line(MsgKind::Error, "GM mode is ON".to_string());
+    ui.text_line(
+        MsgKind::Info,
+        "You must be at least level 58 to enter.".to_string(),
     );
+    app.insert_resource(ui);
+    crate::ui_script::live::fire_handler_events(app.world_mut());
 
     let mut script = app.world_mut().non_send_resource_mut::<UiScript>();
     assert!(
@@ -437,27 +172,23 @@ fn pre_resolved_lines_land_on_the_errors_frame_in_the_arms_colour() {
 /// spell, so only the caster differs.
 #[test]
 fn a_pets_refused_cast_writes_no_combat_log_line() {
-    use crate::ui_action::{CastFail, Caster, Spells};
+    use crate::ui_action::{Caster, Spells};
     use benilla_formats::{SpellCatalog, SpellDisplay};
 
     const GROWL: u32 = 2649;
 
     let (tx, _rx) = crossbeam_channel::unbounded();
     let mut app = App::new();
-    let mut errors = CastErrors::default();
     // 0x5f ROOTED has a string on both tables, so neither entry drops for want of one.
-    errors.0.push(CastFail {
-        spell_id: GROWL,
-        reason: 0x5F,
-        arg: None,
-        arg2: None,
-        caster: Caster::Player,
-        redisplay: false,
-    });
-    errors.push_pet(GROWL, 0x5F, None);
+    let errors = [
+        CastFail::local(GROWL, 0x5F),
+        CastFail {
+            caster: Caster::Pet,
+            ..CastFail::local(GROWL, 0x5F)
+        },
+    ];
 
     app.insert_resource(PlayerActions::default())
-        .insert_resource(errors)
         .insert_resource(Spells {
             catalog: SpellCatalog::from_displays(HashMap::from([(
                 GROWL,
@@ -470,27 +201,21 @@ fn a_pets_refused_cast_writes_no_combat_log_line() {
         })
         .init_resource::<Items>()
         .init_resource::<crate::net::GuidIndex>()
-        .init_resource::<MountErrors>()
-        .init_resource::<PetTameFailures>()
-        .init_resource::<UiErrorKeys>()
-        .init_resource::<UiErrorTexts>()
         .init_resource::<crate::ui_chat::ChatLog>()
-        .init_resource::<crate::sound::MessageSounds>()
-        .add_message::<crate::combat_log::SpellCastFailedLog>()
+        .init_resource::<crate::ui_action::cast_refusal::FailuresLogged>()
         .insert_resource(NetCommands(tx));
     let script = UiScript::new().unwrap();
     // Only what the log entry needs; the red line's text has its own tests.
     script.run(r#"SPELL_FAILED_ROOTED = "A reason";"#).unwrap();
     app.insert_non_send_resource(script);
-    app.add_systems(Update, feed_actions);
-    app.update();
+    show_all(&mut app, errors);
 
-    let logged: Vec<(u32, String)> = app
-        .world_mut()
-        .resource_mut::<Messages<crate::combat_log::SpellCastFailedLog>>()
-        .drain()
-        .map(|f| (f.spell_id, f.reason))
-        .collect();
+    let logged = std::mem::take(
+        &mut app
+            .world_mut()
+            .resource_mut::<crate::ui_action::cast_refusal::FailuresLogged>()
+            .0,
+    );
     assert_eq!(
         logged,
         [(GROWL, "A reason".to_string())],
@@ -498,11 +223,69 @@ fn a_pets_refused_cast_writes_no_combat_log_line() {
     );
 }
 
+/// A custom refusal (wire 172) shows the row its word names and, unlike a plain refusal, writes
+/// no combat log line: the player's handler sets its shown flag (`0x808537`).
+#[test]
+fn a_custom_refusal_shows_its_row_and_is_not_logged() {
+    use crate::ui_action::cast_fail::CUSTOM_ERROR;
+    use crate::ui_action::Spells;
+
+    const FIRE_NOVA: u32 = 61657;
+
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let mut app = App::new();
+    let errors = [
+        CastFail {
+            arg: Some(83),
+            ..CastFail::local(FIRE_NOVA, CUSTOM_ERROR)
+        },
+        CastFail::local(FIRE_NOVA, 0x5F),
+    ];
+
+    app.insert_resource(PlayerActions::default())
+        .insert_resource(Spells::empty_for_tests())
+        .init_resource::<Items>()
+        .init_resource::<crate::net::GuidIndex>()
+        .init_resource::<crate::ui_chat::ChatLog>()
+        .init_resource::<crate::ui_action::cast_refusal::FailuresLogged>()
+        .insert_resource(NetCommands(tx));
+    let script = UiScript::new().unwrap();
+    script
+        .run(
+            r#"SPELL_FAILED_CUSTOM_ERROR_83 = "A fire totem line"
+               SPELL_FAILED_ROOTED = "A reason"
+               BENILLA_TEST_LINES = {}
+               local f = CreateFrame("Frame")
+               f:RegisterEvent("UI_ERROR_MESSAGE")
+               f:SetScript("OnEvent", function(self, event, arg1)
+                   table.insert(BENILLA_TEST_LINES, arg1)
+               end)"#,
+        )
+        .unwrap();
+    app.insert_non_send_resource(script);
+    show_all(&mut app, errors);
+
+    let shown = app
+        .world()
+        .non_send_resource::<UiScript>()
+        .eval::<String>("return table.concat(BENILLA_TEST_LINES, '|')")
+        .unwrap();
+    assert_eq!(shown, "A fire totem line|A reason", "each shows once");
+    let logged: Vec<String> = app
+        .world_mut()
+        .resource_mut::<crate::ui_action::cast_refusal::FailuresLogged>()
+        .0
+        .drain(..)
+        .map(|(_, r)| r)
+        .collect();
+    assert_eq!(logged, ["A reason"], "only the plain refusal logs");
+}
+
 /// `0x808200`'s two-word arms: `NEED_MORE_ITEMS` (wire 55) names the item and the count, and
 /// `MIN_SKILL` (wire 150) the skill line and the value; the pet's table fills neither.
 #[test]
 fn need_more_items_and_min_skill_fill_both_argument_words() {
-    use crate::ui_action::{CastFail, Caster, Spells};
+    use crate::ui_action::{Caster, Spells};
     use benilla_formats::{SkillLineCatalog, SkillLineInfo};
 
     const PROSPECTING: u32 = 31252;
@@ -511,7 +294,6 @@ fn need_more_items_and_min_skill_fill_both_argument_words() {
 
     let (tx, _rx) = crossbeam_channel::unbounded();
     let mut app = App::new();
-    let mut errors = CastErrors::default();
     let fail = |reason, arg, arg2, caster| CastFail {
         spell_id: PROSPECTING,
         reason,
@@ -519,10 +301,13 @@ fn need_more_items_and_min_skill_fill_both_argument_words() {
         arg2: Some(arg2),
         caster,
         redisplay: false,
+        item: None,
     };
-    errors.0.push(fail(0x97, COPPER_ORE, 5, Caster::Player));
-    errors.0.push(fail(0x90, JEWELCRAFTING, 50, Caster::Player));
-    errors.0.push(fail(0x90, JEWELCRAFTING, 50, Caster::Pet));
+    let errors = [
+        fail(0x97, COPPER_ORE, 5, Caster::Player),
+        fail(0x90, JEWELCRAFTING, 50, Caster::Player),
+        fail(0x90, JEWELCRAFTING, 50, Caster::Pet),
+    ];
     let mut items = Items::default();
     items.insert_template(COPPER_ORE, Some(test_template("Copper Ore")));
     let lines = SkillLineCatalog::from_lines([(
@@ -539,20 +324,14 @@ fn need_more_items_and_min_skill_fill_both_argument_words() {
     )]);
 
     app.insert_resource(PlayerActions::default())
-        .insert_resource(errors)
         .insert_resource(Spells::empty_for_tests())
         .insert_resource(items)
         .insert_resource(crate::ui_spellbook::SkillLines {
             catalog: std::sync::Arc::new(lines),
         })
         .init_resource::<crate::net::GuidIndex>()
-        .init_resource::<MountErrors>()
-        .init_resource::<PetTameFailures>()
-        .init_resource::<UiErrorKeys>()
-        .init_resource::<UiErrorTexts>()
         .init_resource::<crate::ui_chat::ChatLog>()
-        .init_resource::<crate::sound::MessageSounds>()
-        .add_message::<crate::combat_log::SpellCastFailedLog>()
+        .init_resource::<crate::ui_action::cast_refusal::FailuresLogged>()
         .insert_resource(NetCommands(tx));
     let script = UiScript::new().unwrap();
     script
@@ -562,14 +341,14 @@ fn need_more_items_and_min_skill_fill_both_argument_words() {
         )
         .unwrap();
     app.insert_non_send_resource(script);
-    app.add_systems(Update, feed_actions);
-    app.update();
+    show_all(&mut app, errors);
 
     let logged: Vec<String> = app
         .world_mut()
-        .resource_mut::<Messages<crate::combat_log::SpellCastFailedLog>>()
-        .drain()
-        .map(|f| f.reason)
+        .resource_mut::<crate::ui_action::cast_refusal::FailuresLogged>()
+        .0
+        .drain(..)
+        .map(|(_, r)| r)
         .collect();
     assert_eq!(
         logged,
@@ -581,8 +360,85 @@ fn need_more_items_and_min_skill_fill_both_argument_words() {
     );
 }
 
+/// A reagent refusal naming an item not yet cached shows nothing at first and links its callback
+/// on the item's record (`0x8086d4` -> `0x7fea80`); the answer shows it, with no log line.
+#[test]
+fn a_refusal_naming_an_uncached_item_shows_when_the_answer_lands() {
+    use crate::ui_action::Spells;
+    use benilla_formats::{SpellCatalog, SpellDisplay};
+
+    const SMELT_COPPER: u32 = 2657;
+    const COPPER_ORE: u32 = 2770;
+
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let mut app = App::new();
+    let mut reagents = [(0, 0); 8];
+    reagents[0] = (COPPER_ORE, 1);
+    app.insert_resource(Spells {
+        catalog: SpellCatalog::from_displays(HashMap::from([(
+            SMELT_COPPER,
+            SpellDisplay {
+                name: "Smelt Copper".into(),
+                reagents,
+                ..Default::default()
+            },
+        )])),
+        ..Spells::empty_for_tests()
+    })
+    .init_resource::<Items>()
+    .init_resource::<crate::net::GuidIndex>()
+    .init_resource::<crate::ui_chat::ChatLog>()
+    .init_resource::<crate::ui_action::cast_refusal::FailuresLogged>()
+    .insert_resource(NetCommands(tx));
+    let script = UiScript::new().unwrap();
+    script
+        .run(
+            r#"SPELL_FAILED_REAGENTS = "Missing reagent: %s"
+               BENILLA_TEST_LINES = {}
+               local f = CreateFrame("Frame")
+               f:RegisterEvent("UI_ERROR_MESSAGE")
+               f:SetScript("OnEvent", function(_, _, t) table.insert(BENILLA_TEST_LINES, t) end)"#,
+        )
+        .unwrap();
+    app.insert_non_send_resource(script);
+    app.insert_non_send_resource(crate::items::RecordWaits::default());
+    let shown = |app: &App| {
+        app.world()
+            .non_send_resource::<UiScript>()
+            .eval::<String>("return table.concat(BENILLA_TEST_LINES, '|')")
+            .unwrap()
+    };
+
+    show_all(&mut app, [CastFail::local(SMELT_COPPER, 0x5c)]);
+    assert_eq!(shown(&app), "", "the first pass waits on the record");
+    let waits = app
+        .world_mut()
+        .non_send_resource_mut::<crate::items::RecordWaits>()
+        .take(COPPER_ORE);
+    let redisplay = CastFail::local(SMELT_COPPER, 0x5c).requeued();
+    assert_eq!(
+        waits,
+        [crate::items::RecordWait::CastFailure(redisplay)],
+        "the line waits on the ore's record"
+    );
+    // The answer lands and runs the record's callbacks, as the item template handler does.
+    app.world_mut()
+        .resource_mut::<Items>()
+        .insert_template(COPPER_ORE, Some(test_template("Copper Ore")));
+    super::show_refusal(app.world_mut(), redisplay);
+    assert_eq!(shown(&app), "Missing reagent: Copper Ore");
+    let logged = app
+        .world_mut()
+        .resource_mut::<crate::ui_action::cast_refusal::FailuresLogged>()
+        .0
+        .drain(..)
+        .count();
+    assert_eq!(logged, 0, "a redisplay is not logged");
+}
+
 /// The reference resolves `PETTAME_<reason>` first and passes the string to the error display as
-/// error id `0xee`, so `ERR_TAME_FAILED` ("%s.") prints the sentence, not the key.
+/// error id `0xee`, so `ERR_TAME_FAILED` ("%s.") prints the sentence, not the key; the line shows
+/// in the handler's turn.
 #[test]
 fn a_tame_failure_composes_the_reason_string_into_err_tame_failed() {
     let (mut app, _rx) = app_with_food_on_the_bar();
@@ -614,14 +470,8 @@ fn a_tame_failure_composes_the_reason_string_into_err_tame_failed() {
 
     // 9 is `PETTAME_TOOHIGHLEVEL`; 13, past the reference's switch (`0x800390`), takes the
     // default arm.
-    app.world_mut().resource_mut::<PetTameFailures>().0.push(9);
-    app.world_mut().resource_mut::<PetTameFailures>().0.push(13);
-    app.update();
-
-    assert!(
-        app.world().resource::<PetTameFailures>().0.is_empty(),
-        "the feed drains the queue"
-    );
+    show_tame(&mut app, 9);
+    show_tame(&mut app, 13);
     assert_eq!(
         line(&mut app, 1).as_deref(),
         Some("Creature is too high level for you to tame."),
@@ -633,12 +483,295 @@ fn a_tame_failure_composes_the_reason_string_into_err_tame_failed() {
         "out of range takes the default arm rather than showing nothing"
     );
 
-    // A reason whose `PETTAME_` string is not loaded shows nothing, not a bare ".".
-    app.world_mut().resource_mut::<PetTameFailures>().0.push(1);
-    app.update();
+    // A reason whose `PETTAME_` string is not loaded fills the key, as the VM's string lookup
+    // returns it (`0x819d40`).
+    show_tame(&mut app, 1);
     assert_eq!(
-        line(&mut app, 3),
-        None,
-        "an unresolvable reason shows nothing"
+        line(&mut app, 3).as_deref(),
+        Some("PETTAME_INVALIDCREATURE."),
+        "an unloaded reason string shows its key"
     );
+}
+
+/// 12340's arms read the wire's words, not our bags: 100 names the item its word names and its word `-2` shows message 0 (`0x80869a`, `0x8086b2`); 129 names its `ItemLimitCategory.dbc` row on message `0x272` (`0x8080b1`, `0x808a86`); 176 names the casting item off the record's caster (`0x808a0a`-`0x808a66`). Each logs the shown line.
+#[test]
+fn the_reagent_limit_and_glyph_arms_name_what_12340_names() {
+    use crate::ui_action::Spells;
+    use benilla_formats::{
+        ItemLimitCategory, ItemLimitCategoryCatalog, SpellCatalog, SpellDisplay,
+    };
+
+    const SMELT_COPPER: u32 = 2657;
+    const COPPER_ORE: u32 = 2770;
+    const TIN_ORE: u32 = 2771;
+    const GLYPH_SPELL: u32 = 56368;
+    const GLYPH_ITEM: u32 = 42739;
+    const GLYPH_GUID: u64 = 0x4000_0000_0000_0042;
+    const MANA_GEMS: u32 = 4;
+
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let mut app = App::new();
+    let mut reagents = [(0, 0); 8];
+    reagents[0] = (COPPER_ORE, 1);
+    let mut items = Items::default();
+    items.insert_template(COPPER_ORE, Some(test_template("Copper Ore")));
+    items.insert_template(TIN_ORE, Some(test_template("Tin Ore")));
+    items.insert_template(GLYPH_ITEM, Some(test_template("Glyph of Fireball")));
+    app.insert_resource(Spells {
+        catalog: SpellCatalog::from_displays(HashMap::from([
+            (
+                SMELT_COPPER,
+                SpellDisplay {
+                    name: "Smelt Copper".into(),
+                    reagents,
+                    ..Default::default()
+                },
+            ),
+            (
+                GLYPH_SPELL,
+                SpellDisplay {
+                    name: "Glyph of Fire".into(),
+                    ..Default::default()
+                },
+            ),
+        ])),
+        ..Spells::empty_for_tests()
+    })
+    .insert_resource(items)
+    .insert_resource(crate::ui_trade::ItemLimitCategories(
+        ItemLimitCategoryCatalog::from_rows([ItemLimitCategory {
+            id: MANA_GEMS,
+            name: "Mana Gem".into(),
+            quantity: 3,
+            flags: 0,
+        }]),
+    ))
+    .init_resource::<crate::net::GuidIndex>()
+    .init_resource::<crate::ui_chat::ChatLog>()
+    .init_resource::<crate::ui_action::cast_refusal::FailuresLogged>()
+    .insert_resource(NetCommands(tx));
+    // The glyph's item object: object and item bits, its template entry.
+    let glyph = app
+        .world_mut()
+        .spawn(crate::net::ObjectStore(
+            benilla_protocol::ObjectFields::from_pairs(&[
+                (benilla_protocol::field::FIELD_OBJECT_TYPE, 0x3),
+                (benilla_protocol::field::FIELD_OBJECT_ENTRY, GLYPH_ITEM),
+            ]),
+        ))
+        .id();
+    app.world_mut()
+        .resource_mut::<crate::net::GuidIndex>()
+        .0
+        .insert(GLYPH_GUID, glyph);
+    let script = UiScript::new().unwrap();
+    script
+        .run(
+            r#"SPELL_FAILED_REAGENTS = "Missing reagent: %s"
+               ERR_INV_FULL = "Inventory is full."
+               SPELL_FAILED_TOO_MANY_OF_ITEM = "Too many of that item already"
+               ERR_ITEM_MAX_LIMIT_CATEGORY_COUNT_EXCEEDED_IS = "You can only carry %d %s"
+               SPELL_FAILED_UNIQUE_GLYPH = "%s: That glyph is already inscribed."
+               BENILLA_TEST_LINES = {}
+               local f = CreateFrame("Frame")
+               f:RegisterEvent("UI_ERROR_MESSAGE")
+               f:SetScript("OnEvent", function(_, _, t) table.insert(BENILLA_TEST_LINES, t) end)"#,
+        )
+        .unwrap();
+    app.insert_non_send_resource(script);
+    let wire = |spell_id, reason, arg| CastFail {
+        arg,
+        ..CastFail::local(spell_id, reason)
+    };
+    show_all(
+        &mut app,
+        [
+            wire(SMELT_COPPER, 0x5c, Some(TIN_ORE)),
+            wire(SMELT_COPPER, 0x5c, Some(0xFFFF_FFFE)),
+            wire(SMELT_COPPER, 0x77, Some(MANA_GEMS)),
+            wire(SMELT_COPPER, 0x77, None),
+            CastFail {
+                item: Some(GLYPH_GUID),
+                ..CastFail::local(GLYPH_SPELL, 0xB6)
+            },
+        ],
+    );
+    let shown = app
+        .world()
+        .non_send_resource::<UiScript>()
+        .eval::<String>("return table.concat(BENILLA_TEST_LINES, '|')")
+        .unwrap();
+    assert_eq!(
+        shown,
+        [
+            "Missing reagent: Tin Ore",
+            "Inventory is full.",
+            "You can only carry 3 Mana Gem",
+            "Too many of that item already",
+            "Glyph of Fireball: That glyph is already inscribed.",
+        ]
+        .join("|")
+    );
+    let logged: Vec<String> = app
+        .world_mut()
+        .resource_mut::<crate::ui_action::cast_refusal::FailuresLogged>()
+        .0
+        .drain(..)
+        .map(|(_, r)| r)
+        .collect();
+    assert_eq!(
+        logged[1..3],
+        ["Inventory is full.", "You can only carry 3 Mana Gem"]
+    );
+}
+
+/// 29-31 name the class and mask the wire's two words carry, not the spell's (`0x8085dd`-`0x808613`); 54 the first class-6 subclass under `1 << word` (`0x80865d` -> `0x7fea30`).
+#[test]
+fn the_equipped_item_arms_name_the_wire_words() {
+    use crate::ui_action::Spells;
+    use benilla_formats::{SpellCatalog, SpellDisplay};
+
+    const SHOOT: u32 = 5019;
+    let data = benilla_formats::wow_data_or_skip!();
+    let mut chain = benilla_formats::open_chain(&data).expect("open chain");
+    let subs = benilla_formats::load_item_sub_classes(&mut chain).expect("ItemSubClass.dbc");
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let mut app = App::new();
+    app.insert_resource(Spells {
+        catalog: SpellCatalog::from_displays(HashMap::from([(
+            SHOOT,
+            SpellDisplay {
+                equipped_item_class: 2,
+                equipped_item_subclass_mask: 1 << 19,
+                ..Default::default()
+            },
+        )])),
+        ..Spells::empty_for_tests()
+    })
+    .insert_resource(crate::ui_items::ItemSubClasses(subs))
+    .init_resource::<Items>()
+    .init_resource::<crate::net::GuidIndex>()
+    .init_resource::<crate::ui_chat::ChatLog>()
+    .init_resource::<crate::ui_action::cast_refusal::FailuresLogged>()
+    .insert_resource(NetCommands(tx));
+    let script = UiScript::new().unwrap();
+    script
+        .run(
+            r#"SPELL_FAILED_EQUIPPED_ITEM_CLASS = "Must have a %s equipped"
+               SPELL_FAILED_NEED_EXOTIC_AMMO = "Requires exotic ammo: %s"
+               BENILLA_TEST_LINES = {}
+               local f = CreateFrame("Frame")
+               f:RegisterEvent("UI_ERROR_MESSAGE")
+               f:SetScript("OnEvent", function(_, _, t) table.insert(BENILLA_TEST_LINES, t) end)"#,
+        )
+        .unwrap();
+    app.insert_non_send_resource(script);
+    show_all(
+        &mut app,
+        [
+            CastFail::local(SHOOT, 0x19),
+            CastFail {
+                arg: Some(2),
+                arg2: Some(1 << 15),
+                ..CastFail::local(SHOOT, 0x19)
+            },
+            CastFail {
+                arg: Some(2),
+                ..CastFail::local(SHOOT, 0x31)
+            },
+        ],
+    );
+    let shown = app
+        .world()
+        .non_send_resource::<UiScript>()
+        .eval::<String>("return table.concat(BENILLA_TEST_LINES, '|')")
+        .unwrap();
+    assert_eq!(
+        shown,
+        "Must have a Wand equipped|Must have a Dagger equipped|Requires exotic ammo: Arrow"
+    );
+}
+
+/// The silent exit (`0x8086ff`): arm 4 with no player and a reagent not yet cached show no line and end the cast on `DONT_REPORT` (`0x808705` -> `0x8055c0`), `UNIT_SPELLCAST_FAILED_QUIET`; a shown line ends it on the wire's reason (`0x808b6c`).
+#[test]
+fn a_silent_exit_ends_the_cast_quietly() {
+    use crate::ui_action::Spells;
+    use crate::ui_cast::CastBarEdge;
+    use benilla_formats::{SpellCatalog, SpellDisplay};
+
+    const SMELT_COPPER: u32 = 2657;
+    const COPPER_ORE: u32 = 2770;
+    const ME: u64 = 0x11;
+
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let mut app = App::new();
+    let mut reagents = [(0, 0); 8];
+    reagents[0] = (COPPER_ORE, 1);
+    app.insert_resource(Spells {
+        catalog: SpellCatalog::from_displays(HashMap::from([(
+            SMELT_COPPER,
+            SpellDisplay {
+                reagents,
+                ..Default::default()
+            },
+        )])),
+        ..Spells::empty_for_tests()
+    })
+    .init_resource::<Items>()
+    .init_resource::<crate::net::GuidIndex>()
+    .init_resource::<crate::ui_chat::ChatLog>()
+    .init_resource::<crate::ui_script::live::UiEvents>()
+    .init_resource::<crate::ui_action::cast_refusal::FailuresLogged>()
+    .insert_resource(NetCommands(tx));
+    let script = UiScript::new().unwrap();
+    script
+        .run(
+            r#"ERR_SPELL_FAILED_ALREADY_AT_FULL_POWER_S = "You are already at full %s."
+               SPELL_FAILED_REAGENTS = "Missing reagent: %s"
+               SPELL_FAILED_ROOTED = "You are unable to move""#,
+        )
+        .unwrap();
+    app.insert_non_send_resource(script);
+    app.insert_non_send_resource(crate::items::RecordWaits::default());
+    let reasons: Vec<u8> = [0x02, 0x5c, 0x5F]
+        .into_iter()
+        .map(|reason| {
+            let fail = CastFail {
+                arg: (reason == 0x5c).then_some(COPPER_ORE),
+                ..CastFail::local(SMELT_COPPER, reason)
+            };
+            super::refuse_then_end(app.world_mut(), fail, ME, 1);
+            let edges = app
+                .world()
+                .resource::<crate::ui_script::live::UiEvents>()
+                .cast_edges();
+            app.world_mut()
+                .resource_mut::<crate::ui_script::live::UiEvents>()
+                .set_aside();
+            match edges.as_slice() {
+                [CastBarEdge::Failed { reason, .. }] => *reason,
+                other => panic!("one end, got {other:?}"),
+            }
+        })
+        .collect();
+    assert_eq!(reasons, [0x17, 0x17, 0x5F]);
+}
+
+/// Show each refusal as a press or a handler does, in order.
+fn show_all(app: &mut App, fails: impl IntoIterator<Item = CastFail>) {
+    for fail in fails {
+        super::show_refusal(app.world_mut(), fail);
+    }
+}
+
+/// `SMSG_PET_TAME_FAILURE`'s line in a handler's turn.
+fn show_tame(app: &mut App, reason: u8) {
+    let world = app.world_mut();
+    world.init_resource::<crate::ui_script::live::UiEvents>();
+    crate::ui_action::show_in_turn(
+        &mut world.resource_mut::<crate::ui_script::live::UiEvents>(),
+        "test",
+        crate::ui_pet::tame_failure_line(reason),
+    );
+    crate::ui_script::live::fire_handler_events(world);
 }

@@ -306,7 +306,7 @@ pub fn billboard_joint_palette(
     hosts: Query<&BillboardJointRig>,
     // A parked host (frozen off-frustum) is not re-faced but stays in the do-not-enter set.
     parked: Query<Has<crate::rig_anim::AnimParked>>,
-    mut joints: Query<(&Transform, &mut GlobalTransform), Without<WorldCamera>>,
+    mut joints: Query<(&Transform, &mut GlobalTransform), crate::view::SceneObject>,
     children: Query<&Children>,
 ) {
     let Ok(cam_tf) = cam.single() else {
@@ -416,6 +416,10 @@ pub(crate) fn face_billboards(
     time: Res<Time>,
     cam: Query<&GlobalTransform, With<WorldCamera>>,
     owners: Query<&GlobalTransform, (Without<WorldCamera>, Without<BillboardCard>)>,
+    (scene, mut bodies): (
+        crate::scene_draw::SceneShown,
+        Local<crate::scene_draw::BodyVerdicts>,
+    ),
     mut cards: Query<
         (
             Entity,
@@ -427,7 +431,7 @@ pub(crate) fn face_billboards(
             // This frame's draw verdict: the model `Visibility` authority runs in `Update`.
             Ref<Visibility>,
         ),
-        Without<WorldCamera>,
+        crate::view::SceneObject,
     >,
 ) {
     let Ok(cam_tf) = cam.single() else {
@@ -435,6 +439,8 @@ pub(crate) fn face_billboards(
     };
     let (fwd, right, up) = (*cam_tf.forward(), *cam_tf.right(), *cam_tf.up());
     let elapsed_ms = time.elapsed().as_millis() as u32;
+    bodies.begin();
+    let bodies = &*bodies;
     // Each card writes only itself and reads its owner's frame, so the ~7,700 of a city run on the
     // compute pool; an orphan's despawn goes through the parallel command queue.
     cards
@@ -448,6 +454,14 @@ pub(crate) fn face_billboards(
                         // GameObject card's verdict never reads it.
                         let hidden = *vis == Visibility::Hidden && card.gseq_attach_ms.is_some();
                         if hidden && !vis.is_changed() {
+                            return;
+                        }
+                        // A card of a model no view and no shadow map takes waits with its bones
+                        // (`0x821a20` turns the linked models' alone), and is placed on the frame
+                        // the cull takes the model again.
+                        if card.gseq_attach_ms.is_some()
+                            && !bodies.of(owner, || scene.judge(owner)).taken
+                        {
                             return;
                         }
                         let pivot = card.local_pivot;
@@ -531,11 +545,39 @@ pub struct BillboardPlugin;
 impl Plugin for BillboardPlugin {
     fn build(&self, app: &mut App) {
         // The set holds the ordering, so the particle and ribbon sims other plugins add get it too.
+        use crate::schedule::{SceneStep, SkyDraw};
+        use bevy::camera::visibility::VisibilitySystems;
         app.configure_sets(
             PostUpdate,
-            BillboardPlace
-                .after(bevy::transform::TransformSystems::Propagate)
-                .before(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
+            (
+                BillboardPlace
+                    // The scene render's animate (`0x821a20` at `0x79ac13`): the faced cards, the
+                    // effects on the joints, the camera-anchored sky.
+                    .in_set(crate::schedule::WorldWork::Scene)
+                    .after(bevy::transform::TransformSystems::Propagate)
+                    // The view's frustum (`0x984240` at `0x79a8d4`) and the scene's cull
+                    // (`0x79a790` at `0x79aa56`) come first in the scene render.
+                    .after(VisibilitySystems::UpdateFrusta)
+                    .before(crate::scene_draw::ViewFill),
+                (
+                    SceneStep::Pose,
+                    SceneStep::Effects,
+                    SceneStep::Sky,
+                    SceneStep::Draw,
+                )
+                    .chain()
+                    .in_set(BillboardPlace),
+                (
+                    SkyDraw::Stars,
+                    SkyDraw::Sun,
+                    SkyDraw::Moons,
+                    SkyDraw::Dome,
+                    SkyDraw::Clouds,
+                    SkyDraw::Skybox,
+                )
+                    .chain()
+                    .in_set(SceneStep::Sky),
+            ),
         )
         .add_systems(
             PostUpdate,
@@ -547,7 +589,7 @@ impl Plugin for BillboardPlugin {
                 face_billboards,
             )
                 .chain()
-                .in_set(BillboardPlace),
+                .in_set(SceneStep::Pose),
         );
     }
 }
@@ -907,7 +949,7 @@ mod tests {
             .world_mut()
             .spawn((
                 GlobalTransform::from_translation(Vec3::new(5.0, 0.0, 0.0)),
-                InheritedVisibility::VISIBLE,
+                Visibility::Inherited,
             ))
             .id();
         let info = BillboardInfo {
@@ -984,6 +1026,7 @@ mod tests {
                 ],
                 spine_bone: None,
                 head_bone: None,
+                wheel_bones: [None; 8],
             };
             let host = app
                 .world_mut()
@@ -1164,6 +1207,7 @@ mod tests {
             ],
             spine_bone: None,
             head_bone: None,
+            wheel_bones: [None; 8],
         };
         let rig = BillboardJointRig::new(&skeleton, &[j0, j1], host)
             .expect("has an ignore-parent-rotation bone");
@@ -1240,6 +1284,7 @@ mod tests {
                 }],
                 spine_bone: None,
                 head_bone: None,
+                wheel_bones: [None; 8],
             };
             // The nested effect: its root one local X under the helper, its one joint a spherical
             // billboard whose propagated global still carries the host twist.
@@ -1263,6 +1308,7 @@ mod tests {
                 }],
                 spine_bone: None,
                 head_bone: None,
+                wheel_bones: [None; 8],
             };
             let outer_rig = BillboardJointRig::new(&outer_skeleton, &[j0], host).unwrap();
             let nested_rig = BillboardJointRig::new(&nested_skeleton, &[fj0], fx_root).unwrap();

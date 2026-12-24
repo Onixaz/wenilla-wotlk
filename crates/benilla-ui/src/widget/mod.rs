@@ -19,6 +19,14 @@ pub struct FrameHandle {
     generation: u32,
 }
 
+impl FrameHandle {
+    /// Index and generation in one integer, a host's key for the frame's own state.
+    #[inline]
+    pub fn bits(self) -> u64 {
+        (u64::from(self.generation) << 32) | u64::from(self.index)
+    }
+}
+
 /// A generational handle to a [`Region`] (a texture or fontstring leaf).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RegionHandle {
@@ -120,16 +128,17 @@ mod handle_hash;
 mod kinds;
 pub use handle_hash::{HandleHasher, HandleMap, HandleSet};
 pub use kinds::{
-    click_mask_of, model_key, mouse_button_bit, slider_fraction, slider_grab, slider_set_value,
-    swipe_rim, ArmedSequence, BlobGroup, BlobHover, BlobPaintKey, BlobRender, ButtonState,
-    ButtonVisualState, ColorSelectState, CooldownFlash, CooldownPaint, CooldownState, CooldownStep,
-    EditAction, EditBoxState, EditOutcome, EditUnit, FrameKind, InsertMode, KindState,
-    MessageFrameState, MessageLine, MinimapState, ModelFileFacts, ModelFog, ModelLight,
-    ModelPlayHead, ModelState, QuestBlobCache, QuestBlobMesh, QuestBlobPaint, QuestPoiState,
-    RegionKind, ScrollFrameState, ScrollingMessageState, SequenceFacts, SliderState,
-    StatusBarState, TooltipAnchor, TooltipState, CLICK_LEFT_UP, COOLDOWN_FLASH_MS,
-    COOLDOWN_FLASH_RGB, COOLDOWN_SWIPE_ALPHA, MINIMAP_DEFAULT_ARROW_MODEL, MINIMAP_DEFAULT_MASK,
-    MINIMAP_DEFAULT_PLAYER_MODEL, MINIMAP_DEFAULT_ZOOM, MINIMAP_ENGINE_CHILDREN,
+    click_mask_of, minimap_view_radius, model_key, mouse_button_bit, slider_fraction, slider_grab,
+    slider_set_value, swipe_rim, ArmedSequence, BlobGroup, BlobHover, BlobPaintKey, BlobRender,
+    ButtonState, ButtonVisualState, ColorSelectState, CooldownFlash, CooldownPaint, CooldownState,
+    CooldownStep, EditAction, EditBoxState, EditOutcome, EditUnit, FrameKind, InsertMode,
+    KindState, LineTags, MessageFrameState, MessageLine, MinimapState, ModelFileFacts, ModelFog,
+    ModelLight, ModelPlayHead, ModelState, MovieCaption, MovieState, QuestBlobCache, QuestBlobMesh,
+    QuestBlobPaint, QuestPoiState, RegionKind, ScrollFrameState, ScrollingMessageState,
+    SequenceFacts, SliderState, StatusBarState, TooltipAnchor, TooltipState, CLICK_LEFT_UP,
+    COOLDOWN_FLASH_MS, COOLDOWN_FLASH_RGB, COOLDOWN_SWIPE_ALPHA, MINIMAP_DEFAULT_ARROW_MODEL,
+    MINIMAP_DEFAULT_MASK, MINIMAP_DEFAULT_PLAYER_MODEL, MINIMAP_DEFAULT_ZOOM,
+    MINIMAP_ENGINE_CHILDREN, MINIMAP_INDOOR_ZOOM_RADIUS, MINIMAP_OUTDOOR_ZOOM_CHUNKS,
     MINIMAP_ZOOM_LEVELS, TOOLTIP_DOUBLE_GAP, TOOLTIP_FADE_SECS, TOOLTIP_LINE_GAP, TOOLTIP_PAD,
     TOOLTIP_TEXTURE_GAP, TOOLTIP_TEXTURE_SLOTS, TOOLTIP_WRAP_WIDTH,
 };
@@ -164,7 +173,7 @@ pub struct Frame {
     pub kind: FrameKind,
     /// Layers switched off by `DisableDrawLayer` and back on by `EnableDrawLayer`, bit `n` for
     /// [`DrawLayer::index`] `n`: a frame-level mask, so each region keeps its own shown state
-    /// underneath.
+    /// underneath. The hover and `LockHighlight` write HIGHLIGHT's bit too.
     pub disabled_layers: u8,
     /// The global name, which a later duplicate carries without owning ([`WidgetArena::lookup`]).
     pub name: Option<String>,
@@ -180,11 +189,10 @@ pub struct Frame {
     pub strata: Strata,
     /// The level within the stratum (`frameLevel +0xc4`, default 0).
     pub level: u16,
-    /// This frame's own alpha, 0.0..=1.0 (`alpha +0xc8`, default 1.0).
-    pub alpha: f32,
-    /// Always equal to [`Frame::alpha`]: alpha cascades at set time, and at draw a region
-    /// multiplies only its owner frame's alpha.
-    pub effective_alpha: f32,
+    /// This frame's own alpha byte (`+0xbc`, default 255), which only its own set writes.
+    pub alpha: u8,
+    /// The parent's effective alpha byte (`+0xbd`), 255 for a top-level frame.
+    pub inherited_alpha: u8,
     /// The frame's own Show/Hide bit (`+0xd0`, default true).
     pub shown: bool,
     /// `shown` and every ancestor effectively visible (`+0xd4`).
@@ -204,6 +212,12 @@ pub struct Frame {
     pub clamped_to_screen: bool,
     /// `IgnoreDepth` (`0x4a1d80`, `+0xcc`), the opt-out from the UI's stereo depth.
     pub ignore_depth: bool,
+    /// `SetDepth` (`0x4a1c40`, `+0xc4`, default 0): the frame's stereo depth, added to its
+    /// ancestors' for `GetEffectiveDepth`. Stored, not drawn: benilla renders no stereo UI.
+    pub depth: f32,
+    /// `SetDontSavePosition`, frame flag `0x80000`, also XML `dontSavePosition`. Stored: no reader
+    /// of the flag is traced in 12340.
+    pub dont_save_position: bool,
     /// `SetClampRectInsets` (`0x48eb00`), `[left, right, top, bottom]` in frame units: the clamp
     /// (`0x48944e`) lets the frame that far past each screen edge, scaled by the frame's scale.
     pub clamp_rect_insets: [f32; 4],
@@ -239,11 +253,37 @@ pub struct Frame {
     /// The link position in the `(strata, level)` bucket, re-stamped at the tail on each relink.
     /// Drawing puts the later-linked frame on top; the hit test probes the earlier-linked first.
     pub insertion_seq: u32,
+    /// The place in its strata's mouse list, never renumbered: set at each link, where the client
+    /// registers a shown frame's events (`0x4960f0`), and when the mouse turns on for a shown frame,
+    /// which joins the tail of its level there (`0x48f6d0` -> `0x495670`) but keeps its draw link.
+    pub mouse_seq: u64,
+    /// The place in its strata's wheel list, kept as [`Self::mouse_seq`] for `EnableMouseWheel`.
+    pub wheel_seq: u64,
+    /// The place in its strata's char and key lists, kept as [`Self::mouse_seq`] for
+    /// `EnableKeyboard`, which registers both (`0x4a0f2b`, `0x4a0f36`).
+    pub key_seq: u64,
     /// The creation stamp: the order of the client's frame registry, which each frame joins at its
     /// tail when constructed (`0x494f90`) and level compaction walks.
     pub created_seq: u32,
     pub kind_state: KindState,
     next_decl: u32,
+}
+
+impl Frame {
+    /// Whether the regions in `layer` draw.
+    pub fn draws_layer(&self, layer: DrawLayer) -> bool {
+        self.disabled_layers & (1 << layer.index()) == 0
+    }
+
+    /// Turn `layer` on or off.
+    pub fn set_draw_layer(&mut self, layer: DrawLayer, on: bool) {
+        let bit = 1 << layer.index();
+        if on {
+            self.disabled_layers &= !bit;
+        } else {
+            self.disabled_layers |= bit;
+        }
+    }
 }
 
 /// A region leaf: a texture or font string owned by one frame.
@@ -275,6 +315,7 @@ pub struct WidgetArena {
     /// [`Self::names`] holds only the first.
     shared_names: std::collections::HashSet<String>,
     next_insertion: u32,
+    next_mouse: u64,
     next_created: u32,
     /// Each stratum's level bound, indexed by [`Strata::index`]: one past the highest level a frame
     /// linked into since the last compaction, which alone lowers it.
@@ -293,6 +334,9 @@ pub struct WidgetArena {
     /// The live EditBoxes, kept the same way, for the resize re-seat (`reseat_resized`) and the
     /// tick's walk, which flushes every shown box.
     editbox_kinds: Vec<FrameHandle>,
+    /// The live WorldFrames, kept the same way, for the tick's walk, which runs the world frame's
+    /// own update in its slot.
+    world_frame_kinds: Vec<FrameHandle>,
     /// The live ScrollFrames, kept the same way, for the scroll-range pump.
     scroll_kinds: Vec<FrameHandle>,
     /// Each frame slot's generation, kind and effective visibility, beside the arena: the per-tick
@@ -303,6 +347,18 @@ pub struct WidgetArena {
     /// Bumped by every show or hide that changed what is visible, a frame's or a region's: a
     /// scroll child's span moves with it (`0x48fea0`).
     visibility_epoch: u64,
+}
+
+impl Frame {
+    /// The own byte times the inherited one over 255, truncated (`0x482e60`).
+    pub fn effective_alpha_byte(&self) -> u8 {
+        (u16::from(self.alpha) * u16::from(self.inherited_alpha) / 255) as u8
+    }
+
+    /// The alpha the frame and its regions draw at, 0.0..=1.0.
+    pub fn effective_alpha(&self) -> f32 {
+        f32::from(self.effective_alpha_byte()) / 255.0
+    }
 }
 
 impl Default for WidgetArena {
@@ -338,6 +394,7 @@ impl WidgetArena {
             names: HashMap::new(),
             shared_names: Default::default(),
             next_insertion: 0,
+            next_mouse: 0,
             next_created: 0,
             top_level: [0; Strata::ALL.len()],
             minimap_created: 0,
@@ -346,6 +403,7 @@ impl WidgetArena {
             tooltip_kinds: Vec::new(),
             minimap_kinds: Vec::new(),
             editbox_kinds: Vec::new(),
+            world_frame_kinds: Vec::new(),
             scroll_kinds: Vec::new(),
             glances: Vec::new(),
             link_epoch: 0,
@@ -373,6 +431,10 @@ impl WidgetArena {
 
     pub fn editbox_kinds(&self) -> &[FrameHandle] {
         &self.editbox_kinds
+    }
+
+    pub fn world_frame_kinds(&self) -> &[FrameHandle] {
+        &self.world_frame_kinds
     }
 
     pub fn scroll_kinds(&self) -> &[FrameHandle] {
@@ -477,10 +539,14 @@ impl WidgetArena {
             }
             self.next_insertion = order.len() as u32;
         }
-        let seq = self.next_insertion;
+        let (seq, mouse) = (self.next_insertion, self.next_mouse);
         if let Some(f) = self.frame_mut(h) {
             f.insertion_seq = seq;
+            f.mouse_seq = mouse;
+            f.wheel_seq = mouse;
+            f.key_seq = mouse;
             self.next_insertion += 1;
+            self.next_mouse += 1;
         }
         self.sync_glance(h);
         self.link_epoch = self.link_epoch.wrapping_add(1);
@@ -524,8 +590,8 @@ impl WidgetArena {
 
     // ── Create / destroy ────────────────────────────────────────────────────────────────────────
 
-    /// Create a frame as the client's ctor does, whatever the parent: shown, MEDIUM, level 0, scale
-    /// and alpha 1.0. A dead `parent` makes a top-level frame.
+    /// Create a frame as the client's ctor does, whatever the parent: shown, MEDIUM, level 0, own
+    /// scale and alpha 1.0. A dead `parent` makes a top-level frame.
     pub fn create(
         &mut self,
         kind: FrameKind,
@@ -538,17 +604,19 @@ impl WidgetArena {
 
         let insertion_seq = self.next_insertion;
         self.next_insertion += 1;
+        let mouse_seq = self.next_mouse;
+        self.next_mouse += 1;
         let created_seq = self.next_created;
         self.next_created += 1;
 
         let shown = true;
         let scale = 1.0f32;
-        // 1.0 whatever the parent's: only `SetAlpha` pushes alpha down the tree.
-        let alpha = 1.0f32;
-        let effective_alpha = alpha;
+        // The ctor parents the frame through `SetParent`'s core (`0x492621`), which inherits.
+        let inherited_alpha = parent.map_or(255, |p| self.frame(p).unwrap().effective_alpha_byte());
 
         let frame = Frame {
-            disabled_layers: 0,
+            // The constructor turns every layer on but HIGHLIGHT (`0x492626`-`0x49263e`).
+            disabled_layers: 1 << DrawLayer::Highlight.index(),
             kind,
             name: name.clone(),
             parent,
@@ -562,8 +630,8 @@ impl WidgetArena {
                 Strata::default()
             },
             level: 0,
-            alpha,
-            effective_alpha,
+            alpha: 255,
+            inherited_alpha,
             shown,
             effective_visible: shown && parent_visible,
             mouse_enabled: mouse_enabled_by_ctor(kind),
@@ -578,6 +646,8 @@ impl WidgetArena {
             keyboard_enabled: kind == FrameKind::EditBox,
             clamped_to_screen: matches!(kind, FrameKind::GameTooltip),
             ignore_depth: false,
+            depth: 0.0,
+            dont_save_position: false,
             clamp_rect_insets: [0.0; 4],
             hit_rect_insets: [0.0; 4],
             movable: false,
@@ -591,6 +661,9 @@ impl WidgetArena {
             ignore_parent_scale: false,
             wow_id: 0,
             insertion_seq,
+            mouse_seq,
+            wheel_seq: mouse_seq,
+            key_seq: mouse_seq,
             created_seq,
             kind_state: match kind {
                 FrameKind::StatusBar => KindState::StatusBar(StatusBarState::default()),
@@ -616,6 +689,7 @@ impl WidgetArena {
                 FrameKind::GameTooltip => KindState::Tooltip(kinds::TooltipState::default()),
                 FrameKind::Cooldown => KindState::Cooldown(CooldownState::default()),
                 FrameKind::QuestPoiFrame => KindState::QuestPoi(kinds::QuestPoiState::default()),
+                FrameKind::MovieFrame => KindState::Movie(kinds::MovieState::default()),
                 _ => KindState::None,
             },
             next_decl: 0,
@@ -684,6 +758,9 @@ impl WidgetArena {
             self.editbox_kinds.push(handle);
             self.build_editbox_engine_regions(handle);
         }
+        if matches!(kind, FrameKind::WorldFrame) {
+            self.world_frame_kinds.push(handle);
+        }
         if matches!(kind, FrameKind::Minimap) {
             self.minimap_kinds.push(handle);
             // The `CMinimap` ctor's last act, so a `CreateFrame("Minimap")` has its nine children
@@ -694,8 +771,8 @@ impl WidgetArena {
     }
 
     /// Build the five regions the edit box constructor gives every EditBox, in its order: the text
-    /// FontString `E+0x328` (`(E, 2, 1)`), three selection quads `E+0x350/0x354/0x358`
-    /// (`(E, 2, 0)`) and the caret `E+0x368` (`(E, 3, 1)`). `GetRegions` lists them first, hidden
+    /// FontString `E+0x2b0` (`(E, 2, 1)`), three selection quads `E+0x2d8/0x2dc/0x2e0`
+    /// (`(E, 2, 0)`) and the caret `E+0x2f0` (`(E, 3, 1)`). `GetRegions` lists them first, hidden
     /// or not, so authored `<Layers>` regions start at index 6. The quads carry no texture: caret
     /// and selection paint host-side.
     fn build_editbox_engine_regions(&mut self, eb: FrameHandle) {
@@ -739,6 +816,7 @@ impl WidgetArena {
         self.tooltip_kinds.retain(|&t| t != h);
         self.minimap_kinds.retain(|&t| t != h);
         self.editbox_kinds.retain(|&t| t != h);
+        self.world_frame_kinds.retain(|&t| t != h);
         self.scroll_kinds.retain(|&t| t != h);
 
         for c in children {

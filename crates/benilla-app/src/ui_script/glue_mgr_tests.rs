@@ -7,7 +7,7 @@ use crate::net::{LoginAbandon, LoginRequest, LoginSubmit, RosterFailedMessage, W
 use benilla_protocol::{RealmInfo, SessionEnd};
 
 /// The manager with both agreements accepted, the way a returning player's CVars seed it.
-fn accepted() -> GlueMgr {
+pub(super) fn accepted() -> GlueMgr {
     let mut n = [NoticeState::default(); 5];
     n[GlueNotice::Tos as usize] = NoticeState::from_cvar("1");
     n[GlueNotice::Eula as usize] = NoticeState::from_cvar("1");
@@ -130,41 +130,51 @@ fn the_logon_shows_each_state_once_then_connects() {
     assert_eq!(m.state, ScreenState::Connect);
 }
 
-/// A logon refusal raises its `LOGIN_*` text, `CONNECTION_HELP` for `LOGIN_FAILED`, and state 0;
-/// a dial that never connected ends on the disconnect it reports last.
+/// A logon refusal raises its `LOGIN_*` text, with `LOGIN_FAILED`'s connection help, and state 0;
+/// a dial that never connected ends on the disconnect it reports last. Parental control opens its
+/// own type with its URL's key.
 #[test]
 fn a_logon_refusal_opens_its_result_and_ends_the_logon() {
-    for (refusal, which, key) in [
+    let refusal = |key, help| Outgoing::Refusal { key, help };
+    for (refusal, out) in [
         (
             Some(LoginRefusal::Logon(0x04)),
-            "OKAY",
-            "LOGIN_UNKNOWN_ACCOUNT",
+            refusal("LOGIN_UNKNOWN_ACCOUNT", false),
         ),
         (
             Some(LoginRefusal::Logon(0x05)),
-            "OKAY",
-            "LOGIN_UNKNOWN_ACCOUNT",
+            refusal("LOGIN_UNKNOWN_ACCOUNT", false),
         ),
         (
             Some(LoginRefusal::Logon(0x01)),
-            "CONNECTION_HELP",
-            "LOGIN_FAILED",
+            refusal("LOGIN_FAILED", true),
         ),
-        (Some(LoginRefusal::Logon(0x03)), "OKAY", "LOGIN_BANNED"),
-        (None, "OKAY", "DISCONNECTED"),
+        (
+            Some(LoginRefusal::Logon(0x03)),
+            refusal("LOGIN_BANNED", false),
+        ),
+        (None, refusal("DISCONNECTED", false)),
+        (
+            Some(LoginRefusal::Logon(0x0f)),
+            Outgoing::Open {
+                which: "PARENTAL_CONTROL",
+                text: Some(Text::Key("LOGIN_PARENTALCONTROL")),
+                data: Some("AUTH_PARENTAL_CONTROL_URL".into()),
+            },
+        ),
     ] {
         let mut m = accepted();
         m.login("a".into(), "b".into(), &mut Vec::new());
         m.outbox.clear();
         m.on_failed(&failed(refusal, false));
         m.tick();
-        assert_eq!(m.outbox, [open(which, Some(key))], "{refusal:?}");
+        assert_eq!(m.outbox, [out], "{refusal:?}");
         assert_eq!(m.state, ScreenState::Idle);
     }
 }
 
 /// One realm, `name`, as realmd lists it.
-fn realm(name: &str) -> RealmInfo {
+pub(super) fn realm(name: &str) -> RealmInfo {
     RealmInfo {
         name: name.into(),
         address: "127.0.0.1:8085".into(),
@@ -467,9 +477,9 @@ fn a_late_roster_reply_is_dropped_unless_it_lands_before_the_tick() {
     assert!(m.op.done && m.op.ok);
 }
 
-/// A server that wants Warden refuses the roster ask with its words (a terminal login failure): the
-/// query completes failed and the next tick opens `OKAY` with them, where state 3 would otherwise
-/// stand on its `CANCEL` dialog for ever. The link is gone.
+/// A Warden exchange benilla cannot answer ends the roster ask with its words (a terminal
+/// failure): the query completes failed and the next tick opens `OKAY` with them, where state 3
+/// would otherwise stand on its `CANCEL` dialog for ever. The link is gone.
 #[test]
 fn a_terminal_failure_fails_the_character_list_query_with_its_words() {
     let mut m = accepted();
@@ -933,13 +943,20 @@ fn a_declension_answer_flags_the_record_or_asks_again() {
     assert_eq!(m.enter_after, Some(0x2A));
 }
 
-/// `SMSG_REALM_SPLIT` (`0x4d8200`) fires `SERVER_SPLIT_NOTICE` with its two states as `%d` and
-/// the date, which `GlueParent.lua` stores for the character screen.
+/// `SMSG_REALM_SPLIT` (`0x4d8200`) fires `SERVER_SPLIT_NOTICE` from its handler (`0x4d8258`) with
+/// its two states as `%d` and the date, which `GlueParent.lua` stores for the character screen.
 #[test]
 fn a_realm_split_answer_fires_the_split_notice() {
     use bevy::ecs::system::RunSystemOnce;
     let mut w = World::new();
+    let script = UiScript::new_glue().unwrap();
+    script
+        .run(
+            "probe = CreateFrame('Frame') probe:RegisterEvent('SERVER_SPLIT_NOTICE')              probe:SetScript('OnEvent', function(self, event, a, b, c)              SPLIT = a .. ',' .. b .. ',' .. c end)",
+        )
+        .unwrap();
     w.insert_resource(accepted());
+    w.insert_non_send_resource(script);
     let split = benilla_protocol::messages::RealmSplit {
         client_state: 0xFFFF_FFFF,
         split_state: 1,
@@ -947,27 +964,14 @@ fn a_realm_split_answer_fires_the_split_notice() {
     };
     w.run_system_once_with(
         on_realm_split,
-        benilla_protocol::SessionEvent::RealmSplit(split.clone()),
+        benilla_protocol::SessionEvent::RealmSplit(split),
     )
     .unwrap();
-    let mut m = w.remove_resource::<GlueMgr>().unwrap();
-    assert_eq!(m.outbox, [Outgoing::SplitNotice(split)]);
-
-    let mut script = UiScript::new().unwrap();
-    script
-        .run(
-            "probe = CreateFrame('Frame') probe:RegisterEvent('SERVER_SPLIT_NOTICE')              probe:SetScript('OnEvent', function(self, event, a, b, c)              SPLIT = a .. ',' .. b .. ',' .. c end)",
-        )
-        .unwrap();
-    let names = RosterNames {
-        areas: None,
-        create: None,
-        classes: None,
-        creatures: None,
-    };
-    flush(&mut m, &mut script, 0, &names);
+    assert!(w.resource::<GlueMgr>().outbox.is_empty());
     assert_eq!(
-        script.eval::<String>("return SPLIT").unwrap(),
+        w.non_send_resource::<UiScript>()
+            .eval::<String>("return SPLIT")
+            .unwrap(),
         "-1,1,01/01/01"
     );
 }
@@ -976,7 +980,7 @@ fn a_realm_split_answer_fires_the_split_notice() {
 
 /// An app with the manager, the native login's glue asks and the stock glue VM on the login
 /// screen. Returns it, the credentials channel and the abandon generation.
-fn stock_app() -> (App, async_channel::Receiver<LoginRequest>, Arc<AtomicU64>) {
+pub(super) fn stock_app() -> (App, async_channel::Receiver<LoginRequest>, Arc<AtomicU64>) {
     let (tx, rx) = async_channel::unbounded();
     let abandon = Arc::new(AtomicU64::new(0));
     let mut app = App::new();
@@ -1001,13 +1005,14 @@ fn stock_app() -> (App, async_channel::Receiver<LoginRequest>, Arc<AtomicU64>) {
         .add_message::<crate::net::CharActionResultMessage>()
         .add_message::<crate::net::CharacterLoginFailedMessage>()
         .add_message::<GlueLogin>()
-        .add_message::<crate::sound::GlueMusicRequest>()
-        .add_message::<crate::ui_script::server_alert::LaunchUrl>()
+        .init_resource::<crate::ui_script::server_alert::Launched>()
         .add_message::<AppExit>()
         .init_resource::<crate::portrait::GluePreview>()
         .add_systems(
             Update,
             (
+                // A verb a test ran with no `World` lent acts here, ahead of the idle.
+                crate::script_calls::apply_recorded_calls,
                 drive_glue_mgr,
                 super::super::glue_scene::feed_stock_glue_preview,
                 crate::login::answer_glue,
@@ -1026,12 +1031,12 @@ fn stock_app() -> (App, async_channel::Receiver<LoginRequest>, Arc<AtomicU64>) {
     (app, rx, abandon)
 }
 
-fn vm(app: &App) -> &UiScript {
+pub(super) fn vm(app: &App) -> &UiScript {
     app.world().non_send_resource::<UiScript>()
 }
 
 /// The dialog the stock `GlueDialog` shows: its type and text, or `None` when hidden.
-fn dialog(app: &App) -> Option<(String, String)> {
+pub(super) fn dialog(app: &App) -> Option<(String, String)> {
     let (shown, which, text) = vm(app)
         .eval::<(bool, String, String)>(
             "return GlueDialog:IsShown() == 1, GlueDialog.which or '', GlueDialogText:GetText() or ''",
@@ -1052,7 +1057,7 @@ fn accept_agreements(app: &mut App) {
     app.update();
 }
 
-fn type_and_login(app: &mut App) {
+pub(super) fn type_and_login(app: &mut App) {
     vm(app)
         .run(
             "AccountLoginAccountEdit:SetText('probe') AccountLoginPasswordEdit:SetText('secret') \
@@ -1152,9 +1157,20 @@ fn the_stock_login_reaches_the_native_login_and_shows_its_status() {
     app.world_mut()
         .write_message(failed(Some(LoginRefusal::Logon(0x04)), false));
     app.update();
+    // The stock text is HTML, so the refusal opens `OKAY_HTML` and the markup goes to `GlueDialogHTML`.
     let unknown = vm(&app).global_text("LOGIN_UNKNOWN_ACCOUNT");
-    assert!(!unknown.is_empty());
-    assert_eq!(dialog(&app), Some(("OKAY".into(), unknown)));
+    assert!(unknown.to_ascii_uppercase().contains("<HTML>"));
+    let (which, _) = dialog(&app).expect("the refusal dialog is up");
+    assert_eq!(which, "OKAY_HTML");
+    assert_eq!(
+        vm(&app)
+            .eval::<(bool, bool)>(
+                "return GlueDialogHTML:IsShown() == 1, GlueDialogText:IsShown() == 1"
+            )
+            .unwrap(),
+        (true, false),
+        "the HTML type shows the HTML region instead of the plain text"
+    );
     assert_eq!(app.world().resource::<GlueMgr>().state, ScreenState::Idle);
 }
 
@@ -1280,7 +1296,10 @@ fn pump(
 
 /// The stock login screen, agreements accepted, over the IO thread's cycle and a fake realmd
 /// listing `realms`; `realm_name` is the persisted `realmName`.
-fn live_app(realms: impl FnOnce(&str) -> Vec<FakeRealm>, realm_name: &str) -> (App, fake::Realmd) {
+pub(super) fn live_app(
+    realms: impl FnOnce(&str) -> Vec<FakeRealm>,
+    realm_name: &str,
+) -> (App, fake::Realmd) {
     let (app, realmd, _) = live_app_with(realms, realm_name, &[]);
     (app, realmd)
 }
@@ -1337,14 +1356,14 @@ fn live_app_with(
         .add_message::<crate::net::CharActionResultMessage>()
         .add_message::<crate::net::CharacterLoginFailedMessage>()
         .add_message::<GlueLogin>()
-        .add_message::<crate::sound::GlueMusicRequest>()
-        .add_message::<crate::ui_script::server_alert::LaunchUrl>()
+        .init_resource::<crate::ui_script::server_alert::Launched>()
         .add_message::<AppExit>()
         .init_resource::<crate::portrait::GluePreview>()
         .add_systems(
             Update,
             (
                 pump,
+                crate::script_calls::apply_recorded_calls,
                 drive_glue_mgr,
                 super::super::glue_scene::feed_stock_glue_preview,
                 crate::login::answer_glue,
@@ -1377,11 +1396,12 @@ fn area_row(name: &str) -> benilla_formats::AreaTableRow {
         faction_group_mask: 0,
         exploration_level: -1,
         name: name.into(),
+        ambient_multiplier: 0.0,
     }
 }
 
 /// Run frames, the VM's own tick between them, until `done` holds.
-fn until(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
+pub(super) fn until(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
     let deadline = bevy::platform::time::Instant::now() + fake::WAIT;
     while !done(app) {
         if bevy::platform::time::Instant::now() >= deadline {
@@ -1418,7 +1438,7 @@ fn log_in(app: &mut App) {
     app.update();
 }
 
-fn shown(app: &App, frame: &str) -> bool {
+pub(super) fn shown(app: &App, frame: &str) -> bool {
     vm(app)
         .eval::<bool>(&format!("return {frame}:IsShown() == 1"))
         .unwrap()
@@ -1427,6 +1447,56 @@ fn shown(app: &App, frame: &str) -> bool {
 fn screen_up(app: &App) -> bool {
     let m = app.world().resource::<GlueMgr>();
     m.state == ScreenState::Idle && m.connected
+}
+
+/// The browser client's connect joins a server's only realm unasked, whatever `realmName` holds,
+/// and an account with no characters lands on the character screen with no realm list over it.
+#[test]
+fn the_browser_joins_a_servers_only_realm_unasked() {
+    let _ = benilla_formats::wow_data_or_skip!();
+    for saved in ["", "Elsewhere", "Alpha"] {
+        let (mut app, _realmd) = live_app(|world| vec![FakeRealm::new("Alpha", world)], saved);
+        app.world_mut().resource_mut::<GlueMgr>().joins_only_realm = true;
+        log_in(&mut app);
+        until(&mut app, "the character screen", |app| {
+            assert!(
+                !shown(app, "RealmWizard"),
+                "saved {saved:?}: the wizard asked"
+            );
+            screen_up(app)
+        });
+        for _ in 0..50 {
+            app.update();
+            assert!(!shown(&app, "RealmList"), "saved {saved:?}: the list asked");
+        }
+        assert_eq!(
+            vm(&app)
+                .cvar(crate::realm_select::CVAR_REALM_NAME)
+                .as_deref(),
+            Some("Alpha"),
+            "saved {saved:?}"
+        );
+    }
+}
+
+/// With more than one realm the browser client still asks.
+#[test]
+fn the_browser_still_asks_between_realms() {
+    let _ = benilla_formats::wow_data_or_skip!();
+    let (mut app, _realmd) = live_app(
+        |world| {
+            vec![
+                FakeRealm::new("Alpha", world),
+                FakeRealm::new("Bravo", world),
+            ]
+        },
+        "",
+    );
+    app.world_mut().resource_mut::<GlueMgr>().joins_only_realm = true;
+    log_in(&mut app);
+    until(&mut app, "the realm wizard", |app| {
+        shown(app, "RealmWizard")
+    });
 }
 
 /// A launch whose `realmName` names no realm, for an account the session has seen no roster of
@@ -1576,7 +1646,7 @@ fn an_empty_realm_list_asks_again_and_shows_it() {
 
 /// Three characters: a living night elf druid in Teldrassil, a ghost human warrior in Elwynn, and
 /// a gnome mage in a zone `AreaTable` has no row for.
-fn roster3() -> Vec<benilla_protocol::Character> {
+pub(super) fn roster3() -> Vec<benilla_protocol::Character> {
     let mut alpha = crate::char_select::test_character(0x11, "Alpha");
     (
         alpha.race,
@@ -1599,7 +1669,7 @@ fn roster3() -> Vec<benilla_protocol::Character> {
 /// `GetNumAddOns` is the add-on list's verb, which this screen's `OnShow` reaches first
 /// (`UpdateAddonButton`, `AddonList.lua:4`) and which the glue VM does not have yet; the test
 /// defines it empty, or the show raises there and never asks for the list.
-fn char_select_app(
+pub(super) fn char_select_app(
     roster: &[benilla_protocol::Character],
     last: &str,
     chosen: bool,
@@ -1648,7 +1718,7 @@ fn char_select_app_on(
 }
 
 /// How many times the listener saw `event`.
-fn seen(app: &App, event: &str) -> usize {
+pub(super) fn seen(app: &App, event: &str) -> usize {
     vm(app)
         .eval::<usize>(&format!(
             "local n = 0 for _, e in ipairs(EVENTS) do \
@@ -2227,7 +2297,7 @@ fn a_body_without_the_prefix_shows_no_alert() {
     assert_eq!(app.world().resource::<GlueMgr>().state, ScreenState::Logon);
 }
 
-/// `LaunchURL` reaches the host as a launch message, for a whitelisted URL only.
+/// `LaunchURL` reaches the host's opener, for a whitelisted URL only.
 #[test]
 fn launch_url_reaches_the_host_for_a_whitelisted_url() {
     let _ = benilla_formats::wow_data_or_skip!();
@@ -2236,13 +2306,11 @@ fn launch_url_reaches_the_host_for_a_whitelisted_url() {
         .run("LaunchURL('http://example.com/') LaunchURL('http://www.worldofwarcraft.com/news')")
         .unwrap();
     app.update();
-    let launched: Vec<String> = app
+    let launched = &app
         .world()
-        .resource::<Messages<crate::ui_script::server_alert::LaunchUrl>>()
-        .iter_current_update_messages()
-        .map(|m| m.0.clone())
-        .collect();
-    assert_eq!(launched, ["http://www.worldofwarcraft.com/news"]);
+        .resource::<crate::ui_script::server_alert::Launched>()
+        .0;
+    assert_eq!(launched, &["http://www.worldofwarcraft.com/news"]);
 }
 
 /// A refused character login is state 11 (`0x4066a0`): its `CHAR_LOGIN_*` text in `OKAY` every
@@ -2354,4 +2422,57 @@ fn the_create_dials_walk_the_install_grid_by_class() {
     let skins = walk(&dk, 0, grid.sections[0][0].len() * 2);
     assert!(skins.iter().any(|&s| skin_flags(s) & 0x4 != 0), "{skins:?}");
     assert!(skins.iter().all(|&s| skin_flags(s) & 0x8 == 0), "{skins:?}");
+}
+
+/// An HTML refusal text opens the stock HTML type, whose region shows the text without its markup,
+/// and the dialog grows by the text's bounds (`GlueDialog.lua` reads `GetBoundsRect`); a plain one
+/// keeps the plain type.
+#[test]
+fn an_html_refusal_shows_its_text_in_the_html_region() {
+    let _ = benilla_formats::wow_data_or_skip!();
+    for (code, key, help) in [
+        (0x04, "LOGIN_UNKNOWN_ACCOUNT", false),
+        (0x01, "LOGIN_FAILED", true),
+    ] {
+        let (mut app, rx, _abandon) = stock_app();
+        app.world_mut()
+            .non_send_resource_mut::<UiScript>()
+            .set_text_measurer(Box::new(crate::ui_script::FixedWidthFont(6.0)));
+        accept_agreements(&mut app);
+        type_and_login(&mut app);
+        assert!(rx.try_recv().is_ok());
+        app.world_mut()
+            .write_message(failed(Some(LoginRefusal::Logon(code)), false));
+        app.update();
+        let html = vm(&app)
+            .global_text(key)
+            .to_ascii_uppercase()
+            .contains("<HTML>");
+        let which = match (html, help) {
+            (true, true) => "CONNECTION_HELP_HTML",
+            (true, false) => "OKAY_HTML",
+            (false, true) => "CONNECTION_HELP",
+            (false, false) => "OKAY",
+        };
+        let (shown, got) = vm(&app)
+            .eval::<(bool, String)>("return GlueDialog:IsShown() == 1, GlueDialog.which or ''")
+            .unwrap();
+        assert!(shown, "{key}");
+        assert_eq!(got, which, "{key}");
+        if !html {
+            continue;
+        }
+        let (text_shown, line, line_h, bounds_h, frame_h) = vm(&app)
+            .eval::<(bool, String, f64, f64, f64)>(
+                "local r = GlueDialogHTML:GetRegions()                  return GlueDialogText:IsShown() == 1, r:GetText(), r:GetHeight(),                  select(4, GlueDialogHTML:GetBoundsRect()), GlueDialogHTML:GetHeight()",
+            )
+            .unwrap();
+        assert!(!text_shown, "{key}: the plain text region stays hidden");
+        assert!(!line.contains('<') && line.contains("|H"), "{key}: {line}");
+        assert!(
+            line_h > frame_h,
+            "{key}: the wrapped text outgrows the region's own height"
+        );
+        assert_eq!(bounds_h, line_h, "{key}: the bounds are the text's");
+    }
 }

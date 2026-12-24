@@ -6,7 +6,7 @@
 //! `[unit+0xb34]`), re-resolving its model facts and the stand or ride animation: an instant swap,
 //! a ghost's revive too. Its scale handler eases over 2 s with a cosine smoothstep. Here a swap
 //! tears the visual down for `attach_entity_visuals` to rebuild without the spawn fade; the unit's
-//! [`super::spell_fx::FxAttached`] list outlives it, as the reference's per-unit `+0xb4` effect
+//! [`super::spell_fx::FxAttached`] list outlives it, as the reference's per-object `+0xa8` effect
 //! list does, so persistent effects re-spawn on the new body.
 
 use benilla_protocol::EntityKind;
@@ -14,7 +14,7 @@ use bevy::prelude::*;
 
 use crate::net::{Guid, NetEntity, ObjectStore};
 
-use super::collision_height::{collision_height_for, CollisionHeight};
+use super::collision_height::{box_height, client_controlled, BoxInputs, CollisionHeight};
 use super::{Creatures, VisualAttached};
 
 /// The reference's scale-ease window: 2 s, cosine smoothstep.
@@ -43,8 +43,18 @@ pub(super) struct ScaleEase {
 }
 
 /// The live display id, read per kind as `benilla_protocol` reads it at create: `0` is absent, so
-/// it never tears a visual down to a cube.
-fn live_display_id(kind: EntityKind, store: &ObjectStore) -> Option<u32> {
+/// it never tears a visual down to a cube. A destructible building shows its damage state's model
+/// in place of `GAMEOBJECT_DISPLAYID` (`0x70dfa0`).
+fn live_display_id(
+    kind: EntityKind,
+    store: &ObjectStore,
+    destructible: impl FnOnce() -> Option<u32>,
+) -> Option<u32> {
+    if kind == EntityKind::GameObject {
+        if let Some(state) = destructible() {
+            return Some(state);
+        }
+    }
     match kind {
         EntityKind::Unit | EntityKind::Player => store
             .0
@@ -72,6 +82,7 @@ fn live_display_id(kind: EntityKind, store: &ObjectStore) -> Option<u32> {
 pub(super) fn refresh_live_display(
     mut commands: Commands,
     creatures: Option<Res<Creatures>>,
+    buildings: BuildingInputs,
     mut entities: Query<
         (
             Entity,
@@ -80,6 +91,7 @@ pub(super) fn refresh_live_display(
             Ref<ObjectStore>,
             Ref<AppliedDisplay>,
             Option<Ref<CollisionHeight>>,
+            Option<&BoxInputs>,
             &Transform,
             Option<Ref<super::model_scale::ModelScale>>,
         ),
@@ -91,13 +103,17 @@ pub(super) fn refresh_live_display(
     >,
     mut swapped: MessageWriter<DisplaySwapped>,
     carry: crate::creature_anim::SwapCarry,
+    (index, stores): (Option<Res<crate::net::GuidIndex>>, Query<&ObjectStore>),
 ) {
     // The prism reads only the static catalog of `Creatures`, whose model cache changes often.
     let catalog_new = creatures.as_ref().is_some_and(|c| c.is_added());
-    for (entity, guid, mut net, store, applied, height, tf, model) in &mut entities {
+    // A building's state model waits on its template.
+    let templates_new = buildings.templates.as_ref().is_some_and(|t| t.is_changed());
+    for (entity, guid, mut net, store, applied, height, last_box, tf, model) in &mut entities {
         // Every answer below is a function of these rows and the catalog: with none changed since
         // the last pass, each diff would find what it found then.
         if !catalog_new
+            && !templates_new
             && !store.is_changed()
             && !applied.is_changed()
             && !net.is_changed()
@@ -110,7 +126,7 @@ pub(super) fn refresh_live_display(
         let (store, applied, height, model) =
             (&*store, &*applied, height.as_deref(), model.as_deref());
         // ── The display-id swap ──────────────────────────────────────────────────────────────
-        let live = live_display_id(net.kind, store);
+        let live = live_display_id(net.kind, store, || buildings.state_display(guid.0, store));
         if let Some(live) = live {
             if applied.0 != Some(live) {
                 info!(
@@ -132,6 +148,7 @@ pub(super) fn refresh_live_display(
             EntityKind::Unit | EntityKind::Player | EntityKind::GameObject | EntityKind::Corpse
         );
         let mut scale_moved = false;
+        let old_scale = net.scale;
         if let Some(live) = store.0.object_scale_x().filter(|s| *s > 0.0 && scaled_kind) {
             if live != net.scale {
                 info!(
@@ -152,24 +169,74 @@ pub(super) fn refresh_live_display(
         }
 
         // ── The collision prism ──────────────────────────────────────────────────────────────
-        // From the native display and `SCALE_X`, not the rendered swap above; recomputed and
-        // diffed on any input's change, the gate at the top. It snaps to the target scale: easing
-        // it would drag the depth lines through two seconds of depths.
+        // From the native display and `SCALE_X`, not the rendered swap above; a box call fires on
+        // a move of its inputs alone, so a height the server set holds until one. It snaps to the
+        // target scale: easing it would drag the depth lines through two seconds of depths.
         let prism = super::collision_height::prism_display_id(Some(store), net.display_id);
-        let h = collision_height_for(creatures.as_deref(), prism, net.scale, model);
-        if height != Some(&h) {
+        let inputs = BoxInputs::of(prism, net.scale, model, store.0.unit_mount_display_id());
+        if last_box == Some(&inputs) {
+            continue;
+        }
+        // Mounted, 12340 compounds the radius (`0x6d7882`); ours is fresh (DEVIATIONS.md).
+        commands
+            .entity(entity)
+            .insert(super::collision_height::collision_radius_for(
+                creatures.as_deref(),
+                prism,
+                net.scale,
+                model,
+            ))
+            .insert(inputs);
+        // Unstamped, the server's height came first and stands.
+        if last_box.is_none() {
+            continue;
+        }
+        // The box writes the height of a unit no client drives (`0x6e95b7`-`0x6e95c6`); a mounted
+        // player's scale growth passes the write flag too (`0x72a571`-`0x72a584`, `0x72a5ea`).
+        let mounted = net.kind == EntityKind::Player && inputs.mount != 0;
+        let grew = scale_moved && old_scale <= net.scale;
+        let writes = (mounted && grew)
+            || !client_controlled(&store.0, |g| {
+                index
+                    .as_ref()
+                    .and_then(|i| i.0.get(&g))
+                    .and_then(|&e| stores.get(e).ok())
+                    .map(|s| &s.0)
+            });
+        let h = box_height(creatures.as_deref(), net.kind, inputs, model);
+        if writes && height != Some(&h) {
             debug!(
                 "collision height restamp: guid {:016x} {:?} -> {:.3} (native display {:?}, \
-                 rendered {:?}, scale {:.3})",
+                 rendered {:?}, scale {:.3}, mount {})",
                 guid.0,
                 height.map(|c| c.0),
                 h.0,
                 prism,
                 net.display_id,
-                net.scale
+                net.scale,
+                inputs.mount
             );
             commands.entity(entity).insert(h);
         }
+    }
+}
+
+/// What a destructible building's state model is read from.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(super) struct BuildingInputs<'w> {
+    templates: Option<Res<'w, crate::go_templates::GameObjectTemplates>>,
+    destructibles: Option<Res<'w, super::destructible::Destructibles>>,
+    gameobjects: Option<Res<'w, super::GameObjects>>,
+}
+
+impl BuildingInputs<'_> {
+    fn state_display(&self, guid: u64, store: &ObjectStore) -> Option<u32> {
+        super::destructible::live_state_display(
+            store,
+            self.templates.as_deref()?.get(guid),
+            self.destructibles.as_deref(),
+            &self.gameobjects.as_deref()?.catalog,
+        )
     }
 }
 
@@ -242,14 +309,26 @@ pub(super) fn heal_rig_starved(
                 benilla_assets::ModelAnimations,
                 crate::creature_anim::AnimDriver,
                 (
+                    super::IdleSeqBounds,
                     benilla_world::rig_anim::RigPose,
+                    benilla_world::rig_anim::KeyBoneAnims,
                     crate::creature_anim::BodyTwist,
+                    crate::creature_anim::Wheels,
                     benilla_world::rig_anim::GlobalSeqDrive,
                 ),
                 benilla_world::rig_palette::RigSkin,
                 super::BoneAttach,
                 super::equipment::HeldAttached,
-                benilla_world::rig_palette::RigStarved,
+                (
+                    benilla_world::rig_palette::RigStarved,
+                    // The art kit goes on the new body again, as each model load applies it.
+                    super::art_kit::AppliedArtKit,
+                    super::art_kit::ArtKitPending,
+                    // A WMO GameObject's props are children of the visual: resolve them again.
+                    super::wmo_props::WmoPropsResolved,
+                    super::wmo_props::WmoProps,
+                    crate::transport::ShipProps,
+                ),
             )>()
             .insert((super::equipment::Reattached, ShownRebuild));
     }
@@ -292,7 +371,7 @@ fn on_force_display_update(
 
 /// Tear a unit's visual down for `attach_entity_visuals` to rebuild from scratch, fade-skipped by
 /// `Reattached`: the rebuild of a display swap and of a clone's look landing.
-pub(super) fn rebuild_visual(commands: &mut Commands, entity: Entity) {
+pub(crate) fn rebuild_visual(commands: &mut Commands, entity: Entity) {
     commands
         .entity(entity)
         .despawn_related::<Children>()
@@ -308,13 +387,26 @@ pub(super) fn rebuild_visual(commands: &mut Commands, entity: Entity) {
             benilla_assets::ModelAnimations,
             crate::creature_anim::AnimDriver,
             (
+                super::IdleSeqBounds,
                 benilla_world::rig_anim::RigPose,
+                benilla_world::rig_anim::KeyBoneAnims,
                 crate::creature_anim::BodyTwist,
+                crate::creature_anim::Wheels,
                 benilla_world::rig_anim::GlobalSeqDrive,
             ),
             benilla_world::rig_palette::RigSkin,
             super::BoneAttach,
             super::equipment::HeldAttached,
+            (
+                benilla_world::decal::PosedDecalSurface,
+                // The art kit goes on the new body again, as each model load applies it.
+                super::art_kit::AppliedArtKit,
+                super::art_kit::ArtKitPending,
+                // A WMO GameObject's props are children of the visual: resolve them again.
+                super::wmo_props::WmoPropsResolved,
+                super::wmo_props::WmoProps,
+                crate::transport::ShipProps,
+            ),
         )>()
         .insert(super::equipment::Reattached);
 }

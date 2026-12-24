@@ -1,45 +1,51 @@
-//! The trade window: [`net`] folds the two status packets into [`TradeSession`], [`feed_trade`]
-//! pushes it into the VM and fires the trade events, [`drain_trade`] sends the Lua intents, and
-//! [`answer_trade_request`] answers an incoming request.
+//! The trade window: [`net`] folds the two status packets into [`TradeSession`], the network
+//! cells (`0xca0b68`-`0xca0ff8`), and makes the window's own writes and signals (`0xbfa400`-`0xbfa684`,
+//! the VM's) at each packet's step; the verbs read both at the call and send inside it
+//! ([`run_request`]), and [`answer_trade_request_ladder`] answers an incoming request inside the status
+//! packet's dispatch.
 
 use benilla_protocol::messages::{TradeItem, TradeStatusExtended, TRADE_SLOT_COUNT};
+#[cfg(test)]
+use benilla_ui::script::UiScript;
 use bevy::prelude::*;
 
-use benilla_ui::script::{ScriptValue, TradeSideState, TradeSlotItem, TradeState, UiScript};
+use benilla_ui::script::{TradeCells, TradeItemSend, TradeRequest, TradeTargetItem};
 
-use crate::entities::ItemDisplays;
-use crate::items::Items;
 use crate::names::NameCache;
-use crate::net::{ClientCommand, GuidIndex, NetCommands, ObjectStore, Objects, SelfPlayer};
-use crate::target::Selection;
-use crate::ui_party::GroupState;
-use crate::ui_script::{UiFeed, UiInput};
+use crate::net::{ClientCommand, GuidIndex, NetCommands, ObjectStore};
+use crate::ui_action::signals::SignalSink;
 use crate::ui_session::NpcSession;
 
 mod net;
+pub(crate) use net::name_callback;
 
-/// One side's offer: slots 0-5 change hands, slot 6 is the non-traded enchant slot.
+/// One side's window as the wire left it (`0xca0b80`, `0xca0b74`, `0xca0ff0`): slots 0-5 change
+/// hands, slot 6 is the non-traded enchant slot.
 #[derive(Default)]
 struct TradeOffer {
     slots: [Option<TradeItem>; TRADE_SLOT_COUNT],
     gold: u32,
-    /// The spell on this side's enchant slot, 0 for none; stored, not shown yet.
+    /// The spell on this side's enchant slot, 0 for none.
     enchant_spell_id: u32,
 }
 
-/// The trade session [`net`] fills and [`feed_trade`] reads, cleared on a close and on disconnect.
+/// The trade's network cells, which [`net`] fills and the verbs read at the call.
 #[derive(Resource, Default)]
 pub(crate) struct TradeSession {
-    /// Set at our initiate or the ladder's accept, since `OPEN_WINDOW` carries no guid.
+    /// The pending trade's guid (`0xca0fe8`): written by our initiate (`0x703da7`) and by an incoming `BEGIN_TRADE` with no initiate latched (`0x704507`), cleared by the status handler's tail (`0x70462e`) and with the session (`0x7048ea`), by nothing else.
+    pending: Option<u64>,
+    /// The window's partner (`0xbfa658`), taken from [`Self::pending`] at `OPEN_WINDOW` (`0x5874c4` -> `0x5874cb`) and zeroed at each close.
     partner: Option<u64>,
-    /// Where each of our offered items sits, in the cursor's space.
-    our_sources: [Option<(i64, u32)>; TRADE_SLOT_COUNT],
-    /// An unanswered incoming `BEGIN_TRADE`, the initiator's guid; not yet a trade.
+    /// Each of our offered items' guid, 0 for none (`0xbfa620`, written at `0x587391` and `0x586a4e`): zeroed by an open and by the world entry, never by a close.
+    our_items: [u64; TRADE_SLOT_COUNT],
+    /// An incoming `BEGIN_TRADE` the ladder answers in the same dispatch ([`answer_trade_request_ladder`], `0x5873f9`): the status handler's hand-over to its next step.
     request: Option<u64>,
-    /// Our `CMSG_INITIATE_TRADE` is live: the reference's initiate latch, set only as it goes out
-    /// and cleared by the status handler's tail, which codes 1, 2, 4, 7, 9 and 22 skip, so it
-    /// survives `OPEN_WINDOW` for the life of a trade we opened.
+    /// Our `CMSG_INITIATE_TRADE` is live: the initiate latch (`0xca0fe0`), set only as it goes out
+    /// (`0x703dac`) and cleared by the status handler's tail (`0x704628`), which codes 1, 2, 4, 7, 9,
+    /// 22 and 23 skip, so it survives `OPEN_WINDOW` for the life of a trade we opened.
     initiated: bool,
+    /// Our initiate asked the open to take what the cursor holds (`0xca0fe4`, written at `0x703d90`).
+    use_cursor: bool,
     /// `OPEN_WINDOW` arrived; `partner` is set before it.
     open: bool,
     /// `OPEN_WINDOW`'s trade id `[0xca0b68]`, which every snapshot must carry.
@@ -50,17 +56,10 @@ pub(crate) struct TradeSession {
     their_state: u32,
     our: TradeOffer,
     their: TradeOffer,
-    /// We pressed Trade: optimistic, dropped by `BACK_TO_TRADE`, an offer change or a close.
-    our_accept: bool,
-    /// The partner pressed Trade (`TRADE_ACCEPT`).
-    their_accept: bool,
-    /// A `TRADE_REQUEST_CANCEL` owed to [`feed_trade`]. `CANCELED` signals it before it clears the
-    /// window, so it survives [`Self::close_window`].
-    request_cancel: bool,
-    /// Owed lines whose `%s` names a player, parked until [`NameCache`] answers. The reference
-    /// prints `ERR_INITIATE_TRADE_S` from its name cache in the sender; the lines survive
-    /// [`Self::close_window`], since that callback hangs off the name query, not the trade.
-    named_lines: Vec<NamedLine>,
+    /// The own-window slots the server's last snapshot filled (`0xca0b80`), which a snapshot missing one denies (`0x704810`, `0x704873`).
+    own_mirror: [bool; TRADE_SLOT_COUNT],
+    /// When the next `CMSG_INITIATE_TRADE` may go out (`0xca0ff8`), on the frame clock in ms; 0 before the first.
+    next_request_ms: u32,
 }
 
 /// What a snapshot did to the session.
@@ -73,37 +72,41 @@ pub(crate) enum OfferUpdate {
     OtherTrade,
 }
 
-/// A line owed whose `%s` names a player.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct NamedLine {
-    /// The `GlobalStrings` key; the catalog names its surface.
-    pub(crate) key: &'static str,
-    /// Whose name fills the `%s`.
-    pub(crate) who: u64,
-    /// Print only while the player is streamed: the status arms read the live unit after an object
-    /// lookup of `(guid, TYPEMASK_PLAYER)`, while `ERR_INITIATE_TRADE_S` goes through the name
-    /// cache with no object test.
-    pub(crate) needs_live_object: bool,
-}
-
 impl TradeSession {
-    /// Our `CMSG_INITIATE_TRADE` goes out: a fresh session with the target as partner.
-    pub(crate) fn initiate(&mut self, target: u64) {
-        *self = TradeSession {
-            partner: Some(target),
-            initiated: true,
-            named_lines: vec![NamedLine {
-                key: "ERR_INITIATE_TRADE_S",
-                who: target,
-                needs_live_object: false,
-            }],
-            ..Default::default()
-        };
+    /// Our `CMSG_INITIATE_TRADE` went out (`0x703cf0`): the cursor flag, the pending guid and the latch, nothing else (`0x703d90`, `0x703da7`, `0x703dac`).
+    pub(crate) fn initiate(&mut self, target: u64, use_cursor: bool) {
+        self.use_cursor = use_cursor;
+        self.pending = Some(target);
+        self.initiated = true;
     }
 
-    /// `BEGIN_TRADE`: record the request beside any live session, unanswered;
-    /// [`answer_trade_request`] replies, and only [`Self::begin`] resets the session.
+    /// The pending trade's guid cell is set (`0xca0fe8`, read at `0x703cf3`).
+    fn target_set(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// The open window's partner guid (`0xbfa658`), `None` with no trade window open.
+    pub(crate) fn partner(&self) -> Option<u64> {
+        self.partner
+    }
+
+    /// An incoming `BEGIN_TRADE` under our own initiate's latch is answered busy and its initiator not stored (`0x7044ef`, `0x7044f7`); the window's leg then returns (`0x5873fe`).
+    pub(crate) fn answers_busy(&self) -> bool {
+        self.initiated
+    }
+
+    /// The initiate's one-second gate (`0x703d14`-`0x703d2a`): closed while the frame clock is behind the stamp, as a signed difference; a pass stamps a second ahead (`0x703d30`, `0x703d3d`).
+    fn request_gate(&mut self, now_ms: u32) -> bool {
+        if self.next_request_ms != 0 && (now_ms.wrapping_sub(self.next_request_ms) as i32) < 0 {
+            return false;
+        }
+        self.next_request_ms = now_ms.wrapping_add(1000);
+        true
+    }
+
+    /// `BEGIN_TRADE` with no initiate latched: the initiator becomes the pending guid (`0x704507`), and [`answer_trade_request_ladder`] answers it in the same dispatch.
     pub(crate) fn request(&mut self, initiator: u64) {
+        self.pending = Some(initiator);
         self.request = Some(initiator);
     }
 
@@ -111,33 +114,35 @@ impl TradeSession {
         self.request
     }
 
-    /// Spend the pending request alone: refusing an offer does not cancel the trade you are in.
-    pub(crate) fn refuse_request(&mut self) {
+    /// The ladder answered the request: a refusal (`0x58741e`, `0x5874b8`, `0x58748b`) and the begin (`0x5874ae`) alike only send, so the pending guid stays for the status handler's tail.
+    pub(crate) fn answer_request(&mut self) {
         self.request = None;
     }
 
-    /// Accept the pending request as a fresh session; the server then opens both windows.
-    pub(crate) fn begin(&mut self, partner: u64) {
-        *self = TradeSession {
-            partner: Some(partner),
-            ..Default::default()
-        };
+    /// The open's cursor test (`0x703c30`): our own initiate stands and it asked for the cursor.
+    pub(crate) fn opens_with_cursor(&self) -> bool {
+        self.initiated && self.use_cursor
     }
 
-    /// `OPEN_WINDOW` (`0x704517`): both offers empty, both states 1, the trade id kept; the feed's
-    /// open edge fires `TRADE_SHOW`.
-    pub(crate) fn open_window(&mut self, trade_id: u32) {
-        self.open = true;
+    /// `OPEN_WINDOW` (`0x704517`): both offers and the stored own slots empty (`0x704536`), both states 1, the trade id kept; the partner setter follows in the window with the pending guid (`0x5874c4`, `0x5874cb`), whose open zeroes our offered items (`0x587233`-`0x58727a`) and whose close on a zero guid zeroes the partner alone (`0x5870ad` not taken, `0x587102`). Whether the window opened.
+    pub(crate) fn open_window(&mut self, trade_id: u32) -> bool {
+        self.partner = self.pending.filter(|guid| *guid != 0);
+        self.open = self.partner.is_some();
         self.trade_id = trade_id;
         self.own_state = 1;
         self.their_state = 1;
         self.our = TradeOffer::default();
         self.their = TradeOffer::default();
+        self.own_mirror = [false; TRADE_SLOT_COUNT];
+        if self.open {
+            self.our_items = [0; TRADE_SLOT_COUNT];
+        }
+        self.open
     }
 
     /// `SMSG_TRADE_STATUS_EXTENDED` as `0x704680` takes it: another trade's snapshot is answered
     /// with a cancel, an own snapshot behind our sent changes is dropped, and otherwise the side's
-    /// offer is replaced whole, which drops both accepts.
+    /// offer is replaced whole; the window's offer update follows (`0x7048b2`).
     pub(crate) fn set_offer(&mut self, ext: &TradeStatusExtended) -> OfferUpdate {
         if ext.trade_id != self.trade_id {
             return OfferUpdate::OtherTrade;
@@ -154,8 +159,6 @@ impl TradeSession {
         side.slots = ext.slots;
         side.gold = ext.gold;
         side.enchant_spell_id = ext.enchant_spell_id;
-        self.our_accept = false;
-        self.their_accept = false;
         OfferUpdate::Applied
     }
 
@@ -170,141 +173,143 @@ impl TradeSession {
         self.their.slots[6].as_ref().map(|i| i.perm_enchant)
     }
 
-    /// Whether our offer holds the item at `(bag, slot)` (`0x5864d0`).
-    pub(crate) fn offers(&self, bag: i64, slot: u32) -> bool {
-        self.our_sources.contains(&Some((bag, slot)))
+    /// Whether our offer holds the item `guid` (`0x5864d0`, the guid compare at `0x5864f6`-`0x586502`): never with no partner (`0x5864d3`-`0x5864de`). Deviation: a zero guid answers no, where the reference's walk would match an empty slot.
+    pub(crate) fn offers(&self, guid: u64) -> bool {
+        guid != 0 && self.partner.is_some() && self.our_items.contains(&guid)
     }
 
-    /// The partner offer state our `CMSG_ACCEPT_TRADE` carries.
+    /// The 1-based trade slot holding the item `guid`, as the stack watch's refresh walks the seven guids (`0x5863d2`-`0x5863ee`, the compare at `0x5863d9` and `0x5863e4`): none for a zero guid (`0x5863cd`), and no partner test, so a closed trade's offer still answers wherever the item now sits.
+    fn offered_slot(&self, guid: u64) -> Option<i64> {
+        if guid == 0 {
+            return None;
+        }
+        self.our_items
+            .iter()
+            .position(|&g| g == guid)
+            .map(|i| i as i64 + 1)
+    }
+
+    /// The partner offer state our `CMSG_ACCEPT_TRADE` carries (`0xca0b70`, read at `0x703f80`).
     pub(crate) fn their_state(&self) -> u32 {
         self.their_state
     }
 
-    /// Place our item in trade slot `id_1based` client-side: vmangos sends a placement to the
-    /// partner only (`TradeData.cpp:81`), never back to the placer.
-    pub(crate) fn place_own_item(&mut self, id_1based: u32, item: TradeItem) {
-        if let Some(slot) = id_1based
+    /// Our item `guid` went out to trade slot `id_1based` (`0x7040b0`; the slot's guid written at `0x587391`, `0x586a4e`).
+    pub(crate) fn offer_item(&mut self, id_1based: u32, guid: u64) {
+        if let Some(source) = id_1based
             .checked_sub(1)
-            .and_then(|i| self.our.slots.get_mut(i as usize))
+            .and_then(|i| self.our_items.get_mut(i as usize))
         {
-            *slot = Some(item);
-            self.our_offer_changed();
+            *source = guid;
         }
     }
 
-    /// Clear our trade slot `id_1based` client-side.
+    /// Our trade slot `id_1based` was cleared (`0x7041a0`).
     pub(crate) fn clear_own_item(&mut self, id_1based: u32) {
-        if let Some(slot) = id_1based
+        if let Some(source) = id_1based
             .checked_sub(1)
-            .and_then(|i| self.our.slots.get_mut(i as usize))
+            .and_then(|i| self.our_items.get_mut(i as usize))
         {
-            *slot = None;
-            self.our_sources[id_1based as usize - 1] = None;
-            self.our_offer_changed();
+            *source = 0;
         }
     }
 
-    /// Set our gold client-side: vmangos sends it to the partner only (`TradeData.cpp:118`).
+    /// Our offered coins, as each money send writes them (`0x70445d`).
     pub(crate) fn set_own_gold(&mut self, copper: u32) {
         self.our.gold = copper;
-        self.our_offer_changed();
     }
 
-    /// Any change to our offer drops both accepts, as vmangos does.
-    fn our_offer_changed(&mut self) {
-        self.our_accept = false;
-        self.their_accept = false;
+    /// The cells the verbs read at the call: the partner's coins (`0xca0b78`) and each window's enchant spell (`0xca0ff0`).
+    pub(crate) fn cells(&self) -> TradeCells {
+        TradeCells {
+            target_gold: self.their.gold,
+            enchant_spells: [self.our.enchant_spell_id, self.their.enchant_spell_id],
+        }
     }
 
-    /// `TRADE_ACCEPT`: the partner pressed Trade.
-    pub(crate) fn partner_accepted(&mut self) {
-        self.their_accept = true;
+    /// The partner's window as the window's offer update copies it (`0x586dc0` over `0xca0db0`).
+    pub(crate) fn their_items(&self) -> [TradeTargetItem; TRADE_SLOT_COUNT] {
+        self.their.slots.map(|slot| {
+            slot.map_or_else(TradeTargetItem::default, |it| TradeTargetItem {
+                item_id: it.entry,
+                count: it.count,
+                enchant: it.perm_enchant,
+                gems: it.socket_enchants,
+                creator: it.creator,
+                wrapped: it.wrapped,
+                gift_creator: it.gift_creator,
+                charges: it.charges,
+                suffix_factor: it.suffix_factor,
+                random_property: it.random_prop_id as i32,
+                lock_id: it.lock_id,
+                max_durability: it.max_durability,
+                durability: it.durability,
+            })
+        })
     }
 
-    /// `BACK_TO_TRADE`: an accept was withdrawn (an offer change, the partner's un-accept, or the
-    /// 200 ms scam-delay bounce), so both drop.
-    pub(crate) fn back_to_trade(&mut self) {
-        self.our_accept = false;
-        self.their_accept = false;
+    /// An applied own-window snapshot's denials (`0x704810`, `0x704873`): each slot the last one filled and this one leaves empty, as the mirror moves to this one.
+    #[cfg(test)]
+    pub(crate) fn mirror_own(&mut self, ext: &TradeStatusExtended) -> Vec<u8> {
+        (0..TRADE_SLOT_COUNT)
+            .filter(|&i| self.mirror_own_slot(i, ext.slots[i].is_some()))
+            .map(|i| i as u8)
+            .collect()
     }
 
-    /// We pressed Trade: the optimistic local accept beside `CMSG_ACCEPT_TRADE`.
-    pub(crate) fn accept(&mut self) {
-        self.our_accept = true;
-    }
-
-    /// Our accept flag, as the reference keeps it: its unaccept reads the flag before it changes
-    /// it or sends `CMSG_UNACCEPT_TRADE`.
-    pub(crate) fn we_accepted(&self) -> bool {
-        self.our_accept
-    }
-
-    /// `CancelTradeAccept`: the local side of `CMSG_UNACCEPT_TRADE`.
-    pub(crate) fn unaccept(&mut self) {
-        self.our_accept = false;
-    }
-
-    /// Owe `TRADE_REQUEST_CANCEL`, the one Lua event the status dispatcher fires.
-    pub(crate) fn signal_request_cancel(&mut self) {
-        self.request_cancel = true;
-    }
-
-    fn take_request_cancel(&mut self) -> bool {
-        std::mem::take(&mut self.request_cancel)
-    }
-
-    /// Park a line that names a player.
-    pub(crate) fn owe_named_line(&mut self, line: NamedLine) {
-        self.named_lines.push(line);
-    }
-
-    /// Take everything owed; the caller parks back what it could not name yet.
-    fn take_named_lines(&mut self) -> Vec<NamedLine> {
-        std::mem::take(&mut self.named_lines)
+    /// One slot of an applied own-window snapshot, at its turn in the walk (`0x704860`): whether it is denied, one the last snapshot filled and this one leaves empty (`0x704873`), as the mirror moves to this one.
+    pub(crate) fn mirror_own_slot(&mut self, i: usize, filled: bool) -> bool {
+        let denied = self.own_mirror[i] && !filled;
+        if denied {
+            self.our_items[i] = 0;
+        }
+        self.own_mirror[i] = filled;
+        denied
     }
 
     /// The name a `%s` status line carries, or `None` when the reference prints nothing: cases 0, 5
     /// and 14 read the guid cell under the latch, both of which `InitiateTrade` sets, while the
     /// `BEGIN_TRADE` arm fills only the cell. So a refuser stays silent when vmangos echoes
-    /// `IGNORE_YOU` to both sides (`TradeHandler.cpp:46`). The live-object guard rides
-    /// [`NamedLine::needs_live_object`].
+    /// `IGNORE_YOU` to both sides (`TradeHandler.cpp:46`). The live-object guard is
+    /// [`unit_name_line`]'s caller's.
     pub(crate) fn line_names(&self) -> Option<u64> {
-        self.initiated.then_some(self.partner).flatten()
+        self.initiated.then_some(self.pending).flatten()
     }
 
-    /// Close the window, the reference's trade-partner reset to `(0, 0)`, from `CANCELED`,
-    /// `COMPLETE`, `CLOSE_WINDOW` or the local `CloseTrade`: a full reset, a superset of
-    /// [`Self::clear_pending`], keeping the two signals the reference raises before it,
-    /// [`Self::request_cancel`] and [`Self::named_lines`].
+    /// The window's close as each closer writes it (`0x587102`, `0x5879b0`, `0x58811f`): the partner zeroes and nothing else, so our offered items stand until the next open (`0x587233`) or the world entry (`0x5860a0`), and the trade id, both states and the enchant spells until the next `OPEN_WINDOW` (`0x704517`).
     pub(crate) fn close_window(&mut self) {
-        *self = TradeSession {
-            request_cancel: self.request_cancel,
-            named_lines: std::mem::take(&mut self.named_lines),
-            ..Default::default()
-        };
+        self.partner = None;
+        self.open = false;
     }
 
-    /// The status handler's tail: clear the initiate latch and the pending guid, on every code but
-    /// 1, 2, 4, 7, 9 and 22, after the arm has read them. It never touches the window. `partner`
-    /// stands for the pending guid only while the window is shut; once open it is the window
-    /// partner, which stays.
+    /// The packet arm of codes 3 and 13 (`0x704584`) and of 8 and 12 (`0x7045d3`): both offers' stored slots empty in one clear (`0x704594`, `0x7045e3`) and both offers' coins zero; the trade id, the states and the enchant spells stand.
+    pub(crate) fn empty_offers(&mut self) {
+        self.our.slots = [None; TRADE_SLOT_COUNT];
+        self.their.slots = [None; TRADE_SLOT_COUNT];
+        self.own_mirror = [false; TRADE_SLOT_COUNT];
+        self.our.gold = 0;
+        self.their.gold = 0;
+    }
+
+    /// The world entry zeroes our offered items with the window's other cells (`0x5860a0`).
+    pub(crate) fn enter_world(&mut self) {
+        self.partner = None;
+        self.open = false;
+        self.our_items = [0; TRADE_SLOT_COUNT];
+    }
+
+    /// The status handler's tail (`0x704628`, `0x70462e`): clear the initiate latch and the pending
+    /// guid, on every code but 1, 2, 4, 7, 9, 22 and 23, after the arm has read them. It never
+    /// touches the window or its partner.
     pub(crate) fn clear_pending(&mut self) {
         self.initiated = false;
+        self.pending = None;
         self.request = None;
-        if !self.open {
-            self.partner = None;
-        }
-    }
-
-    /// `TRADE_REJECTED` (case 9): drop the partner's accept and nothing else; vmangos never sends
-    /// it.
-    pub(crate) fn partner_unaccepted(&mut self) {
-        self.their_accept = false;
     }
 
     /// `ONLY_CONJURED` and `NOT_ELIGIBLE` (cases 22 and 23, `0x587727`/`0x587742` → `0x586410`):
-    /// empty the offending slot of our offer, or the gold for `0xff` (`0x7045eb`); the feed's diff
-    /// raises the repaint events. Deviation: an
+    /// empty the offending slot of our offer, or the gold for `0xff` (`0x7045eb`); the window's
+    /// deny raises the repaint events. Deviation: an
     /// out-of-range slot is dropped, where the reference indexes its 7-slot mirror unchecked,
     /// because an out-of-bounds write is not a behaviour to reproduce.
     pub(crate) fn bounce_own_offer(&mut self, slot: u8) {
@@ -313,34 +318,41 @@ impl TradeSession {
             self.our.gold = 0;
         } else if let Some(cell) = self.our.slots.get_mut(usize::from(slot)) {
             *cell = None;
+            self.our_items[usize::from(slot)] = 0;
         }
     }
 
-    /// Disconnect: a full reset, owed signals included; a session teardown is not a trade event.
+    /// Disconnect, as the next game init and world entry leave the cells: the latch, the cursor flag and the pending guid zero (`0x7048de`-`0x7048f0`), the window's partner and our offered items with them (`0x5860a0`), the owed lines dropped; the trade id, the states, the stored slots and the coins are written by no init and stand.
     pub(crate) fn clear_session(&mut self) {
-        *self = TradeSession::default();
+        self.clear_pending();
+        self.use_cursor = false;
+        self.enter_world();
     }
 
+    #[cfg(test)]
     pub(crate) fn is_open(&self) -> bool {
         self.open
     }
 
     // ── Test accessors, for `net`'s tests ──
 
+    /// An incoming request answered with the begin, as the packet and the ladder leave it.
     #[cfg(test)]
-    pub(crate) fn take_named_lines_for_test(&mut self) -> Vec<NamedLine> {
-        self.take_named_lines()
+    pub(crate) fn begin(&mut self, initiator: u64) {
+        self.request(initiator);
+        self.answer_request();
     }
 
+    /// Our first trade slot holding the item `guid`.
     #[cfg(test)]
-    pub(crate) fn partner_has_accepted(&self) -> bool {
-        self.their_accept
+    pub(crate) fn offer_item_for_test(&mut self, guid: u64) {
+        self.our_items[0] = guid;
     }
 
-    /// Our own offer as `(gold, which slots are filled)`.
+    /// Our own offer as `(gold, which slots hold an item)`.
     #[cfg(test)]
     pub(crate) fn own_offer_for_test(&self) -> (u32, [bool; TRADE_SLOT_COUNT]) {
-        (self.our.gold, self.our.slots.map(|s| s.is_some()))
+        (self.our.gold, self.our_items.map(|g| g != 0))
     }
 }
 
@@ -352,6 +364,164 @@ impl NpcSession for TradeSession {
 
     fn close(&mut self) {
         self.close_window();
+    }
+}
+
+/// The interaction close's trade leg (`0x512ea4`): the partner setter with none, its target already zeroed, so its clear finds none (`0x5870f7`): the enchanting item unlocks, the partner zeroes and `TRADE_CLOSED` fires (`0x58710e`); then `CMSG_CANCEL_TRADE` goes out (`0x587116` -> `0x704040`).
+pub(crate) fn close_by_interaction(world: &mut World) {
+    if let Some(mut ui) = world.get_resource_mut::<crate::ui_script::live::UiEvents>() {
+        ui.write(|script| script.close_trade_partner(false));
+        ui.write(benilla_ui::script::UiScript::trade_partner_closed);
+    }
+    if let Some(mut trade) = world.get_resource_mut::<TradeSession>() {
+        trade.close_window();
+    }
+    if let Some(net) = world.get_resource::<NetCommands>() {
+        let _ = net.0.send(ClientCommand::CancelTrade);
+    }
+}
+
+/// The world leave's trade part (`0x528d05` -> `0x5880c0`): the offer's items unlock, an open window releases the enchanting item, drops the interact target and closes with `TRADE_CLOSED`, and the cancel goes out twice.
+pub(crate) fn leave_world(world: &mut World) {
+    use crate::ui_session::NpcSession;
+    let partner = world
+        .get_resource::<TradeSession>()
+        .and_then(|trade| trade.npc());
+    if let Some(mut ui) = world.get_resource_mut::<crate::ui_script::live::UiEvents>() {
+        ui.write(benilla_ui::script::UiScript::unlock_trade_items);
+        if let Some(partner) = partner {
+            ui.write(|script| script.close_trade_partner(false));
+            ui.world(move |w| crate::ui_session::clear_interact_target(w, partner));
+            ui.write(benilla_ui::script::UiScript::trade_partner_closed);
+        }
+    }
+    if let Some(mut trade) = world.get_resource_mut::<TradeSession>() {
+        trade.close_window();
+    }
+    if let Some(net) = world.get_resource::<NetCommands>() {
+        let _ = net.0.send(ClientCommand::CancelTrade);
+        let _ = net.0.send(ClientCommand::CancelTrade);
+    }
+}
+
+/// The UI world entry's trade part (`0x5281ef` -> `0x5860a0`): the window's state zeroes.
+pub(crate) fn enter_world(world: &mut World) {
+    if let Some(mut ui) = world.get_resource_mut::<crate::ui_script::live::UiEvents>() {
+        ui.write(benilla_ui::script::UiScript::enter_trade_world);
+    }
+    if let Some(mut trade) = world.get_resource_mut::<TradeSession>() {
+        trade.enter_world();
+    }
+}
+
+/// Stack-count watch trade-window refresh (`0x7077f6` -> `0x5863c0`): if the guid `item_guid` is in
+/// one of our seven trade slots (`0x5863d9`, `0x5863e4`), fires `TRADE_PLAYER_ITEM_CHANGED` with that 1-based slot, wherever the item sits.
+pub(crate) fn update_player_item(world: &mut World, item_guid: u64) {
+    let slot = world
+        .get_resource::<TradeSession>()
+        .and_then(|trade| trade.offered_slot(item_guid));
+    if let (Some(slot), Some(mut ui)) = (
+        slot,
+        world.get_resource_mut::<crate::ui_script::live::UiEvents>(),
+    ) {
+        ui.fire(
+            "TRADE_PLAYER_ITEM_CHANGED",
+            vec![benilla_ui::script::ScriptValue::Int(slot)],
+        );
+    }
+}
+
+/// A line whose `%s` is a unit's name as its live object reads it (`0x72a000`, follow on): walks
+/// aura 279 to the creator, else reads the name cache (asked on a miss) and `UNKNOWNOBJECT`
+/// meanwhile (`0x72a271`), so the line shows at its step.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn unit_name_line(
+    key: &'static str,
+    who: u64,
+    index: Option<&GuidIndex>,
+    stores: &Query<&ObjectStore>,
+    auras: &Query<&crate::unit_auras::UnitAuras>,
+    spells: Option<&crate::ui_action::Spells>,
+    names: Option<&NameCache>,
+    commands: &NetCommands,
+) -> crate::ui_action::UiError {
+    use crate::ui_action::{FillArg, UiError};
+    let name = names.and_then(|n| {
+        crate::nameplates::resolve_unit_name(
+            who,
+            true,
+            |g| {
+                index
+                    .and_then(|i| i.0.get(&g))
+                    .and_then(|&e| stores.get(e).ok())
+            },
+            |g| {
+                index
+                    .and_then(|i| i.0.get(&g))
+                    .and_then(|&e| auras.get(e).ok())
+            },
+            |id| {
+                spells
+                    .and_then(|s| s.catalog.get(id))
+                    .map(|d| d.effect_apply_aura)
+            },
+            n,
+            commands,
+        )
+    });
+    match name {
+        Some(name) => UiError::s(key, name.to_string()),
+        None => UiError::args(key, vec![FillArg::Global("UNKNOWNOBJECT".into())]),
+    }
+}
+
+/// `ITEM_FIELD_FLAGS`' trade-window bit (`0x708b66`).
+const ITEM_FLAG_BOP_TRADEABLE: u32 = 0x100;
+
+/// The template bit the binding-enchant test returns on (`0x7073f7`).
+const ITEM_FLAG_PETITION: u32 = 0x2000;
+
+/// The offer gates' reads off an item's fields, its template and, for a bag, the objects it holds (`0x708520`, `0x708b40`, `0x7073e0`, `0x587b2c`, `0x5125b0`, `0x707c60`).
+pub(crate) fn item_facts(
+    fields: &benilla_protocol::ObjectFields,
+    template: Option<&benilla_protocol::messages::ItemInfo>,
+    me: Option<u64>,
+    enchants: Option<&crate::items::Enchants>,
+    spells: Option<&crate::ui_action::Spells>,
+    held: &dyn Fn(u64) -> bool,
+) -> benilla_ui::script::TradeItemFacts {
+    let flags = fields.item_flags().unwrap_or(0);
+    let enchant_ids =
+        || (0..12u8).filter_map(|slot| crate::items::live_enchant(fields, slot, enchants));
+    let soulbound_enchant = template.is_none_or(|t| t.flags & ITEM_FLAG_PETITION == 0)
+        && enchant_ids().any(|id| crate::items::binds(id, enchants));
+    // The bag's own count is of slots holding an item object (`0x5125b0`).
+    let bag_items = fields.is_container().then(|| {
+        let slots = fields.container_num_slots().unwrap_or(0).min(36) as u8;
+        (0..slots)
+            .filter(|&i| fields.container_slot(i).is_some_and(|g| g != 0 && held(g)))
+            .count() as u32
+    });
+    // A template use spell with one of the four effects, else any enchant casting a use spell (`0x707cf0`, `0x707d60`).
+    let enchant_effect = |spell: u32| {
+        spells
+            .and_then(|s| s.catalog.get(spell))
+            .is_some_and(|def| def.effects.iter().any(|e| matches!(e, 53 | 54 | 156 | 33)))
+    };
+    let enchants_on_use = template.is_some_and(|t| {
+        t.spells
+            .iter()
+            .any(|s| s.spell_id != 0 && s.trigger == 0 && enchant_effect(s.spell_id))
+    }) || enchant_ids()
+        .any(|id| enchants.is_some_and(|c| c.0.use_spell(id) != 0));
+    benilla_ui::script::TradeItemFacts {
+        bound: flags & 1 != 0 || soulbound_enchant,
+        trade_stamp: (flags & ITEM_FLAG_BOP_TRADEABLE != 0 && fields.item_owner() == me)
+            .then(|| fields.item_create_played_time().unwrap_or(0)),
+        soulbound_enchant,
+        quest_bound: template.is_some_and(|t| t.bonding == 4),
+        bag_items,
+        enchants_on_use,
     }
 }
 
@@ -394,29 +564,13 @@ impl Plugin for UiTradePlugin {
             .add_systems(
                 Startup,
                 load_item_limit_categories.after(benilla_assets::AssetSet::Open),
-            )
-            .add_systems(
-                Update,
-                (
-                    // The feed runs after `UnitFeed`, whose item templates it reads, and before
-                    // the input pass, with the drain after it, so each lands the same frame. No
-                    // range guard: vmangos cancels a trade on distance (`Player.cpp:6117`).
-                    feed_trade.after(crate::ui_unit::UnitFeed).in_set(UiFeed),
-                    // Ahead of the feed, so an accepted partner shows the frame the window opens.
-                    answer_trade_request.before(feed_trade),
-                    // The coinage-change reflex's trade half, after the world's fields land.
-                    trim_offer_to_purse
-                        .after(crate::ui_unit::UnitFeed)
-                        .before(feed_trade),
-                    drain_trade.after(UiInput),
-                ),
             );
     }
 }
 
 /// The `blockTrades` CVar (`0x51daec`), the Controls panel's Block Trades checkbox.
 /// A resource, not a [`TradeSession`] field, because a disconnect clears the session; read only
-/// by [`answer_trade_request`]'s leg 8.
+/// by [`answer_trade_request_ladder`]'s leg 8.
 #[derive(Resource, Default)]
 pub(crate) struct BlockTrades(pub(crate) bool);
 
@@ -433,15 +587,15 @@ fn streamed_player<'a>(
     index.0.get(&guid).and_then(|e| stores.get(*e).ok())
 }
 
-/// Answer an incoming trade request with the reference's eight-leg ladder; only leg 8 prints, so
-/// the order is behaviour. A system, not a packet handler, because leg 8 may wait on a name query.
-/// There is no consent step: 1.12 registers `TRADE_REQUEST` (event `0x11d`) and never signals it,
-/// so the stock `TRADE` popup never shows and a request that passes opens the window unasked.
-fn answer_trade_request(
+/// Answer an incoming trade request with the reference's ladder (`0x5873f9`), whose latched leg the
+/// packet arm answered (`0x7044f7`); only leg 8 prints, so the order is behaviour. No leg signals
+/// `TRADE_REQUEST`, so the stock `TRADE` popup never shows and a request that passes opens the
+/// window unasked.
+pub(super) fn answer_trade_request_ladder(
     mut trade: ResMut<TradeSession>,
     commands: Res<NetCommands>,
     names: Res<NameCache>,
-    mut errors: ResMut<crate::ui_action::UiErrorKeys>,
+    mut signals: crate::ui_action::signals::QueuedSignals,
     social: Res<crate::ui_social::SocialState>,
     cinematic: Res<crate::cinematic::Cinematic>,
     player: Res<crate::player::Player>,
@@ -449,33 +603,26 @@ fn answer_trade_request(
     block_trades: Res<BlockTrades>,
     index: Res<GuidIndex>,
     stores: Query<&ObjectStore>,
+    auras: Query<&crate::unit_auras::UnitAuras>,
+    spells: Option<Res<crate::ui_action::Spells>>,
 ) {
     let Some(initiator) = trade.pending_request() else {
         return;
     };
 
-    // Legs 1 and 3 send nothing: our own initiate is live, or the initiator is no streamed player.
-    // Leg 3 is asked before leg 2 here, while the reference asks the ignore list first; the two
-    // differ for an ignored, unstreamed initiator.
-    let initiator_store = streamed_player(&index, &stores, initiator);
-    if trade.initiated || initiator_store.is_none() {
-        info!(
-            target: "trade",
-            "BEGIN_TRADE from {initiator:#x} dropped without a reply (own initiate in flight: {}, \
-             initiator resolved: {})",
-            trade.initiated,
-            initiator_store.is_some(),
-        );
-        trade.refuse_request();
-        return;
-    }
-
-    // Leg 2, the ignore list: `CMSG_IGNORE_TRADE`, read by the initiator as "is ignoring you";
-    // vmangos has no such check (`TradeHandler.cpp:567`).
+    // The ignore list first (`0x587415`): `CMSG_IGNORE_TRADE` (`0x58741e`), read by the initiator as "is ignoring you".
     if social.is_ignored(initiator) {
         info!(target: "trade", "BEGIN_TRADE from an ignored {initiator:#x}; sending CMSG_IGNORE_TRADE");
         let _ = commands.0.send(ClientCommand::IgnoreTrade);
-        trade.refuse_request();
+        trade.answer_request();
+        return;
+    }
+
+    // An initiator who is no held player gets no reply (`0x58743b`, `0x587447`); our own latched initiate was answered busy at the packet (`0x7044f7`).
+    let initiator_store = streamed_player(&index, &stores, initiator);
+    if initiator_store.is_none() {
+        info!(target: "trade", "BEGIN_TRADE from {initiator:#x} dropped without a reply: no held player");
+        trade.answer_request();
         return;
     }
 
@@ -490,425 +637,246 @@ fn answer_trade_request(
     {
         info!(target: "trade", "BEGIN_TRADE from {initiator:#x} refused silently; sending CMSG_BUSY_TRADE");
         let _ = commands.0.send(ClientCommand::BusyTrade);
-        trade.refuse_request();
+        trade.answer_request();
         return;
     }
 
-    // Leg 8, Block Trades, the one leg that names the initiator. The reference reads the live
-    // unit; this may wait on a name query, with no timer, since vmangos cancels the trade to us
-    // when the initiator leaves (`Player.cpp:11747`), which clears the request.
+    // Leg 8, Block Trades, the one leg that names the initiator: the busy goes out (`0x58748b`),
+    // then the line with the live unit's name, `UNKNOWNOBJECT` while uncached (`0x587496`).
     if block_trades.0 {
-        let Some(name) = names.resolve(initiator, &commands).map(str::to_string) else {
-            return;
-        };
-        info!(target: "trade", "BEGIN_TRADE from {name} refused by BlockTrades; sending CMSG_BUSY_TRADE");
+        info!(target: "trade", "BEGIN_TRADE from {initiator:#x} refused by BlockTrades; sending CMSG_BUSY_TRADE");
         let _ = commands.0.send(ClientCommand::BusyTrade);
-        trade.refuse_request();
-        // One error raise of `(0xbb, name)`; catalog row `0xbb` makes it a chat line.
-        errors
-            .0
-            .push(crate::ui_action::UiError::s("ERR_TRADE_BLOCKED_S", name));
+        trade.answer_request();
+        // One error raise of `(0xbb, name)` (`0x5874a1`); catalog row `0xbb` makes it a chat line.
+        signals.line(unit_name_line(
+            "ERR_TRADE_BLOCKED_S",
+            initiator,
+            Some(&index),
+            &stores,
+            &auras,
+            spells.as_deref(),
+            Some(&names),
+            &commands,
+        ));
         return;
     }
 
     // Nothing refuses it: accept, the bottom of the ladder.
     info!(target: "trade", "BEGIN_TRADE from {initiator:#x} accepted; sending CMSG_BEGIN_TRADE");
-    trade.begin(initiator);
+    trade.answer_request();
     let _ = commands.0.send(ClientCommand::BeginTrade);
 }
 
-/// A wire [`TradeItem`] as the Lua row: name and quality from the item-template cache once it
-/// answers, the icon from `display_id` via `ItemDisplayInfo.dbc`; `enchantment` is not filled yet.
-fn resolve_slot(
-    item: &TradeItem,
-    items: &Items,
-    icons: Option<&ItemDisplays>,
-    commands: &NetCommands,
-) -> TradeSlotItem {
-    let template = items.template(item.entry, 0, commands);
-    let name = template.map(|t| t.name.clone());
-    let quality = template.map(|t| t.quality);
-    let texture = icons
-        .and_then(|i| i.catalog.get(item.display_id))
-        .and_then(|d| d.icon.clone());
-    // Nil until the template answers: the link embeds the name and the quality colour.
-    let link = match (name.as_deref(), quality) {
-        (Some(n), Some(q)) => Some(crate::ui_items::item_link_full(
-            item.entry,
-            &benilla_ui::script::ItemLinkFields {
-                enchant: item.perm_enchant as i32,
-                gems: item.socket_enchants.map(|g| g as i32),
-                ..benilla_ui::script::ItemLinkFields::roll(
-                    item.random_prop_id as i32,
-                    item.suffix_factor as i32,
-                )
-            },
-            n,
-            q,
-        )),
-        _ => None,
-    };
-    TradeSlotItem {
-        item_id: item.entry,
-        name,
-        texture,
-        count: item.count.max(1),
-        quality,
-        enchantment: None,
-        link,
-    }
-}
-
-/// Our bag item at cursor-space `(bag, 1-based slot)` as a wire [`TradeItem`], for our own column
-/// only; `None` for an empty or unstreamed slot. The item stays in the bag until the trade ends.
-fn own_item_at(
-    bag: i64,
-    slot: u32,
-    store: Option<&ObjectStore>,
-    objects: &Objects,
-    items: &Items,
-    commands: &NetCommands,
-) -> Option<TradeItem> {
-    let (guid, count) = crate::ui_items::slot_guid_count(store, bag, slot, objects);
-    if guid == 0 {
-        return None;
-    }
-    let entry = objects.object(guid).and_then(|f| f.object_entry())?;
-    let display_id = items
-        .template(entry, guid, commands)
-        .map(|t| t.display_info_id)
-        .unwrap_or(0);
-    Some(TradeItem {
-        entry,
-        display_id,
-        count,
-        wrapped: false,
-        gift_creator: 0,
-        perm_enchant: 0,
-        socket_enchants: [0; 3],
-        creator: 0,
-        charges: 0,
-        suffix_factor: 0,
-        random_prop_id: 0,
-        lock_id: 0,
-        max_durability: 0,
-        durability: 0,
-    })
-}
-
-fn resolve_side(
-    offer: &TradeOffer,
-    items: &Items,
-    icons: Option<&ItemDisplays>,
-    commands: &NetCommands,
-) -> TradeSideState {
-    let mut slots: [Option<TradeSlotItem>; TRADE_SLOT_COUNT] = Default::default();
-    for (i, s) in offer.slots.iter().enumerate() {
-        slots[i] = s.map(|it| resolve_slot(&it, items, icons, commands));
-    }
-    TradeSideState {
-        slots,
-        gold: offer.gold,
-    }
-}
-
-fn snapshot(
-    trade: &TradeSession,
-    items: &Items,
-    icons: Option<&ItemDisplays>,
-    commands: &NetCommands,
-) -> Option<TradeState> {
-    if !trade.open {
-        return None;
-    }
-    Some(TradeState {
-        player: resolve_side(&trade.our, items, icons, commands),
-        target: resolve_side(&trade.their, items, icons, commands),
-    })
-}
-
-/// Push the trade into the VM and fire its events on a change, diffed against `Local` memory;
-/// `TRADE_ACCEPT_UPDATE` fires after `TRADE_SHOW`, whose handler hides the highlights.
-fn feed_trade(
-    script: Option<NonSendMut<UiScript>>,
-    mut trade: ResMut<TradeSession>,
-    items: Res<Items>,
-    icons: Option<Res<ItemDisplays>>,
-    names: Res<NameCache>,
-    commands: Res<NetCommands>,
-    mut errors: ResMut<crate::ui_action::UiErrorKeys>,
-    // The `%s` lines' live-object guard, the same reads as the ladder's leg 3.
-    index: Res<GuidIndex>,
-    stores: Query<&ObjectStore>,
-    mut last: Local<crate::ui_script::VmMemo<Option<TradeState>>>,
-    mut last_open: Local<crate::ui_script::VmMemo<bool>>,
-    mut last_accept: Local<crate::ui_script::VmMemo<(bool, bool)>>,
-    mut last_player_gold: Local<crate::ui_script::VmMemo<u32>>,
-    mut last_their_gold: Local<crate::ui_script::VmMemo<u32>>,
-) {
-    let Some(mut script) = script else {
+/// One trade verb's step inside its call: `InitiateTrade`'s gates and request, or a send with the network cells it moves, whatever the window's state.
+pub(crate) fn run_request(world: &mut World, request: TradeRequest) {
+    let Some(net) = world
+        .get_resource::<NetCommands>()
+        .map(|n| NetCommands(n.0.clone()))
+    else {
         return;
     };
-    let last = last.get(&script);
-    let last_open = last_open.get(&script);
-    let last_accept = last_accept.get(&script);
-    let last_player_gold = last_player_gold.get(&script);
-    let last_their_gold = last_their_gold.get(&script);
-
-    let fresh = snapshot(&trade, &items, icons.as_deref(), &commands);
-    let opened = !*last_open && trade.is_open();
-    let closed = *last_open && !trade.is_open();
-    let changed = fresh != *last;
-    if changed {
-        script.set_trade(fresh.clone());
-    }
-    // The per-slot events the stock `TradeFrame.lua` repaints one slot on, arg1 the 1-based slot;
-    // the reference also fires the full `TRADE_UPDATE`.
-    if changed && trade.is_open() && !opened {
-        let empty = TradeState::default();
-        let old = last.as_ref().unwrap_or(&empty);
-        if let Some(new) = fresh.as_ref() {
-            let changed_slots = |mine: &[Option<TradeSlotItem>],
-                                 theirs: &[Option<TradeSlotItem>]| {
-                mine.iter()
-                    .zip(theirs.iter())
-                    .enumerate()
-                    .filter(|(_, (a, b))| a != b)
-                    .map(|(i, _)| ScriptValue::Int(i as i64 + 1))
-                    .collect::<Vec<_>>()
-            };
-            for slot in changed_slots(&new.player.slots, &old.player.slots) {
-                script.fire_event("TRADE_PLAYER_ITEM_CHANGED", vec![slot]);
-            }
-            for slot in changed_slots(&new.target.slots, &old.target.slots) {
-                script.fire_event("TRADE_TARGET_ITEM_CHANGED", vec![slot]);
-            }
-        }
-    }
-    // The owed `%s` lines, resolved here where the name cache is; a miss waits for the query it
-    // started. The catalog row, read by `ui_action::feed_actions`, decides where each lands.
-    for line in trade.take_named_lines() {
-        // The status arms print nothing once the player is no longer an object.
-        if line.needs_live_object && streamed_player(&index, &stores, line.who).is_none() {
-            continue;
-        }
-        match names.resolve(line.who, &commands).map(str::to_string) {
-            Some(name) => errors.0.push(crate::ui_action::UiError::s(line.key, name)),
-            // Not cached: `resolve` has asked, so park it and retry next frame.
-            None => trade.owe_named_line(line),
-        }
-    }
-    // `TRADE_REQUEST_CANCEL`, ahead of the `TRADE_CLOSED` the same arm fires: the reference
-    // signals, then closes the window, which fires `TRADE_CLOSED`. Stock `UIParent.lua:395` only
-    // hides the never-shown `TRADE` popup on it; addons may listen.
-    if trade.take_request_cancel() {
-        script.fire_event("TRADE_REQUEST_CANCEL", vec![]);
-    }
-    if opened {
-        // The trade-partner set's open leg: coins held on the cursor fold into the offer first and
-        // fire the two money events locally; the send goes out with the money intent.
-        if let Some(offer) = script.fold_cursor_money_into_trade() {
-            trade.set_own_gold(offer);
-            script.fire_event("PLAYER_TRADE_MONEY", vec![]);
-            script.fire_event("PLAYER_MONEY", vec![]);
-        }
-        script.fire_event("TRADE_SHOW", vec![]);
-    } else if closed {
-        script.fire_event("TRADE_CLOSED", vec![]);
-    } else if trade.is_open() && changed {
-        script.fire_event("TRADE_UPDATE", vec![]);
-    }
-
-    // `TRADE_ACCEPT_UPDATE(mine, theirs)` on any change while open.
-    let accept = (trade.our_accept, trade.their_accept);
-    if trade.is_open() && accept != *last_accept {
-        script.fire_event(
-            "TRADE_ACCEPT_UPDATE",
-            vec![
-                ScriptValue::Int(i64::from(accept.0)),
-                ScriptValue::Int(i64::from(accept.1)),
-            ],
-        );
-    }
-    if closed {
-        *last_accept = (false, false);
-    } else {
-        *last_accept = accept;
-    }
-
-    // Our gold reaches the money input through `PLAYER_TRADE_MONEY` (`TradeFrame.xml:565`), never
-    // `TRADE_UPDATE`, so a repaint never overwrites what the player is typing.
-    let player_gold = trade.our.gold;
-    if trade.is_open() && player_gold != *last_player_gold {
-        script.fire_event("PLAYER_TRADE_MONEY", vec![]);
-    }
-    *last_player_gold = if trade.is_open() { player_gold } else { 0 };
-    // The partner's gold: `TRADE_MONEY_CHANGED`, which the `TARGET_TRADE` money frame repaints on
-    // (`MoneyFrame.lua:133`). The reference fires it, beside `PLAYER_TRADE_MONEY`; which side each
-    // reports is inferred from `MoneyFrame.lua`, not traced.
-    let their_gold = trade.their.gold;
-    if trade.is_open() && their_gold != *last_their_gold {
-        script.fire_event("TRADE_MONEY_CHANGED", vec![]);
-    }
-    *last_their_gold = if trade.is_open() { their_gold } else { 0 };
-
-    *last = fresh;
-    *last_open = trade.is_open();
-}
-
-/// Drain the Lua intents into the trade `CMSG`s. `CloseTrade` clears the session, sending
-/// `CMSG_CANCEL_TRADE` only while one is live.
-fn drain_trade(
-    script: Option<NonSendMut<UiScript>>,
-    mut trade: ResMut<TradeSession>,
-    commands: Res<NetCommands>,
-    selection: Res<Selection>,
-    group: Res<GroupState>,
-    objects: Objects,
-    items: Res<Items>,
-    self_q: Query<&ObjectStore, With<SelfPlayer>>,
-) {
-    let Some(mut script) = script else {
+    if let TradeRequest::Initiate(target) = request {
+        initiate_trade(world, target, &net);
         return;
-    };
-    // Our bag contents, for the own-column item resolve.
-    let store = self_q.iter().next();
-
-    for token in script.take_trade_initiates() {
-        match resolve_trade_target(&token, &selection, &group) {
-            Some(guid) => {
-                info!(target: "trade", "initiate: {token:?} -> {guid:#x}; sending CMSG_INITIATE_TRADE");
-                trade.initiate(guid);
-                let _ = commands
-                    .0
-                    .send(ClientCommand::InitiateTrade { target: guid });
-            }
-            None => {
-                info!(target: "trade", "initiate: {token:?} did not resolve to a player guid — nothing sent");
-            }
+    }
+    let mut trade = world.get_resource_or_init::<TradeSession>();
+    match request {
+        TradeRequest::Initiate(_) => {}
+        // The accept carries the partner offer's state (`0x703f50`); the drop is bare (`0x703fd0`).
+        TradeRequest::Accept(true) => {
+            info!(target: "trade", "accept; sending CMSG_ACCEPT_TRADE");
+            let _ = net.0.send(ClientCommand::AcceptTrade {
+                their_state: trade.their_state(),
+            });
         }
-    }
-
-    // The accept verbs need an open window; close always clears, even a stale session.
-    if script.take_trade_accept() && trade.is_open() {
-        trade.accept();
-        let _ = commands.0.send(ClientCommand::AcceptTrade {
-            their_state: trade.their_state(),
-        });
-    }
-    if script.take_trade_unaccept() && trade.is_open() {
-        trade.unaccept();
-        let _ = commands.0.send(ClientCommand::UnacceptTrade);
-    }
-    // A money offer sends `CMSG_SET_TRADE_GOLD` while open; vmangos sends it to the partner only,
-    // so our own gold is set here.
-    if let Some(copper) = script.take_trade_money() {
-        if trade.is_open() {
+        TradeRequest::Accept(false) => {
+            info!(target: "trade", "unaccept; sending CMSG_UNACCEPT_TRADE");
+            let _ = net.0.send(ClientCommand::UnacceptTrade);
+        }
+        // `CMSG_SET_TRADE_GOLD` (`0x704463`, `0x7042d8`, `0x704382`), counted (`0x70444f`); the server sends it to the partner only, so our own gold is set here (`0x70445d`).
+        TradeRequest::Gold(copper) => {
             trade.set_own_gold(copper);
             info!(target: "trade", "set gold: {copper} copper; sending CMSG_SET_TRADE_GOLD");
-            let _ = commands.0.send(ClientCommand::SetTradeGold { copper });
+            let _ = net.0.send(ClientCommand::SetTradeGold { copper });
             trade.own_change_sent();
         }
-    }
-    // Placements and clears, while open: the UI id is 1-based, the wire slot 0-based, and the
-    // cursor's bag and slot map to the wire position.
-    for (id, bag, slot) in script.take_trade_set_items() {
-        if !trade.is_open() {
-            continue;
-        }
-        let Some((wire_bag, wire_slot)) = crate::ui_items::wire_pos(bag, slot) else {
-            info!(target: "trade", "set item: slot {id} <- bag {bag}/{slot} has no wire position — dropped");
-            continue;
-        };
-        if let Some(trade_slot) = id.checked_sub(1).and_then(|n| u8::try_from(n).ok()) {
-            // vmangos echoes a placement to the partner only, so our column is filled here.
-            if let Some(item) = own_item_at(bag, slot, store, &objects, &items, &commands) {
-                trade.place_own_item(id, item);
-                if let Some(source) = trade.our_sources.get_mut(id as usize - 1) {
-                    *source = Some((bag, slot));
-                }
-            }
+        // A placement (`0x7040b0`): the UI id is 1-based, the wire slot 0-based, and the cursor's bag and slot map to the wire position; counted (`0x70415f`).
+        TradeRequest::Item(TradeItemSend::Set {
+            id,
+            bag,
+            slot,
+            guid,
+        }) => {
+            let Some((wire_bag, wire_slot)) = crate::ui_items::wire_pos(bag, slot) else {
+                info!(target: "trade", "set item: slot {id} <- bag {bag}/{slot} has no wire position — dropped");
+                return;
+            };
+            let Some(trade_slot) = id.checked_sub(1).and_then(|n| u8::try_from(n).ok()) else {
+                return;
+            };
+            trade.offer_item(id, guid);
             info!(target: "trade", "set item: slot {id} <- bag {bag}/{slot} (wire {wire_bag}/{wire_slot}); sending CMSG_SET_TRADE_ITEM");
-            let _ = commands.0.send(ClientCommand::SetTradeItem {
+            let _ = net.0.send(ClientCommand::SetTradeItem {
                 trade_slot,
                 bag: wire_bag,
                 slot: wire_slot,
             });
             trade.own_change_sent();
         }
-    }
-    for id in script.take_trade_clear_items() {
-        if !trade.is_open() {
-            continue;
-        }
-        if let Some(trade_slot) = id.checked_sub(1).and_then(|n| u8::try_from(n).ok()) {
+        // A clear (`0x7041a0`), counted (`0x7041dc`).
+        TradeRequest::Item(TradeItemSend::Clear { id }) => {
+            let Some(trade_slot) = id.checked_sub(1).and_then(|n| u8::try_from(n).ok()) else {
+                return;
+            };
             trade.clear_own_item(id);
             info!(target: "trade", "clear item: slot {id}; sending CMSG_CLEAR_TRADE_ITEM");
-            let _ = commands
-                .0
-                .send(ClientCommand::ClearTradeItem { trade_slot });
+            let _ = net.0.send(ClientCommand::ClearTradeItem { trade_slot });
             trade.own_change_sent();
         }
-    }
-    if script.take_trade_close() {
-        if trade.is_open() || trade.partner.is_some() {
-            let _ = commands.0.send(ClientCommand::CancelTrade);
+        // The cancel goes out whatever the window's state (`0x5879c4` -> `0x704040`); the verb cleared the interact target in its call (`0x5879a5`).
+        TradeRequest::Close => {
+            info!(target: "trade", "close; sending CMSG_CANCEL_TRADE");
+            let _ = net.0.send(ClientCommand::CancelTrade);
+            trade.close_window();
         }
-        trade.close_window();
-    }
-    // The `TRADE` popup's verbs: an empty `0x117` or `0x11C` and no local teardown; the status
-    // reply drives the window.
-    if script.take_trade_begin() {
-        let _ = commands.0.send(ClientCommand::BeginTrade);
-    }
-    if script.take_trade_cancel() {
-        let _ = commands.0.send(ClientCommand::CancelTrade);
+        // The `TRADE` popup's verbs: an empty packet and no local teardown (`0x703e00`, `0x704040`); the status reply drives the window.
+        TradeRequest::Begin => {
+            info!(target: "trade", "begin; sending CMSG_BEGIN_TRADE");
+            let _ = net.0.send(ClientCommand::BeginTrade);
+        }
+        TradeRequest::Cancel => {
+            info!(target: "trade", "cancel; sending CMSG_CANCEL_TRADE");
+            let _ = net.0.send(ClientCommand::CancelTrade);
+        }
     }
 }
 
-/// The coinage-change reflex: an offer above the purse is trimmed to the purse.
-fn trimmed_offer(offer: u32, purse: u32) -> Option<u32> {
-    (offer > purse).then_some(purse)
+/// The frame clock in ms (`[0xcd76ac]`), as the initiate's gate reads it.
+fn frame_ms(world: &World) -> u32 {
+    world
+        .get_resource::<Time<Real>>()
+        .map_or(0, |t| t.elapsed().as_millis() as u32)
 }
 
-/// On each `PLAYER_FIELD_COINAGE` change with a trade open, re-send an offer past the purse as an
-/// absolute `CMSG_SET_TRADE_GOLD` of the purse; the coin sound and `PLAYER_MONEY` fire elsewhere.
-fn trim_offer_to_purse(
-    self_q: Query<&ObjectStore, With<SelfPlayer>>,
-    mut trade: ResMut<TradeSession>,
-    commands: Res<NetCommands>,
-    mut prev: Local<Option<u32>>,
-) {
-    let Some(money) = self_q
-        .iter()
-        .next()
-        .and_then(|store| store.0.player_money())
+/// `InitiateTrade`'s body past its token (`0x522638`-`0x5226e5`), then the request (`0x703cf0`).
+fn initiate_trade(world: &mut World, target: u64, net: &NetCommands) {
+    use crate::ui_action::{show_in_turn, UiError};
+    // Our player by the active player's guid, and the target as a held player (`0x52264b`, `0x522660`): either missing answers nothing (`0x52266d`, `0x522671`).
+    let Some(me) = world
+        .get_resource::<crate::net::SelfGuid>()
+        .and_then(|g| g.0)
     else {
-        *prev = None;
         return;
     };
-    let old = prev.replace(money);
-    if !matches!(old, Some(p) if p != money) || !trade.is_open() {
+    fn store_of(world: &World, guid: u64) -> Option<&ObjectStore> {
+        let entity = *world.get_resource::<GuidIndex>()?.0.get(&guid)?;
+        world.get::<ObjectStore>(entity)
+    }
+    let (no_reputations, no_group) = Default::default();
+    let reputations = world.get_resource::<crate::net::Reputations>();
+    let group = world.get_resource::<crate::ui_party::GroupState>();
+    let refusal = {
+        let Some(own) = store_of(world, me) else {
+            return;
+        };
+        let Some(theirs) = benilla_protocol::guid::is_player(target)
+            .then(|| store_of(world, target))
+            .flatten()
+        else {
+            return;
+        };
+        // Dead or a ghost (`0x52267d`), ourselves (`0x52269e`), then the cooperation test, which ends on the attack test's refusal (`0x5226c2`, `0x729bb5`).
+        if own.0.is_dead_or_ghost() {
+            Some("ERR_PLAYER_DEAD")
+        } else if target == me {
+            Some("ERR_TRADE_SELF")
+        } else if !crate::target::ring::cooperates_with_player(
+            world.get_resource::<crate::target::ring::Factions>(),
+            reputations.unwrap_or(&no_reputations),
+            group.unwrap_or(&no_group),
+            Some(theirs),
+            Some(own),
+            true,
+        ) {
+            Some("ERR_PLAYER_WRONG_FACTION")
+        } else {
+            None
+        }
+    };
+    if let Some(key) = refusal {
+        info!(target: "trade", "initiate at {target:#x} refused: {key}");
+        let mut ui = world.get_resource_or_init::<crate::ui_script::live::UiEvents>();
+        show_in_turn(&mut ui, "ui_trade", UiError::key(key));
         return;
     }
-    if let Some(trimmed) = trimmed_offer(trade.our.gold, money) {
-        trade.set_own_gold(trimmed);
-        let _ = commands
-            .0
-            .send(ClientCommand::SetTradeGold { copper: trimmed });
-        trade.own_change_sent();
-    }
+    send_initiate_trade_with_net(world, target, false, net);
 }
 
-/// The player guid a UnitPopup token names, through [`crate::ui_unit::player_token_guid`].
-fn resolve_trade_target(token: &str, selection: &Selection, group: &GroupState) -> Option<u64> {
-    crate::ui_unit::player_token_guid(token, selection, group)
+/// The trade initiate (`0x703cf0`): refuses with `ERR_ALREADY_TRADING` (`0xd3`) while a request
+/// is pending (`0x703cf3`, `0x703d03`), rate-limits to one a second (`0x703d14`-`0x703d3d`),
+/// latches `use_cursor` (`0x703d90`) and sends `CMSG_INITIATE_TRADE` (`0x703d78`).
+pub(crate) fn send_initiate_trade(world: &mut World, target: u64, use_cursor: bool) {
+    let Some(net) = world
+        .get_resource::<NetCommands>()
+        .map(|n| NetCommands(n.0.clone()))
+    else {
+        return;
+    };
+    send_initiate_trade_with_net(world, target, use_cursor, &net);
+}
+
+fn send_initiate_trade_with_net(
+    world: &mut World,
+    target: u64,
+    use_cursor: bool,
+    net: &NetCommands,
+) {
+    use crate::ui_action::{show_in_turn, UiError};
+    let now = frame_ms(world);
+    // A trade already pending or open shows its line (`0x703cf3`, `0x703d08`).
+    if world.get_resource_or_init::<TradeSession>().target_set() {
+        info!(target: "trade", "initiate at {target:#x} refused: ERR_ALREADY_TRADING");
+        let mut ui = world.get_resource_or_init::<crate::ui_script::live::UiEvents>();
+        show_in_turn(&mut ui, "ui_trade", UiError::key("ERR_ALREADY_TRADING"));
+        return;
+    }
+    {
+        let mut trade = world.resource_mut::<TradeSession>();
+        // Less than a second after the last request: nothing, silently (`0x703d2a`).
+        if !trade.request_gate(now) {
+            return;
+        }
+        trade.initiate(target, use_cursor);
+    }
+    info!(target: "trade", "initiate: {target:#x}; sending CMSG_INITIATE_TRADE");
+    let _ = net.0.send(ClientCommand::InitiateTrade { target });
+    // The line off the name cache, or owed to the name's callback, which survives the window's close as it hangs off the record (`0x703db6`, `0x703dc5`, `0x703c60`).
+    const KEY: &str = "ERR_INITIATE_TRADE_S";
+    let name = world
+        .get_resource::<NameCache>()
+        .and_then(|names| names.resolve(target, net).map(str::to_string));
+    if name.is_none() && world.contains_resource::<NameCache>() {
+        if let Some(mut waits) = world.get_resource_mut::<crate::names::NameWaits>() {
+            waits.wait(
+                crate::names::NameKey::Player(target),
+                crate::names::NameWait::TradeLine(KEY),
+            );
+        }
+    }
+    if let Some(name) = name {
+        let mut ui = world.get_resource_or_init::<crate::ui_script::live::UiEvents>();
+        show_in_turn(&mut ui, "ui_trade", UiError::s(KEY, name));
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An offered item's guid.
+    const ITEM: u64 = 0x45;
     use benilla_protocol::messages::{TradeStatus, TradeStatusExtended};
+    use benilla_protocol::SessionEvent;
 
     fn wire_item(entry: u32) -> TradeItem {
         TradeItem {
@@ -929,24 +897,208 @@ mod tests {
         }
     }
 
+    /// The offer gates' reads (`0x708520`, `0x708b66`, `0x7073e0`, `0x5125b0`): the bound bit or a binding enchant, the trade window's stamp only on our own flagged item, and a bag's count of the item objects it holds.
+    #[test]
+    fn the_offer_gates_read_the_items_fields() {
+        use benilla_protocol::field::*;
+        use benilla_protocol::ObjectFields;
+        let cat = crate::items::Enchants(
+            benilla_formats::EnchantCatalog::from_rows(
+                std::collections::HashMap::new(),
+                std::collections::HashMap::new(),
+                std::collections::HashMap::from([(11, 0x1), (13, 0x0)]),
+            ),
+            Default::default(),
+        );
+        let facts = |pairs: &[(u16, u32)]| {
+            item_facts(
+                &ObjectFields::from_pairs(pairs),
+                None,
+                Some(0x42),
+                Some(&cat),
+                None,
+                &|guid| guid == 0x4000_0000_0000_0009,
+            )
+        };
+        let plain = facts(&[(FIELD_ITEM_FLAGS, 0)]);
+        assert_eq!(plain, Default::default());
+
+        let bound = facts(&[(FIELD_ITEM_FLAGS, 0x1)]);
+        assert!(bound.bound && !bound.soulbound_enchant && bound.trade_stamp.is_none());
+
+        let enchanted = facts(&[(FIELD_ITEM_FLAGS, 0), (FIELD_ITEM_ENCHANTMENT_1_1, 11)]);
+        assert!(enchanted.bound && enchanted.soulbound_enchant);
+        let other = facts(&[(FIELD_ITEM_FLAGS, 0), (FIELD_ITEM_ENCHANTMENT_1_1, 13)]);
+        assert!(!other.bound && !other.soulbound_enchant);
+
+        // The stamp needs the flag and our own guid as the owner (`0x708b66`, `0x708b8a`).
+        let ours = facts(&[
+            (FIELD_ITEM_FLAGS, 0x101),
+            (FIELD_ITEM_OWNER, 0x42),
+            (FIELD_ITEM_CREATE_PLAYED_TIME, 900),
+        ]);
+        assert_eq!(ours.trade_stamp, Some(900));
+        let theirs = facts(&[(FIELD_ITEM_FLAGS, 0x101), (FIELD_ITEM_OWNER, 0x43)]);
+        assert!(theirs.bound && theirs.trade_stamp.is_none());
+
+        // A bag counts the slots whose item object is held.
+        let bag = facts(&[
+            (FIELD_OBJECT_TYPE, 0x7),
+            (FIELD_CONTAINER_NUM_SLOTS, 4),
+            (FIELD_CONTAINER_SLOT_1, 0x9),
+            (FIELD_CONTAINER_SLOT_1 + 1, 0x4000_0000),
+            (FIELD_CONTAINER_SLOT_1 + 2, 0xa),
+            (FIELD_CONTAINER_SLOT_1 + 3, 0x4000_0000),
+        ]);
+        assert_eq!(bag.bag_items, Some(1));
+        assert_eq!(plain.bag_items, None);
+    }
+
+    /// The open takes the window's partner from the pending guid (`0x5874c4`, `0x5874cb`); the close zeroes the partner alone (`0x587102`).
     #[test]
     fn open_close_state_machine() {
         let mut s = TradeSession::default();
         assert!(!s.is_open());
 
-        s.initiate(0x1234);
-        assert_eq!(s.partner, Some(0x1234));
+        s.initiate(0x1234, false);
+        assert_eq!((s.pending, s.partner), (Some(0x1234), None));
         assert!(!s.is_open());
         assert_eq!(s.npc(), None);
 
         s.open_window(0);
         assert!(s.is_open());
-        assert_eq!(s.npc(), Some(0x1234));
+        assert_eq!(s.npc(), Some(0x1234), "the open takes the pending guid");
 
         s.close_window();
         assert!(!s.is_open());
         assert_eq!(s.partner, None);
         assert_eq!(s.npc(), None);
+    }
+
+    /// `OPEN_WINDOW` with the pending guid zero is the partner setter's close (`0x5870ad` not taken): no window opens, a standing partner is zeroed (`0x587102`), and the packet's arm still resets the offers and keeps the trade id (`0x704517`).
+    #[test]
+    fn an_open_with_no_pending_guid_opens_nothing() {
+        let mut s = TradeSession::default();
+        assert!(!s.open_window(4));
+        assert!(!s.is_open());
+        assert_eq!((s.partner, s.trade_id, s.own_state), (None, 4, 1));
+
+        // A zero guid stored by a request is the same zero cell (`0x704507`).
+        s.request(0);
+        assert!(!s.open_window(4));
+        assert_eq!(s.npc(), None);
+
+        // The tail cleared the cell under a standing window: the next open closes it.
+        s.initiate(0x7, false);
+        assert!(s.open_window(4));
+        s.clear_pending();
+        assert_eq!(s.npc(), Some(0x7));
+        assert!(!s.open_window(5));
+        assert_eq!((s.npc(), s.partner), (None, None));
+    }
+
+    /// With no partner the offered-item test answers no (`0x5864d3`-`0x5864de`), though the zero-guid close leaves our offered items standing (`0x587102` zeroes the partner alone); the next open zeroes them (`0x587233`-`0x58727a`), and every `OPEN_WINDOW` empties the stored own slots the snapshot compare reads (`0x704536`, `0x704802`, `0x70486d`).
+    #[test]
+    fn an_open_forgets_the_last_trades_own_offer() {
+        let mut s = TradeSession::default();
+        s.initiate(0x7, false);
+        assert!(s.open_window(0));
+        s.offer_item(1, ITEM);
+        let mut slots = [None; TRADE_SLOT_COUNT];
+        slots[0] = Some(wire_item(100));
+        let filled = snapshot_of(false, 0, slots);
+        assert_eq!(s.set_offer(&filled), OfferUpdate::Applied);
+        assert!(s.mirror_own(&filled).is_empty());
+        assert!(s.offers(ITEM));
+
+        // The tail cleared the pending guid; the open with none closes.
+        s.clear_pending();
+        assert!(!s.open_window(0));
+        assert!(!s.offers(ITEM), "no partner, nothing offered");
+        assert_eq!(s.our_items[0], ITEM, "the close zeroes the partner alone");
+
+        // The next trade's offer starts empty and its first empty own snapshot denies nothing.
+        s.initiate(0x8, false);
+        assert!(s.open_window(0));
+        assert!(!s.offers(ITEM));
+        let empty = snapshot_of(false, 0, [None; TRADE_SLOT_COUNT]);
+        assert_eq!(s.set_offer(&empty), OfferUpdate::Applied);
+        assert!(s.mirror_own(&empty).is_empty());
+    }
+
+    /// A close zeroes the partner alone (`0x587102`, `0x5879b0`, `0x58811f`): our offered items stand for the stack watch's walk (`0x5863d2`) while the offered-item test answers no (`0x5864d3`), `AcceptTrade` still carries the partner's state (`0x703f80`), and a snapshot with the kept trade id is applied where another's is cancelled (`0x7046ae`, `0x7046b6`); the world entry zeroes the offered items (`0x5860a0`).
+    #[test]
+    fn a_close_zeroes_the_partner_and_nothing_else() {
+        let mut s = TradeSession::default();
+        s.initiate(0x7, false);
+        assert!(s.open_window(9));
+        s.offer_item(2, ITEM);
+        s.own_change_sent();
+        let mut theirs = snapshot_of(true, 40, [None; TRADE_SLOT_COUNT]);
+        theirs.trade_id = 9;
+        theirs.side_state = 4;
+        theirs.enchant_spell_id = 77;
+        assert_eq!(s.set_offer(&theirs), OfferUpdate::Applied);
+
+        s.close_window();
+        assert_eq!((s.partner, s.is_open(), s.npc()), (None, false, None));
+        assert!(!s.offers(ITEM), "no partner, nothing offered");
+        assert_eq!(s.offered_slot(ITEM), Some(2), "the offered items stand");
+        assert_eq!((s.trade_id, s.own_state, s.their_state()), (9, 2, 4));
+        assert_eq!(s.cells().enchant_spells, [0, 77]);
+        assert_eq!(s.cells().target_gold, 40, "a local close writes no coins");
+
+        assert_eq!(s.set_offer(&theirs), OfferUpdate::Applied);
+        theirs.trade_id = 8;
+        assert_eq!(s.set_offer(&theirs), OfferUpdate::OtherTrade);
+
+        s.enter_world();
+        assert_eq!(s.offered_slot(ITEM), None);
+        assert_eq!(s.trade_id, 9, "the network cells are not the window's");
+
+        // The game init writes the latch, the cursor flag and the pending guid alone (`0x7048de`-`0x7048f0`).
+        s.initiate(0x7, true);
+        s.offer_item(2, ITEM);
+        s.clear_session();
+        assert!(!s.target_set() && !s.initiated && !s.use_cursor);
+        assert_eq!(s.offered_slot(ITEM), None);
+        assert_eq!((s.trade_id, s.own_state, s.their_state()), (9, 2, 4));
+    }
+
+    /// The closes only send (`0x5879c4`, `0x587116`) and never write the request: an unanswered one stays for the ladder, which in 12340 has already answered inside the handler (`0x5873f9`).
+    #[test]
+    fn a_close_leaves_an_unanswered_request_for_the_ladder() {
+        let mut s = TradeSession::default();
+        s.request(0xABCD);
+        s.close_window();
+        assert_eq!(s.pending_request(), Some(0xABCD));
+        assert!(s.target_set(), "and the pending guid with it");
+        s.answer_request();
+        assert_eq!(s.pending_request(), None);
+    }
+
+    /// The pending guid and the latch have four writers (`0x703da7`, `0x704507`, `0x70462e`, `0x7048ea`): a close of the window and the ladder's answer leave them, the status tail clears them with the window still open.
+    #[test]
+    fn the_pending_guid_outlives_the_close_and_the_answer() {
+        let mut s = TradeSession::default();
+        s.initiate(0x7, true);
+        s.open_window(0);
+        s.close_window();
+        assert!(s.target_set() && s.initiated && s.opens_with_cursor());
+        assert_eq!(s.line_names(), Some(0x7));
+        s.clear_pending();
+        assert!(!s.target_set() && !s.initiated);
+
+        s.request(0x9);
+        s.answer_request();
+        assert!(s.target_set(), "a refusal only sends");
+        s.open_window(0);
+        s.clear_pending();
+        assert!(!s.target_set(), "the tail clears under an open window");
+        assert_eq!(s.npc(), Some(0x9), "and leaves the window's partner");
+        s.request(0x9);
+        s.clear_session();
+        assert!(!s.target_set());
     }
 
     #[test]
@@ -959,50 +1111,43 @@ mod tests {
         assert_eq!(s.npc(), None);
     }
 
+    /// A request with no latch stores its initiator as the pending guid (`0x704507`), which the open reads for the partner (`0x5874c4`, `0x5874cb`).
     #[test]
-    fn accepting_a_request_promotes_the_initiator_to_partner() {
+    fn an_accepted_request_opens_with_its_initiator() {
         let mut s = TradeSession::default();
         s.request(0xABCD);
-        s.begin(0xABCD);
-        assert_eq!(s.partner, Some(0xABCD));
+        s.answer_request();
         assert_eq!(s.pending_request(), None, "the request is spent");
         assert!(!s.is_open(), "the window waits for OPEN_WINDOW");
+        s.open_window(0);
+        assert_eq!(s.npc(), Some(0xABCD));
     }
 
-    #[test]
-    fn closing_clears_a_pending_request() {
-        let mut s = TradeSession::default();
-        s.request(0xABCD);
-        s.close_window();
-        assert_eq!(s.pending_request(), None);
-    }
-
+    /// Under our latch a request is answered busy and not stored (`0x7044ef`, `0x7044f7`); past the tail (`0x70462e`) it is stored (`0x704507`) and touches no window cell.
     #[test]
     fn a_request_leaves_a_live_trade_alone() {
         let mut s = TradeSession::default();
-        s.initiate(0x1);
+        s.initiate(0x1, false);
         s.open_window(0);
-        s.partner_accepted();
 
+        assert!(s.answers_busy(), "under our latch a request is not stored");
+        s.clear_pending();
         s.request(0x2);
         assert_eq!(s.pending_request(), Some(0x2));
         assert_eq!(s.partner, Some(0x1), "the live trade is untouched");
         assert!(s.is_open());
-        assert!(s.their_accept);
 
-        s.refuse_request();
+        s.answer_request();
         assert_eq!(s.pending_request(), None);
         assert_eq!(s.partner, Some(0x1), "refusing an offer is not cancelling");
         assert!(s.is_open());
     }
 
     #[test]
-    fn extended_fills_the_right_side_and_resets_accepts() {
+    fn extended_fills_the_right_side() {
         let mut s = TradeSession::default();
         s.begin(0x1);
         s.open_window(0);
-        s.partner_accepted();
-        assert!(s.their_accept);
 
         let mut slots = [None; TRADE_SLOT_COUNT];
         slots[0] = Some(wire_item(2589));
@@ -1011,7 +1156,7 @@ mod tests {
         assert!(s.their.slots[0].is_some());
         assert_eq!(s.their.gold, 500);
         assert_eq!(s.our.gold, 0);
-        assert!(!s.their_accept, "an offer change resets accepts");
+        assert_eq!(s.cells().target_gold, 500, "the cells the verbs read");
 
         let our_ext = snapshot_of(false, 999, [None; TRADE_SLOT_COUNT]);
         assert_eq!(s.set_offer(&our_ext), OfferUpdate::Applied);
@@ -1085,49 +1230,18 @@ mod tests {
         );
     }
 
+    /// Our offer's items follow the sends: a placement records the item's guid, a clear forgets it (`0x5864d0` reads them).
     #[test]
-    fn accept_glow_tracks_both_sides() {
-        let mut s = TradeSession::default();
-        s.begin(0x1);
-        s.open_window(0);
-        s.accept();
-        s.partner_accepted();
-        assert_eq!((s.our_accept, s.their_accept), (true, true));
-        s.back_to_trade();
-        assert_eq!((s.our_accept, s.their_accept), (false, false));
-    }
-
-    #[test]
-    fn own_offer_is_tracked_optimistically() {
+    fn own_offer_sources_follow_the_sends() {
         let mut s = TradeSession::default();
         s.begin(0x7);
         s.open_window(0);
-        s.accept();
-        s.partner_accepted();
-        assert_eq!((s.our_accept, s.their_accept), (true, true));
-
-        s.place_own_item(2, wire_item(1234));
-        assert!(s.our.slots[1].is_some(), "our slot 2 shows the placed item");
-        assert_eq!(
-            (s.our_accept, s.their_accept),
-            (false, false),
-            "changing our offer resets both accepts"
-        );
-
+        s.offer_item(2, ITEM);
+        assert!(s.offers(ITEM));
         s.set_own_gold(500);
         assert_eq!(s.our.gold, 500);
-
         s.clear_own_item(2);
-        assert!(s.our.slots[1].is_none(), "clearing empties the slot");
-    }
-
-    #[test]
-    fn resolve_target_reads_the_selection_and_roster() {
-        // "player" is yourself, and there is no roster for "party3".
-        let sel = Selection::default();
-        let group = GroupState::default();
-        assert_eq!(resolve_trade_target("player", &sel, &group), None);
-        assert_eq!(resolve_trade_target("party3", &sel, &group), None);
+        assert!(!s.offers(ITEM), "clearing forgets the item");
     }
 
     #[test]
@@ -1137,223 +1251,401 @@ mod tests {
         assert_eq!(TradeStatus::BackToTrade.code(), 7);
     }
 
-    #[test]
-    fn drain_initiate_resolves_the_selection_and_ships_the_cmsg() {
-        use bevy::ecs::system::RunSystemOnce;
-
-        let (tx, rx) = crossbeam_channel::unbounded();
-        let mut app = App::new();
-        app.init_resource::<TradeSession>()
-            .init_resource::<GroupState>()
-            .init_resource::<Items>()
-            .init_resource::<GuidIndex>()
-            .insert_resource(NetCommands(tx))
-            .insert_resource(Selection {
-                target: None,
-                guid: Some(0x7), // high 16 bits 0: a player guid
-                ..Default::default()
-            });
-        app.insert_non_send_resource(UiScript::new().unwrap());
-
-        app.world_mut()
-            .non_send_resource_mut::<UiScript>()
-            .run("InitiateTrade('target')")
-            .unwrap();
-
-        app.world_mut().run_system_once(drain_trade).unwrap();
-
-        assert!(
-            matches!(
-                rx.try_recv(),
-                Ok(ClientCommand::InitiateTrade { target: 0x7 })
+    /// The players a trade's gates read: us (`ME`) and `them`, each a held player of faction template `template`, with a faction table whose templates 1 and 2 sit on opposite sides.
+    const ME: u64 = 0x5;
+    fn stand(app: &mut App, them: &[(u64, u32)]) {
+        use benilla_formats::{FactionCatalog, FactionTemplate};
+        use benilla_protocol::field::*;
+        use benilla_protocol::ObjectFields;
+        let tpl = |faction, group_mask| FactionTemplate {
+            faction,
+            group_mask,
+            friend_group_mask: 0,
+            enemy_group_mask: 0,
+            enemies: [0; 4],
+            friends: [0; 4],
+        };
+        let world = app.world_mut();
+        world.insert_resource(crate::target::Factions::from_catalog(
+            FactionCatalog::from_rows(
+                std::collections::HashMap::from([(1, tpl(1, 2)), (2, tpl(2, 4))]),
+                std::collections::HashMap::new(),
             ),
-            "the drain ships CMSG_INITIATE_TRADE against the resolved target guid"
-        );
-        assert_eq!(
-            app.world().resource::<TradeSession>().partner,
-            Some(0x7),
-            "the initiator records the partner so OPEN_WINDOW can name it"
+        ));
+        world.insert_resource(crate::net::SelfGuid(Some(ME)));
+        world.init_resource::<GuidIndex>();
+        for &(guid, template) in [(ME, 1)].iter().chain(them) {
+            if world.resource::<GuidIndex>().0.contains_key(&guid) {
+                continue;
+            }
+            let entity = world
+                .spawn(ObjectStore(ObjectFields::from_pairs(&[
+                    (FIELD_UNIT_FACTIONTEMPLATE, template),
+                    (FIELD_UNIT_HEALTH, 100),
+                    (FIELD_UNIT_MAXHEALTH, 100),
+                ])))
+                .id();
+            world.resource_mut::<GuidIndex>().0.insert(guid, entity);
+        }
+    }
+
+    /// Our own player's `field` set to `value`.
+    fn set_own(app: &mut App, field: u16, value: u32) {
+        set_field(app, ME, field, value);
+    }
+
+    /// The held player `guid`'s `field` set to `value`.
+    fn set_field(app: &mut App, guid: u64, field: u16, value: u32) {
+        let world = app.world_mut();
+        let me = world.resource::<GuidIndex>().0[&guid];
+        world.get_mut::<ObjectStore>(me).unwrap().0.merge(
+            benilla_protocol::ObjectFields::from_pairs(&[(field, value)]),
         );
     }
 
-    /// An app running [`feed_trade`] with a live VM and `0x7` named in the cache.
-    fn feed_app() -> (App, crossbeam_channel::Receiver<ClientCommand>) {
+    /// The frame clock moved on by `ms`.
+    fn tick(app: &mut App, ms: u64) {
+        app.world_mut()
+            .get_resource_or_init::<Time<Real>>()
+            .advance_by(std::time::Duration::from_millis(ms));
+    }
+
+    /// The verbs `lua` runs with the `World` lent: each sends inside its call.
+    fn run_verbs(app: &mut App, lua: &str) {
+        crate::ui_script::safe_world::lend(app.world_mut(), |s| s.run(lua))
+            .expect("the VM")
+            .unwrap();
+    }
+
+    /// `InitiateTrade`'s request sends `CMSG_INITIATE_TRADE` at the named guid and latches it as the pending trade (`0x703d78`, `0x703d90`).
+    #[test]
+    fn the_initiate_sends_its_request_and_latches_the_partner() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut app = App::new();
+        app.init_resource::<TradeSession>()
+            .init_resource::<NameCache>()
+            .init_resource::<crate::names::NameWaits>()
+            .insert_resource(NetCommands(tx));
+        stand(&mut app, &[(0x7, 1)]);
+        run_request(app.world_mut(), TradeRequest::Initiate(0x7));
+        let sent: Vec<String> = rx.try_iter().map(|c| format!("{c:?}")).collect();
+        assert_eq!(
+            sent,
+            ["InitiateTrade { target: 7 }", "NameQuery { guid: 7 }"],
+            "the request, then the ask for the name its line fills (`0x703db6`)"
+        );
+        let trade = app.world().resource::<TradeSession>();
+        assert_eq!(trade.pending, Some(0x7));
+        assert!(trade.initiated && !trade.opens_with_cursor());
+    }
+
+    /// The cooperation test ends on the attack test's refusal (`0x729bb5`): a player of our own side we can attack, both of us flagged free-for-all, gets `ERR_PLAYER_WRONG_FACTION` and no packet (`0x5226cb`); a template row we do not hold skips the mask compare (`0x729ba3`, `0x729ba7`).
+    #[test]
+    fn the_initiate_refuses_a_same_side_player_we_can_attack() {
+        use benilla_protocol::field::{FIELD_UNIT_BYTES_2, FIELD_UNIT_FLAGS};
+        let (mut app, rx) = drain_app();
+        stand(&mut app, &[(0x7, 1), (0x8, 99)]);
+        let ask = |app: &mut App, guid: u64| {
+            run_request(app.world_mut(), TradeRequest::Initiate(guid));
+            crate::ui_script::live::fire_handler_events(app.world_mut());
+            (lines(), rx.try_iter().count())
+        };
+        assert_eq!(
+            ask(&mut app, 0x8),
+            (vec![], 2),
+            "no row to compare, and not attackable: the request and its name query"
+        );
+        app.world_mut()
+            .resource_mut::<TradeSession>()
+            .clear_pending();
+        tick(&mut app, 5_000);
+        for guid in [ME, 0x7] {
+            set_field(&mut app, guid, FIELD_UNIT_FLAGS, 0x8);
+            set_field(&mut app, guid, FIELD_UNIT_BYTES_2, 0x400);
+        }
+        assert_eq!(ask(&mut app, 0x7), (vec!["ERR_PLAYER_WRONG_FACTION"], 0));
+        set_field(&mut app, 0x7, FIELD_UNIT_BYTES_2, 0);
+        assert_eq!(ask(&mut app, 0x7).0, ["ERR_INITIATE_TRADE_S"]);
+    }
+
+    /// The pending guid stands through our own `CloseTrade` (`0x5879c4` only sends) and through a refused incoming request (`0x5874b8`), so the next initiate shows `ERR_ALREADY_TRADING` (`0x703cf3`) until a status tail clears it (`0x70462e`).
+    #[test]
+    fn the_initiate_waits_for_the_status_tail_after_a_close_or_a_refusal() {
+        let (mut app, rx) = drain_app();
+        stand(&mut app, &[(0x7, 1)]);
+        tick(&mut app, 10_000);
+        let ask = |app: &mut App| {
+            run_request(app.world_mut(), TradeRequest::Initiate(0x7));
+            crate::ui_script::live::fire_handler_events(app.world_mut());
+            let sent: Vec<String> = rx.try_iter().map(|c| format!("{c:?}")).collect();
+            (lines(), sent)
+        };
+        let status = |app: &mut App, status| {
+            crate::net::handlers::dispatch(
+                app.world_mut(),
+                vec![SessionEvent::TradeStatus { status }],
+            );
+            rx.try_iter().count();
+            lines();
+        };
+        assert_eq!(ask(&mut app).0, ["ERR_INITIATE_TRADE_S"]);
+        status(&mut app, TradeStatus::OpenWindow { trade_id: 1 });
+        run_request(app.world_mut(), TradeRequest::Close);
+        tick(&mut app, 5_000);
+        assert_eq!(
+            ask(&mut app),
+            (vec!["ERR_ALREADY_TRADING"], vec!["CancelTrade".to_string()]),
+            "the close sent its cancel and left the guid"
+        );
+        status(&mut app, TradeStatus::Canceled);
+        assert_eq!(ask(&mut app).0, ["ERR_INITIATE_TRADE_S"], "the tail ran");
+        status(&mut app, TradeStatus::Busy);
+
+        // An incoming request the ladder answered: the guid stays until a tail.
+        status(&mut app, TradeStatus::BeginTrade { partner: 0x7 });
+        app.world_mut()
+            .resource_mut::<TradeSession>()
+            .answer_request();
+        tick(&mut app, 5_000);
+        assert_eq!(ask(&mut app), (vec!["ERR_ALREADY_TRADING"], vec![]));
+        status(&mut app, TradeStatus::Canceled);
+        assert_eq!(ask(&mut app).0, ["ERR_INITIATE_TRADE_S"]);
+    }
+
+    /// An incoming `BEGIN_TRADE` under our own initiate's latch is answered with the busy packet in its handler and its initiator not stored (`0x7044ef`, `0x7044f7`); with no latch it becomes the pending guid (`0x704507`).
+    #[test]
+    fn a_request_over_our_own_initiate_is_answered_busy() {
+        let (mut app, rx) = drain_app();
+        stand(&mut app, &[(0x7, 1)]);
+        run_request(app.world_mut(), TradeRequest::Initiate(0x7));
+        rx.try_iter().count();
+        let begin = |app: &mut App| {
+            crate::net::handlers::dispatch(
+                app.world_mut(),
+                vec![SessionEvent::TradeStatus {
+                    status: TradeStatus::BeginTrade { partner: 0x9 },
+                }],
+            );
+            rx.try_iter().map(|c| format!("{c:?}")).collect::<Vec<_>>()
+        };
+        assert_eq!(begin(&mut app), ["BusyTrade"]);
+        let trade = app.world().resource::<TradeSession>();
+        assert_eq!((trade.pending, trade.pending_request()), (Some(0x7), None));
+
+        app.world_mut()
+            .resource_mut::<TradeSession>()
+            .clear_pending();
+        // The ladder ran in the same dispatch: an initiator we hold no player for is answered nothing (`0x58743b`).
+        assert_eq!(begin(&mut app), Vec::<String>::new());
+        let trade = app.world().resource::<TradeSession>();
+        assert_eq!((trade.pending, trade.pending_request()), (Some(0x9), None));
+    }
+
+    /// The verb's gates in the reference's order (`0x52267d`, `0x52269e`, `0x5226c2`), then the request's (`0x703cf3`): each shows its line and sends nothing; a guid we hold no player for answers nothing (`0x52266d`).
+    #[test]
+    fn the_initiate_refuses_the_dead_ourselves_the_other_side_and_a_second_trade() {
+        use benilla_protocol::field::FIELD_UNIT_HEALTH;
+        let (mut app, rx) = drain_app();
+        stand(&mut app, &[(0x7, 1), (0x8, 2)]);
+        let ask = |app: &mut App, guid: u64| {
+            run_request(app.world_mut(), TradeRequest::Initiate(guid));
+            crate::ui_script::live::fire_handler_events(app.world_mut());
+            (lines(), rx.try_iter().count())
+        };
+        assert_eq!(ask(&mut app, 0x9), (vec![], 0), "no such player held");
+        assert_eq!(
+            ask(&mut app, 0xF130_0000_0000_0007),
+            (vec![], 0),
+            "a creature"
+        );
+        set_own(&mut app, FIELD_UNIT_HEALTH, 0);
+        assert_eq!(
+            ask(&mut app, ME),
+            (vec!["ERR_PLAYER_DEAD"], 0),
+            "dead first"
+        );
+        set_own(&mut app, FIELD_UNIT_HEALTH, 100);
+        assert_eq!(ask(&mut app, ME), (vec!["ERR_TRADE_SELF"], 0));
+        assert_eq!(ask(&mut app, 0x8), (vec!["ERR_PLAYER_WRONG_FACTION"], 0));
+        assert_eq!(ask(&mut app, 0x7), (vec!["ERR_INITIATE_TRADE_S"], 1));
+        tick(&mut app, 5_000);
+        assert_eq!(
+            ask(&mut app, 0x7),
+            (vec!["ERR_ALREADY_TRADING"], 0),
+            "the pending trade's guid stands"
+        );
+        assert_eq!(
+            app.world().resource::<TradeSession>().pending,
+            Some(0x7),
+            "and the refused ask leaves it"
+        );
+    }
+
+    /// A request less than a second after the last sends nothing and says nothing (`0x703d14`-`0x703d2a`); the gate outlives the trade it asked for.
+    #[test]
+    fn the_initiate_is_held_for_a_second_after_the_last() {
+        let (mut app, rx) = drain_app();
+        stand(&mut app, &[(0x7, 1)]);
+        tick(&mut app, 10_000);
+        let ask = |app: &mut App| {
+            run_request(app.world_mut(), TradeRequest::Initiate(0x7));
+            crate::ui_script::live::fire_handler_events(app.world_mut());
+            let out = (lines().len(), rx.try_iter().count());
+            // The refusal's status tail: the pending guid cleared (`0x70462e`).
+            app.world_mut()
+                .resource_mut::<TradeSession>()
+                .clear_pending();
+            out
+        };
+        assert_eq!(ask(&mut app), (1, 1));
+        tick(&mut app, 999);
+        assert_eq!(ask(&mut app), (0, 0), "inside the second: silent");
+        tick(&mut app, 1);
+        assert_eq!(ask(&mut app), (1, 1), "the second over");
+    }
+
+    /// The accept verbs' sends go out in call order, and the coins', with no window standing (`0x58671a` -> `0x703f50`, `0x58676b` -> `0x703fd0`, `0x7043c0`).
+    #[test]
+    fn the_accepts_and_the_coins_send_with_no_window() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut app = App::new();
+        app.init_resource::<TradeSession>()
+            .init_resource::<NameCache>()
+            .init_resource::<crate::names::NameWaits>()
+            .init_resource::<GuidIndex>()
+            .insert_resource(NetCommands(tx));
+        let mut vm = UiScript::new().unwrap();
+        vm.set_money(1_000);
+        app.insert_non_send_resource(vm);
+        run_verbs(
+            &mut app,
+            "CancelTradeAccept() AcceptTrade() CancelTradeAccept() SetTradeMoney(500)",
+        );
+        let sent: Vec<String> = rx.try_iter().map(|c| format!("{c:?}")).collect();
+        assert_eq!(
+            sent,
+            [
+                "AcceptTrade { their_state: 0 }",
+                "UnacceptTrade",
+                "SetTradeGold { copper: 500 }"
+            ]
+        );
+        let trade = app.world().resource::<TradeSession>();
+        assert!(!trade.is_open());
+        assert_eq!(trade.our.gold, 500);
+    }
+
+    /// An app with a live VM, the trade's handlers, and `0x7` named in the cache.
+    fn drain_app() -> (App, crossbeam_channel::Receiver<ClientCommand>) {
         let (tx, rx) = crossbeam_channel::unbounded();
         let mut app = App::new();
         let mut names = NameCache::default();
         names.insert_player(0x7, "Grubbis".to_string(), None);
         app.init_resource::<TradeSession>()
-            .init_resource::<Items>()
-            .init_resource::<crate::ui_action::UiErrorKeys>()
             .init_resource::<GuidIndex>()
+            .init_resource::<crate::ui_script::live::UiEvents>()
+            .init_resource::<crate::ui_chat::ChatLog>()
+            // What the begin leg's ladder reads, in the same dispatch.
+            .init_resource::<crate::ui_social::SocialState>()
+            .init_resource::<crate::cinematic::Cinematic>()
+            .init_resource::<crate::player::Player>()
+            .init_resource::<crate::ui_auction::AuctionOpen>()
+            .init_resource::<BlockTrades>()
+            .init_resource::<crate::names::NameWaits>()
             .insert_resource(names)
             .insert_resource(NetCommands(tx));
-        app.insert_non_send_resource(UiScript::new().unwrap());
-        app.add_systems(Update, feed_trade);
+        net::register(&mut app);
+        crate::names::net::register(&mut app);
+        let vm = UiScript::new().unwrap();
+        vm.run("ERR_INITIATE_TRADE_S = 'You have requested to trade with %s.'")
+            .unwrap();
+        app.insert_non_send_resource(vm);
         (app, rx)
     }
 
-    /// The number of `TRADE_REQUEST_CANCEL`s a spy frame has seen.
-    fn cancels_seen(app: &mut App) -> i64 {
-        app.world_mut()
-            .non_send_resource::<UiScript>()
-            .eval::<i64>("return BENILLA_TEST_TRADE_CANCELS or 0")
-            .unwrap()
+    /// The keys of the lines the steps since the last take showed in turn.
+    fn lines() -> Vec<&'static str> {
+        crate::ui_action::take_lines_in_turn()
+            .into_iter()
+            .map(|l| l.key)
+            .collect()
     }
 
-    #[test]
-    fn canceled_fires_trade_request_cancel_and_the_siblings_do_not() {
-        let (mut app, _rx) = feed_app();
+    /// Initiate `guid`, a held player of our side, past the last request's second.
+    fn initiate(app: &mut App, guid: u64) {
+        stand(app, &[(guid, 1)]);
+        tick(app, 2_000);
+        run_request(app.world_mut(), TradeRequest::Initiate(guid));
+        crate::ui_script::live::fire_handler_events(app.world_mut());
+    }
+
+    /// The system lines a handler's display added to the chat log (`0x509dd0`).
+    fn chat(app: &App) -> Vec<String> {
+        app.world()
+            .resource::<crate::ui_chat::ChatLog>()
+            .pending_lines()
+    }
+
+    fn shown(app: &mut App) -> Vec<&'static str> {
         app.world_mut()
             .non_send_resource_mut::<UiScript>()
-            .run(
-                r#"
-                local f = CreateFrame("Frame")
-                f:RegisterEvent("TRADE_REQUEST_CANCEL")
-                f:SetScript("OnEvent", function()
-                    BENILLA_TEST_TRADE_CANCELS = (BENILLA_TEST_TRADE_CANCELS or 0) + 1
-                end)
-                "#,
-            )
-            .unwrap();
-        app.update();
-        assert_eq!(cancels_seen(&mut app), 0, "nothing has cancelled anything");
-
-        // A plain close, as `COMPLETE` and `CLOSE_WINDOW` do, signals nothing.
-        app.world_mut()
-            .resource_mut::<TradeSession>()
-            .close_window();
-        app.update();
-        assert_eq!(
-            cancels_seen(&mut app),
-            0,
-            "closing the window is not itself a cancel signal"
-        );
-
-        {
-            let mut trade = app.world_mut().resource_mut::<TradeSession>();
-            trade.signal_request_cancel();
-            trade.close_window();
-        }
-        app.update();
-        assert_eq!(cancels_seen(&mut app), 1, "CANCELED signals it, once");
-        app.update();
-        assert_eq!(
-            cancels_seen(&mut app),
-            1,
-            "and only once — the flag is taken"
-        );
+            .take_shown_keys()
     }
 
-    /// The reference prints the line from its own sender, not on a reply; row `0xb9` is chat.
+    /// The initiate shows its line off the name cache at the send (`0x703db6`, `0x703dc5`); row `0xc8` is chat.
     #[test]
     fn initiating_a_trade_says_so() {
-        let (mut app, _rx) = feed_app();
-        app.world_mut().resource_mut::<TradeSession>().initiate(0x7);
-        app.update();
-
-        assert_eq!(
-            app.world().resource::<crate::ui_action::UiErrorKeys>().0,
-            vec![crate::ui_action::UiError::s(
-                "ERR_INITIATE_TRADE_S",
-                "Grubbis".to_string()
-            )],
-        );
+        let (mut app, _rx) = drain_app();
+        lines();
+        initiate(&mut app, 0x7);
+        assert_eq!(lines(), ["ERR_INITIATE_TRADE_S"]);
+        assert_eq!(chat(&app), ["You have requested to trade with Grubbis."]);
         assert_eq!(
             benilla_ui::messages::kind_of("ERR_INITIATE_TRADE_S"),
             benilla_ui::messages::MsgKind::Chat,
         );
-        app.update();
-        assert_eq!(
-            app.world()
-                .resource::<crate::ui_action::UiErrorKeys>()
-                .0
-                .len(),
-            1,
-            "the debt is spent once, not re-raised every frame"
-        );
+        assert!(app
+            .world()
+            .resource::<crate::names::NameWaits>()
+            .waiting()
+            .is_empty());
     }
 
+    /// A name not cached asks and waits: its answer runs the callback and shows the line, after a refusal closed the trade too (`0x703c60`); a negative answer shows nothing.
     #[test]
-    fn a_naming_status_line_needs_a_live_object_and_the_initiate_line_does_not() {
-        let (mut app, _rx) = feed_app();
-        {
-            let mut trade = app.world_mut().resource_mut::<TradeSession>();
-            trade.initiate(0x7); // parks ERR_INITIATE_TRADE_S, needs_live_object: false
-            trade.owe_named_line(NamedLine {
-                key: "ERR_PLAYER_BUSY_S",
-                who: 0x7,
-                needs_live_object: true,
-            });
-        }
-        app.update();
-        assert_eq!(
-            app.world()
-                .resource::<crate::ui_action::UiErrorKeys>()
-                .0
-                .iter()
-                .map(|e| e.key)
-                .collect::<Vec<_>>(),
-            vec!["ERR_INITIATE_TRADE_S"],
-            "0x7 is cached, not a streamed object: the status line drops, the initiate line stays"
-        );
-
-        // Stream the player, ask again: now it prints.
-        let e = app.world_mut().spawn(ObjectStore::default()).id();
-        app.world_mut().resource_mut::<GuidIndex>().0.insert(0x7, e);
-        app.world_mut()
-            .resource_mut::<crate::ui_action::UiErrorKeys>()
-            .0
-            .clear();
-        app.world_mut()
-            .resource_mut::<TradeSession>()
-            .owe_named_line(NamedLine {
-                key: "ERR_PLAYER_BUSY_S",
-                who: 0x7,
-                needs_live_object: true,
-            });
-        app.update();
-        assert_eq!(
-            app.world().resource::<crate::ui_action::UiErrorKeys>().0,
-            vec![crate::ui_action::UiError::s(
-                "ERR_PLAYER_BUSY_S",
-                "Grubbis".to_string()
-            )],
-        );
-    }
-
-    #[test]
-    fn the_initiate_line_waits_for_the_name_and_survives_the_refusal() {
-        let (mut app, _rx) = feed_app();
-        app.world_mut()
-            .resource_mut::<TradeSession>()
-            .initiate(0x99); // no name cached
-        app.update();
+    fn the_initiate_line_waits_for_the_names_answer_and_survives_the_refusal() {
+        let (mut app, _rx) = drain_app();
+        initiate(&mut app, 0x99);
         assert!(
-            app.world()
-                .resource::<crate::ui_action::UiErrorKeys>()
-                .0
-                .is_empty(),
-            "no name, no line — and never a line with an unfilled %s"
+            shown(&mut app).is_empty(),
+            "never a line with an unfilled %s"
         );
-
-        // The server refuses before the name lands; the debt survives the close.
         app.world_mut()
             .resource_mut::<TradeSession>()
             .close_window();
-        app.world_mut().resource_mut::<NameCache>().insert_player(
-            0x99,
-            "Skarrid".to_string(),
-            None,
+        crate::net::handlers::dispatch(
+            app.world_mut(),
+            vec![SessionEvent::PlayerName {
+                guid: 0x99,
+                name: "Skarrid".into(),
+                realm: String::new(),
+                race: 1,
+                gender: 0,
+                class: 1,
+                declensions: None,
+            }],
         );
-        app.update();
-        assert_eq!(
-            app.world().resource::<crate::ui_action::UiErrorKeys>().0,
-            vec![crate::ui_action::UiError::s(
-                "ERR_INITIATE_TRADE_S",
-                "Skarrid".to_string()
-            )],
+        assert_eq!(chat(&app), ["You have requested to trade with Skarrid."]);
+
+        initiate(&mut app, 0x98);
+        crate::net::handlers::dispatch(
+            app.world_mut(),
+            vec![SessionEvent::PlayerNameMiss {
+                guid: 0x98,
+                miss: benilla_protocol::messages::NameQueryMiss::Deny,
+            }],
         );
+        assert_eq!(chat(&app).len(), 1, "a denied name shows nothing");
     }
 
     #[test]
@@ -1367,17 +1659,14 @@ mod tests {
             "nothing refused it, so the client answers — the server opens both windows"
         );
         let trade = app.world().resource::<TradeSession>();
-        assert_eq!(trade.partner, Some(0x7));
+        assert_eq!(trade.pending, Some(0x7));
         assert_eq!(trade.pending_request(), None, "the request is spent");
         assert!(
             !trade.initiated,
             "a trade we did not start never sets the initiate latch"
         );
         assert!(
-            app.world()
-                .resource::<crate::ui_action::UiErrorKeys>()
-                .0
-                .is_empty(),
+            chat(&app).is_empty(),
             "and an accepted request says nothing — only leg 8 speaks"
         );
     }
@@ -1390,17 +1679,32 @@ mod tests {
 
         assert!(matches!(rx.try_recv(), Ok(ClientCommand::BusyTrade)));
         assert_eq!(
-            app.world().resource::<crate::ui_action::UiErrorKeys>().0,
-            vec![crate::ui_action::UiError::s(
-                "ERR_TRADE_BLOCKED_S",
-                "Grubbis".to_string()
-            )],
-            "the refusal raises the reference's own error `(0xbb, name)`"
+            chat(&app),
+            ["Grubbis is blocking trades."],
+            "the refusal raises the reference's own error `(0xbb, name)`, a chat line"
         );
         assert_eq!(
             benilla_ui::messages::kind_of("ERR_TRADE_BLOCKED_S"),
             benilla_ui::messages::MsgKind::Chat,
         );
+    }
+
+    /// An initiator whose name is not cached is refused at once, its line naming `UNKNOWNOBJECT` (`0x587496` -> `0x72a271`), with the name asked.
+    #[test]
+    fn block_trades_names_an_uncached_initiator_unknown() {
+        let (mut app, rx) = request_app(true, false, true);
+        let e = app.world_mut().spawn(ObjectStore::default()).id();
+        app.world_mut().resource_mut::<GuidIndex>().0.insert(0x9, e);
+        app.world_mut().resource_mut::<TradeSession>().request(0x9);
+        app.update();
+        let sent: Vec<_> = rx.try_iter().collect();
+        assert!(sent.iter().any(|c| matches!(c, ClientCommand::BusyTrade)));
+        assert!(
+            sent.iter()
+                .any(|c| matches!(c, ClientCommand::NameQuery { guid: 0x9 })),
+            "{sent:?}"
+        );
+        assert_eq!(chat(&app), ["Unknown is blocking trades."]);
     }
 
     #[test]
@@ -1414,10 +1718,7 @@ mod tests {
                 "cinematic={cinematic} controlled={controlled}: refused as busy"
             );
             assert!(
-                app.world()
-                    .resource::<crate::ui_action::UiErrorKeys>()
-                    .0
-                    .is_empty(),
+                chat(&app).is_empty(),
                 "cinematic={cinematic} controlled={controlled}: a silent leg says nothing"
             );
         }
@@ -1446,20 +1747,16 @@ mod tests {
             matches!(rx.try_recv(), Ok(ClientCommand::IgnoreTrade)),
             "the ignore leg does NOT answer busy"
         );
-        assert!(app
-            .world()
-            .resource::<crate::ui_action::UiErrorKeys>()
-            .0
-            .is_empty());
+        assert!(chat(&app).is_empty());
     }
 
     #[test]
     fn a_dead_or_ghost_initiator_is_refused() {
         // The `UNIT_FIELD_HEALTH`, `UNIT_FIELD_MAXHEALTH` and `PLAYER_FLAGS` field ids, and
         // `PLAYER_FLAGS_GHOST`.
-        const HEALTH: u16 = 22;
-        const MAXHEALTH: u16 = 28;
-        const PLAYER_FLAGS: u16 = 190;
+        const HEALTH: u16 = benilla_protocol::field::FIELD_UNIT_HEALTH;
+        const MAXHEALTH: u16 = benilla_protocol::field::FIELD_UNIT_MAXHEALTH;
+        const PLAYER_FLAGS: u16 = benilla_protocol::field::FIELD_PLAYER_FLAGS;
         const GHOST: u32 = 0x10;
         for (label, fields) in [
             ("dead", vec![(HEALTH, 0u32), (MAXHEALTH, 100)]),
@@ -1483,7 +1780,7 @@ mod tests {
     }
 
     #[test]
-    fn two_legs_answer_with_no_packet_at_all() {
+    fn an_initiator_we_hold_no_player_for_gets_no_packet_at_all() {
         let answered = |rx: &crossbeam_channel::Receiver<ClientCommand>| {
             rx.try_iter().any(|c| {
                 matches!(
@@ -1496,27 +1793,7 @@ mod tests {
             })
         };
 
-        // Leg 1: we asked somebody else first, and the request arrives over it.
-        let (mut app, rx) = request_app(false, false, true);
-        {
-            let mut trade = app.world_mut().resource_mut::<TradeSession>();
-            trade.initiate(0x9);
-            trade.request(0x7);
-        }
-        app.update();
-        assert!(
-            !answered(&rx),
-            "an initiate of our own in flight drops the request in silence"
-        );
-        let trade = app.world().resource::<TradeSession>();
-        assert_eq!(
-            trade.pending_request(),
-            None,
-            "…and spends it, so it is not retried every frame"
-        );
-        assert_eq!(trade.partner, Some(0x9), "…and our own trade survives it");
-
-        // Leg 3: nothing of that guid is streamed.
+        // Nothing of that guid is streamed (`0x587447`).
         let (mut app, rx) = request_app(false, false, true);
         app.world_mut().resource_mut::<GuidIndex>().0.remove(&0x7);
         app.world_mut().resource_mut::<TradeSession>().request(0x7);
@@ -1539,7 +1816,8 @@ mod tests {
         names.insert_player(0x7, "Grubbis".to_string(), None);
         names.insert_player(0x8, "Skarrid".to_string(), None);
         app.init_resource::<TradeSession>()
-            .init_resource::<crate::ui_action::UiErrorKeys>()
+            .init_resource::<crate::ui_script::live::UiEvents>()
+            .init_resource::<crate::ui_chat::ChatLog>()
             .init_resource::<crate::ui_social::SocialState>()
             .init_resource::<crate::ui_auction::AuctionOpen>()
             .init_resource::<GuidIndex>()
@@ -1563,43 +1841,50 @@ mod tests {
                 .0
                 .insert(guid, e);
         }
-        app.add_systems(Update, answer_trade_request);
+        let vm = UiScript::new().unwrap();
+        vm.run("ERR_TRADE_BLOCKED_S = '%s is blocking trades.' UNKNOWNOBJECT = 'Unknown'")
+            .unwrap();
+        app.insert_non_send_resource(vm);
+        app.add_systems(
+            Update,
+            (
+                answer_trade_request_ladder,
+                crate::ui_script::live::fire_handler_events,
+            )
+                .chain(),
+        );
         (app, rx)
     }
 
+    /// `SetTradeMoney`'s send asks for no window (`0x586870` -> `0x7043c0`: the purse test `0x70441e`, then the send `0x704463`).
     #[test]
-    fn drain_money_ships_set_trade_gold_only_when_open() {
-        use bevy::ecs::system::RunSystemOnce;
-
+    fn the_coins_send_with_or_without_a_window() {
         let (tx, rx) = crossbeam_channel::unbounded();
         let mut app = App::new();
         app.init_resource::<TradeSession>()
-            .init_resource::<GroupState>()
-            .init_resource::<Items>()
+            .init_resource::<NameCache>()
+            .init_resource::<crate::names::NameWaits>()
             .init_resource::<GuidIndex>()
-            .insert_resource(NetCommands(tx))
-            .insert_resource(Selection::default());
+            .insert_resource(NetCommands(tx));
         let mut vm = UiScript::new().unwrap();
         vm.set_money(20_000); // the purse `SetTradeMoney` is gated on
         app.insert_non_send_resource(vm);
 
-        app.world_mut()
-            .non_send_resource_mut::<UiScript>()
-            .run("SetTradeMoney(500)")
-            .unwrap();
-        app.world_mut().run_system_once(drain_trade).unwrap();
-        assert!(rx.try_recv().is_err(), "no CMSG with no open trade");
+        run_verbs(&mut app, "SetTradeMoney(500)");
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Ok(ClientCommand::SetTradeGold { copper: 500 })
+            ),
+            "the offer goes out with no window standing"
+        );
 
         {
             let mut trade = app.world_mut().resource_mut::<TradeSession>();
             trade.begin(0x7);
             trade.open_window(0);
         }
-        app.world_mut()
-            .non_send_resource_mut::<UiScript>()
-            .run("SetTradeMoney(12345)")
-            .unwrap();
-        app.world_mut().run_system_once(drain_trade).unwrap();
+        run_verbs(&mut app, "SetTradeMoney(12345)");
         assert!(
             matches!(
                 rx.try_recv(),
@@ -1610,17 +1895,14 @@ mod tests {
     }
 
     #[test]
-    fn drain_item_clear_ships_clear_trade_item_zero_based() {
-        use bevy::ecs::system::RunSystemOnce;
-
+    fn a_slots_clear_sends_its_wire_slot_zero_based() {
         let (tx, rx) = crossbeam_channel::unbounded();
         let mut app = App::new();
         app.init_resource::<TradeSession>()
-            .init_resource::<GroupState>()
-            .init_resource::<Items>()
+            .init_resource::<NameCache>()
+            .init_resource::<crate::names::NameWaits>()
             .init_resource::<GuidIndex>()
-            .insert_resource(NetCommands(tx))
-            .insert_resource(Selection::default());
+            .insert_resource(NetCommands(tx));
         app.insert_non_send_resource(UiScript::new().unwrap());
         {
             let mut trade = app.world_mut().resource_mut::<TradeSession>();
@@ -1628,19 +1910,46 @@ mod tests {
             trade.open_window(0);
         }
 
-        // Our slot 1 filled, then an empty-cursor click on it.
+        // Our slot 1 filled from the pack, then an empty-cursor click on it, which takes the item up (`0x587c2f`).
         {
             let mut vm = app.world_mut().non_send_resource_mut::<UiScript>();
-            let mut st = benilla_ui::script::TradeState::default();
-            st.player.slots[0] = Some(benilla_ui::script::TradeSlotItem {
-                item_id: 2589,
-                count: 1,
-                ..Default::default()
-            });
-            vm.set_trade(Some(st));
-            vm.run("ClickTradeButton(1)").unwrap();
+            let mut slots = std::collections::HashMap::new();
+            slots.insert(
+                1,
+                benilla_ui::script::ContainerSlot {
+                    guid: ITEM,
+                    item_id: 2589,
+                    count: 1,
+                    ..Default::default()
+                },
+            );
+            vm.set_container(
+                0,
+                Some(benilla_ui::script::ContainerState {
+                    bag_family: 0,
+                    name: None,
+                    num_slots: 16,
+                    slots,
+                }),
+            );
+            vm.open_trade_partner(0x7, false);
+            vm.run("PickupContainerItem(0, 1) ClickTradeButton(1) ClickTradeButton(1)")
+                .unwrap();
+            assert!(
+                vm.cursor_item().is_some(),
+                "the slot's item is back on the cursor"
+            );
         }
-        app.world_mut().run_system_once(drain_trade).unwrap();
+        crate::script_calls::apply_recorded_calls(app.world_mut());
+        // The placement, then the clear, in call order (`0x7040b0`, `0x7041a0`).
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientCommand::SetTradeItem {
+                trade_slot: 0,
+                bag: 255,
+                slot: 23
+            })
+        ));
         assert!(
             matches!(
                 rx.try_recv(),
@@ -1648,5 +1957,6 @@ mod tests {
             ),
             "clearing our filled UI slot 1 ships CMSG_CLEAR_TRADE_ITEM for wire slot 0"
         );
+        assert!(!app.world().resource::<TradeSession>().offers(ITEM));
     }
 }

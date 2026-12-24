@@ -5,11 +5,12 @@
 //!   is on, the text is non-empty, the unit carries no V-plate (a live bubble in turn hides the
 //!   overhead name, [`BubblesActive`]), and the local player is within 25 yd (3-D). Self is not
 //!   excluded. A new line replaces the old bubble, never queues.
+//! - Removal: the plate's bind (`0x725739`) and the unit's disable (`0x7350ee`) drop the bubble.
 //! - Anchor: unit z + height × model scale + 0.7, bottom-seated, growing upward. The height is the
 //!   Stand sequence box's Z extent from the model header, not the posed attachment the overhead
 //!   name reads, latched once per chat line.
-//! - Stacking: every frame the bubbles sort farthest-first by camera distance and take frame levels
-//!   2, 3, 4…, so whole cards stack with the nearest speaker's on top.
+//! - Stacking: the live list sits in show-time order, oldest at the head (`0x56cde0`), and takes
+//!   frame levels 2, 3, 4… from the head (`0x56d215`), so the newest speaker's card stacks on top.
 //!
 //! Only say, party, yell, monster say/yell and the party leader's line bubble: the reference's
 //! bubble filter (`0x720010`) admits types 1, 2, 6, 12, 14 and 51.
@@ -34,7 +35,7 @@ use crate::net::{Embodied, Guid, NetEntity, SelfGuid};
 use crate::ui_chat::{default_color, ChatEventKind};
 use crate::ui_pass::{overlay_z, UiQuad, UiQuadAppend, UiQuads, UvRect};
 use crate::ui_text::{layout_text_quads, measure_text, FontSpec, Justify, TextSeat, UiFontAtlas};
-use crate::vplates::{device_snap, gx_px, plate_basis, text_px, VPlateSet, VPlates};
+use crate::vplates::{device_snap, gx_px, plate_basis, text_px, VPlates};
 use benilla_assets::{AssetSet, WorldAssets};
 use benilla_world::view::WorldCamera;
 
@@ -84,8 +85,9 @@ const Z_EDGE: u64 = 1;
 const Z_TAIL: u64 = 2;
 const Z_TEXT: u64 = 3;
 
-/// The z base for the bubble at `rank`, farthest first: the reference's per-frame
-/// `SetFrameLevel(2 + i)` walk, one level per bubble, under the V-plates.
+/// The z base for the bubble at `rank` from the head, oldest first: the reference's per-frame
+/// `SetFrameLevel(2 + i)` walk (`0x56d1ef`-`0x56d224` -> `0x56d215`), one level per bubble, under
+/// the V-plates' 10 while there are at most eight.
 fn level_z(rank: usize) -> u64 {
     let level = (rank as u64).min(overlay_z::BUBBLE_MAX_LEVEL);
     overlay_z::BUBBLE + level * overlay_z::BUBBLE_STRIDE
@@ -191,39 +193,92 @@ fn border_px(viewport: Vec2, basis: f32) -> f32 {
     gx_px(width_gx * BORDER_FRAC, basis).max(1.0)
 }
 
-/// This frame's bubble-spawn requests, pushed as the chat line routes.
-#[derive(Resource, Default)]
-pub(crate) struct BubbleQueue(Vec<(u64, ChatEventKind, String)>);
-
-impl BubbleQueue {
-    /// Queue a routed line; kind, CVar and sender filter here, unit, plate and range in the driver.
-    pub(crate) fn push(
-        &mut self,
-        cfg: &BubbleConfig,
-        sender_guid: u64,
-        kind: ChatEventKind,
-        text: &str,
-    ) {
-        if sender_guid == 0 || !bubble_cvar(kind, cfg).unwrap_or(false) {
-            if benilla_assets::trace::enabled_for("bub") {
-                let why = match (sender_guid, bubble_cvar(kind, cfg)) {
-                    (0, _) => "senderless".to_string(),
-                    (_, None) => format!("{kind:?}-never-bubbles"),
-                    (_, Some(false)) => format!("{kind:?}-cvar-off"),
-                    _ => unreachable!("the guard above admits nothing else"),
-                };
-                benilla_assets::trace::line(
-                    "bub",
-                    &format!("refuse guid={sender_guid:#x} push:{why}"),
-                );
-            }
-            return;
+/// The bubble spawn (`0x720010`), inside the chat line's handling at the poll (`0x50a970`): the
+/// kind and its CVar, the sender, the words, a live unit, no plate on it (`[unit+0xc38]`, tested at
+/// `0x720019`), the local player within 25 yd; a fresh bubble replaces the old one, never queues.
+/// The plate test reads the plates as the last render's walk left them, so a line on the frame a
+/// plate releases (`0x72b38c`, later in the render) gets none.
+pub(crate) fn spawn_bubble(world: &mut World, sender_guid: u64, kind: ChatEventKind, raw: &str) {
+    let refuse = |why: &str| {
+        if benilla_assets::trace::enabled_for("bub") {
+            benilla_assets::trace::line("bub", &format!("refuse guid={sender_guid:#x} {why}"));
         }
-        self.0.push((sender_guid, kind, text.to_string()));
+    };
+    let Some(cfg) = world.get_resource::<BubbleConfig>() else {
+        return;
+    };
+    match (sender_guid, bubble_cvar(kind, cfg)) {
+        (0, _) => return refuse("push:senderless"),
+        (_, None) => return refuse(&format!("push:{kind:?}-never-bubbles")),
+        (_, Some(false)) => return refuse(&format!("push:{kind:?}-cvar-off")),
+        _ => {}
     }
+    // The language pass, then the link strip (`0x56c801`).
+    let text = sanitize(&benilla_ui::language::process(raw));
+    let words = word_count(&text);
+    if words == 0 {
+        return refuse("empty-text"); // no words, no lifetime, no bubble
+    }
+    let mut units = world.query_filtered::<(Entity, &Guid, &Transform), (
+        With<NetEntity>,
+        crate::portrait::NotBooth,
+    )>();
+    let Some((entity, tf)) = units
+        .iter(world)
+        .find(|(_, g, _)| g.0 == sender_guid)
+        .map(|(e, _, tf)| (e, *tf))
+    else {
+        return refuse("sender-not-a-live-unit");
+    };
+    // An active V-plate blocks the bubble: a plated hostile's yell shows none.
+    if world
+        .get_resource::<VPlates>()
+        .is_some_and(|v| v.0.contains(&entity))
+    {
+        return refuse("v-plate-on-speaker");
+    }
+    let mut me = world.query_filtered::<&Transform, (With<Embodied>, crate::portrait::NotBooth)>();
+    let Ok(self_tf) = me.single(world).copied() else {
+        return refuse("no-local-player");
+    };
+    let d2 = (tf.translation - self_tf.translation).length_squared();
+    if d2 > MAX_DIST_SQ {
+        return refuse(&format!("out-of-range dist={:.1}yd", d2.sqrt()));
+    }
+    let is_self = world
+        .get_resource::<SelfGuid>()
+        .is_some_and(|s| s.0 == Some(sender_guid));
+    let c = default_color(kind);
+    // The one-time height query (scaled by `[unit+0x90]`). A model with no bounds reads 0 and the
+    // bubble sits 0.7 above the feet, as in the reference.
+    let lift = world.get::<StandBoxHeight>(entity).map_or(0.0, |h| h.0) * tf.scale.y;
+    let now = world.get_resource::<Time>().map_or(0.0, Time::elapsed_secs);
+    let Some(mut bubbles) = world.get_resource_mut::<Bubbles>() else {
+        return;
+    };
+    // Replace, never queue: the old bubble leaves the list and the fresh one is linked at the tail
+    // (`0x56ced5`), its relink flag ordering it at the next world step.
+    bubbles.order.retain(|&g| g != sender_guid);
+    bubbles.order.push(sender_guid);
+    bubbles.live.insert(
+        sender_guid,
+        Bubble {
+            text,
+            color: [
+                f32::from(c[0]) / 255.0,
+                f32::from(c[1]) / 255.0,
+                f32::from(c[2]) / 255.0,
+            ],
+            born: now,
+            duration: duration_secs(words, is_self),
+            lift,
+            alpha: 0.0,
+            relink: true,
+        },
+    );
 }
 
-/// One live bubble: the bubble frame and the unit's handle to it (unit `+0xe64`).
+/// One live bubble: the bubble frame and the unit's handle to it (`+0xc3c`, set at `0x7200fb`).
 struct Bubble {
     /// The [`sanitize`]d display text.
     text: String,
@@ -237,13 +292,26 @@ struct Bubble {
     lift: f32,
     /// Fade alpha 0..1, ramped toward the eligibility verdict.
     alpha: f32,
+    /// The creation's relink flag (`0x56c981`, bit `0x8`): the world step re-inserts it in sorted
+    /// order once (`0x56d199`-`0x56d1b1`).
+    relink: bool,
 }
 
-/// The live bubbles by speaker guid, at most one per unit.
+/// The live bubbles by speaker guid, at most one per unit, and the world step's frame-level order.
 #[derive(Resource, Default)]
-struct Bubbles(HashMap<u64, Bubble>);
+struct Bubbles {
+    live: HashMap<u64, Bubble>,
+    /// The live guids in the reference's list order, oldest show time at the head as `0x56cde0`
+    /// leaves it; the frame-level walk takes it from there (`0x56d215`).
+    order: Vec<u64>,
+    /// The camera position the last world step compared against (`0xbeafc0`-`0xbeafc8`), and
+    /// whether one has been stored (`0xbeafbc`).
+    seen_camera: bool,
+    last_camera: Option<Vec3>,
+}
 
-/// Units with a live bubble this frame, whose overhead name is suppressed (`+0xe64` ≠ 0).
+/// Units with a live bubble this frame, whose overhead name is suppressed (`+0xc3c` ≠ 0,
+/// `0x729d00`).
 #[derive(Resource, Default)]
 pub(crate) struct BubblesActive(pub(crate) EntityHashSet);
 
@@ -263,7 +331,7 @@ fn load_bubble_art(
     mut images: ResMut<Assets<Image>>,
 ) {
     let Some(mut assets) = assets else {
-        return; // no game data (a bare test app); `drive_bubbles` tolerates the missing art
+        return; // no game data (a bare test app); `draw_bubbles` tolerates the missing art
     };
     let bg = assets.sprite_texture(BG_TEXTURE, &mut images);
     let edge = assets.sprite_texture_tiled(EDGE_TEXTURE, &mut images);
@@ -284,105 +352,60 @@ fn load_bubble_art(
     });
 }
 
-/// Every frame: drain the queue through the spawn gate, ramp each bubble's fade against its
-/// lifetime and the 25 yd re-test, publish [`BubblesActive`], and draw.
+/// The chat bubbles' world step (`0x4fa057` -> `0x56d050`), in the world frame's work after its
+/// `OnUpdate`: ramp each bubble's fade against its lifetime and the 25 yd re-test, drop the dead
+/// ones, publish [`BubblesActive`], and re-insert the relinked bubbles when the camera moved or
+/// one is new (`0x56d071`-`0x56d1b1`).
 #[allow(clippy::type_complexity)] // one Bevy system's full input set
-fn drive_bubbles(
-    mut queue: ResMut<BubbleQueue>,
+fn update_bubbles(
     mut bubbles: ResMut<Bubbles>,
     mut active: ResMut<BubblesActive>,
     vplates: Res<VPlates>,
-    self_guid: Res<SelfGuid>,
-    units: Query<(Entity, &Guid, &Transform), With<NetEntity>>,
-    self_q: Query<&Transform, With<Embodied>>,
-    camera: Query<(&Camera, &Transform), With<WorldCamera>>,
-    mut atlas: Option<ResMut<UiFontAtlas>>,
-    mut quads: ResMut<UiQuads>,
-    art: Option<Res<BubbleArt>>,
-    heights: Query<&StandBoxHeight>,
+    units: Query<(Entity, &Guid, &Transform), (With<NetEntity>, crate::portrait::NotBooth)>,
+    self_q: Query<&Transform, (With<Embodied>, crate::portrait::NotBooth)>,
+    camera: Query<&Transform, With<WorldCamera>>,
     time: Res<Time>,
-    // The device scale, for the seat's pixel snap.
-    window: Query<&Window, With<bevy::window::PrimaryWindow>>,
 ) {
+    // `0x56d06b`-`0x56d0dd`: the camera's position against the stored one, exact; the first
+    // world step counts as a move (the stored flag starts clear).
+    let cam_pos = camera.single().ok().map(|t| t.translation);
+    let cam_moved = match cam_pos {
+        Some(p) => {
+            let moved = !bubbles.seen_camera || bubbles.last_camera != Some(p);
+            bubbles.seen_camera = true;
+            bubbles.last_camera = Some(p);
+            moved
+        }
+        None => {
+            let moved = !bubbles.seen_camera;
+            bubbles.seen_camera = true;
+            moved
+        }
+    };
     active.0.clear();
     let now = time.elapsed_secs();
     let step = time.delta_secs() / FADE_SECS;
     let self_tf = self_q.single().ok();
     // The typed sender lookup, a linear scan of the small streamed set.
     let find = |guid: u64| units.iter().find(|(_, g, _)| g.0 == guid);
-
-    // ── The spawn/replace gate ───────────────────────────────────────────────── Every refusal is
-    // traced under the `bub` tag.
-    let refuse = |why: &str, guid: u64| {
-        if benilla_assets::trace::enabled_for("bub") {
-            benilla_assets::trace::line("bub", &format!("refuse guid={guid:#x} {why}"));
-        }
-    };
-    for (guid, kind, raw) in queue.0.drain(..) {
-        let text = sanitize(&raw);
-        let words = word_count(&text);
-        if words == 0 {
-            refuse("empty-text", guid);
-            continue; // no words, no lifetime, no bubble
-        }
-        let Some((entity, _, tf)) = find(guid) else {
-            refuse("sender-not-a-live-unit", guid);
-            continue;
-        };
-        // An active V-plate blocks the bubble: a plated hostile's yell shows none.
-        if vplates.0.contains(&entity) {
-            refuse("v-plate-on-speaker", guid);
-            continue;
-        }
-        let Some(self_tf) = self_tf else {
-            refuse("no-local-player", guid);
-            continue;
-        };
-        let d2 = (tf.translation - self_tf.translation).length_squared();
-        if d2 > MAX_DIST_SQ {
-            refuse(&format!("out-of-range dist={:.1}yd", d2.sqrt()), guid);
-            continue;
-        }
-        let is_self = self_guid.0 == Some(guid);
-        let c = default_color(kind);
-        // The one-time height query (scaled by `[unit+0x90]`). A model with no bounds reads 0 and
-        // the bubble sits 0.7 above the feet, as in the reference.
-        let lift = heights.get(entity).map_or(0.0, |h| h.0) * tf.scale.y;
-        // Replace, never queue: the fresh bubble fades in from 0.
-        bubbles.0.insert(
-            guid,
-            Bubble {
-                text,
-                color: [
-                    f32::from(c[0]) / 255.0,
-                    f32::from(c[1]) / 255.0,
-                    f32::from(c[2]) / 255.0,
-                ],
-                born: now,
-                duration: duration_secs(words, is_self),
-                lift,
-                alpha: 0.0,
-            },
-        );
-    }
-    if bubbles.0.is_empty() {
+    if bubbles.live.is_empty() {
+        bubbles.order.clear();
         return;
     }
-
-    // ── Tick + draw ─────────────────────────────────────────────────────────────────────────
-    let cam = camera.single().ok();
-    let art = art.as_deref();
-    let scale = window.single().map_or(1.0, Window::scale_factor);
-    let trace = std::env::var("WOW_BUBBLE_TRACE").as_deref() == Ok("1");
     let mut dead = Vec::new();
-    let mut pending: Vec<Pending> = Vec::new();
-    for (guid, b) in bubbles.0.iter_mut() {
+    for (guid, b) in bubbles.live.iter_mut() {
         let Some((entity, _, tf)) = find(*guid) else {
             dead.push(*guid); // the speaker despawned, and its bubble with it
             continue;
         };
+        // The plate's bind removes the unit's bubble (`0x72572e`-`0x725742`); a plated speaker is
+        // refused a new one above, so a bubble under a live plate is one the bind found.
+        if vplates.0.contains(&entity) {
+            dead.push(*guid);
+            continue;
+        }
         if now >= b.born + b.duration + FADE_SECS {
-            // The permanent fade-out; at 0 the frame recycles.
+            // The permanent fade-out; at 0 the frame recycles (`0x56c6b3`-`0x56c6b5`).
             b.alpha -= step;
             if b.alpha <= 0.0 {
                 dead.push(*guid);
@@ -398,93 +421,123 @@ fn drive_bubbles(
                 (b.alpha - step).max(0.0)
             };
         }
-        // The name stays suppressed while the bubble exists, faded or not (`+0xe64` ≠ 0).
+        // The name stays suppressed while the bubble exists, faded or not (`+0xc3c` ≠ 0).
         active.0.insert(entity);
+    }
+    for g in dead {
+        bubbles.live.remove(&g);
+    }
+    let Bubbles { live, order, .. } = &mut *bubbles;
+    order_step(live, order, cam_moved);
+}
+
+/// The world step's ordering (`0x56d130`-`0x56d1e9`): every live bubble flagged for a relink
+/// (`0x56d199`) or every bubble when the camera moved (`0x56d1a2`) leaves the list into the
+/// temporary one in its walk order, and the sorted insert (`0x56cde0`) puts each back ahead of the
+/// first live bubble shown no earlier than it (`0x56ce10`-`0x56ce12`), so a tie turns over on
+/// each camera move.
+fn order_step(live: &mut HashMap<u64, Bubble>, order: &mut Vec<u64>, cam_moved: bool) {
+    let old = std::mem::take(order);
+    let mut kept = Vec::with_capacity(old.len());
+    let mut temp = Vec::new();
+    for guid in old {
+        let Some(b) = live.get_mut(&guid) else {
+            continue;
+        };
+        let relink = std::mem::take(&mut b.relink);
+        if cam_moved || relink {
+            temp.push(guid);
+        } else {
+            kept.push(guid);
+        }
+    }
+    for guid in temp {
+        insert_sorted(&mut kept, live, guid);
+    }
+    *order = kept;
+}
+
+/// `0x56cde0`: `guid` goes ahead of the first bubble whose show time is not earlier than its own
+/// (`0x56ce10` computes that bubble's time less the new one's, `0x56ce12` takes a non-negative
+/// one); appended when none is.
+fn insert_sorted(order: &mut Vec<u64>, live: &HashMap<u64, Bubble>, guid: u64) {
+    let born = live[&guid].born;
+    let at = order
+        .iter()
+        .position(|&g| live[&g].born >= born)
+        .unwrap_or(order.len());
+    order.insert(at, guid);
+}
+
+/// The bubbles' render step (`0x56c340` at the paint's render): project each live bubble's anchor
+/// through this frame's camera in its frame-level order and append its quads.
+#[allow(clippy::type_complexity)] // one Bevy system's full input set
+fn draw_bubbles(
+    bubbles: Res<Bubbles>,
+    units: Query<(Entity, &Guid, &Transform), (With<NetEntity>, crate::portrait::NotBooth)>,
+    camera: Query<(&Camera, &Transform), (With<WorldCamera>, crate::portrait::NotBooth)>,
+    mut atlas: Option<ResMut<UiFontAtlas>>,
+    mut quads: ResMut<UiQuads>,
+    art: Option<Res<BubbleArt>>,
+    // The device scale, for the seat's pixel snap.
+    window: Query<&Window, With<bevy::window::PrimaryWindow>>,
+) {
+    if bubbles.live.is_empty() {
+        return;
+    }
+    // The typed sender lookup, a linear scan of the small streamed set.
+    let find = |guid: u64| units.iter().find(|(_, g, _)| g.0 == guid);
+    // Every draw refusal is traced under the `bub` tag.
+    let refuse = |why: &str, guid: u64| {
+        if benilla_assets::trace::enabled_for("bub") {
+            benilla_assets::trace::line("bub", &format!("refuse guid={guid:#x} {why}"));
+        }
+    };
+    let (Some((cam, cam_pose)), Some(atlas), Some(art)) =
+        (camera.single().ok(), atlas.as_deref_mut(), art.as_deref())
+    else {
+        return; // no camera, atlas or art: nothing draws
+    };
+    let cam_tf = GlobalTransform::from(*cam_pose);
+    let scale = window.single().map_or(1.0, Window::scale_factor);
+    let trace = std::env::var("WOW_BUBBLE_TRACE").as_deref() == Ok("1");
+    for (rank, &guid) in bubbles.order.iter().enumerate() {
+        let Some(b) = bubbles.live.get(&guid) else {
+            continue; // dropped since the world step
+        };
         if b.alpha <= 0.0 {
             continue;
         }
-        // No camera, atlas or art: lifetimes tick, nothing draws.
-        let (Some((cam, cam_pose)), true) = (cam, atlas.is_some() && art.is_some()) else {
-            continue;
+        let Some((entity, _, tf)) = find(guid) else {
+            continue; // the speaker despawned since the world step
         };
         // The anchor, from this frame's `Transform` and constants only. A seat behind the camera
         // draws nothing and keeps its state.
         let seat_world = tf.translation + Vec3::Y * (b.lift + LIFT);
-        let cam_tf = GlobalTransform::from(*cam_pose);
         let Ok(seat) = cam.world_to_viewport(&cam_tf, seat_world) else {
-            refuse("not-on-screen (behind the camera)", *guid);
+            refuse("not-on-screen (behind the camera)", guid);
             continue;
         };
         let Some(viewport) = cam.logical_viewport_size() else {
-            refuse("no-viewport", *guid);
+            refuse("no-viewport", guid);
             continue;
-        };
-        // Drawn after the sort: a bubble's level depends on the whole live set ([`level_z`]).
-        pending.push(Pending {
-            guid: *guid,
-            entity,
-            seat,
-            viewport,
-            // The sort key: the camera's distance, not the player's.
-            cam_dist_sq: cam_pose.translation.distance_squared(tf.translation),
-            anchor: seat_world,
-            unit_pos: tf.translation,
-        });
-    }
-    for g in dead {
-        bubbles.0.remove(&g);
-    }
-
-    // ── The frame-level pass ───────────────────────────────────────── Sorted farthest first,
-    // levels stamped head to tail. The reference re-sorts only on a change; sorting every frame
-    // gives the same list.
-    stack_sort(&mut pending);
-    let (Some((_, cam_pose)), Some(atlas), Some(art)) = (cam, atlas.as_deref_mut(), art) else {
-        return; // the tick's same gate kept `pending` empty
-    };
-    for (rank, p) in pending.iter().enumerate() {
-        let Some(b) = bubbles.0.get(&p.guid) else {
-            continue; // despawned between the tick and the draw
         };
         draw_bubble(
             atlas,
             &mut quads,
             art,
             b,
-            p.seat,
-            p.viewport,
+            seat,
+            viewport,
             scale,
             trace,
-            p.entity,
-            p.anchor,
-            p.unit_pos,
+            entity,
+            seat_world,
+            tf.translation,
             cam_pose,
             level_z(rank),
         );
     }
-}
-
-/// Farthest camera distance first, so the index is the frame level. Ties break on guid, as the
-/// reference keeps its order across an exact tie and a `HashMap` walk cannot.
-fn stack_sort(pending: &mut [Pending]) {
-    pending.sort_by(|a, b| {
-        b.cam_dist_sq
-            .total_cmp(&a.cam_dist_sq)
-            .then(a.guid.cmp(&b.guid))
-    });
-}
-
-/// One projected bubble awaiting the frame-level sort.
-struct Pending {
-    guid: u64,
-    entity: Entity,
-    seat: Vec2,
-    viewport: Vec2,
-    /// |camera − speaker|², the reference's sort key (`[bubble+0x350]`).
-    cam_dist_sq: f32,
-    /// The world seat and the speaker's position, for the `bub` trace.
-    anchor: Vec3,
-    unit_pos: Vec3,
 }
 
 /// Append one bubble's draw list: the backdrop pieces, the tail and the wrapped, centered text.
@@ -521,6 +574,7 @@ fn draw_bubble(
         outline: Outline::None,
         alpha_gradient: None,
         spacing: 0.0,
+        wrap: benilla_ui::script::TextWrap::default(),
     };
     // The wrap law: wider than 0.2 gx wraps at the cap, else max(width, 2 borders).
     let cap = gx_px(WRAP_W, basis);
@@ -655,6 +709,15 @@ fn draw_bubble(
     quads.overlays.append(&mut text_quads);
 }
 
+/// The unit's disable removes its bubble (`0x7350e3`-`0x7350f6`), at once, so a same-tick revive
+/// under the same guid starts without one.
+pub(crate) fn unit_disabled(world: &mut World, guid: u64) {
+    if let Some(mut bubbles) = world.get_resource_mut::<Bubbles>() {
+        bubbles.live.remove(&guid);
+        bubbles.order.retain(|&g| g != guid);
+    }
+}
+
 /// The bubble stage; [`crate::nameplates`] orders after it to read [`BubblesActive`].
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct BubbleSet;
@@ -673,18 +736,20 @@ pub(crate) fn on_cvar(ev: On<crate::cvars::CvarChanged>, mut bubbles: ResMut<Bub
 impl Plugin for ChatBubblePlugin {
     fn build(&self, app: &mut App) {
         app.add_observer(on_cvar);
-        app.init_resource::<BubbleQueue>()
-            .init_resource::<BubbleConfig>()
+        app.init_resource::<BubbleConfig>()
             .init_resource::<Bubbles>()
             .init_resource::<BubblesActive>()
             .add_systems(Startup, load_bubble_art.after(AssetSet::Open))
-            // After the V-plate drive, whose verdict the spawn gate reads.
+            // The world step (`0x4fa057` -> `0x56d050`), in the world frame's work after its
+            // `OnUpdate` (`0x4fa052`) and ahead of the focus pick and hit test (`0x4fa0c8`-`0x4fa13a`).
             .add_systems(
-                Update,
-                drive_bubbles
-                    .after(VPlateSet)
-                    .in_set(UiQuadAppend)
-                    .in_set(BubbleSet),
+                crate::game_loop::WorldFrameWork,
+                update_bubbles.before(crate::spell::targeting::publish_unit_pick),
+            )
+            // The render (`0x56c340`), in the UI render after the append lane's clear.
+            .add_systems(
+                PostUpdate,
+                draw_bubbles.in_set(UiQuadAppend).in_set(BubbleSet),
             );
     }
 }
@@ -861,27 +926,109 @@ mod tests {
         }
     }
 
-    /// Farthest camera distance first, guid breaking an exact tie.
+    fn bubble_at(born: f32, relink: bool) -> Bubble {
+        Bubble {
+            text: String::new(),
+            color: [0.0; 3],
+            born,
+            duration: 1.0,
+            lift: 0.0,
+            alpha: 1.0,
+            relink,
+        }
+    }
+
+    /// Show time oldest first, a tie with the later insertion ahead of its equal
+    /// (`0x56ce10`-`0x56ce12`): the head gets frame level 2 and each later one the next
+    /// (`0x56d215`), so the newest speaker draws last, on top.
     #[test]
-    fn the_stack_is_sorted_farthest_first() {
-        let at = |guid: u64, d2: f32| Pending {
-            guid,
-            entity: Entity::PLACEHOLDER,
-            seat: Vec2::ZERO,
-            viewport: Vec2::ONE,
-            cam_dist_sq: d2,
-            anchor: Vec3::ZERO,
-            unit_pos: Vec3::ZERO,
-        };
-        let mut p = vec![at(7, 25.0), at(3, 400.0), at(9, 1.0), at(2, 400.0)];
-        stack_sort(&mut p);
+    fn the_order_is_oldest_first_with_the_newer_equal_line_ahead() {
+        let live: HashMap<u64, Bubble> = [(7, 2.0), (3, 4.0), (9, 1.0), (2, 4.0)]
+            .into_iter()
+            .map(|(guid, born)| (guid, bubble_at(born, false)))
+            .collect();
+        let mut order = Vec::new();
+        for guid in [7, 3, 9, 2] {
+            insert_sorted(&mut order, &live, guid);
+        }
         assert_eq!(
-            p.iter().map(|q| q.guid).collect::<Vec<_>>(),
-            vec![2, 3, 7, 9],
-            "farthest first; the 400-yd² pair ordered by guid"
+            order,
+            vec![9, 7, 2, 3],
+            "oldest at the head; the same-time pair puts the later insertion ahead"
         );
-        // The rank the draw uses is the frame level: the nearest speaker draws last.
-        assert!(level_z(0) < level_z(p.len() - 1));
+        // The rank the draw uses is the frame level: the newest speaker draws last, on top.
+        assert!(level_z(0) < level_z(order.len() - 1));
+    }
+
+    /// A camera move re-inserts every bubble in its list walk order (`0x56d199`-`0x56d1a2`):
+    /// the sorted insert puts each ahead of its equal, so two tied bubbles turn over on each move.
+    #[test]
+    fn a_camera_move_reinserts_and_flips_tied_bubbles() {
+        let mut live: HashMap<u64, Bubble> = [(8, 1.0), (7, 1.0)]
+            .into_iter()
+            .map(|(guid, born)| (guid, bubble_at(born, false)))
+            .collect();
+        // The later spawn (7) went ahead of its equal (8).
+        let mut order = vec![7, 8];
+        order_step(&mut live, &mut order, false);
+        assert_eq!(order, vec![7, 8], "no camera move, no camera relink");
+        order_step(&mut live, &mut order, true);
+        assert_eq!(
+            order,
+            vec![8, 7],
+            "re-inserting 7 then 8 ahead of its equal flips the tie"
+        );
+        order_step(&mut live, &mut order, true);
+        assert_eq!(order, vec![7, 8], "and the next move flips it back");
+    }
+
+    /// A fresh bubble is linked at the tail (`0x56ced5`) with its relink flag set (`0x56c981`):
+    /// the next world step moves it into show-time order.
+    #[test]
+    fn a_fresh_bubble_relinks_from_the_tail_into_show_time_order() {
+        let mut live: HashMap<u64, Bubble> = [(8, 2.0), (7, 1.0)]
+            .into_iter()
+            .map(|(guid, born)| (guid, bubble_at(born, false)))
+            .collect();
+        // 7 was inserted after 8 as a fresh bubble would be linked, its relink flag still set.
+        live.get_mut(&7).unwrap().relink = true;
+        let mut order = vec![8, 7];
+        order_step(&mut live, &mut order, false);
+        assert_eq!(order, vec![7, 8], "the flagged bubble moves ahead of 8");
+        assert!(!live[&7].relink, "its relink flag clears as it goes");
+    }
+
+    /// Two speakers' lines a moment apart: the world step leaves the bubbles in show-time order,
+    /// oldest at the head (`0x56cde0` inserts ahead of the first node shown no earlier,
+    /// `0x56ce10`-`0x56ce12`), and the walk gives the head the lowest level (`0x56d215`), so the
+    /// newer line's card stacks on top.
+    #[test]
+    fn the_newer_lines_bubble_stacks_on_top() {
+        let (mut app, _) = bubble_app();
+        app.world_mut().spawn((
+            NetEntity {
+                kind: benilla_protocol::EntityKind::Unit,
+                display_id: None,
+                scale: 1.0,
+            },
+            Guid(8),
+            Transform::from_xyz(0.0, 0.0, 5.0),
+        ));
+        say(&mut app, 8);
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(500));
+        say(&mut app, 7);
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(500));
+        app.update();
+        let order = app.world().resource::<Bubbles>().order.clone();
+        let rank = |g: u64| order.iter().position(|&o| o == g).expect("live");
+        assert!(
+            level_z(rank(8)) < level_z(rank(7)),
+            "the older line (8) under the newer (7): {order:?}"
+        );
     }
 
     /// 16 px at 1024-wide 4:3 (width/64), damped past the plate knee.
@@ -895,5 +1042,89 @@ mod tests {
             b > 16.0 && b < 40.0,
             "damped growth between the native pin and the faithful 40 px, got {b}"
         );
+    }
+
+    /// A bare app running the drive, with the local player and one speaker 5 yd apart.
+    fn bubble_app() -> (App, Entity) {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<BubbleConfig>()
+            .init_resource::<Bubbles>()
+            .init_resource::<BubblesActive>()
+            .init_resource::<VPlates>()
+            .init_resource::<UiQuads>()
+            .insert_resource(SelfGuid(Some(1)))
+            .add_systems(Update, update_bubbles);
+        app.world_mut().spawn((Embodied, Transform::default()));
+        let speaker = app
+            .world_mut()
+            .spawn((
+                NetEntity {
+                    kind: benilla_protocol::EntityKind::Unit,
+                    display_id: None,
+                    scale: 1.0,
+                },
+                Guid(7),
+                Transform::from_xyz(5.0, 0.0, 0.0),
+            ))
+            .id();
+        (app, speaker)
+    }
+
+    fn say(app: &mut App, guid: u64) {
+        spawn_bubble(app.world_mut(), guid, ChatEventKind::Say, "hello there");
+        app.update();
+    }
+
+    /// The plate's bind removes a bubble already up (`0x72572e`-`0x725742`), and the plated
+    /// speaker's next line gets none.
+    #[test]
+    fn a_plate_bind_drops_the_live_bubble() {
+        let (mut app, speaker) = bubble_app();
+        say(&mut app, 7);
+        assert!(app.world().resource::<Bubbles>().live.contains_key(&7));
+        assert!(app.world().resource::<BubblesActive>().0.contains(&speaker));
+
+        app.world_mut().resource_mut::<VPlates>().0.insert(speaker);
+        app.update();
+        assert!(
+            !app.world().resource::<Bubbles>().live.contains_key(&7),
+            "the bind removed the bubble"
+        );
+        assert!(
+            !app.world().resource::<BubblesActive>().0.contains(&speaker),
+            "and with it the name suppression"
+        );
+
+        say(&mut app, 7);
+        assert!(
+            !app.world().resource::<Bubbles>().live.contains_key(&7),
+            "a plated speaker gets no bubble"
+        );
+    }
+
+    /// A line handled while the speaker's plate is up gets no bubble even when the plate releases
+    /// later in that frame (`0x720019` reads `[unit+0xc38]` at the line; the release is `0x72b38c`).
+    #[test]
+    fn a_line_under_a_plate_that_releases_that_frame_gets_no_bubble() {
+        let (mut app, speaker) = bubble_app();
+        app.world_mut().resource_mut::<VPlates>().0.insert(speaker);
+        spawn_bubble(app.world_mut(), 7, ChatEventKind::Say, "hello there");
+        app.world_mut().resource_mut::<VPlates>().0.remove(&speaker);
+        app.update();
+        assert!(
+            !app.world().resource::<Bubbles>().live.contains_key(&7),
+            "the plate test runs at the line, not at the draw"
+        );
+    }
+
+    /// The unit's disable removes its bubble at once (`0x7350e3`-`0x7350f6`).
+    #[test]
+    fn the_unit_disable_drops_the_bubble() {
+        let (mut app, _) = bubble_app();
+        say(&mut app, 7);
+        assert!(app.world().resource::<Bubbles>().live.contains_key(&7));
+        unit_disabled(app.world_mut(), 7);
+        assert!(!app.world().resource::<Bubbles>().live.contains_key(&7));
     }
 }

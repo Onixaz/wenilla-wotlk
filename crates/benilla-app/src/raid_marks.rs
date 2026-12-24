@@ -113,14 +113,14 @@ fn mark_place<F: bevy::ecs::query::QueryFilter>(
 /// draws nothing), applies the plate exclusion and (re)builds the billboards. Runs after the name
 /// driver, whose line counts seat it; [`place_raid_marks`] re-seats every frame.
 #[allow(clippy::type_complexity)] // one Bevy system's full input set
-fn drive_raid_marks(
+pub(crate) fn drive_raid_marks(
     mut commands: Commands,
     group: Res<GroupState>,
     index: Res<GuidIndex>,
     vplates: Res<VPlates>,
     plates: Res<Nameplates>,
-    units: Query<&Transform>,
-    camera: Query<&Transform, With<WorldCamera>>,
+    units: Query<&Transform, crate::portrait::NotBooth>,
+    camera: Query<&Transform, (With<WorldCamera>, crate::portrait::NotBooth)>,
     anchor_q: (
         Query<&BoneAttach>,
         Query<&benilla_world::rig_anim::RigPose>,
@@ -195,6 +195,8 @@ fn drive_raid_marks(
                 place.unwrap_or_default(),
                 RaidMarkBillboard,
             ))
+            // After Bevy's passes: it takes its frame itself, drawn this paint.
+            .queue(crate::pass_now::place)
             .id();
         marks.live[slot] = Some(LiveMark { marker, unit });
     }
@@ -208,7 +210,10 @@ fn place_raid_marks(
     plates: Res<Nameplates>,
     camera: Query<&Transform, (With<WorldCamera>, Without<RaidMarkBillboard>)>,
     units: Query<&Transform, (Without<RaidMarkBillboard>, Without<WorldCamera>)>,
-    mut mark_tfs: Query<(&mut Transform, &mut GlobalTransform), With<RaidMarkBillboard>>,
+    mut mark_tfs: Query<
+        (&mut Transform, &mut GlobalTransform),
+        (With<RaidMarkBillboard>, crate::nameplates::NotViewOrLight),
+    >,
     anchor_q: (
         Query<&BoneAttach>,
         Query<&benilla_world::rig_anim::RigPose>,
@@ -250,16 +255,26 @@ impl Plugin for RaidMarksPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<RaidMarks>()
             .add_systems(
-                Update,
+                PostUpdate,
+                // The render's overhead marks (`0x4f8ea0`), off the plates' verdicts.
                 drive_raid_marks
+                    .in_set(crate::game_loop::RenderStep::UiRender)
                     .after(crate::nameplates::drive_nameplates)
-                    .after(crate::vplates::VPlateSet),
+                    .after(crate::vplates::VPlateSet)
+                    // The world frame's strata render ahead of the panels' model frames.
+                    .before(crate::portrait::ModelFrames),
             )
             .add_systems(
                 PostUpdate,
+                // The overhead marks, off the seated names, ahead of the world render (`0x4f8ea0` at
+                // `0x4fb03d`).
                 place_raid_marks
+                    .in_set(crate::game_loop::RenderStep::World)
+                    .after(crate::nameplates::NameSeat)
+                    .before(benilla_world::schedule::WorldStage::Present)
+                    .before(benilla_world::schedule::WorldWork::Render)
                     .after(bevy::transform::TransformSystems::Propagate)
-                    .before(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
+                    .before(benilla_world::scene_draw::ViewFill),
             );
     }
 }

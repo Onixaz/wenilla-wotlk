@@ -1,6 +1,7 @@
-//! The merchant bindings: the app pushes the open vendor ([`UiScript::set_merchant`]), and the
-//! Lua verbs queue intents it drains. A row is 1-based; the app maps it to the item entry and row
-//! slot `CMSG_BUY_ITEM` needs.
+//! The merchant bindings. Every verb reads the merchant globals at its call through the lent view:
+//! the vendor (`0xbfa3e8`), its rows (`0xbf9128`), the sorted buyback slots (`0xbf90f8`) and the
+//! vendor's repair flag; the buys, the buyback, the repair and the close send and close inside
+//! their call. A row is 1-based to Lua.
 //!
 //! `GetMerchantItemInfo(index)` answers `name, texture, price, quantity, numAvailable, isUsable,
 //! extendedCost` (`0x584e10`), or `(nil, nil, 0, 1, 0, 1, nil)` for an invalid index. Unlimited
@@ -48,9 +49,19 @@ pub struct ExtendedCost {
     pub arena: u32,
     /// The required items with a non-zero id, in record order (`+0x10..+0x20`).
     pub items: Vec<CostItem>,
-    /// The record's arena-rating requirement passes the personal and team rating check
-    /// (`0x5a37b0`), or it has none.
-    pub rating_met: bool,
+    /// The personal and team arena rating required (`+0x38`), 0 for none.
+    pub required_rating: u32,
+    /// The bracket that rating is for (`+0xc`): 0 two, 1 three, 2 five.
+    pub arena_bracket: i32,
+    /// `ItemPurchaseGroup.dbc` row named by `+0x3c`, `None` when zero or missing (`0x62b727`).
+    pub purchase_group: Option<PurchaseGroup>,
+}
+
+/// One `ItemPurchaseGroup.dbc` row for the merchant tooltip (`0x62b732`..`0x62b79c`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PurchaseGroup {
+    pub name: String,
+    pub item_ids: [u32; 8],
 }
 
 /// One item an extended cost asks for.
@@ -115,9 +126,57 @@ pub struct MerchantState {
     pub can_repair: bool,
 }
 
+/// Which of the merchant's two lists a row read names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MerchantList {
+    /// The vendor's rows (`0xbf9128`).
+    Items,
+    /// The sold items, in the sorted slot order (`0xbf90f8`).
+    Buyback,
+}
+
+/// Where an item sits, for its repair cost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RepairAt {
+    /// A worn or bank-band item by its live inventory id.
+    Worn(u32),
+    /// A bag item by its Lua `(bag, slot)`.
+    Bag(i64, u32),
+}
+
+/// What a merchant verb does inside its call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MerchantAct {
+    /// `BuyMerchantItem` (`0x5854c0`): row, 0-based, and count.
+    Buy { row: u32, count: u32 },
+    /// `BuybackItem` (`0x5855c0`): the sorted slot, 0-based.
+    Buyback { index: u32 },
+    /// `RepairAllItems` (`0x585c90`), the guild bank's flag.
+    RepairAll { guild_bank: bool },
+    /// The sell fork of `PickupMerchantItem` (`0x5853a0`): the held bag item, by its Lua slot.
+    Sell { bag: i64, slot: u32 },
+    /// A held vendor row dropped into a Lua slot: `CMSG_BUY_ITEM_IN_SLOT`, count 1.
+    BuyInSlot { bag: i64, slot: u32, row: u32 },
+    /// A held vendor row dropped on a bag's own button (`0x5e79d0`): the same send into Lua container `bag`, its slot `0xFF`.
+    BuyInBag { bag: i64, row: u32 },
+    /// A held row dropped on a slot whose item is no bag: the same send, that item's guid as the bag (`0x5e8fae`).
+    BuyInItem { player_slot: u8, row: u32 },
+    /// `CloseMerchant` (`0x584600`).
+    Close,
+}
+
+/// What a merchant verb's call did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MerchantOutcome {
+    /// The message key the call showed, `ERR_NOT_ENOUGH_MONEY` for a refused repair.
+    pub error: Option<&'static str>,
+    /// How many `MERCHANT_CLOSED`s the close fired: two when the vendor held the interact target, whose clear closes the window inside it (`0x584614` -> `0x512f3a`).
+    pub closed: u32,
+}
+
 impl super::UiScript {
-    /// Push (or clear, with `None`) the open vendor. Clearing it leaves repair mode, as the
-    /// merchant-close handler restores the Point base mode.
+    /// A test's or a capture fixture's vendor, read where no view is lent. Clearing it leaves repair mode, as the close restores the Point base mode (`0x584664`).
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn set_merchant(&mut self, state: Option<MerchantState>) {
         let closing = state.is_none();
         set_field!(self, merchant, state);
@@ -126,52 +185,90 @@ impl super::UiScript {
         }
     }
 
-    /// Push `GetRepairAllCost`'s total in copper and whether a swept item is damaged, swept by the
-    /// app ahead of the events that read it.
+    /// A test's or a capture fixture's `GetRepairAllCost` answer, read where no view is lent.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn set_repair_all_cost(&mut self, copper: u32, damaged: bool) {
         set_field!(self, repair_all_cost, copper);
         set_field!(self, repair_all_damaged, damaged);
     }
 
-    /// Push the repair costs the item tooltip bindings return.
+    /// A test's or a capture fixture's repair costs, read where no view is lent.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn set_repair_costs(&mut self, costs: RepairCosts) {
         set_field!(self, repair_costs, costs);
     }
 
-    /// Drain the `(row, quantity)` buys `BuyMerchantItem` queued, the row 1-based.
+    /// The `(row, quantity)` buys `BuyMerchantItem` made where no view is lent, the row 1-based.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn take_merchant_buys(&mut self) -> Vec<(u32, u32)> {
-        drain_field!(self, merchant_buys)
+        self.take_merchant_acts(|act| match act {
+            MerchantAct::Buy { row, count } => Some((row + 1, count)),
+            _ => None,
+        })
     }
 
-    /// Drain the `(bag, slot)` of each cursor item dropped on the vendor; the app sells it.
+    /// The `(bag, slot)` of each cursor item sold where no view is lent.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn take_merchant_cursor_sells(&mut self) -> Vec<(i64, u32)> {
-        drain_field!(self, merchant_cursor_sells)
+        self.take_merchant_acts(|act| match act {
+            MerchantAct::Sell { bag, slot } => Some((bag, slot)),
+            _ => None,
+        })
     }
 
-    /// Drain the `(bag, slot, row)` of held rows dropped into bags (`CMSG_BUY_ITEM_IN_SLOT`), the
-    /// row 1-based.
+    /// The `(bag, slot, row)` of each held row dropped into a slot where no view is lent, the row 1-based.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn take_merchant_slot_buys(&mut self) -> Vec<(i64, u32, u32)> {
-        drain_field!(self, merchant_slot_buys)
+        self.take_merchant_acts(|act| match act {
+            MerchantAct::BuyInSlot { bag, slot, row } => Some((bag, slot, row + 1)),
+            MerchantAct::BuyInBag { bag, row } => Some((bag, 0xff, row + 1)),
+            // A test's read names the player slot as a bag id below every container's.
+            MerchantAct::BuyInItem { player_slot, row } => {
+                Some((-1000 - i64::from(player_slot), 0xff, row + 1))
+            }
+            _ => None,
+        })
     }
 
-    /// Whether `CloseMerchant` was called since the last drain; the close sends no packet.
+    /// Whether `CloseMerchant` was called where no view is lent.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn take_merchant_close(&mut self) -> bool {
-        drain_field!(self, merchant_close)
+        !self
+            .take_merchant_acts(|act| (act == MerchantAct::Close).then_some(()))
+            .is_empty()
     }
 
-    /// Drain the 1-based buyback slots `BuybackItem` queued.
+    /// The 1-based buyback slots `BuybackItem` named where no view is lent.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn take_merchant_buybacks(&mut self) -> Vec<u32> {
-        drain_field!(self, merchant_buybacks)
+        self.take_merchant_acts(|act| match act {
+            MerchantAct::Buyback { index } => Some(index + 1),
+            _ => None,
+        })
     }
 
-    /// The guild-bank flag of a `RepairAllItems` called since the last drain.
+    /// The guild-bank flag of a `RepairAllItems` called where no view is lent.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn take_repair_all(&mut self) -> Option<bool> {
-        drain_field!(self, repair_all)
+        self.take_merchant_acts(|act| match act {
+            MerchantAct::RepairAll { guild_bank } => Some(guild_bank),
+            _ => None,
+        })
+        .pop()
+    }
+
+    /// The merchant acts `pick` answers for, a fixture recorded, taken in call order.
+    #[cfg(any(test, feature = "fixtures"))]
+    fn take_merchant_acts<T>(&mut self, mut pick: impl FnMut(MerchantAct) -> Option<T>) -> Vec<T> {
+        self.take_calls_where(|c| match c {
+            super::ScriptCall::Merchant(act) => pick(*act),
+            _ => None,
+        })
     }
 
     /// The repair-mode latch: while set, a bag or equipment click repairs the item.
     pub fn repair_mode(&self) -> bool {
-        self.model_ref().repair_mode
+        repair_mode(&self.model_ref())
     }
 
     /// Leave repair mode, as `HideRepairCursor` does, for the world's right mouse-down, which
@@ -179,6 +276,158 @@ impl super::UiScript {
     pub fn end_repair_mode(&mut self) {
         set_field!(self, repair_mode, false);
     }
+
+    /// The close's cursor legs after its `MERCHANT_CLOSED` (`0x584646`-`0x58467c`): a held vendor row clears, and repair mode returns to Point.
+    pub fn merchant_closed(&mut self) {
+        close_legs(&mut self.model_mut());
+    }
+}
+
+/// The close's legs after each `MERCHANT_CLOSED` (`0x584646`-`0x58467c`).
+fn close_legs(model: &mut crate::script::ModelGuard<'_>) {
+    if matches!(model.cursor, Some(CursorPayload::Merchant(_))) {
+        crate::script::cursor::clear_cursor(model);
+    }
+    model.repair_mode = false;
+}
+
+/// Whether a vendor is set at the call (`0xbfa3e8`).
+pub(crate) fn merchant_open(model: &super::Model) -> bool {
+    if let Some(Some(open)) = super::live::read_live(|l| l.merchant_open()) {
+        return open;
+    }
+    #[cfg(any(test, feature = "fixtures"))]
+    {
+        model.merchant.is_some()
+    }
+    #[cfg(not(any(test, feature = "fixtures")))]
+    {
+        let _ = model;
+        false
+    }
+}
+
+/// The count of `list` at the call: the vendor's rows (`0xbfa3f0`) or the sorted buyback slots, 0 with no vendor (`0x5843f0`).
+fn merchant_len(model: &super::Model, list: MerchantList) -> usize {
+    if let Some(Some(len)) = super::live::read_live(|l| l.merchant_len(list)) {
+        return len;
+    }
+    #[cfg(any(test, feature = "fixtures"))]
+    {
+        model.merchant.as_ref().map_or(0, |m| match list {
+            MerchantList::Items => m.items.len(),
+            MerchantList::Buyback => m.buyback.len(),
+        })
+    }
+    #[cfg(not(any(test, feature = "fixtures")))]
+    {
+        let _ = model;
+        0
+    }
+}
+
+/// Row `index` (0-based) of `list` resolved at the call; `ask` leaves the merchant's record callback on a vendor row's miss, as `GetMerchantItemInfo`'s record read does (`0x584680`).
+pub(crate) fn merchant_row(
+    model: &super::Model,
+    list: MerchantList,
+    index: usize,
+    ask: bool,
+) -> Option<MerchantItem> {
+    if let Some(Some(row)) = super::live::write_live(|l| l.merchant_row(list, index, ask)) {
+        return row;
+    }
+    #[cfg(any(test, feature = "fixtures"))]
+    {
+        let m = model.merchant.as_ref()?;
+        match list {
+            MerchantList::Items => m.items.get(index),
+            MerchantList::Buyback => m.buyback.get(index),
+        }
+        .cloned()
+    }
+    #[cfg(not(any(test, feature = "fixtures")))]
+    {
+        let _ = model;
+        None
+    }
+}
+
+/// The vendor's first row of `item_id`, read at the call.
+pub(crate) fn first_vendor_row_of(model: &super::Model, item_id: u32) -> Option<MerchantItem> {
+    (0..merchant_len(model, MerchantList::Items))
+        .filter_map(|i| merchant_row(model, MerchantList::Items, i, false))
+        .find(|r| r.item_id == item_id)
+}
+
+/// Whether the vendor's unit is held with the repair bit (`0x5845b0`).
+pub(crate) fn can_repair(model: &super::Model) -> bool {
+    if let Some(Some(can)) = super::live::read_live(|l| l.can_merchant_repair()) {
+        return can;
+    }
+    #[cfg(any(test, feature = "fixtures"))]
+    {
+        model.merchant.as_ref().is_some_and(|m| m.can_repair)
+    }
+    #[cfg(not(any(test, feature = "fixtures")))]
+    {
+        let _ = model;
+        false
+    }
+}
+
+/// `GetRepairAllCost`'s sweep at the call (`0x585990`): `None` with no repairer or no player.
+fn repair_all_cost(model: &super::Model) -> Option<(u32, bool)> {
+    if let Some(Some(answer)) = super::live::read_live(|l| l.repair_all_cost()) {
+        return answer;
+    }
+    #[cfg(any(test, feature = "fixtures"))]
+    {
+        can_repair(model).then_some((model.repair_all_cost, model.repair_all_damaged))
+    }
+    #[cfg(not(any(test, feature = "fixtures")))]
+    {
+        let _ = model;
+        None
+    }
+}
+
+/// An item's repair cost at the call, after the vendor's discount (`0x584b20`); 0 for none.
+pub(crate) fn repair_cost(model: &super::Model, at: RepairAt) -> u32 {
+    if let Some(Some(cost)) = super::live::read_live(|l| l.repair_cost(at)) {
+        return cost;
+    }
+    #[cfg(any(test, feature = "fixtures"))]
+    {
+        match at {
+            RepairAt::Worn(slot) => model.repair_costs.equipped.get(&slot),
+            RepairAt::Bag(bag, slot) => model.repair_costs.bags.get(&(bag, slot)),
+        }
+        .copied()
+        .unwrap_or(0)
+    }
+    #[cfg(not(any(test, feature = "fixtures")))]
+    {
+        let _ = (model, at);
+        0
+    }
+}
+
+/// Run `act` inside the call through the lent view; where no view lends the merchant nothing
+/// runs it, and a fixture records it.
+#[cfg_attr(not(any(test, feature = "fixtures")), allow(unused_variables))]
+pub(crate) fn merchant_act(model: &mut super::Model, act: MerchantAct) -> MerchantOutcome {
+    if let Some(Some(outcome)) = super::live::write_live(|l| l.merchant_act(act)) {
+        return outcome;
+    }
+    unlent!(model, super::ScriptCall::Merchant(act));
+    MerchantOutcome::default()
+}
+
+/// Repair mode (`InRepairMode`): armed by `ShowRepairCursor` and not since overwritten by a
+/// targeting arm, which writes the Cast base mode over Repair (`0x80d7f7`); the cursor's end
+/// restores Point, never Repair.
+pub(crate) fn repair_mode(model: &super::Model) -> bool {
+    model.repair_mode && super::spellbook::targeting().arms == model.repair_armed_at
 }
 
 /// 1 or nil, as the client pushes a usable flag (`pushnumber(1.0)` / `pushnil`).
@@ -203,42 +452,46 @@ fn invalid_tuple() -> Vec<Value> {
     ]
 }
 
-/// The open merchant's row at a 1-based Lua index.
-fn merchant_row(model: &super::Model, index: i32) -> Option<&MerchantItem> {
+/// The vendor row at a 1-based Lua index, read with no record callback.
+fn vendor_row(model: &super::Model, index: i32) -> Option<MerchantItem> {
     let row = usize::try_from(index).ok()?.checked_sub(1)?;
-    model.merchant.as_ref()?.items.get(row)
+    merchant_row(model, MerchantList::Items, row, false)
+}
+
+/// The model, read for a verb that reaches the lent view too.
+fn model_of(lua: &Lua) -> mlua::AppDataRef<'_, crate::script::ModelCell> {
+    lua.app_data_ref::<crate::script::ModelCell>()
+        .expect("model app_data")
 }
 
 /// Register the merchant globals.
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     let g = lua.globals();
 
+    // `0x5841d0`: the row count as it stands, a close zeroing it (`0x584634`).
     g.set(
         "GetMerchantNumItems",
-        lua.create_function(|lua, ()| {
-            let model = lua
-                .app_data_ref::<crate::script::ModelCell>()
-                .expect("model app_data");
-            Ok(model.merchant.as_ref().map_or(0, |m| m.items.len()) as i64)
-        })?,
+        lua.create_function(
+            |lua, ()| Ok(merchant_len(&model_of(lua), MerchantList::Items) as i64),
+        )?,
     )?;
 
+    // `0x584e10`: the record read leaves the merchant's callback on a miss (`0x584680`).
     g.set(
         "GetMerchantItemInfo",
         lua.create_function(|lua, index: usize| {
             let (item, usable) = {
-                let model = lua
-                    .app_data_ref::<crate::script::ModelCell>()
-                    .expect("model app_data");
-                let item = model
-                    .merchant
-                    .as_ref()
-                    .and_then(|m| index.checked_sub(1).and_then(|n| m.items.get(n)))
-                    .cloned();
+                let model = model_of(lua);
+                let item = index
+                    .checked_sub(1)
+                    .and_then(|n| merchant_row(&model, MerchantList::Items, n, true));
                 // A failed arena-rating test reads unusable before the item gate (`0x584fa4`).
                 let usable = item.as_ref().is_none_or(|it| {
-                    it.extended_cost.as_ref().is_none_or(|c| c.rating_met)
-                        && super::item_stats::item_usable_by_id(&model, it.item_id)
+                    it.extended_cost.as_ref().is_none_or(|c| {
+                        c.required_rating == 0
+                            || (0..3).contains(&c.arena_bracket)
+                                && super::arena_team::rating_met(c.required_rating, c.arena_bracket)
+                    }) && super::item_stats::item_usable_by_id(&model, it.item_id)
                 });
                 (item, usable)
             };
@@ -273,11 +526,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "GetMerchantItemCostInfo",
         lua.create_function(|lua, index: Value| {
             let index = number_arg(lua, index, "Usage: GetMerchantItemCostInfo(index)")?;
-            let model = lua
-                .app_data_ref::<crate::script::ModelCell>()
-                .expect("model app_data");
-            let (honor, arena, items) = merchant_row(&model, index)
-                .and_then(|it| it.extended_cost.as_ref())
+            let (honor, arena, items) = vendor_row(&model_of(lua), index)
+                .and_then(|it| it.extended_cost)
                 .map_or((0, 0, 0), |c| (c.honor, c.arena, c.items.len()));
             Ok((i64::from(honor), i64::from(arena), items as i64))
         })?,
@@ -292,22 +542,16 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let usage = "Usage: GetMerchantItemCostItem(index, itemIndex)";
             let index = number_arg(lua, index, usage)?;
             let item_index = number_arg(lua, item_index, usage)?;
-            let cost = {
-                let model = lua
-                    .app_data_ref::<crate::script::ModelCell>()
-                    .expect("model app_data");
-                usize::try_from(item_index)
-                    .ok()
-                    .and_then(|i| i.checked_sub(1))
-                    .and_then(|i| {
-                        merchant_row(&model, index)?
-                            .extended_cost
-                            .as_ref()?
-                            .items
-                            .get(i)
-                            .cloned()
-                    })
-            };
+            let cost = usize::try_from(item_index)
+                .ok()
+                .and_then(|i| i.checked_sub(1))
+                .and_then(|i| {
+                    vendor_row(&model_of(lua), index)?
+                        .extended_cost?
+                        .items
+                        .get(i)
+                        .cloned()
+                });
             let Some(cost) = cost else {
                 return Ok(MultiValue::from_vec(vec![Value::Nil, Value::Integer(0)]));
             };
@@ -323,21 +567,15 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // GetMerchantItemLink(index): nil out of range and while in flight; both stock row-click
-    // arms accept a nil (`MerchantFrame.lua:303`, `:306`).
+    // GetMerchantItemLink(index) (`0x584200`): nil out of range and while in flight; both stock
+    // row-click arms accept a nil (`MerchantFrame.lua:303`, `:306`).
     g.set(
         "GetMerchantItemLink",
         lua.create_function(|lua, index: usize| {
-            let link = {
-                let model = lua
-                    .app_data_ref::<crate::script::ModelCell>()
-                    .expect("model app_data");
-                model
-                    .merchant
-                    .as_ref()
-                    .and_then(|m| index.checked_sub(1).and_then(|n| m.items.get(n)))
-                    .and_then(|it| it.link.clone())
-            };
+            let link = index
+                .checked_sub(1)
+                .and_then(|n| merchant_row(&model_of(lua), MerchantList::Items, n, false))
+                .and_then(|it| it.link);
             match link {
                 Some(link) => Ok(Value::String(lua.create_string(&link)?)),
                 None => Ok(Value::Nil),
@@ -353,14 +591,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "GetMerchantItemMaxStack",
         lua.create_function(|lua, index: Value| {
             let index = number_arg(lua, index, "Usage: GetMerchantItemMaxStack(index)")?;
-            let model = lua
-                .app_data_ref::<crate::script::ModelCell>()
-                .expect("model app_data");
             // Signed, as the reference reads both.
-            let max_stack = usize::try_from(index)
-                .ok()
-                .and_then(|i| i.checked_sub(1))
-                .and_then(|n| model.merchant.as_ref()?.items.get(n))
+            let max_stack = vendor_row(&model_of(lua), index)
                 .filter(|it| it.quantity as i32 <= 1)
                 .and_then(|it| it.max_stack)
                 .map_or(1, |n| n as i32);
@@ -369,24 +601,28 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
 
     // BuyMerchantItem(index[, quantity]) (`0x5854c0`): a quantity above 0 is capped at 255, any
-    // other is 1.
+    // other is 1; the cursor clears and the buy sends inside the call.
     g.set(
         "BuyMerchantItem",
         lua.create_function(|lua, (index, quantity): (u32, Option<f64>)| {
-            let quantity = quantity
+            let count = quantity
                 .map(f64::trunc)
                 .filter(|q| *q > 0.0)
                 .map_or(1, |q| q.min(255.0) as u32);
             let mut model = crate::script::model_mut_of(lua);
-            model.merchant_buys.push((index, quantity));
+            crate::script::cursor::clear_cursor(&mut model);
+            if let Some(row) = index.checked_sub(1) {
+                merchant_act(&mut model, MerchantAct::Buy { row, count });
+            }
             Ok(())
         })?,
     )?;
 
     // PickupMerchantItem(index): two verbs in one (`0x5853a0`), forked on `GetCursorItem`, which
     // answers for mode 1 only; stock never checks `CursorHasItem()` first. A bag item on the
-    // cursor is sold, index ignored and no merchant-open gate, which stock `MerchantFrame.xml`'s
-    // `PickupMerchantItem(0)` relies on; otherwise row `index - 1` is grabbed as cursor mode 5.
+    // cursor is sold inside the call, index ignored and no merchant-open gate, which stock
+    // `MerchantFrame.xml`'s `PickupMerchantItem(0)` relies on; otherwise row `index - 1` is grabbed
+    // as cursor mode 5.
     //
     // Every refusal is silent and clears the cursor: a non-number (a numeric string passes),
     // `index < 1`, `index > count`, no merchant, a dead row, or the held row again (the
@@ -401,7 +637,13 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             // `ClearCursor`: `CURSOR_UPDATE` fires and the source slot stays greyed until the
             // server's inventory update.
             if let Some(item) = crate::script::cursor::take_cursor_item_for_sale(&mut model) {
-                model.merchant_cursor_sells.push((item.bag, item.slot));
+                merchant_act(
+                    &mut model,
+                    MerchantAct::Sell {
+                        bag: item.bag,
+                        slot: item.slot,
+                    },
+                );
                 return Ok(());
             }
 
@@ -424,10 +666,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             }
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let row0 = row as u32 - 1;
-            let Some(merchant) = model.merchant.as_ref() else {
-                return Ok(());
-            };
-            let Some(item) = merchant.items.get(row0 as usize) else {
+            let Some(item) = merchant_row(&model, MerchantList::Items, row0 as usize, false) else {
                 return Ok(());
             };
             // The toggle-off: naming the held row puts nothing back.
@@ -437,32 +676,40 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let payload = CursorPayload::Merchant(super::cursor::CursorMerchantItem {
                 item_id: item.item_id,
                 row: row0,
-                texture: item.texture.clone(),
+                texture: item.texture,
             });
-            // The grab's `CURSOR_UPDATE` signal; mode 5 skips the mode-7 `ACTIONBAR_SHOWGRID`
-            // branch.
+            // The grab's item pickup sound (`0x520d9b`) and `CURSOR_UPDATE` signal; mode 5 skips
+            // the mode-7 `ACTIONBAR_SHOWGRID` branch.
+            let icon = payload.icon();
             model.cursor = Some(payload);
-            crate::script::cursor::queue_cursor_update(&mut model);
+            // The grab's device cursor rebuild, inside the call (`0x616720` -> `0x6164b0` at `0x6167cf` -> `0x6162c0` at `0x616506`).
+            super::write_live(|l| l.cursor_payload_changed(icon));
+            model.play(crate::script::SoundRequest::ItemPickup(item.item_id));
+            crate::script::cursor::raise_cursor_update(&mut model);
             Ok(())
         })?,
     )?;
 
+    // CloseMerchant() (`0x5846d0` -> `0x584600`): the close fires `MERCHANT_CLOSED` inside the
+    // call, twice when the vendor held the interact target, then its cursor legs.
     g.set(
         "CloseMerchant",
         lua.create_function(|lua, ()| {
-            let mut model = crate::script::model_mut_of(lua);
-            model.merchant_close = true;
+            let closed =
+                merchant_act(&mut crate::script::model_mut_of(lua), MerchantAct::Close).closed;
+            for _ in 0..closed {
+                super::tick::fire_event_into(lua, "MERCHANT_CLOSED", Vec::new());
+                close_legs(&mut crate::script::model_mut_of(lua));
+            }
             Ok(())
         })?,
     )?;
 
+    // `0x5843f0`: the sorted buyback count, 0 with no vendor.
     g.set(
         "GetNumBuybackItems",
         lua.create_function(|lua, ()| {
-            let model = lua
-                .app_data_ref::<crate::script::ModelCell>()
-                .expect("model app_data");
-            Ok(model.merchant.as_ref().map_or(0, |m| m.buyback.len()) as i64)
+            Ok(merchant_len(&model_of(lua), MerchantList::Buyback) as i64)
         })?,
     )?;
 
@@ -472,14 +719,10 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "GetBuybackItemInfo",
         lua.create_function(|lua, index: usize| {
             let (item, usable) = {
-                let model = lua
-                    .app_data_ref::<crate::script::ModelCell>()
-                    .expect("model app_data");
-                let item = model
-                    .merchant
-                    .as_ref()
-                    .and_then(|m| index.checked_sub(1).and_then(|n| m.buyback.get(n)))
-                    .cloned();
+                let model = model_of(lua);
+                let item = index
+                    .checked_sub(1)
+                    .and_then(|n| merchant_row(&model, MerchantList::Buyback, n, true));
                 let usable = item
                     .as_ref()
                     .is_none_or(|it| super::item_stats::item_usable_by_id(&model, it.item_id));
@@ -513,15 +756,10 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "GetBuybackItemLink",
         lua.create_function(|lua, index: Value| {
             let index = number_arg(lua, index, "Usage: GetBuybackItemLink(slot)")?;
-            let link = {
-                let model = lua
-                    .app_data_ref::<crate::script::ModelCell>()
-                    .expect("model app_data");
-                usize::try_from(index)
-                    .ok()
-                    .and_then(|i| i.checked_sub(1))
-                    .and_then(|i| model.merchant.as_ref()?.buyback.get(i)?.link.clone())
-            };
+            let link = usize::try_from(index)
+                .ok()
+                .and_then(|i| i.checked_sub(1))
+                .and_then(|i| merchant_row(&model_of(lua), MerchantList::Buyback, i, false)?.link);
             Ok(match link {
                 Some(link) => MultiValue::from_vec(vec![Value::String(lua.create_string(&link)?)]),
                 None => MultiValue::new(),
@@ -529,25 +767,29 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
+    // BuybackItem(slot) (`0x5855c0`): `CMSG_BUY_BACK_ITEM` inside the call.
     g.set(
         "BuybackItem",
         lua.create_function(|lua, index: u32| {
-            let mut model = crate::script::model_mut_of(lua);
-            model.merchant_buybacks.push(index);
+            if let Some(index) = index.checked_sub(1) {
+                merchant_act(
+                    &mut crate::script::model_mut_of(lua),
+                    MerchantAct::Buyback { index },
+                );
+            }
             Ok(())
         })?,
     )?;
 
+    // `0x5849f0`: the vendor's unit held with the repair bit.
     g.set(
         "CanMerchantRepair",
         lua.create_function(|lua, ()| {
-            let can = {
-                let model = lua
-                    .app_data_ref::<crate::script::ModelCell>()
-                    .expect("model app_data");
-                model.merchant.as_ref().is_some_and(|m| m.can_repair)
-            };
-            Ok(if can { Value::Integer(1) } else { Value::Nil })
+            Ok(if can_repair(&model_of(lua)) {
+                Value::Integer(1)
+            } else {
+                Value::Nil
+            })
         })?,
     )?;
 
@@ -556,28 +798,32 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "GetRepairAllCost",
         lua.create_function(|lua, ()| {
-            let model = lua
-                .app_data_ref::<crate::script::ModelCell>()
-                .expect("model app_data");
-            if !model.merchant.as_ref().is_some_and(|m| m.can_repair) {
+            let Some((cost, damaged)) = repair_all_cost(&model_of(lua)) else {
                 return Ok(MultiValue::from_vec(vec![Value::Integer(0)]));
-            }
+            };
             Ok(MultiValue::from_vec(vec![
-                Value::Integer(i64::from(model.repair_all_cost)),
-                usable_value(model.repair_all_damaged),
+                Value::Integer(i64::from(cost)),
+                usable_value(damaged),
             ]))
         })?,
     )?;
 
     // RepairAllItems([guildBank]) (`0x585c90`): nothing unless the open merchant repairs
     // (`UNIT_NPC_FLAGS` bit 12); the flag is argument 1 through the bool-or-default read, false.
+    // The purse test and the send run inside the call.
     g.set(
         "RepairAllItems",
         lua.create_function(|lua, args: MultiValue| {
             let guild_bank = binding_abi::bool_or_default(args.front(), false);
-            let mut model = crate::script::model_mut_of(lua);
-            if model.merchant.as_ref().is_some_and(|m| m.can_repair) {
-                model.repair_all = Some(guild_bank);
+            let error = {
+                let mut model = crate::script::model_mut_of(lua);
+                if !can_repair(&model) {
+                    return Ok(());
+                }
+                merchant_act(&mut model, MerchantAct::RepairAll { guild_bank }).error
+            };
+            if let Some(key) = error {
+                super::ui_errors::show_now(lua, key);
             }
             Ok(())
         })?,
@@ -589,13 +835,14 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let mut model = crate::script::model_mut_of(lua);
             // `0x584a60`: a targeting spell or a vendor without repair service leaves the
             // cursor untouched. `ClearCursor(1,1)` returns any held item before mode 0x11 arms.
-            if model.spell_targeting || !model.merchant.as_ref().is_some_and(|m| m.can_repair) {
+            let targeting = super::spellbook::targeting();
+            if targeting.active || !can_repair(&model) {
                 return Ok(());
             }
             crate::script::cursor::clear_cursor(&mut model);
             model.repair_mode = true;
-            model.ui_cursor = None;
-            model.ui_cursor_dirty = true;
+            model.repair_armed_at = targeting.arms;
+            super::container::write_cursor(&mut model, None);
             Ok(())
         })?,
     )?;
@@ -609,33 +856,48 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "InRepairMode",
         lua.create_function(|lua, ()| {
-            let mode = lua
-                .app_data_ref::<crate::script::ModelCell>()
-                .expect("model app_data")
-                .repair_mode;
+            let mode = repair_mode(&model_of(lua));
             Ok(if mode { Value::Integer(1) } else { Value::Nil })
         })?,
     )?;
 
     // ShowMerchantSellCursor(index) (`0x5856d0`) and ShowBuybackSellCursor(index) (`0x585890`):
     // despite the names, the buy cursor, re-armed each frame an item is hovered. Every fail path
-    // returns without setting the cursor mode; the base-mode Point gate lives app-side. The
-    // merchant cursor's reputation, points and cost-item tests are not built: only the copper is.
+    // returns without setting the cursor mode; the base-mode Point gate lives app-side.
     g.set(
         "ShowMerchantSellCursor",
         lua.create_function(|lua, index: usize| {
-            arm_vendor_cursor(lua, |m| {
-                m.items.get(index.wrapping_sub(1)).map(|it| it.price)
-            });
+            if super::spellbook::targeting().active {
+                return Ok(());
+            }
+            let mut model = crate::script::model_mut_of(lua);
+            let Some(mode) = merchant_cursor_mode(&model, index.wrapping_sub(1)) else {
+                return Ok(());
+            };
+            super::container::write_cursor(&mut model, Some(mode));
             Ok(())
         })?,
     )?;
     g.set(
         "ShowBuybackSellCursor",
         lua.create_function(|lua, index: usize| {
-            arm_vendor_cursor(lua, |m| {
-                m.buyback.get(index.wrapping_sub(1)).map(|it| it.price)
-            });
+            // The family bails on the targeting check first: an armed spell keeps its cursor.
+            if super::spellbook::targeting().active {
+                return Ok(());
+            }
+            let mut model = crate::script::model_mut_of(lua);
+            let Some(price) =
+                merchant_row(&model, MerchantList::Buyback, index.wrapping_sub(1), false)
+                    .map(|it| it.price)
+            else {
+                return Ok(());
+            };
+            let mode = if super::live::money(&model) >= u64::from(price) {
+                UiCursorMode::Buy
+            } else {
+                UiCursorMode::UnableBuy
+            };
+            super::container::write_cursor(&mut model, Some(mode));
             Ok(())
         })?,
     )?;
@@ -643,28 +905,55 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     Ok(())
 }
 
-/// Arm the vendor hover cursor from a row's price: Buy(3) if the player can afford it, else the
-/// greyed UnableBuy(23); no price leaves the cursor untouched.
-fn arm_vendor_cursor(lua: &Lua, price_of: impl FnOnce(&MerchantState) -> Option<u32>) {
-    let mut model = crate::script::model_mut_of(lua);
-    // The family bails on the targeting check first: an armed spell keeps its cursor.
-    if model.spell_targeting {
-        return;
+/// A vendor row's buy cursor (`0x5856d0`): UnableBuy short of the copper or the template's
+/// reputation, Buy with no template or no extended cost, else UnableBuy short of the points, a
+/// cost item or the arena rating; `None` for no row.
+fn merchant_cursor_mode(model: &super::Model, index: usize) -> Option<UiCursorMode> {
+    let row =
+        merchant_row(model, MerchantList::Items, index, false).filter(|it| it.item_id != 0)?;
+    if super::live::money(model) < u64::from(row.price) {
+        return Some(UiCursorMode::UnableBuy);
     }
-    let Some(price) = model.merchant.as_ref().and_then(price_of) else {
-        return;
+    let Some(t) = crate::script::item_stats::item_record(model, row.item_id) else {
+        return Some(UiCursorMode::Buy);
     };
-    model.ui_cursor = Some(if model.money >= u64::from(price) {
-        UiCursorMode::Buy
-    } else {
+    // The standing test (`0x585798`), as ranks, as the usable gate reads it.
+    if t.required_rep_faction != 0
+        && u32::from(crate::script::ReqFields::rep_rank(
+            &crate::script::item_stats::player_req(),
+            t.required_rep_faction,
+        )) < t.required_rep_rank
+    {
+        return Some(UiCursorMode::UnableBuy);
+    }
+    let Some(cost) = row.extended_cost.as_ref() else {
+        return Some(UiCursorMode::Buy);
+    };
+    // Our currencies off the active player when called.
+    let (honor, arena) = super::live::read_live(|l| l.honor())
+        .flatten()
+        .map_or((0, 0), |h| (h.honor_currency, h.arena_currency));
+    let short = honor < cost.honor
+        || arena < cost.arena
+        || cost.items.iter().any(|c| {
+            c.count > 0
+                && super::item_search::held_count(model, c.item_id, false, false) < c.count
+        })
+        // Unlike `GetMerchantItemInfo`, a bracket off 0..=2 skips the rating test (`0x58584b`).
+        || cost.required_rating != 0
+            && (0..3).contains(&cost.arena_bracket)
+            && !super::arena_team::rating_met(cost.required_rating, cost.arena_bracket);
+    Some(if short {
         UiCursorMode::UnableBuy
-    });
-    model.ui_cursor_dirty = true;
+    } else {
+        UiCursorMode::Buy
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::{ItemStatsHead, MerchantItem, MerchantState};
+    use crate::script::live::TestTargeting;
     use crate::script::{ContainerSlot, ContainerState, UiScript};
 
     fn stock() -> MerchantState {
@@ -925,7 +1214,9 @@ mod tests {
                         link: None,
                     },
                 ],
-                rating_met: true,
+                required_rating: 0,
+                arena_bracket: 0,
+                purchase_group: None,
             }),
             ..Default::default()
         }
@@ -946,7 +1237,11 @@ mod tests {
             )
             .unwrap());
 
-        state.items[2].extended_cost.as_mut().unwrap().rating_met = false;
+        state.items[2]
+            .extended_cost
+            .as_mut()
+            .unwrap()
+            .required_rating = 1800;
         s.set_merchant(Some(state));
         assert!(s
             .eval::<bool>(
@@ -1154,51 +1449,53 @@ mod tests {
 
     #[test]
     fn show_repair_cursor_checks_targeting_and_vendor_then_returns_held_item() {
-        let mut s = UiScript::new().unwrap();
-        let mut bag = ContainerState {
-            num_slots: 1,
-            ..Default::default()
-        };
-        bag.slots.insert(
-            1,
-            ContainerSlot {
-                item_id: 117,
-                count: 1,
+        crate::script::live::lending(&mut crate::script::live::TestView::default(), || {
+            let mut s = UiScript::new().unwrap();
+            let mut bag = ContainerState {
+                num_slots: 1,
                 ..Default::default()
-            },
-        );
-        s.set_container(0, Some(bag));
-        s.run("PickupContainerItem(0, 1)").unwrap();
-        assert!(s.cursor_item().is_some());
+            };
+            bag.slots.insert(
+                1,
+                ContainerSlot {
+                    item_id: 117,
+                    count: 1,
+                    ..Default::default()
+                },
+            );
+            s.set_container(0, Some(bag));
+            s.run("PickupContainerItem(0, 1)").unwrap();
+            assert!(s.cursor_item().is_some());
 
-        s.run("ShowRepairCursor()").unwrap();
-        assert!(!s.repair_mode(), "no vendor cannot arm repair");
-        assert!(s.cursor_item().is_some(), "early return keeps held item");
+            s.run("ShowRepairCursor()").unwrap();
+            assert!(!s.repair_mode(), "no vendor cannot arm repair");
+            assert!(s.cursor_item().is_some(), "early return keeps held item");
 
-        s.set_merchant(Some(stock()));
-        s.run("ShowRepairCursor()").unwrap();
-        assert!(!s.repair_mode(), "non-repair vendor cannot arm repair");
-        assert!(s.cursor_item().is_some());
+            s.set_merchant(Some(stock()));
+            s.run("ShowRepairCursor()").unwrap();
+            assert!(!s.repair_mode(), "non-repair vendor cannot arm repair");
+            assert!(s.cursor_item().is_some());
 
-        let mut vendor = stock();
-        vendor.can_repair = true;
-        s.set_merchant(Some(vendor));
-        s.set_spell_targeting(true);
-        s.run("ShowRepairCursor()").unwrap();
-        assert!(!s.repair_mode(), "targeting spell wins over repair");
-        assert!(s.cursor_item().is_some());
+            let mut vendor = stock();
+            vendor.can_repair = true;
+            s.set_merchant(Some(vendor));
+            s.set_spell_targeting(true);
+            s.run("ShowRepairCursor()").unwrap();
+            assert!(!s.repair_mode(), "targeting spell wins over repair");
+            assert!(s.cursor_item().is_some());
 
-        s.set_spell_targeting(false);
-        s.run("ShowRepairCursor()").unwrap();
-        assert!(s.repair_mode());
-        assert!(
-            s.cursor_item().is_none(),
-            "ClearCursor returned the held item"
-        );
-        assert!(s
-            .eval::<bool>("local _, _, locked = GetContainerItemInfo(0, 1) return not locked")
-            .unwrap());
-        assert!(s.take_container_moves().is_empty());
+            s.set_spell_targeting(false);
+            s.run("ShowRepairCursor()").unwrap();
+            assert!(s.repair_mode());
+            assert!(
+                s.cursor_item().is_none(),
+                "ClearCursor returned the held item"
+            );
+            assert!(s
+                .eval::<bool>("local _, _, locked = GetContainerItemInfo(0, 1) return not locked")
+                .unwrap());
+            assert!(s.waiting_moves().is_empty());
+        });
     }
 
     /// The targeting arm writes the Cast base mode over Repair and its end restores Point, so
@@ -1206,24 +1503,26 @@ mod tests {
     /// repair mode standing.
     #[test]
     fn arming_spell_targeting_ends_repair_mode_and_disarming_does_not_restore_it() {
-        let mut s = UiScript::new().unwrap();
-        let mut vendor = stock();
-        vendor.can_repair = true;
-        s.set_merchant(Some(vendor));
-        s.run("ShowRepairCursor()").unwrap();
-        s.set_spell_targeting(false);
-        assert!(s.repair_mode(), "the idle feed keeps repair mode");
+        crate::script::live::lending(&mut crate::script::live::TestView::default(), || {
+            let mut s = UiScript::new().unwrap();
+            let mut vendor = stock();
+            vendor.can_repair = true;
+            s.set_merchant(Some(vendor));
+            s.run("ShowRepairCursor()").unwrap();
+            s.set_spell_targeting(false);
+            assert!(s.repair_mode(), "the idle feed keeps repair mode");
 
-        s.set_spell_targeting(true);
-        assert!(!s.repair_mode(), "the targeting arm ends repair mode");
-        assert!(s.eval::<bool>("return InRepairMode() == nil").unwrap());
+            s.set_spell_targeting(true);
+            assert!(!s.repair_mode(), "the targeting arm ends repair mode");
+            assert!(s.eval::<bool>("return InRepairMode() == nil").unwrap());
 
-        s.set_spell_targeting(false);
-        assert!(
-            !s.repair_mode(),
-            "ending the targeting restores Point, not Repair"
-        );
-        assert!(s.eval::<bool>("return InRepairMode() == nil").unwrap());
+            s.set_spell_targeting(false);
+            assert!(
+                !s.repair_mode(),
+                "ending the targeting restores Point, not Repair"
+            );
+            assert!(s.eval::<bool>("return InRepairMode() == nil").unwrap());
+        });
     }
 
     #[test]
@@ -1270,6 +1569,109 @@ mod tests {
         s.run("ShowMerchantSellCursor(99)").unwrap();
         assert_eq!(s.ui_cursor(), Some(UiCursorMode::Buy));
     }
+    /// The merchant row's buy cursor (`0x5856d0`) past the copper: the template's reputation, then
+    /// the points, the cost items and the arena rating, each a red cursor when short.
+    #[test]
+    fn the_merchant_cursor_reads_the_extended_cost_and_the_arena_rating() {
+        use crate::script::{
+            ArenaTeamRecordView, ArenaTeamSlotView, ContainerSlot, ContainerState, HonorState,
+            ItemTemplateView, PlayerReqState, UiCursorMode,
+        };
+        let mut s = UiScript::new().unwrap();
+        let mut row = token_row();
+        row.extended_cost.as_mut().unwrap().items.truncate(1); // three of item 20560
+        let mut state = stock();
+        state.items.push(row);
+        s.set_merchant(Some(state.clone()));
+        s.set_money(100);
+        let cursor = |s: &mut UiScript| {
+            s.run("ResetCursor(); ShowMerchantSellCursor(3)").unwrap();
+            s.ui_cursor()
+        };
+        // No template yet: the copper alone.
+        assert_eq!(cursor(&mut s), Some(UiCursorMode::Buy));
+
+        s.set_item_template(
+            42133,
+            ItemTemplateView {
+                required_rep_faction: 72,
+                required_rep_rank: 5,
+                ..Default::default()
+            },
+        );
+        assert_eq!(cursor(&mut s), Some(UiCursorMode::UnableBuy), "reputation");
+        let mut req = PlayerReqState::default();
+        req.rep_ranks.insert(72, 5);
+        s.set_player_req_state(req);
+        assert_eq!(cursor(&mut s), Some(UiCursorMode::UnableBuy), "honor");
+
+        let mut live_v = crate::script::live::TestView {
+            honor: Some(HonorState {
+                honor_currency: 7000,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        crate::script::live::lending(&mut live_v, || {
+            assert_eq!(cursor(&mut s), Some(UiCursorMode::UnableBuy), "cost item");
+            let mut slots = std::collections::HashMap::new();
+            slots.insert(
+                1,
+                ContainerSlot {
+                    item_id: 20560,
+                    count: 3,
+                    ..Default::default()
+                },
+            );
+            s.set_container(
+                0,
+                Some(ContainerState {
+                    num_slots: 16,
+                    slots,
+                    ..Default::default()
+                }),
+            );
+            assert_eq!(cursor(&mut s), Some(UiCursorMode::Buy));
+
+            // A rated row with no team is short; a bracket off 0..=2 skips the test (`0x58584b`).
+            let rated = |bracket: i32| {
+                let mut st = state.clone();
+                let c = st.items[2].extended_cost.as_mut().unwrap();
+                (c.required_rating, c.arena_bracket) = (1800, bracket);
+                st
+            };
+            s.set_merchant(Some(rated(1)));
+            assert_eq!(cursor(&mut s), Some(UiCursorMode::UnableBuy), "no team");
+            s.set_merchant(Some(rated(3)));
+            assert_eq!(cursor(&mut s), Some(UiCursorMode::Buy), "bracket skipped");
+            s.set_merchant(Some(rated(1)));
+            let mut teams_v = crate::script::live::TestView {
+                honor: Some(HonorState {
+                    honor_currency: 7000,
+                    ..Default::default()
+                }),
+                arena_teams: [
+                    ArenaTeamSlotView {
+                        info: [7, 3, 1, 0, 0, 0, 1800],
+                        record: Some(ArenaTeamRecordView {
+                            team_type: 3,
+                            ..Default::default()
+                        }),
+                        stats: [1800, 0, 0, 0, 0, 0],
+                        roster_type: 3,
+                        members: Vec::new(),
+                    },
+                    Default::default(),
+                    Default::default(),
+                ],
+                ..Default::default()
+            };
+            crate::script::live::lending(&mut teams_v, || {
+                assert_eq!(cursor(&mut s), Some(UiCursorMode::Buy), "rating met");
+            });
+        });
+    }
+
     #[test]
     fn pickup_merchant_item_grabs_a_row_as_mode_5() {
         let mut s = UiScript::new().unwrap();
@@ -1447,14 +1849,17 @@ mod tests {
         let mut s = UiScript::new().unwrap();
         s.set_merchant(Some(stock()));
         listen_cursor_events(&mut s);
-        s.set_cursor_for_test(CursorPayload::Spell(CursorSpell {
-            book_slot: 1,
-            book_type: "spell".into(),
-            spell_id: 133,
-            texture: None,
-            passive: false,
-        }));
-        cursor::queue_cursor_update(&mut s.model_mut()); // the pickup's own transition
+        // The pickup's own transition, through the spell setter.
+        cursor::set_cursor(
+            &mut s.model_mut(),
+            CursorPayload::Spell(CursorSpell {
+                book_slot: 1,
+                book_type: "spell".into(),
+                spell_id: 133,
+                texture: None,
+                passive: false,
+            }),
+        );
         assert_eq!(cursor_event_counts(&mut s), (1, 1, 0), "the spell pickup");
 
         s.run("PickupMerchantItem(0)").unwrap();

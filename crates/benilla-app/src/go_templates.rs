@@ -25,8 +25,19 @@ pub(crate) struct LockTypes(pub(crate) LockTypeCatalog);
 pub(crate) struct GoTemplate {
     /// The `Lock.dbc` id; `0` is no lock.
     pub(crate) lock_id: u32,
+    /// The template's `GameObjectDisplayInfo` id, whose box the use range reads (`0x70fb9b`).
+    pub(crate) display_id: u32,
+    /// CHAIR (type 7) only: property `0xb`, `data[0]`, the seats the use range measures to
+    /// (`0x710240`).
+    pub(crate) seats: u32,
+    /// CHAIR (type 7) only: property `0x5e`, `data[2]`, use by the creator alone (`0x710410`).
+    pub(crate) creator_only: bool,
     /// The hover tooltip's first line.
     pub(crate) name: String,
+    /// Open-lock cast bar text (`+0xc`, `0x70ba70`).
+    pub(crate) open_text: String,
+    /// Close-lock cast bar text (`+0x10`, `0x70ba90`).
+    pub(crate) close_text: String,
     /// 12340 property `0x5b` (`0x746190`), where the type has one: a rider keeps the mount.
     pub(crate) allow_mounted: bool,
     /// Mouseover eligibility for the two types that read a column (12340 property `0x12`):
@@ -36,6 +47,9 @@ pub(crate) struct GoTemplate {
     /// instead of taking the default corner.
     /// Placement, not eligibility: a hoverable object can still be corner-seated.
     pub(crate) floating_tooltip: bool,
+    /// Quest required in the active player's quest log for highlight eligibility (`0x70f580`,
+    /// property `0x14` via `0x746190`); `0` is no quest requirement.
+    pub(crate) quest_id: u32,
     /// MEETINGSTONE (type 23) only.
     pub(crate) meeting_stone: Option<MeetingStoneTemplate>,
     /// MO_TRANSPORT (type 15) only: the transport timetable's inputs.
@@ -48,6 +62,32 @@ pub(crate) struct GoTemplate {
     pub(crate) quest_material: Option<u32>,
     /// DUNGEON_DIFFICULTY (type 31) only: properties `0x57` and `0x58`, `data[0]` and `data[1]`.
     pub(crate) difficulty: Option<crate::go_difficulty::DifficultySlots>,
+    /// DESTRUCTIBLE_BUILDING (type 33) only.
+    pub(crate) destructible: Option<DestructibleTemplate>,
+    /// QUESTGIVER (type 2) only: property `0x16`, `data[4]`, the custom anim its interaction plays in place of opening, 0 for none (`0x70fe10`).
+    pub(crate) interact_anim: u32,
+    /// The quest items the object can drop, up to the first 0 (`+0x78`).
+    pub(crate) quest_items: [u32; 6],
+}
+
+impl GoTemplate {
+    /// The mouseover column `mouseover_eligible` reads for the types that have one: GENERIC's
+    /// and CAPTURE_POINT's template column, a destructible building's row (`0x70df30`).
+    pub(crate) fn mouseover_column(
+        &self,
+        destructibles: Option<&crate::entities::destructible::Destructibles>,
+    ) -> bool {
+        crate::entities::destructible::mouseover_allowed(self, destructibles)
+    }
+}
+
+/// A DESTRUCTIBLE_BUILDING template's model inputs (`0x710be0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DestructibleTemplate {
+    /// `data[18]`, the `DestructibleModelData` row; 0 names none.
+    pub(crate) model_data: u32,
+    /// The template's display, the intact state's model.
+    pub(crate) display_id: u32,
 }
 
 /// A MEETINGSTONE template's slots, 12340 properties `0x33` to `0x35` (`0x7121e0`, `0x7108d0`): the
@@ -62,12 +102,15 @@ pub(crate) struct MeetingStoneTemplate {
     pub(crate) area: u32,
 }
 
-/// A MO_TRANSPORT template's path tuple (`gameobject_template.data0..2`).
+/// A MO_TRANSPORT template's path tuple (`gameobject_template.data0..2`) and its rocking row
+/// (`data5`, property 99, `0x711b50`).
 #[derive(Clone, Copy)]
 pub(crate) struct MoTransport {
     pub(crate) taxi_path_id: u32,
     pub(crate) move_speed: f32,
     pub(crate) accel_rate: f32,
+    /// `TransportPhysics.dbc`'s `ID`; 0 is none.
+    pub(crate) physics_id: u32,
 }
 
 /// A TEXT template's readable head (AzerothCore `GameObjectTemplate::text`; 12340 property `0x11`
@@ -101,8 +144,8 @@ impl crate::wdb::Persisted for GameObjectTemplates {
 impl crate::query_cache::AskOnce for GameObjectTemplates {
     fn clear_pending(&mut self) {
         self.templates.clear_pending();
-        // Guids are the connection's own.
-        self.entry_of.get_mut().unwrap().clear();
+        // `entry_of` is object state, not an ask: the world-entry clear runs after the drain that
+        // applied the entry's first creates, so clearing it here unkeyed those boats for good.
     }
 }
 
@@ -112,8 +155,13 @@ impl GameObjectTemplates {
     pub(crate) fn request(&self, guid: u64, entry: Option<u32>, commands: &NetCommands) {
         let entry = match entry.filter(|&e| e != 0) {
             Some(e) => {
+                // Every create rewrites the record, so one kept from an earlier session never
+                // outlives its guid's reuse.
+                let mut entry_of = self.entry_of.write().unwrap();
                 if guid::entry(guid) != Some(e) {
-                    self.entry_of.write().unwrap().insert(guid, e);
+                    entry_of.insert(guid, e);
+                } else {
+                    entry_of.remove(&guid);
                 }
                 e
             }
@@ -144,7 +192,41 @@ impl GameObjectTemplates {
     }
 
     /// Records a `SMSG_GAMEOBJECT_QUERY_RESPONSE`; a miss arrives zeroed, so no lock.
-    pub(crate) fn insert(&mut self, entry: u32, type_id: u32, name: String, data: &[i32; 24]) {
+    #[cfg(test)]
+    pub(crate) fn insert(
+        &mut self,
+        entry: u32,
+        type_id: u32,
+        display_id: u32,
+        name: String,
+        data: &[i32; 24],
+    ) {
+        self.insert_with_texts(
+            entry,
+            type_id,
+            display_id,
+            name,
+            String::new(),
+            String::new(),
+            data,
+            [0; 6],
+        );
+    }
+
+    /// Records a `SMSG_GAMEOBJECT_QUERY_RESPONSE` with its open and close cast-bar texts
+    /// (`0x70ba70`, `0x70ba90`) and its quest items.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn insert_with_texts(
+        &mut self,
+        entry: u32,
+        type_id: u32,
+        display_id: u32,
+        name: String,
+        open_text: String,
+        close_text: String,
+        data: &[i32; 24],
+        quest_items: [u32; 6],
+    ) {
         let lock_id = go_lock_slot(type_id)
             .and_then(|slot| data.get(slot))
             .map(|&v| v.max(0) as u32)
@@ -158,6 +240,10 @@ impl GameObjectTemplates {
         let allow_mounted = allow_mounted_slot(type_id).is_some_and(|slot| data[slot] != 0);
         // Adjacent to the highlight column but a different question: placement.
         let floating_tooltip = floating_tooltip_slot(type_id).is_some_and(|slot| data[slot] != 0);
+        // Property `0x14` (`0x746190`), read by the highlight test (`0x70f580`).
+        let quest_id = quest_id_slot(type_id)
+            .map(|slot| data[slot].max(0) as u32)
+            .unwrap_or(0);
         let meeting_stone = (type_id == 23).then(|| MeetingStoneTemplate {
             min_level: data[0].max(0) as u32,
             max_level: data[1].max(0) as u32,
@@ -168,6 +254,7 @@ impl GameObjectTemplates {
             taxi_path_id: data[0].max(0) as u32,
             move_speed: data[1].max(0) as f32,
             accel_rate: data[2].max(0) as f32,
+            physics_id: data[5].max(0) as u32,
         });
         // The page, its language and its material, 12340 props `0xf`, `0x10` and `0x11`: TEXT's
         // `data[0..=2]`, GOOBER's `data[7..=9]` (`0x746190`).
@@ -192,26 +279,72 @@ impl GameObjectTemplates {
                 difficulty: data[1].max(0) as u32,
             }
         });
+        let interact_anim = if type_id == 2 {
+            data[4].max(0) as u32
+        } else {
+            0
+        };
+        // Properties `0xb` and `0x5e` are CHAIR's alone (`0x746190`).
+        let (seats, creator_only) = if type_id == 7 {
+            (data[0].max(0) as u32, data[2] != 0)
+        } else {
+            (0, false)
+        };
+        // DESTRUCTIBLE_BUILDING (type 33) only: property `0x7c`, `data[18]` (`0x710be0`).
+        let destructible = (type_id == 33).then(|| DestructibleTemplate {
+            model_data: data[18].max(0) as u32,
+            display_id,
+        });
         self.templates.insert(
             entry,
             Some(GoTemplate {
+                destructible,
+                interact_anim,
                 lock_id,
+                display_id,
+                seats,
+                creator_only,
                 name,
+                open_text,
+                close_text,
                 allow_mounted,
                 highlight_column,
                 floating_tooltip,
+                quest_id,
                 meeting_stone,
                 mo_transport,
                 text_page,
                 quest_material,
                 difficulty,
+                quest_items,
             }),
         );
+    }
+
+    /// The cached template for an entry, for tests.
+    #[cfg(test)]
+    pub(crate) fn template_by_entry(&self, entry: u32) -> Option<&GoTemplate> {
+        self.templates.get(entry)
     }
 
     /// The cached template for a GameObject guid.
     pub(crate) fn get(&self, guid: u64) -> Option<&GoTemplate> {
         self.entry(guid).and_then(|e| self.templates.get(e))
+    }
+
+    /// The cached GameObject name without firing a query, for name scans (`0x52013d`).
+    pub(crate) fn peek_name(
+        &self,
+        guid: u64,
+        store: Option<&crate::net::ObjectStore>,
+    ) -> Option<&str> {
+        self.get(guid)
+            .or_else(|| {
+                store
+                    .and_then(|s| s.0.object_entry())
+                    .and_then(|e| self.templates.get(e))
+            })
+            .map(|t| t.name.as_str())
     }
 
     /// The spawn's template entry: the descriptor's where it was recorded, else the guid's.
@@ -221,7 +354,7 @@ impl GameObjectTemplates {
     }
 }
 
-/// The `data[]` slot of a type's floating-tooltip flag, 12340 `GetPropNum(type, 0x13)`.
+/// The `data[]` slot of a type's floating-tooltip flag, 12340 `0x746190` property `0x13`.
 fn floating_tooltip_slot(type_id: u32) -> Option<usize> {
     match type_id {
         // CHEST(3), GENERIC(5), SPELL_FOCUS(8), GOOBER(10).
@@ -229,6 +362,18 @@ fn floating_tooltip_slot(type_id: u32) -> Option<usize> {
         5 => Some(0),
         8 => Some(6),
         10 => Some(18),
+        _ => None,
+    }
+}
+
+/// The `data[]` slot of a type's highlight quest id, 12340 `0x746190` property `0x14` (`0x70f580`).
+fn quest_id_slot(type_id: u32) -> Option<usize> {
+    match type_id {
+        // CHEST(3), GENERIC(5), SPELL_FOCUS(8), GOOBER(10).
+        3 => Some(8),
+        5 => Some(5),
+        8 => Some(4),
+        10 => Some(1),
         _ => None,
     }
 }
@@ -302,7 +447,7 @@ mod tests {
         for (type_id, slot) in [(3u32, 16usize), (5, 0), (8, 6), (10, 18)] {
             let mut data = [0i32; 24];
             data[slot] = 1;
-            t.insert(8000 + type_id, type_id, format!("type {type_id}"), &data);
+            t.insert(8000 + type_id, type_id, 0, format!("type {type_id}"), &data);
             assert!(
                 t.templates.get(8000 + type_id).unwrap().floating_tooltip,
                 "type {type_id} floats on data[{slot}]"
@@ -310,8 +455,27 @@ mod tests {
         }
         let mut data = [0i32; 24];
         data[16] = 1;
-        t.insert(8099, 2, "Questgiver".into(), &data);
+        t.insert(8099, 2, 0, "Questgiver".into(), &data);
         assert!(!t.templates.get(8099).unwrap().floating_tooltip);
+    }
+
+    #[test]
+    fn quest_id_reads_each_types_12340_slot() {
+        let mut t = GameObjectTemplates::default();
+        for (type_id, slot) in [(3u32, 8usize), (5, 5), (8, 4), (10, 1)] {
+            let mut data = [0i32; 24];
+            data[slot] = 1234;
+            t.insert(9000 + type_id, type_id, 0, format!("type {type_id}"), &data);
+            assert_eq!(
+                t.templates.get(9000 + type_id).unwrap().quest_id,
+                1234,
+                "type {type_id} quest id on data[{slot}]"
+            );
+        }
+        let mut data = [0i32; 24];
+        data[8] = 1234;
+        t.insert(9099, 0, 0, "Door".into(), &data);
+        assert_eq!(t.templates.get(9099).unwrap().quest_id, 0);
     }
 
     #[test]
@@ -331,10 +495,10 @@ mod tests {
         let mut data = [0i32; 24];
         data[2] = 2;
         data[9] = 3;
-        t.insert(100, 2, "Wanted Poster".into(), &data);
-        t.insert(101, 9, "Book".into(), &data);
-        t.insert(102, 10, "Goober".into(), &data);
-        t.insert(103, 15, "Boat".into(), &data);
+        t.insert(100, 2, 0, "Wanted Poster".into(), &data);
+        t.insert(101, 9, 0, "Book".into(), &data);
+        t.insert(102, 10, 0, "Goober".into(), &data);
+        t.insert(103, 15, 0, "Boat".into(), &data);
         assert_eq!(t.templates.get(100).unwrap().quest_material, Some(2));
         assert_eq!(t.templates.get(101).unwrap().quest_material, Some(2));
         assert_eq!(
@@ -351,8 +515,8 @@ mod tests {
         let mut t = GameObjectTemplates::default();
         let mut data = [0i32; 24];
         (data[0], data[1]) = (599, 1);
-        t.insert(192500, 31, "Halls of Stone".into(), &data);
-        t.insert(192501, 5, "Generic".into(), &data);
+        t.insert(192500, 31, 0, "Halls of Stone".into(), &data);
+        t.insert(192501, 5, 0, "Generic".into(), &data);
         assert_eq!(
             t.templates.get(192500).unwrap().difficulty,
             Some(crate::go_difficulty::DifficultySlots {
@@ -371,7 +535,7 @@ mod tests {
         data[0] = 292;
         data[1] = 30;
         data[2] = 1;
-        t.insert(176231, 15, "Proudmore's Treasure".into(), &data);
+        t.insert(176231, 15, 0, "Proudmore's Treasure".into(), &data);
         let mo = t
             .templates
             .get(176231)
@@ -382,8 +546,46 @@ mod tests {
         assert_eq!(mo.move_speed, 30.0);
         assert_eq!(mo.accel_rate, 1.0);
         // A chest doesn't.
-        t.insert(2, 3, "Chest".into(), &data);
+        t.insert(2, 3, 0, "Chest".into(), &data);
         assert!(t.templates.get(2).unwrap().mo_transport.is_none());
+    }
+
+    /// The world-entry clear lands after the drain that applied the entry's first creates, so a
+    /// boat created in that drain must stay keyed through it, or it never arms and stays hidden.
+    #[test]
+    fn a_boat_created_with_the_world_entry_keeps_its_entry() {
+        use crate::query_cache::AskOnce;
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let commands = NetCommands(tx);
+        let mut t = GameObjectTemplates::default();
+        const BOAT: u64 = 0x1FC0_0000_0000_0007;
+        let mut data = [0i32; 24];
+        data[0] = 964;
+        t.insert(181688, 15, 0, "Northspear".into(), &data);
+        t.request(BOAT, Some(181688), &commands);
+        t.clear_pending();
+        assert_eq!(
+            t.get(BOAT)
+                .and_then(|g| g.mo_transport)
+                .map(|m| m.taxi_path_id),
+            Some(964)
+        );
+    }
+
+    /// A create whose guid carries its own entry drops a record an earlier create left.
+    #[test]
+    fn a_create_rewrites_the_guid_entry_record() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let commands = NetCommands(tx);
+        let t = GameObjectTemplates::default();
+        // HIGHGUID_GAMEOBJECT with entry 1731 in bits 24..47.
+        let guid = 0xF110_0000_0000_0000 | (1731u64 << 24) | 0x40;
+        let own = guid::entry(guid).expect("a GameObject guid carries its entry");
+        t.request(guid, Some(own + 1), &commands);
+        assert_eq!(t.entry(guid), Some(own + 1));
+        t.request(guid, Some(own), &commands);
+        assert_eq!(t.entry(guid), Some(own));
+        assert!(t.entry_of.read().unwrap().is_empty());
     }
 
     /// An AzerothCore boat guid's low word is a counter: the query and the lookup key on the
@@ -404,7 +606,7 @@ mod tests {
         ));
         let mut data = [0i32; 24];
         data[0] = 292;
-        t.insert(176231, 15, "Proudmore's Treasure".into(), &data);
+        t.insert(176231, 15, 0, "Proudmore's Treasure".into(), &data);
         assert_eq!(
             t.get(BOAT)
                 .and_then(|g| g.mo_transport)
@@ -420,7 +622,7 @@ mod tests {
         data[0] = 1416; // pageID
         data[1] = 0; // language
         data[2] = 2; // pageMaterial (Stone)
-        t.insert(2036, 9, "Book".into(), &data);
+        t.insert(2036, 9, 0, "Book".into(), &data);
         let page = t
             .templates
             .get(2036)
@@ -430,16 +632,16 @@ mod tests {
         assert_eq!(page.page_id, 1416);
         assert_eq!(page.material, 2);
         // A goober's data[0] is a lockId; its page is data[7], its material data[9].
-        t.insert(2037, 10, "Lever".into(), &data);
+        t.insert(2037, 10, 0, "Lever".into(), &data);
         let page = t.templates.get(2037).unwrap().text_page.expect("type 10");
         assert_eq!((page.page_id, page.material), (0, 0));
         data[7] = 3065;
         data[9] = 5;
-        t.insert(2038, 10, "Plaque".into(), &data);
+        t.insert(2038, 10, 0, "Plaque".into(), &data);
         let page = t.templates.get(2038).unwrap().text_page.expect("type 10");
         assert_eq!((page.page_id, page.material), (3065, 5));
         // Any other type has no page.
-        t.insert(2039, 3, "Chest".into(), &data);
+        t.insert(2039, 3, 0, "Chest".into(), &data);
         assert!(t.templates.get(2039).unwrap().text_page.is_none());
     }
 
@@ -453,6 +655,7 @@ mod tests {
         t.insert(
             guid::entry(guid).unwrap(),
             3,
+            0,
             "Alliance Chest".into(),
             &data,
         );
@@ -468,8 +671,14 @@ mod tests {
         (brill[0], brill[1]) = (1, 1);
         let mut pointer = [0i32; 24];
         (pointer[0], pointer[1]) = (0, 1);
-        t.insert(1630, 5, "Brill".into(), &brill);
-        t.insert(175656, 5, "Doodad_WoodSignPointerNice10".into(), &pointer);
+        t.insert(1630, 5, 0, "Brill".into(), &brill);
+        t.insert(
+            175656,
+            5,
+            0,
+            "Doodad_WoodSignPointerNice10".into(),
+            &pointer,
+        );
 
         let brill = t.templates.get(1630).expect("Brill cached");
         assert!(brill.highlight_column, "Brill is hoverable");
@@ -493,7 +702,7 @@ mod tests {
         let mut data = [0i32; 24];
         data[0] = 1;
         for type_id in [0u32, 1, 2, 3, 6, 7, 8, 9, 10, 16, 22, 23, 25, 29] {
-            t.insert(9000 + type_id, type_id, format!("type {type_id}"), &data);
+            t.insert(9000 + type_id, type_id, 0, format!("type {type_id}"), &data);
             assert!(
                 !t.templates
                     .get(9000 + type_id)

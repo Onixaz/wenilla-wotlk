@@ -25,9 +25,7 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use benilla_assets::coords::{bevy_to_wow, wow_to_bevy};
 
 use crate::liquid::{FoamPatch, WaterChunkInfo, WaterIndex};
-use crate::particles::buffer::{
-    begin_effect_frame, EffectBlend, EffectDrawSpec, EffectFog, EffectQuads, EffectVertex,
-};
+use crate::particles::buffer::{EffectBlend, EffectDrawSpec, EffectFog, EffectQuads, EffectVertex};
 use crate::schedule::WorldStage;
 use crate::view::WorldCamera;
 use crate::world_unit::{ViewerUnit, WorldUnit};
@@ -86,6 +84,8 @@ struct FoamRecord {
 struct UnitFoam {
     last_pos: Option<Vec3>,
     last_yaw: Option<f32>,
+    /// Where the unit stood when no liquid was over it, until it moves or liquid streams.
+    dry_at: Option<Vec3>,
     /// Absolute time the next emission is allowed.
     ready: f32,
     /// Step-in latch: currently deeper than the one-shot threshold.
@@ -100,6 +100,7 @@ impl UnitFoam {
         UnitFoam {
             last_pos: None,
             last_yaw: None,
+            dry_at: None,
             ready: 0.0,
             wading: false,
             rng: seed | 1,
@@ -267,8 +268,10 @@ fn drive_unit(
         info.surface_z_at(wow[0], wow[1])
     }) else {
         foam_state.wading = false;
+        foam_state.dry_at = Some(pos);
         return;
     };
+    foam_state.dry_at = None;
     let depth = surface - wow[2];
 
     // The one-shot fires on crossing the wade depth either way (latch `[+0x269]`); the driver's
@@ -397,6 +400,14 @@ fn emit_water_foam(
                 .units
                 .entry(entity)
                 .or_insert_with(|| UnitFoam::new(seed));
+            // The reference reads the liquid status the object's last move stored (`0x71cbbc`)
+            // and leaves a dry unit there (`0x71cbc6`).
+            if uf.dry_at == Some(pos) && !index.is_changed() {
+                uf.active = true;
+                uf.last_pos = Some(pos);
+                uf.last_yaw = None;
+                continue;
+            }
             let prev_pos = uf.last_pos.replace(pos);
             let yaw = transform.rotation.to_euler(EulerRot::YXZ).0;
             let prev_yaw = uf.last_yaw.replace(yaw);
@@ -511,6 +522,7 @@ fn push_water_foam(
                 lighting: crate::particles::buffer::EffectLighting::None,
                 anchor: centroid / n as f32,
                 bias: FOAM_BIAS,
+                sort: None,
                 // A few ULPs and no slope, as the patch already ties the water. The nonzero
                 // constant selects `DECAL_WORLD_CLIP`, the world meshes' matrix, so depths agree.
                 raster_bias: crate::sky_order::Rung::FOAM_RASTER,
@@ -538,13 +550,18 @@ impl Plugin for WaterFxPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Startup, setup_water_fx.after(AssetSet::Open))
             .add_systems(
-                Update,
+                PostUpdate,
                 emit_water_foam
                     .in_set(WaterFoamSet)
                     .in_set(WorldStage::Present),
             )
-            // The push runs after the frame's clear; emission ran in Update.
-            .add_systems(PostUpdate, push_water_foam.after(begin_effect_frame));
+            // The render's effect stream (`0x4f8ea0`), after the frame's emission.
+            .add_systems(
+                PostUpdate,
+                push_water_foam
+                    .in_set(crate::schedule::WorldWork::Render)
+                    .after(emit_water_foam),
+            );
     }
 }
 
@@ -587,9 +604,12 @@ mod tests {
 
         let unit = || WorldUnit {
             wades: true,
+            character_light: true,
             scale: 1.0,
             height: 2.0,
             bound: None,
+            link: None,
+            head_links: false,
         };
         // Feet 1.5 yd under, past the 0.4·h step-in line: the one-shot fires on the first frame.
         app.world_mut().spawn((

@@ -1,22 +1,25 @@
 //! ADT terrain tile loader: the decoded MCNK chunks with a [`ChunkShading`] each, the tile's three
-//! `texture_2d_array`s (ground layers, per-chunk alpha, per-chunk MCSH shadow) and the raw doodad
-//! and WMO placements. It builds no meshes: a tile's chunk meshes built here would all land in one
-//! frame, so the app builds them a few per frame. Every vertex carries its chunk's array indices,
-//! `COLOR` the 4 layers and `UV1` the alpha (`.x`) and shadow (`.y`, `-1` none), so a whole tile
-//! shares one material.
+//! `texture_2d_array`s (ground layers, per-chunk alpha, per-chunk MCSH shadow), the raw doodad and
+//! WMO placements, and the 4×4 pre-built cell meshes + AABBs. Building the CPU meshes here keeps
+//! vertex packing and AABB computation off the main thread while letting the app pace `meshes.add`
+//! GPU uploads a few cells per frame. Every vertex carries its chunk's array indices, `COLOR` the 4
+//! layers and `UV1` the alpha (`.x`) and shadow (`.y`, `-1` none), so a whole tile shares one
+//! material.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use benilla_formats::{
-    adt_to_tile_mesh, blp_bytes_to_mip_chain, blp_bytes_to_native_chain, ChunkMesh, Doodad,
+    adt_to_tile_mesh, blp_bytes_to_mip_chain, blp_bytes_to_native_chain, Chain, ChunkMesh, Doodad,
     TerrainLiquid, WdtReader, WmoInstance, WowVersion, ALPHA_MAP_SIZE, SHADOW_MAP_SIZE,
 };
 use bevy::asset::io::Reader;
 use bevy::asset::{Asset, AssetLoader, LoadContext, RenderAssetUsages};
+use bevy::camera::primitives::{Aabb, MeshAabb};
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use bevy::reflect::TypePath;
+use bevy::tasks::AsyncComputeTaskPool;
 
 use crate::coords::wow_to_bevy;
 use crate::terrain::{
@@ -24,7 +27,19 @@ use crate::terrain::{
     split_cube_strip, EnvCube, RawLayer, LAYER_TEX_SIZE,
 };
 
-/// A loaded ADT tile; the app builds its meshes with [`chunk_to_mesh`].
+/// A tile's 16×16 chunks furnish as 4×4 cells of 4×4 chunks, one mesh and one draw each.
+pub const ADT_CELL_SPAN: usize = 4;
+/// Number of terrain cells per ADT tile (`16`).
+pub const ADT_CELLS_PER_TILE: usize = (16 / ADT_CELL_SPAN) * (16 / ADT_CELL_SPAN);
+
+/// One pre-built terrain cell mesh and its AABB, computed off-thread in [`AdtLoader`] and moved
+/// into `Assets<Mesh>` on the main thread under the furnisher's per-frame upload budget.
+pub struct PrebuiltCell {
+    pub mesh: Mesh,
+    pub aabb: Option<Aabb>,
+}
+
+/// A loaded ADT tile; its 16 cell meshes are pre-built off-thread ([`Self::take_prebuilt_cell`]).
 #[derive(Asset, TypePath)]
 pub struct AdtTile {
     /// The array indices of each entry of `chunks`; a hole-emptied chunk carries the default.
@@ -37,6 +52,8 @@ pub struct AdtTile {
     pub shadow_array: Handle<Image>,
     /// `cube_array` of the reflection base layers' cubes (MCLY `0x400`).
     pub env_cubes: Handle<Image>,
+    /// True when at least one chunk on this tile uses a reflection-cube base layer (`MCLY 0x400`).
+    pub has_env_cubes: bool,
     /// M2 doodad placements (raw WoW coords).
     pub doodads: Vec<Doodad>,
     /// WMO building placements (raw WoW coords).
@@ -44,8 +61,42 @@ pub struct AdtTile {
     /// The decoded MCNK chunks, kept resident: the app derives the collider, the MCLQ liquids and
     /// the ground clutter from them.
     pub chunks: Vec<ChunkMesh>,
+    /// MFBO, the tile's flight bounds: nine ceiling heights, then nine floor heights.
+    pub flight_bounds: Option<[[i16; 9]; 2]>,
     /// The map's WDT big-alpha bit: the layers blend as a weighted sum, not one over another.
     pub big_alpha: bool,
+    /// Pre-built 4×4 cell meshes (`ADT_CELLS_PER_TILE` slots), taken once as the furnisher paces
+    /// GPU uploads on the main thread.
+    prebuilt_cells: Mutex<Vec<Option<PrebuiltCell>>>,
+}
+
+impl AdtTile {
+    /// A tile carrying `chunks` and no textures or pre-built cells: a headless rig's terrain
+    /// stand-in. The loader builds the drawn tile with the textures and cells it reads.
+    pub fn from_chunks(chunks: Vec<ChunkMesh>) -> Self {
+        Self {
+            shading: Vec::new(),
+            layer_array: Handle::default(),
+            alpha_array: Handle::default(),
+            shadow_array: Handle::default(),
+            env_cubes: Handle::default(),
+            has_env_cubes: false,
+            doodads: Vec::new(),
+            wmos: Vec::new(),
+            chunks,
+            flight_bounds: None,
+            big_alpha: false,
+            prebuilt_cells: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Takes the off-thread pre-built mesh and AABB for cell `cell` (`0..ADT_CELLS_PER_TILE`).
+    pub fn take_prebuilt_cell(&self, cell: usize) -> Option<PrebuiltCell> {
+        self.prebuilt_cells
+            .lock()
+            .ok()
+            .and_then(|mut cells| cells.get_mut(cell).and_then(Option::take))
+    }
 }
 
 /// A terrain vertex's MCCV colour, normalized, on a vertex-colour map alone (`0x7bfcb2` picks the
@@ -164,14 +215,22 @@ pub fn chunks_to_mesh(parts: &[(&ChunkMesh, &ChunkShading)]) -> Option<Mesh> {
 #[derive(Default, TypePath)]
 pub struct AdtLoader {
     liquid: Arc<TerrainLiquid>,
+    /// Shared MPQ chain for parallel layer BLP reads across [`AsyncComputeTaskPool`]; `None` falls
+    /// back to sequential [`LoadContext::read_asset_bytes`].
+    chain: Option<Arc<Chain>>,
     /// Each map's WDT big-alpha and vertex-colour bits, read once per map.
     wdt_flags: std::sync::Mutex<HashMap<String, (bool, bool)>>,
 }
 
 impl AdtLoader {
     pub fn new(liquid: Arc<TerrainLiquid>) -> Self {
+        Self::with_chain(liquid, None)
+    }
+
+    pub fn with_chain(liquid: Arc<TerrainLiquid>, chain: Option<Arc<Chain>>) -> Self {
         AdtLoader {
             liquid,
+            chain,
             wdt_flags: Default::default(),
         }
     }
@@ -227,6 +286,43 @@ impl AssetLoader for AdtLoader {
         )
         .map_err(to_io)?;
 
+        // Prefetch unique layer BLPs in parallel across the async compute pool (leaving
+        // `ComputeTaskPool` free for main-thread ECS schedules) when the shared MPQ chain is
+        // wired; insertion into `layers` still follows exact first-seen chunk/slot order below.
+        let mut prefetched_layers: HashMap<String, Option<RawLayer>> =
+            match (self.chain.as_ref(), AsyncComputeTaskPool::try_get()) {
+                (Some(chain), Some(pool)) => {
+                    let mut unique: Vec<String> = Vec::new();
+                    let mut seen: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    for chunk in tile.chunks.iter() {
+                        if chunk.indices.len() < 3 {
+                            continue;
+                        }
+                        for name in chunk.layer_textures.iter().take(4) {
+                            let key = normalize_path(name);
+                            if seen.insert(key.clone()) {
+                                unique.push(key);
+                            }
+                        }
+                    }
+                    if unique.len() >= 2 {
+                        let decoded: Vec<(String, Option<RawLayer>)> = pool.scope(|s| {
+                            for key in unique {
+                                s.spawn(async move {
+                                    let layer = read_layer_from_chain(chain, &key);
+                                    (key, layer)
+                                });
+                            }
+                        });
+                        decoded.into_iter().collect()
+                    } else {
+                        HashMap::new()
+                    }
+                }
+                _ => HashMap::new(),
+            };
+
         // Layer array: a solid-green fallback at index 0, then each unique layer texture, packed
         // once the whole tile is read.
         let mut layers: Vec<RawLayer> = Vec::new();
@@ -255,14 +351,20 @@ impl AssetLoader for AdtLoader {
                 let key = normalize_path(name);
                 li[slot] = if let Some(&i) = layer_index.get(&key) {
                     i
-                } else if let Some(layer) = read_layer(ctx, &key).await {
-                    // +1: index 0 is the fallback layer, which is not in `layers`.
-                    let index = layers.len() as u32 + 1;
-                    layers.push(layer);
-                    layer_index.insert(key, index);
-                    index
                 } else {
-                    0
+                    let loaded = match prefetched_layers.remove(&key) {
+                        Some(opt) => opt,
+                        None => read_layer(ctx, &key).await,
+                    };
+                    if let Some(layer) = loaded {
+                        // +1: index 0 is the fallback layer, which is not in `layers`.
+                        let index = layers.len() as u32 + 1;
+                        layers.push(layer);
+                        layer_index.insert(key, index);
+                        index
+                    } else {
+                        0
+                    }
                 };
             }
             for slot in chunk.layer_textures.len().min(4)..4 {
@@ -335,22 +437,62 @@ impl AssetLoader for AdtLoader {
         let shadow_array = shadow_array_image(SHADOW_MAP_SIZE, shadow_count, shadow_buf);
         let env_cubes = env_cube_array_image(&cubes);
 
+        // Pre-build the 4×4 terrain cell meshes and AABBs off-thread; the main thread only paces
+        // `meshes.add` GPU uploads and entity spawns.
+        let mut prebuilt_cells = Vec::with_capacity(ADT_CELLS_PER_TILE);
+        for cell in 0..ADT_CELLS_PER_TILE {
+            let (cy, cx) = (cell / (16 / ADT_CELL_SPAN), cell % (16 / ADT_CELL_SPAN));
+            let parts: Vec<_> = (0..ADT_CELL_SPAN)
+                .flat_map(|dy| {
+                    (0..ADT_CELL_SPAN)
+                        .map(move |dx| (cy * ADT_CELL_SPAN + dy) * 16 + cx * ADT_CELL_SPAN + dx)
+                })
+                .filter_map(|i| Some((tile.chunks.get(i)?, shading.get(i)?)))
+                .collect();
+            let built = chunks_to_mesh(&parts).map(|mesh| {
+                let aabb = mesh.compute_aabb();
+                PrebuiltCell { mesh, aabb }
+            });
+            prebuilt_cells.push(built);
+        }
+
         Ok(AdtTile {
             shading,
             layer_array: ctx.add_labeled_asset("layer_array".to_string(), layer_array),
             alpha_array: ctx.add_labeled_asset("alpha_array".to_string(), alpha_array),
             shadow_array: ctx.add_labeled_asset("shadow_array".to_string(), shadow_array),
             env_cubes: ctx.add_labeled_asset("env_cubes".to_string(), env_cubes),
+            has_env_cubes: !cubes.is_empty(),
             doodads: tile.doodads,
             wmos: tile.wmos,
             chunks: tile.chunks,
+            flight_bounds: tile.flight_bounds,
             big_alpha,
+            prebuilt_cells: Mutex::new(prebuilt_cells),
         })
     }
 
     fn extensions(&self) -> &[&str] {
         &["adt"]
     }
+}
+
+/// Read a layer texture with its blocks intact directly from the shared MPQ chain, preferring the
+/// `_s` specular variant (sheen mask in alpha); the base BLP alone is flagged `matte`.
+fn read_layer_from_chain(chain: &Chain, key: &str) -> Option<RawLayer> {
+    if let Some(spec) = key.strip_suffix(".blp").map(|stem| format!("{stem}_s.blp")) {
+        if let Ok(bytes) = chain.read(&spec) {
+            if let Ok(chain) = blp_bytes_to_native_chain(&bytes) {
+                return Some(RawLayer {
+                    chain,
+                    matte: false,
+                });
+            }
+        }
+    }
+    let bytes = chain.read(key).ok()?;
+    let chain = blp_bytes_to_native_chain(&bytes).ok()?;
+    Some(RawLayer { chain, matte: true })
 }
 
 /// Read a layer texture with its blocks intact, preferring the `_s` specular variant (sheen mask in

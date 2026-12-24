@@ -1,7 +1,4 @@
-//! The transfer packets' client side: `SMSG_TRANSFER_PENDING`'s control clear, the refusal line of
-//! `SMSG_TRANSFER_ABORTED` (12340 `0x403910`, a `TRANSFER_ABORT_*` GlobalString for the reason,
-//! filled with the map's name and shown as `CHAT_MSG_SYSTEM`), and the steps of a dynamic-difficulty
-//! change (`SMSG_CHANGEPLAYER_DIFFICULTY_RESULT`, `0x52c460`).
+//! The transfer packets' client side: `SMSG_TRANSFER_PENDING`'s control clear, the refusal line of `SMSG_TRANSFER_ABORTED` (12340 `0x403910`, a `TRANSFER_ABORT_*` GlobalString for the reason, filled with the map's name and shown as `CHAT_MSG_SYSTEM`), and the steps of a dynamic-difficulty change (`SMSG_CHANGEPLAYER_DIFFICULTY_RESULT`, `0x52c460`), each raised in its handler.
 
 use bevy::prelude::*;
 
@@ -9,27 +6,11 @@ use benilla_assets::{AssetSet, LockRecover, WorldAssets};
 use benilla_formats::MapDifficulty;
 use benilla_protocol::messages::DifficultyChangeResult;
 use benilla_protocol::{SessionEvent, SessionEventKind};
-use benilla_ui::script::UiScript;
 
 use crate::net::NetHandlerApp;
-use crate::ui_action::{FillArg, UiError, UiErrorKeys};
-use crate::ui_chat::{ChatEvent, ChatEventKind, ChatLog};
-
-/// The refusals waiting for the feed: `(map, reason, arg)`.
-#[derive(Resource, Default)]
-struct TransferAborts(Vec<(u32, u8, Option<u8>)>);
-
-/// What a difficulty change owes the interface, in wire order.
-#[derive(Debug, PartialEq, Eq)]
-enum DifficultyNotice {
-    /// Result 8's `MapDifficulty.dbc` message, a system line (`0x52c641`).
-    Line(String),
-    /// Result 9: `PLAYER_DIFFICULTY_CHANGED`, then the success line for the stored difficulty.
-    Changed(u32),
-}
-
-#[derive(Resource, Default)]
-struct DifficultyNotices(Vec<DifficultyNotice>);
+use crate::ui_action::signals::SignalSink;
+use crate::ui_action::{FillArg, UiError};
+use crate::ui_chat::{ChatEvent, ChatEventKind};
 
 /// `MapDifficulty.dbc`, for the difficulty refusal's own message; empty without client data.
 #[derive(Resource, Default)]
@@ -39,23 +20,14 @@ pub(crate) struct UiTransferPlugin;
 
 impl Plugin for UiTransferPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<TransferAborts>()
-            .init_resource::<DifficultyNotices>()
-            .init_resource::<MapDifficulties>()
+        app.init_resource::<MapDifficulties>()
             .net_handler(SessionEventKind::TransferPending, on_transfer_pending)
             .net_handler(SessionEventKind::TransferAborted, on_transfer_aborted)
             .net_handler(
                 SessionEventKind::DifficultyChangeResult,
                 on_difficulty_change,
             )
-            .add_systems(Startup, load_map_difficulties.after(AssetSet::Open))
-            .add_systems(
-                Update,
-                // A refusal before the interface is up waits for it, as the chat line needs it.
-                (feed_transfer_aborts, feed_difficulty_notices)
-                    .in_set(crate::ui_script::UiFeed)
-                    .run_if(crate::ui_script::ingame_ui_up),
-            );
+            .add_systems(Startup, load_map_difficulties.after(AssetSet::Open));
     }
 }
 
@@ -73,34 +45,34 @@ fn load_map_difficulties(mut commands: Commands, assets: Option<Res<WorldAssets>
     }
 }
 
-/// `SMSG_TRANSFER_PENDING` clears the client controls first (`0x4014ce` → `0x5194c0`): the cursor
-/// (`ClearCursor(1, 1)`, `0x5194c4`) and our casts (`0x5194cc`). The screen is
-/// [`crate::loading_screen`]'s, off the same latch.
-fn on_transfer_pending(
-    In(ev): In<SessionEvent>,
-    script: Option<NonSendMut<UiScript>>,
-    mut cancel: crate::spell::SelfCancel,
-) {
+/// `SMSG_TRANSFER_PENDING` clears the client controls first (`0x4014ce` -> `0x5194c0`): the cursor cleared (`0x5194c4` -> `0x519280`), its signal raised at once, then our casts (`0x5194cc`), our own spell's targeting cursor first, as the handler's next step. The screen is [`crate::loading_screen`]'s, off the same latch.
+fn on_transfer_pending(In(ev): In<SessionEvent>, world: &mut World) {
     if !matches!(ev, SessionEvent::TransferPending { .. }) {
         return;
     }
-    if let Some(mut script) = script {
-        script.clear_cursor_payload();
-    }
-    cancel.cancel_player_spells();
+    crate::ui_script::live::with_live_world(world, |script| script.clear_cursor_payload());
+    crate::spell::targeting::stop_own_spell_cursor_in_world(world);
+    crate::net::handlers::step(world, cancel_player_spells, ());
 }
 
-/// `SMSG_CHANGEPLAYER_DIFFICULTY_RESULT` by its jump table (`0x52c484`). Not kept: result 6's next
-/// allowed change time (`[0xbd1984]`), which only `CanChangePlayerDifficulty` reads, unbuilt.
+/// The control clear's cast cancel (`0x5194cc` -> `0x809ac0`, which cancels through `0x806390` -> `0x806200`), its cast-bar end in the handler's turn.
+pub(crate) fn cancel_player_spells(
+    mut ui: ResMut<crate::ui_script::live::UiEvents>,
+    mut cancel: crate::spell::SelfCancel,
+) {
+    cancel.cancel_player_spells();
+    cancel.press.defer(&mut ui);
+}
+
+/// `SMSG_CHANGEPLAYER_DIFFICULTY_RESULT` by its jump table (`0x52c484`), including result 6's
+/// cooldown deadline (`[0xbd1984]`).
 #[allow(clippy::too_many_arguments)]
 fn on_difficulty_change(
     In(ev): In<SessionEvent>,
     mut group: ResMut<crate::ui_party::GroupState>,
-    mut lfg: ResMut<crate::ui_lfg::LfgFeed>,
-    mut errors: ResMut<UiErrorKeys>,
-    mut notices: ResMut<DifficultyNotices>,
+    mut ui: ResMut<crate::ui_script::live::UiEvents>,
     mut screen: ResMut<crate::loading_screen::LoadingScreen>,
-    map: Option<Res<benilla_world::world_map::CurrentMap>>,
+    instance: Option<Res<crate::ui_instance::InstanceState>>,
     difficulties: Res<MapDifficulties>,
     time: Res<Time<Real>>,
 ) {
@@ -111,17 +83,29 @@ fn on_difficulty_change(
     match result {
         DifficultyChangeResult::Stored(dynamic) => {
             group.difficulties.dynamic = dynamic;
-            lfg.set_dynamic_difficulty(u32::from(dynamic));
         }
-        DifficultyChangeResult::Started(_) => {
-            screen.raise_for_difficulty_change(map.map(|m| m.0), time.elapsed_secs());
+        DifficultyChangeResult::Started(cooldown_secs) => {
+            let now = web_time::SystemTime::now()
+                .duration_since(web_time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64);
+            group.difficulty_cooldown_until = Some(now + i64::from(cooldown_secs));
+            // The game UI's map (`0x52c573`).
+            let map = instance.as_deref().and_then(|i| i.ui_map());
+            screen.raise_for_difficulty_change(map, time.elapsed_secs());
         }
+        // The screen released (`0x52c58d`), then `PLAYER_DIFFICULTY_CHANGED` (`0x52c5a5`), then `ERR_PLAYER_DIFFICULTY_CHANGED_S` with `PLAYER_DIFFICULTYn`, one past the stored difficulty (`0x52c5d7`).
         DifficultyChangeResult::Done => {
             screen.release_difficulty_change();
-            notices.0.push(DifficultyNotice::Changed(u32::from(
-                group.difficulties.dynamic,
-            )));
+            ui.fire("PLAYER_DIFFICULTY_CHANGED", Vec::new());
+            ui.line(UiError::args(
+                "ERR_PLAYER_DIFFICULTY_CHANGED_S",
+                vec![FillArg::Global(format!(
+                    "PLAYER_DIFFICULTY{}",
+                    u32::from(group.difficulties.dynamic) + 1
+                ))],
+            ));
         }
+        // The row's message as a system line (`0x52c641`).
         DifficultyChangeResult::MapMessage(id) => {
             let message = difficulties
                 .0
@@ -130,10 +114,47 @@ fn on_difficulty_change(
                 .map(|row| row.message.clone())
                 .filter(|m| !m.is_empty());
             if let Some(message) = message {
-                notices.0.push(DifficultyNotice::Line(message));
+                ui.chat(ChatEvent::text_only(ChatEventKind::System, message).into());
             }
         }
-        other => errors.0.extend(difficulty_refusal(other)),
+        // The refusal's line in the handler's turn (`0x52c4e9`-`0x52c5e9`).
+        other => {
+            if let Some(line) = difficulty_refusal(other) {
+                ui.line(line);
+            }
+        }
+    }
+}
+
+/// `ChangePlayerDifficulty` past its map and raid-leader check (`0x52d8d0`): shows the cooldown
+/// error while `[0xbd1984]` has not elapsed, else sends `CMSG_CHANGEPLAYER_DIFFICULTY` (`0x1fd`).
+pub(crate) fn change_player_difficulty(
+    world: &mut World,
+    vm: &mut benilla_ui::script::UiScript,
+    difficulty: u32,
+) {
+    let now = web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let rem = world
+        .get_resource::<crate::ui_party::GroupState>()
+        .and_then(|g| g.difficulty_cooldown_remaining_at(now));
+    if let Some(secs) = rem {
+        crate::ui_action::show_line_with_vm(
+            world,
+            vm,
+            "ui_transfer",
+            UiError::args(
+                "ERR_DIFFICULTY_CHANGE_COOLDOWN_S",
+                vec![FillArg::Duration(u64::from(secs) * 1000)],
+            ),
+        );
+        return;
+    }
+    if let Some(net) = world.get_resource::<crate::net::NetCommands>() {
+        let _ = net
+            .0
+            .send(crate::net::ClientCommand::ChangePlayerDifficulty { difficulty });
     }
 }
 
@@ -156,35 +177,12 @@ fn difficulty_refusal(result: DifficultyChangeResult) -> Option<UiError> {
     Some(UiError::key(key))
 }
 
-/// Result 9 fires `PLAYER_DIFFICULTY_CHANGED` (`0x52c5a5`), then `ERR_PLAYER_DIFFICULTY_CHANGED_S`
-/// with `PLAYER_DIFFICULTYn`, one past the stored difficulty (`0x52c5d7`); result 8's line is
-/// system chat.
-fn feed_difficulty_notices(
-    script: Option<NonSendMut<UiScript>>,
-    mut notices: ResMut<DifficultyNotices>,
-    mut errors: ResMut<UiErrorKeys>,
-    mut chat: ResMut<ChatLog>,
-) {
-    let Some(mut script) = script else { return };
-    for notice in std::mem::take(&mut notices.0) {
-        match notice {
-            DifficultyNotice::Line(text) => {
-                chat.push_event(ChatEvent::text_only(ChatEventKind::System, text));
-            }
-            DifficultyNotice::Changed(dynamic) => {
-                script.fire_event("PLAYER_DIFFICULTY_CHANGED", Vec::new());
-                errors.0.push(UiError::args(
-                    "ERR_PLAYER_DIFFICULTY_CHANGED_S",
-                    vec![FillArg::Global(format!("PLAYER_DIFFICULTY{}", dynamic + 1))],
-                ));
-            }
-        }
-    }
-}
-
-fn on_transfer_aborted(In(ev): In<SessionEvent>, mut aborts: ResMut<TransferAborts>) {
+/// `SMSG_TRANSFER_ABORTED` (`0x403910`): the refusal's system line at the handler.
+fn on_transfer_aborted(In(ev): In<SessionEvent>, world: &mut World) {
     if let SessionEvent::TransferAborted { map, reason, arg } = ev {
-        aborts.0.push((map, reason, arg));
+        if let Some(text) = abort_line(world, map, reason, arg) {
+            crate::ui_chat::add_chat_line_now(world, 0, text);
+        }
     }
 }
 
@@ -225,47 +223,73 @@ fn abort_text(
     }
 }
 
-/// Each queued refusal as one system line, the text's `%s` the map's `Map.dbc` name
-/// (`[map+0x14]`, `0x403acc`). A map with no row, or text that resolves empty, shows nothing
-/// (`0x40395e`, `0x403ac5`-`0x403aca`).
-fn feed_transfer_aborts(
-    script: Option<NonSend<UiScript>>,
-    mut aborts: ResMut<TransferAborts>,
-    mut chat: ResMut<ChatLog>,
-    maps: Option<Res<benilla_assets::MapCatalogRes>>,
-    difficulties: Res<MapDifficulties>,
-) {
-    let Some(script) = script else { return };
-    if aborts.0.is_empty() {
-        return;
-    }
-    let pending = std::mem::take(&mut aborts.0);
-    for (map, reason, arg) in pending {
-        let Some(name) = maps.as_ref().and_then(|c| c.0.name(map)) else {
-            debug!("ui_transfer: map {map} has no Map.dbc row — no line");
-            continue;
-        };
-        let message = |difficulty: u8| {
-            benilla_formats::find_map_difficulty(&difficulties.0, map as i32, i32::from(difficulty))
+/// The refusal's line, the text's `%s` the map's `Map.dbc` name (`[map+0x14]`, `0x403acc`), read off the VM's strings at the handler. A map with no row, or text that resolves empty, shows nothing (`0x40395e`, `0x403ac5`-`0x403aca`).
+fn abort_line(world: &World, map: u32, reason: u8, arg: Option<u8>) -> Option<String> {
+    let Some(name) = world
+        .get_resource::<benilla_assets::MapCatalogRes>()
+        .and_then(|c| c.0.name(map))
+    else {
+        debug!("ui_transfer: map {map} has no Map.dbc row — no line");
+        return None;
+    };
+    let message = |difficulty: u8| {
+        world.get_resource::<MapDifficulties>().and_then(|d| {
+            benilla_formats::find_map_difficulty(&d.0, map as i32, i32::from(difficulty))
                 .map(|row| row.message.clone())
-        };
-        let template = match abort_text(reason, arg, message) {
-            Some(AbortText::Token(key)) => script.lua().globals().get::<String>(key).ok(),
-            Some(AbortText::Literal(text)) => Some(text),
-            None => None,
-        };
-        let Some(template) = template.filter(|t| !t.is_empty()) else {
-            debug!("ui_transfer: reason {reason} on map {map} resolves to nothing — no line");
-            continue;
-        };
-        let text = benilla_ui::strings::fill(&template, &[benilla_ui::strings::Arg::S(name)]);
-        chat.push_event(ChatEvent::text_only(ChatEventKind::System, text));
-    }
+        })
+    };
+    let template = match abort_text(reason, arg, message)? {
+        AbortText::Token(key) => world
+            .get_non_send_resource::<benilla_ui::script::UiScript>()?
+            .lua()
+            .globals()
+            .get::<String>(key)
+            .ok(),
+        AbortText::Literal(text) => Some(text),
+    };
+    let Some(template) = template.filter(|t| !t.is_empty()) else {
+        debug!("ui_transfer: reason {reason} on map {map} resolves to nothing — no line");
+        return None;
+    };
+    Some(benilla_ui::strings::fill(
+        &template,
+        &[benilla_ui::strings::Arg::S(name)],
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A started difficulty change raises the screen over the game UI's map (`0x52c573`), not the object manager's.
+    #[test]
+    fn a_started_difficulty_change_raises_over_the_ui_map() {
+        use bevy::ecs::system::RunSystemOnce;
+        let raise = |ui_map: Option<u32>| {
+            let mut world = World::new();
+            world.init_resource::<crate::ui_party::GroupState>();
+            world.init_resource::<crate::ui_script::live::UiEvents>();
+            world.init_resource::<crate::loading_screen::LoadingScreen>();
+            world.init_resource::<MapDifficulties>();
+            world.init_resource::<Time<Real>>();
+            world.init_resource::<crate::ui_instance::InstanceState>();
+            if let Some(map) = ui_map {
+                crate::ui_instance::load_map(&mut world, map);
+            }
+            world.insert_resource(crate::net::LoadedMap(Some(571)));
+            world
+                .run_system_once_with(
+                    on_difficulty_change,
+                    SessionEvent::DifficultyChangeResult(DifficultyChangeResult::Started(0)),
+                )
+                .unwrap();
+            world
+                .resource::<crate::loading_screen::LoadingScreen>()
+                .map()
+        };
+        assert_eq!(raise(Some(36)), Some(36), "the UI's map");
+        assert_eq!(raise(None), None, "no UI map before its first load");
+    }
 
     fn token(t: &str) -> Option<AbortText> {
         Some(AbortText::Token(t.into()))

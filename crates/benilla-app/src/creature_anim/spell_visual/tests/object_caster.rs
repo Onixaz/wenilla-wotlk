@@ -72,7 +72,10 @@ fn app(speed: f32, missile: bool) -> App {
 fn object(app: &mut App, mask: u32) -> Entity {
     app.world_mut()
         .spawn(crate::net::ObjectStore(
-            benilla_protocol::ObjectFields::from_pairs(&[(2, mask)]),
+            benilla_protocol::ObjectFields::from_pairs(&[(
+                benilla_protocol::field::FIELD_OBJECT_TYPE,
+                mask,
+            )]),
         ))
         .id()
 }
@@ -105,7 +108,7 @@ fn go_aimed(
     app.world_mut().write_message(CastEvent {
         entity: caster,
         spell_id: SPELL,
-        kind: CastEventKind::Go,
+        kind: CastEventKind::Go { ends_cast: true },
         cast_count: 1,
         seq: 1,
     });
@@ -164,7 +167,9 @@ fn played_on(sounds: &[SpellKitSound], who: Entity) -> Vec<u32> {
     sounds
         .iter()
         .filter_map(|s| match *s {
-            SpellKitSound::Play { entity, kit_sound } if entity == who => Some(kit_sound - SOUND),
+            SpellKitSound::Play {
+                entity, kit_sound, ..
+            } if entity == who => Some(kit_sound - SOUND),
             _ => None,
         })
         .collect()
@@ -174,7 +179,11 @@ fn played_at(sounds: &[SpellKitSound]) -> Vec<(u32, Vec3)> {
     sounds
         .iter()
         .filter_map(|s| match *s {
-            SpellKitSound::PlayAt { pos, kit_sound } => Some((kit_sound - SOUND, pos)),
+            SpellKitSound::PlayAt {
+                pos,
+                kit_sound,
+                hold: None,
+            } => Some((kit_sound - SOUND, pos)),
             _ => None,
         })
         .collect()
@@ -305,7 +314,7 @@ fn an_object_casters_start_plays_no_precast_kit() {
     app.world_mut().write_message(CastEvent {
         entity: trap,
         spell_id: SPELL,
-        kind: CastEventKind::Start,
+        kind: CastEventKind::Start { visuals: true },
         cast_count: 1,
         seq: 1,
     });
@@ -407,8 +416,11 @@ fn a_units_item_missile_flies_its_held_item() {
                 },
                 // `UNIT_VIRTUAL_ITEM_SLOT_ID + 2`, the ranged slot.
                 crate::net::ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[
-                    (2, UNIT),
-                    (39, BOW),
+                    (benilla_protocol::field::FIELD_OBJECT_TYPE, UNIT),
+                    (
+                        benilla_protocol::field::FIELD_UNIT_VIRTUAL_ITEM_SLOT_ID + 2,
+                        BOW,
+                    ),
                 ])),
             ))
             .id();
@@ -466,9 +478,12 @@ fn a_head_item_needs_the_race_row_its_sex_byte_names() {
                 },
                 // The ranged slot and `UNIT_FIELD_BYTES_0`'s sex byte.
                 crate::net::ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[
-                    (2, UNIT),
-                    (39, HELM),
-                    (36, sex << 16),
+                    (benilla_protocol::field::FIELD_OBJECT_TYPE, UNIT),
+                    (
+                        benilla_protocol::field::FIELD_UNIT_VIRTUAL_ITEM_SLOT_ID + 2,
+                        HELM,
+                    ),
+                    (benilla_protocol::field::FIELD_UNIT_BYTES_0, sex << 16),
                 ])),
             ))
             .id();

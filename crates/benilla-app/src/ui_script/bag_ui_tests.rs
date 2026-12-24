@@ -1,6 +1,7 @@
 //! The stock 3.3.5a bag windows (`ContainerFrame.lua`) and backpack button
 //! (`MainMenuBarBagButtons.lua`) on the production load, over a backpack and one worn bag.
 
+use super::test_live::{NoticesExt as _, VerbWritesExt as _};
 use benilla_ui::script::{
     ContainerMove, ContainerSlot, ContainerState, InvSlotView, InventorySlots, ItemTemplateView,
     QuestLogEntryView, QuestLogState, ScriptValue, UiScript,
@@ -85,12 +86,11 @@ fn push_bags(s: &mut UiScript) {
             bag_family: 0,
         }),
     );
-    s.set_quest_log(QuestLogState {
+    s.seed_quest_log(QuestLogState {
         entries: vec![QuestLogEntryView {
             quest_id: 456,
             ..Default::default()
         }],
-        num_quests: 1,
         ..Default::default()
     });
 }
@@ -209,7 +209,7 @@ fn three_free_slots_trigger_the_bags_full_soon_tutorial() {
         }),
     );
     let _ = s.take_tutorial_triggers();
-    s.fire_event("BAG_UPDATE", vec![ScriptValue::Int(0)]);
+    s.with_writes(|s| s.fire_event("BAG_UPDATE", vec![ScriptValue::Int(0)]));
     assert_eq!(s.take_tutorial_triggers(), vec![58]);
     let errors = bag_errors(s.take_errors());
     assert!(errors.is_empty(), "bag errors: {errors:#?}");
@@ -233,6 +233,48 @@ fn backpack_button(s: &UiScript, slot: u32) -> String {
         "for i = 1, ContainerFrame1.size do            if _G['ContainerFrame1Item' .. i]:GetID() == {slot} then return 'ContainerFrame1Item' .. i end          end"
     ))
     .unwrap()
+}
+
+/// `BAG_UPDATE` naming an open bag repaints its frame in place (`ContainerFrame_OnEvent`, its
+/// first argument against the frame's id), without the window closing and reopening.
+#[test]
+fn bag_update_repaints_an_already_open_bag() {
+    benilla_formats::wow_data_or_skip!();
+    let _l = crate::local_state::test_env::ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut s = open_backpack("bag-update-open");
+    let button = backpack_button(&s, 1);
+    let texture = |s: &UiScript, button: &str| {
+        s.eval::<Option<String>>(&format!("return _G['{button}IconTexture']:GetTexture()"))
+            .unwrap()
+    };
+    assert_eq!(
+        texture(&s, &button).as_deref(),
+        Some("Interface\\Icons\\INV_Misc_Food_16"),
+        "the initial item is visible"
+    );
+
+    let mut slots = std::collections::HashMap::new();
+    slots.insert(1, item(752, "INV_Misc_Bone_01"));
+    s.set_container(
+        0,
+        Some(ContainerState {
+            name: Some("Backpack".into()),
+            num_slots: 16,
+            slots,
+            bag_family: 0,
+        }),
+    );
+    s.fire_event("BAG_UPDATE", vec![ScriptValue::Int(0)]);
+
+    assert_eq!(
+        texture(&s, &button).as_deref(),
+        Some("Interface\\Icons\\INV_Misc_Bone_01"),
+        "BAG_UPDATE repaints the open frame without reopening it"
+    );
+    let errors = bag_errors(s.take_errors());
+    assert!(errors.is_empty(), "bag errors: {errors:#?}");
 }
 
 /// With no vendor open, hovering a bag stack and a worn item both end in `Sell Price:` and the
@@ -370,7 +412,7 @@ fn a_click_place_and_a_drag_each_move_a_bag_item_into_an_empty_slot() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut s = open_backpack("bag-moves");
-    let _ = s.take_container_moves();
+    let _ = s.waiting_moves();
     let mv = |src_slot, dst_slot| ContainerMove {
         src_bag: 0,
         src_slot,
@@ -379,30 +421,32 @@ fn a_click_place_and_a_drag_each_move_a_bag_item_into_an_empty_slot() {
         count: None,
     };
 
-    let (b1, b5, b6) = (
-        backpack_button(&s, 1),
-        backpack_button(&s, 5),
-        backpack_button(&s, 6),
-    );
+    let (b1, b5) = (backpack_button(&s, 1), backpack_button(&s, 5));
     click(&mut s, &b1, "LeftButton");
     assert!(s.cursor_item().is_some(), "the first click picks up");
     click(&mut s, &b5, "LeftButton");
     assert!(s.cursor_item().is_none(), "the second click places");
-    assert_eq!(s.take_container_moves(), vec![mv(1, 5)]);
+    assert_eq!(s.waiting_moves(), vec![mv(1, 5)]);
 
-    // The move is the server's to make; the model still holds the item at slot 1.
+    // The move is the server's to make: the item still sits at slot 1, locked until the answer (`0x6dfc0d`), and a locked item does not pick up (`0x5d8208`).
+    click(&mut s, &b1, "LeftButton");
+    assert!(s.cursor_item().is_none(), "a locked item stays put");
+    drop(s);
+    let mut s = open_backpack("bag-moves-drag");
+    let _ = s.waiting_moves();
+    let (b1, b6) = (backpack_button(&s, 1), backpack_button(&s, 6));
     let (x1, y1) = centre_of(&mut s, &b1);
     let (x6, y6) = centre_of(&mut s, &b6);
     s.mouse_move(x1, y1);
     s.mouse_button(x1, y1, "LeftButton", true);
-    s.mouse_move(x1 + 8.0, y1 + 8.0);
+    s.mouse_move(x1 + 16.0, y1 + 16.0);
     s.mouse_move(x6, y6);
     assert!(
         s.mouse_button(x6, y6, "LeftButton", false),
         "the drag release lands on the slot"
     );
     assert!(s.cursor_item().is_none(), "the drag places");
-    assert_eq!(s.take_container_moves(), vec![mv(1, 6)]);
+    assert_eq!(s.waiting_moves(), vec![mv(1, 6)]);
     let errors = bag_errors(s.take_errors());
     assert!(errors.is_empty(), "bag errors: {errors:#?}");
 }

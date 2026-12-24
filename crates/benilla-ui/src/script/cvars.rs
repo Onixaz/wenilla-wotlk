@@ -1,9 +1,10 @@
 //! The CVar table: the reference's store of case-insensitively named string settings with
 //! registered defaults, behind `GetCVar`/`SetCVar`/`GetCVarDefault`/`RegisterCVar`.
 //!
-//! The host registers the vars it backs and drains Lua's writes from a change queue; its own writes
-//! do not queue. The table dies with the VM, where the reference's outlives every `ReloadUI`, so
-//! the host seeds each new VM with the saved values before anything registers. An unknown name
+//! The host registers the vars it backs, and each write a row takes reaches the host's table inside
+//! the call that made it ([`super::ScriptCall::CvarSet`]); the host's own writes reach this mirror
+//! before Lua runs again. The table dies with the VM, where the reference's outlives every
+//! `ReloadUI`, so the host seeds each new VM with the saved values before anything registers. An unknown name
 //! warns once and is ignored (`GetCVar` answers nil), where the reference's `GetCVar`, `SetCVar`
 //! and `GetCVarDefault` raise `Couldn't find CVar named '%s'`.
 
@@ -19,13 +20,20 @@ pub(crate) struct CvarSlot {
     /// its lowercase form.
     pub name: String,
     pub value: String,
+    /// The registered string, what `GetCVarDefault` answers (`rec+0x40`, `0x51019b`).
     pub default: String,
+    /// What the device defaults write where it is not [`Self::default`]: the hardware row's value
+    /// of a row the first-run pass moves.
+    pub device_default: Option<String>,
     /// The reference's flag bit1 (`rec+0x1c & 0x2`): a write goes to [`Self::pending`] and
     /// `GetCVar` answers the applied value until the host commits it (the CVar update). Host-seeded
     /// only; a VM-registered row is never latched, like a console-created one.
     pub latched: bool,
     /// A latched row's staged value, reported to the host through the change queue when written.
     pub pending: Option<String>,
+    /// Saved per account (flag `0x10`) or per character (flag `0x20`), as `GetCVarInfo` reports.
+    pub per_account: bool,
+    pub per_character: bool,
 }
 
 /// One row of the host's registry as the VM's mirror is seeded from it; `value` is the applied
@@ -35,7 +43,13 @@ pub struct SeededCvar {
     pub name: String,
     pub value: String,
     pub default: String,
+    /// [`CvarSlot::device_default`].
+    pub device_default: Option<String>,
     pub latched: bool,
+    /// [`CvarSlot::per_account`].
+    pub per_account: bool,
+    /// [`CvarSlot::per_character`].
+    pub per_character: bool,
 }
 
 /// One multisample format the device supports, the reference's triple. `samples == 1` means no
@@ -81,6 +95,83 @@ impl std::fmt::Display for ScreenResolution {
 pub struct ScreenMode {
     pub size: ScreenResolution,
     pub refresh_rates: Vec<u32>,
+}
+
+/// The dropdown's modes sorted by [`ScreenResolution::sort_key`] and deduplicated (a duplicate's
+/// rates merge), with `current`'s 0-based entry. `current` is inserted when the list lacks it (a
+/// window sized by hand): `CT_Viewport.lua:201` reads `arg[GetCurrentResolution()]` and silently
+/// falls back to 4:3 on a miss.
+pub(crate) fn normalize_modes(
+    mut offered: Vec<ScreenMode>,
+    current: Option<ScreenResolution>,
+) -> (Vec<ScreenMode>, Option<usize>) {
+    offered.sort_by_key(|m| m.size.sort_key());
+    let mut merged: Vec<ScreenMode> = Vec::with_capacity(offered.len());
+    for m in offered {
+        match merged.last_mut() {
+            Some(last) if last.size == m.size => last.refresh_rates.extend(m.refresh_rates),
+            _ => merged.push(m),
+        }
+    }
+    for m in &mut merged {
+        m.refresh_rates.sort_unstable();
+        m.refresh_rates.dedup();
+    }
+    let current = current.map(|c| {
+        merged.iter().position(|m| m.size == c).unwrap_or_else(|| {
+            let at = merged.partition_point(|m| m.size.sort_key() < c.sort_key());
+            merged.insert(
+                at,
+                ScreenMode {
+                    size: c,
+                    refresh_rates: Vec::new(),
+                },
+            );
+            at
+        })
+    });
+    (merged, current)
+}
+
+/// A `gxResolution` value as a size: `"WxH"`, both sides positive; benilla's unpicked `""` and
+/// anything else is none.
+fn picked_resolution(value: &str) -> Option<ScreenResolution> {
+    let (w, h) = value.split_once(['x', 'X'])?;
+    let size = ScreenResolution {
+        width: w.trim().parse().ok()?,
+        height: h.trim().parse().ok()?,
+    };
+    (size.width > 0 && size.height > 0).then_some(size)
+}
+
+/// The modes and the current entry as the verbs read them at the call (`0x54f430`, `0x54f4a0`,
+/// `0x54f690`): the host's monitor modes then, the size in use inserted ([`normalize_modes`]), else
+/// the published list where no view is lent. The current entry is `gxResolution`'s as the VM holds
+/// it, searched in that list as `0x54f4a0` searches, else the size in use's: a pick never reshapes
+/// the list, so an index the dropdown holds across `SetScreenResolution` still names its size.
+pub(crate) fn display_modes(lua: &mlua::Lua) -> (Vec<ScreenMode>, Option<usize>) {
+    let picked = {
+        let model = lua
+            .app_data_ref::<crate::script::ModelCell>()
+            .expect("model app_data");
+        model
+            .cvars
+            .get("gxresolution")
+            .and_then(|slot| picked_resolution(&slot.value))
+    };
+    let (modes, in_use) = match super::live::read_live(|l| l.screen_modes()).flatten() {
+        Some((offered, in_use)) => normalize_modes(offered, in_use),
+        None => {
+            let model = lua
+                .app_data_ref::<crate::script::ModelCell>()
+                .expect("model app_data");
+            (model.screen_modes.clone(), model.current_resolution)
+        }
+    };
+    let current = picked
+        .and_then(|p| modes.iter().position(|m| m.size == p))
+        .or(in_use);
+    (modes, current)
 }
 
 /// What `GetVideoCaps` answers, in `OptionsFrame.lua:59`'s order: anisotropic, pixel shaders,
@@ -139,8 +230,11 @@ impl super::UiScript {
                             name: name.to_string(),
                             value,
                             default: default.to_string(),
+                            device_default: None,
                             latched: false,
                             pending: None,
+                            per_account: false,
+                            per_character: false,
                         },
                     );
                 }
@@ -161,8 +255,11 @@ impl super::UiScript {
                     name: row.name,
                     value: row.value,
                     default: row.default,
+                    device_default: row.device_default,
                     latched: row.latched,
                     pending: None,
+                    per_account: row.per_account,
+                    per_character: row.per_character,
                 },
             );
         }
@@ -201,16 +298,26 @@ impl super::UiScript {
             .collect()
     }
 
-    /// Drain the `(name, new_value)` changes queued since the last call, under the registered
-    /// spelling: the host's cue to sync its resources and mark the config dirty.
+    /// The `(name, new_value)` writes no host took, under the registered spelling, in call
+    /// order: the fixture's record; taken.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn take_cvar_changes(&mut self) -> Vec<(String, String)> {
-        drain_field!(self, cvar_changes)
+        self.take_calls_where(|c| match c {
+            super::ScriptCall::CvarSet { name, value } => Some((name.clone(), value.clone())),
+            _ => None,
+        })
     }
 
-    /// Drain the `(name, default)` rows an addon's `RegisterCVar` created since the last call; the
-    /// host's registry keeps them beside its own, as the reference's one table does.
+    /// The `(name, default)` rows an addon's `RegisterCVar` created where no host was lent, waiting
+    /// in call order; taken.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn take_cvar_registrations(&mut self) -> Vec<(String, String)> {
-        drain_field!(self, cvar_registrations)
+        self.take_calls_where(|c| match c {
+            super::ScriptCall::CvarRegister { name, default } => {
+                Some((name.clone(), default.clone()))
+            }
+            _ => None,
+        })
     }
 
     /// Flag a CVar read-only to Lua, or clear it, as the reference's read-only flag does. A flagged
@@ -228,7 +335,7 @@ impl super::UiScript {
     }
 
     /// A native widget's write (the glue AddOns screen's "Load out of date AddOns" checkbox): sets
-    /// the value and queues the change like a Lua `SetCVar`, so the config file is dirtied.
+    /// the value and reaches the host's table like a Lua `SetCVar`, so the config file is dirtied.
     pub fn set_cvar_engine(&mut self, name: &str, value: &str) {
         set_from_engine(&mut self.model_mut(), name, value.to_string());
     }
@@ -257,40 +364,14 @@ impl super::UiScript {
         self.set_screen_modes(modes, current);
     }
 
-    /// Publish the dropdown's modes and the client's current size, sorted by
-    /// [`ScreenResolution::sort_key`] and deduplicated (a duplicate's rates merge). `current` is
-    /// inserted when the list lacks it (a window sized by hand): `CT_Viewport.lua:201` reads
-    /// `arg[GetCurrentResolution()]` and silently falls back to 4:3 on a miss.
+    /// Publish the dropdown's modes and the client's current size, the verbs' answer where no live
+    /// view is lent ([`display_modes`]): normalized as [`normalize_modes`] does.
     pub fn set_screen_modes(
         &mut self,
-        mut offered: Vec<ScreenMode>,
+        offered: Vec<ScreenMode>,
         current: Option<ScreenResolution>,
     ) {
-        offered.sort_by_key(|m| m.size.sort_key());
-        let mut merged: Vec<ScreenMode> = Vec::with_capacity(offered.len());
-        for m in offered {
-            match merged.last_mut() {
-                Some(last) if last.size == m.size => last.refresh_rates.extend(m.refresh_rates),
-                _ => merged.push(m),
-            }
-        }
-        for m in &mut merged {
-            m.refresh_rates.sort_unstable();
-            m.refresh_rates.dedup();
-        }
-        let current = current.map(|c| {
-            merged.iter().position(|m| m.size == c).unwrap_or_else(|| {
-                let at = merged.partition_point(|m| m.size.sort_key() < c.sort_key());
-                merged.insert(
-                    at,
-                    ScreenMode {
-                        size: c,
-                        refresh_rates: Vec::new(),
-                    },
-                );
-                at
-            })
-        });
+        let (merged, current) = normalize_modes(offered, current);
         let mut model = self.model_mut();
         model.screen_modes = merged;
         model.current_resolution = current;
@@ -301,23 +382,25 @@ impl super::UiScript {
         set_field!(self, video_caps, caps);
     }
 
-    /// Drain the `RestartGx()` calls queued since the last call; the host answers each by
-    /// re-asserting the staged video settings against the window.
+    /// How many `RestartGx()` calls were made where no host was lent, taken.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn take_restart_gx_asks(&mut self) -> u32 {
-        drain_field!(self, restart_gx_asks)
+        self.take_calls_where(|c| matches!(c, super::ScriptCall::RestartGx).then_some(()))
+            .len() as u32
     }
 }
 
-/// An engine-side write, for a value the engine owns: queued like a Lua `SetCVar` so the config
-/// file is dirtied, as the reference's minimap zoom also sets `minimapZoom`/`minimapInsideZoom`. An
-/// unregistered name is a silent no-op (a bare VM).
+/// An engine-side write, for a value the engine owns: it reaches the host's table like a Lua
+/// `SetCVar`, so the config file is dirtied, as the reference's minimap zoom also sets
+/// `minimapZoom`/`minimapInsideZoom`. An unregistered name is a silent no-op (a bare VM). The
+/// write reaches the host's table as the caller's model borrow ends ([`super::ModelGuard`]).
 pub(super) fn set_from_engine(model: &mut Model, name: &str, value: String) {
     store(model, &name.to_ascii_lowercase(), value);
 }
 
-/// The one store every write goes through; returns the registered spelling when the value moved and
-/// the change was queued. A latched slot stages the write, as the reference's `Set` stores
-/// `latchedValue` and skips the internal set; writing back the applied value unstages it.
+/// The one store every write goes through; returns the registered spelling when the value moved.
+/// The move goes to the host's table ([`super::ScriptCall::CvarSet`]) when the caller's borrow ends. A latched slot stages the write, as the reference's `Set`
+/// stores `latchedValue` and skips the internal set; writing back the applied value unstages it.
 fn store(model: &mut Model, key: &str, value: String) -> Option<String> {
     let slot = model.cvars.get_mut(key)?;
     if slot.latched {
@@ -336,12 +419,37 @@ fn store(model: &mut Model, key: &str, value: String) -> Option<String> {
         slot.value = value.clone();
     }
     let registered = slot.name.clone();
-    model.cvar_changes.push((registered.clone(), value));
+    model.cvar_writes.push((registered.clone(), value));
     Some(registered)
 }
 
 /// A by-name write from a binding (`SetCVar`, `ConsoleExec`, `SetGamma`, `SetWorldDetail`): the
 /// change is queued only when the value moved. `false`, with a warning, for an unknown name.
+/// A registered row's callback, run ahead of the store on every set, whichever verb sets it (`0x7668c0`).
+pub(super) fn set_callback(lua: &Lua, name: &str, value: &str) {
+    if name.eq_ignore_ascii_case("guildShowOffline") && read_cvar(lua, name, |_| ()).is_some() {
+        // `0x512730`: the show-offline word set to the value as a boolean (`0x5ca870`).
+        super::guild::show_offline_callback(
+            lua,
+            super::binding_abi::str_bool_or_default(value.as_bytes(), false),
+        );
+    }
+    if name.eq_ignore_ascii_case("previewTalents") && read_cvar(lua, name, |_| ()).is_some() {
+        super::talent::preview_talents_changed(lua);
+    }
+    if name.eq_ignore_ascii_case("guildRecruitmentChannel")
+        && read_cvar(lua, name, |_| ()).is_some()
+    {
+        // `0x512750`: the mode setter on the value's integer, in the call (`0x51275f`). With no
+        // host lent there is no chat to act on: the setter's store alone (`0x508275`).
+        let mode = sstr_to_int(value);
+        let ask = super::HostAsk::GuildRecruitmentMode(mode);
+        if super::calls::ask_host(lua, &ask).is_none() {
+            crate::script::model_mut_of(lua).guild_recruitment_mode = mode;
+        }
+    }
+}
+
 pub(super) fn write_cvar(model: &mut Model, name: &str, value: String) -> bool {
     let key = name.to_ascii_lowercase();
     if !model.cvars.contains_key(&key) {
@@ -494,19 +602,59 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             if model.cvars.contains_key(&key) {
                 return Ok(());
             }
-            // The host gives the row a place in its registry, which outlives this VM.
-            model.cvar_registrations.push((name.clone(), value.clone()));
             model.cvars.insert(
                 key,
                 CvarSlot {
-                    name,
+                    name: name.clone(),
                     value: saved.unwrap_or_else(|| value.clone()),
-                    default: value,
+                    default: value.clone(),
+                    device_default: None,
                     latched: false,
                     pending: None,
+                    per_account: false,
+                    per_character: false,
+                },
+            );
+            drop(model);
+            // The row in the host's registry, which outlives this VM, inside the call (`0x50ff39`).
+            super::calls::make(
+                lua,
+                super::ScriptCall::CvarRegister {
+                    name,
+                    default: value,
                 },
             );
             Ok(())
+        })?,
+    )?;
+
+    // `GetCVarInfo("cvar")` (`0x50ff50`, in game only): value, default, 1 if saved per account
+    // (flag `0x10`), 1 if saved per character (`0x20`), each flag else nil; four nils for a name
+    // not registered or hidden (`0x40`).
+    lua.globals().set(
+        "GetCVarInfo",
+        lua.create_function(|lua, args: mlua::MultiValue| {
+            let Some(name) = cvar_arg(args.front()) else {
+                return Err(mlua::Error::runtime("Usage: GetCVarInfo(\"cvar\")"));
+            };
+            let flag = |on: bool| if on { Value::Number(1.0) } else { Value::Nil };
+            let row = read_cvar(lua, &name, |slot| {
+                (
+                    slot.value.clone(),
+                    slot.default.clone(),
+                    slot.per_account,
+                    slot.per_character,
+                )
+            });
+            Ok(match row {
+                Some((value, default, account, character)) => mlua::MultiValue::from_vec(vec![
+                    Value::String(lua.create_string(&value)?),
+                    Value::String(lua.create_string(&default)?),
+                    flag(account),
+                    flag(character),
+                ]),
+                None => mlua::MultiValue::from_vec(vec![Value::Nil; 4]),
+            })
         })?,
     )?;
 
@@ -515,23 +663,27 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     // `RestoreVideoResolutionDefaults` (`0x510dc0`) and `RestoreVideoEffectsDefaults` (`0x510dd0`),
     // the device defaults (`0x76a130`) for pages 0 and 1: page 0 rewrites the device format's `gx*`
     // rows and restarts the device at once, then each page runs its defaults callbacks (the
-    // client's `0x4048a0`, the world parameters' `0x78e1a0`). Each row goes back to its registered
+    // client's `0x402530`, the world parameters' `0x78e1a0`). Each row goes back to its registered
     // default here, which for the hardware-detected rows is the matched `VideoHardware.dbc` row's
-    // value (the host table's `overridden` rows).
+    // value (the host table's `first_run` rows).
     lua.globals().set(
         "RestoreVideoResolutionDefaults",
         lua.create_function(|lua, _: mlua::MultiValue| {
-            let mut model = crate::script::model_mut_of(lua);
-            restore_defaults(&mut model, VIDEO_RESOLUTION_DEFAULT_CVARS);
-            model.restart_gx_asks += 1;
+            restore_defaults(
+                &mut crate::script::model_mut_of(lua),
+                VIDEO_RESOLUTION_DEFAULT_CVARS,
+            );
+            super::calls::make(lua, super::ScriptCall::RestartGx);
             Ok(())
         })?,
     )?;
     lua.globals().set(
         "RestoreVideoEffectsDefaults",
         lua.create_function(|lua, _: mlua::MultiValue| {
-            let mut model = crate::script::model_mut_of(lua);
-            restore_defaults(&mut model, VIDEO_EFFECTS_DEFAULT_CVARS);
+            restore_defaults(
+                &mut crate::script::model_mut_of(lua),
+                VIDEO_EFFECTS_DEFAULT_CVARS,
+            );
             Ok(())
         })?,
     )?;
@@ -539,9 +691,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     lua.globals().set(
         "RestoreVideoStereoDefaults",
         lua.create_function(|lua, _: mlua::MultiValue| {
-            let mut model = crate::script::model_mut_of(lua);
             restore_defaults(
-                &mut model,
+                &mut crate::script::model_mut_of(lua),
                 &[
                     "gxStereoEnabled",
                     "gxStereoConvergence",
@@ -604,14 +755,18 @@ pub(super) fn install_cvar_verbs(lua: &Lua) -> mlua::Result<()> {
             // nil, and `SoundOptionsCheckButton_OnClick` writes it as is.
             let value = cvar_arg(args.get(1)).unwrap_or_else(|| NO_STRING_FORM.to_string());
             {
-                let mut model = crate::script::model_mut_of(lua);
+                let model = crate::script::model_mut_of(lua);
                 // Flag bit2, tested before anything is written.
                 if model.cvars_read_only.contains(&name.to_ascii_lowercase()) {
                     return Err(mlua::Error::runtime(format!("\"{name}\" is read-only")));
                 }
-                if !write_cvar(&mut model, &name, value.clone()) {
-                    return Ok(());
-                }
+            }
+            set_callback(lua, &name, &value);
+            // The engine table's set and its callbacks, inside the call as the borrow ends
+            // (`0x514cd2` -> `0x7668c0`).
+            let known = write_cvar(&mut crate::script::model_mut_of(lua), &name, value.clone());
+            if !known {
+                return Ok(());
             }
             // A third argument that passes `lua_isstring` is the `CVAR_UPDATE` token, arg1, with
             // the value as arg2, fired on every such call, changed or not, and inside it: the event
@@ -749,11 +904,12 @@ pub const VIDEO_EFFECTS_DEFAULT_CVARS: &[&str] = &[
 /// VM never registered is skipped.
 fn restore_defaults(model: &mut Model, names: &[&str]) {
     for name in names {
-        let Some(default) = model
-            .cvars
-            .get(&name.to_ascii_lowercase())
-            .map(|slot| slot.default.clone())
-        else {
+        let Some(default) = model.cvars.get(&name.to_ascii_lowercase()).map(|slot| {
+            slot.device_default
+                .as_ref()
+                .unwrap_or(&slot.default)
+                .clone()
+        }) else {
             continue;
         };
         set_from_engine(model, name, default);
@@ -816,11 +972,8 @@ fn install_video_verbs(lua: &Lua) -> mlua::Result<()> {
     lua.globals().set(
         "GetScreenResolutions",
         lua.create_function(|lua, ()| {
-            let model = lua
-                .app_data_ref::<crate::script::ModelCell>()
-                .expect("model app_data");
             let mut out = mlua::MultiValue::new();
-            for m in &model.screen_modes {
+            for m in display_modes(lua).0 {
                 out.push_back(Value::String(lua.create_string(m.size.to_string())?));
             }
             Ok(out)
@@ -828,16 +981,11 @@ fn install_video_verbs(lua: &Lua) -> mlua::Result<()> {
     )?;
     // ── GetCurrentResolution ─────────────────────────────────────────────────────────────────
     // The 1-based index of `gxResolution` in that list (`0x54f4a0`), and 1.0 on any miss, never
-    // nil or 0, so a 1 does not prove a match. The host publishes the entry; for benilla's
-    // unpicked "" it is the size in use (`set_screen_modes`).
+    // nil or 0, so a 1 does not prove a match. `gxResolution` is read at the call; for benilla's
+    // unpicked "" the entry is the size in use ([`display_modes`]).
     lua.globals().set(
         "GetCurrentResolution",
-        lua.create_function(|lua, ()| {
-            let model = lua
-                .app_data_ref::<crate::script::ModelCell>()
-                .expect("model app_data");
-            Ok(model.current_resolution.map_or(1.0, |i| (i + 1) as f64))
-        })?,
+        lua.create_function(|lua, ()| Ok(display_modes(lua).1.map_or(1.0, |i| (i + 1) as f64)))?,
     )?;
     // ── SetScreenResolution ──────────────────────────────────────────────────────────────────
     // 1-based (`0x54f570`): anything `lua_isnumber` refuses selects the first entry, and a size
@@ -850,18 +998,19 @@ fn install_video_verbs(lua: &Lua) -> mlua::Result<()> {
         "SetScreenResolution",
         lua.create_function(|lua, id: Value| {
             let n = lua.coerce_number(id).ok().flatten().map_or(1.0, f64::trunc);
-            let mut model = crate::script::model_mut_of(lua);
-            if model.screen_modes.is_empty() {
+            let modes = display_modes(lua).0;
+            if modes.is_empty() {
                 return Ok(());
             }
-            let last = model.screen_modes.len() - 1;
-            let r = model.screen_modes[if n < 1.0 {
+            let last = modes.len() - 1;
+            let r = modes[if n < 1.0 {
                 0
             } else {
                 (n as usize - 1).min(last)
             }]
             .size;
             let want = r.to_string();
+            let mut model = crate::script::model_mut_of(lua);
             if model
                 .cvars
                 .get("gxresolution")
@@ -886,12 +1035,10 @@ fn install_video_verbs(lua: &Lua) -> mlua::Result<()> {
                 Some(v) => lua.coerce_number(v.clone()).ok().flatten(),
                 None => None,
             };
-            let model = lua
-                .app_data_ref::<crate::script::ModelCell>()
-                .expect("model app_data");
+            let modes = display_modes(lua).0;
             let idx = n.map_or(0, |v| (v.trunc() as i64 - 1).max(0) as usize);
             let mut out = mlua::MultiValue::new();
-            if let Some(m) = model.screen_modes.get(idx) {
+            if let Some(m) = modes.get(idx) {
                 for rate in &m.refresh_rates {
                     out.push_back(Value::Number(f64::from(*rate)));
                 }
@@ -930,15 +1077,15 @@ fn install_video_verbs(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
     // ── RestartGx ────────────────────────────────────────────────────────────────────────────
-    // "Apply the staged video settings now": the console command `gxRestart`, which commits the
-    // latched `gx*` rows (`0x7698b0`) and rebuilds the device from them. Here it queues a counted
-    // request, as `Screenshot()` does; the host commits its gx stages (`Cvars::commit_latched`) and
-    // re-asserts them against the window and the world camera. The reference runs each gx change
-    // callback at `SetCVar`, where it can veto the write; the host runs it at the commit.
+    // "Apply the staged video settings now": the console command `gxRestart` run inside the call
+    // (`0x4dd407`), which commits the latched `gx*` rows (`0x7698b0`) and rebuilds the device from
+    // them; the host commits its gx stages (`Cvars::commit_latched`) in the call and re-asserts
+    // them against the window and the world camera. The reference runs each gx change callback at
+    // `SetCVar`, where it can veto the write; the host runs it at the commit.
     lua.globals().set(
         "RestartGx",
         lua.create_function(|lua, ()| {
-            crate::script::model_mut_of(lua).restart_gx_asks += 1;
+            super::calls::make(lua, super::ScriptCall::RestartGx);
             Ok(())
         })?,
     )?;
@@ -980,8 +1127,11 @@ fn install_video_verbs(lua: &Lua) -> mlua::Result<()> {
                 }
                 _ => return Err(mlua::Error::runtime(USAGE_SET_GAMMA)),
             };
-            let mut model = crate::script::model_mut_of(lua);
-            write_cvar(&mut model, CVAR_GAMMA, format_f(1.0 - v));
+            write_cvar(
+                &mut crate::script::model_mut_of(lua),
+                CVAR_GAMMA,
+                format_f(1.0 - v),
+            );
             // Zero return values, not nil (`eax = 0` at every `ret`).
             Ok(mlua::MultiValue::new())
         })?,
@@ -1006,6 +1156,26 @@ mod tests {
         assert!((0..=super::SHADOW_MODE_MAX).all(super::shadow_mode_runs));
         assert!(!super::shadow_mode_runs(-1) && !super::shadow_mode_runs(6));
         assert_eq!(super::shadow_device_max(), super::SHADOW_MODE_MAX);
+    }
+
+    /// With no view lent the published list answers, and `GetCurrentResolution` still reads the
+    /// `gxResolution` a `SetScreenResolution` just wrote (`0x54f4a0`).
+    #[test]
+    fn the_current_resolution_reads_the_pick_without_a_view() {
+        use super::ScreenResolution;
+        let size = |width, height| ScreenResolution { width, height };
+        let mut s = UiScript::new().unwrap();
+        s.register_cvars([("gxResolution", "")]);
+        s.set_screen_resolutions(
+            vec![size(800, 600), size(1024, 768), size(1920, 1080)],
+            Some(size(1024, 768)),
+        );
+        assert_eq!(s.eval::<f64>("return GetCurrentResolution()").unwrap(), 2.0);
+        assert_eq!(
+            s.eval::<f64>("SetScreenResolution(3) return GetCurrentResolution()")
+                .unwrap(),
+            3.0
+        );
     }
 
     fn script_with_volume() -> UiScript {
@@ -1048,13 +1218,19 @@ mod tests {
                 name: "gxVSync".into(),
                 value: "1".into(),
                 default: "1".into(),
+                device_default: None,
                 latched: true,
+                per_account: false,
+                per_character: false,
             },
             SeededCvar {
                 name: "MusicVolume".into(),
                 value: "0.4".into(),
                 default: "0.4".into(),
+                device_default: None,
                 latched: false,
+                per_account: false,
+                per_character: false,
             },
         ]);
         s.run(r#"SetCVar("gxVSync", 0)"#).unwrap();

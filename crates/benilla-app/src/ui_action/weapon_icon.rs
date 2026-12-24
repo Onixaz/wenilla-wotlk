@@ -1,6 +1,5 @@
 //! The spells that show an equipped weapon's icon: the melee auto-attack and the ranged auto-repeat
-//! shots. A weapon swap changes the icon without touching the action table, so the feed refreshes
-//! these every frame.
+//! shots. A weapon swap signals their slots (`0x5aa4e0`, `0x5aa550`); the icon is read at the call.
 
 use benilla_formats::SpellDisplay;
 
@@ -35,9 +34,7 @@ fn main_hand_item(
     let entry = objects.object(guid)?.object_entry()?;
     let template = items.template(entry, guid, commands)?;
     let (class, display) = (template.class, template.display_info_id);
-    let icon = icons
-        .and_then(|i| i.catalog.get(display))
-        .and_then(|d| d.icon.clone());
+    let icon = crate::ui_items::item_icon(icons, display);
     Some((class, icon))
 }
 
@@ -92,17 +89,11 @@ pub(crate) fn ranged_weapon_icon(
     if template.subclass == ITEM_SUBCLASS_THROWN {
         return None;
     }
-    let display = template.display_info_id;
-    icons?.catalog.get(display)?.icon.clone()
-}
-
-/// Whether `spell` shows a weapon's icon; the per-frame icon refresh keys on it.
-pub(super) fn substitutes_weapon_icon(spell: &SpellDisplay) -> bool {
-    spell.is_melee_auto_attack() || spell.ranged_icon_substitution()
+    crate::ui_items::item_icon(icons, template.display_info_id)
 }
 
 /// The weapon icon `spell` shows on the bar; `None` shows the spell's own.
-pub(super) fn auto_attack_icon(
+pub(crate) fn auto_attack_icon(
     spell: &SpellDisplay,
     store: Option<&ObjectStore>,
     forms: &std::collections::HashMap<u32, benilla_formats::ShapeshiftForm>,
@@ -135,9 +126,9 @@ mod tests {
 
     /// Raw indices: `PLAYER_FIELD_INV_SLOT_HEAD + 2×15` (the main hand), `UNIT_FIELD_FLAGS`, and
     /// `UNIT_FIELD_BYTES_1`, whose third byte is the form.
-    const INV_SLOT_MAINHAND: u16 = 486 + 2 * 15;
-    const UNIT_FLAGS: u16 = 46;
-    const UNIT_BYTES_2: u16 = 164;
+    const INV_SLOT_MAINHAND: u16 = benilla_protocol::field::FIELD_PLAYER_INV_SLOT_HEAD + 2 * 15;
+    const UNIT_FLAGS: u16 = benilla_protocol::field::FIELD_UNIT_FLAGS;
+    const UNIT_BYTES_2: u16 = benilla_protocol::field::FIELD_UNIT_BYTES_2;
     /// `UNIT_FLAG_DISARMED`.
     const DISARMED: u32 = 0x0020_0000;
     const SWORD_ICON: &str = "Interface\\Icons\\INV_Sword_04";
@@ -150,7 +141,10 @@ mod tests {
         let mut pairs = vec![(UNIT_FLAGS, flags), (UNIT_BYTES_2, u32::from(form) << 24)];
         if let Some(class) = hand {
             pairs.push((INV_SLOT_MAINHAND, 0x2a));
-            deps.spawn_item(0x2a, ObjectFields::from_pairs(&[(3, 500)]));
+            deps.spawn_item(
+                0x2a,
+                ObjectFields::from_pairs(&[(benilla_protocol::field::FIELD_OBJECT_ENTRY, 500)]),
+            );
             deps.items.insert_template(
                 500,
                 Some(ItemInfo {

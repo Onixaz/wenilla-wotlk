@@ -30,6 +30,8 @@ pub(super) struct TextStyle {
     pub alpha_gradient: Option<(f32, f32)>,
     /// The V-plate's name and level, seated on the plate's device-snapped overlay, not the UI grid.
     pub world_seat: bool,
+    /// The wrap style bits the string lays out by.
+    pub wrap: benilla_ui::script::TextWrap,
 }
 
 /// The extraction loop's context for one Text quad.
@@ -81,6 +83,7 @@ pub(super) fn emit(
         outline: style.outline,
         alpha_gradient: style.alpha_gradient,
         spacing: style.spacing * host.scale * host.font_scale,
+        wrap: style.wrap,
     };
     // The focused editbox draws windowed: the scroll window's substring from the line origin,
     // unwrapped and clipped at the box edge, the selection behind, the caret after.
@@ -114,7 +117,7 @@ pub(super) fn emit(
         ebox_geom = Some((x0, top, cell_h, pitch));
         // A single-line box shows only what fits its text region, so the whole string drawn here is
         // cut at the region. A multi-line region is only as tall as its text, and the reference
-        // clips neither it nor the caret texture (`E+0x368`), which after a trailing break stands a
+        // clips neither it nor the caret texture (`E+0x2f0`), which after a trailing break stands a
         // line below it: only a ScrollFrame's clip applies.
         if !ui.multi_line {
             text_clip = Some(host.clip.map_or(host.rect, |c| c.intersect(host.rect)));
@@ -139,6 +142,7 @@ pub(super) fn emit(
                     x0 + sx1 * host.scale,
                     ry + cell_h,
                 ),
+                layer: crate::screen_layer::ScreenLayer::Ui,
                 z_key: host.z,
                 texture: None,
                 uv: UvRect::FULL,
@@ -154,6 +158,7 @@ pub(super) fn emit(
                 rotation: 0.0,
                 mask: None,
                 corners: None,
+                model: None,
             });
         }
     }
@@ -354,6 +359,7 @@ pub(super) fn emit(
             let cx = x0 + ui.caret_x * host.scale;
             out.push(UiQuad {
                 rect: Rect::new(cx, top, cx + 1.0, top + cell_h),
+                layer: crate::screen_layer::ScreenLayer::Ui,
                 z_key: host.z,
                 texture: None,
                 uv: UvRect::FULL,
@@ -369,6 +375,7 @@ pub(super) fn emit(
                 rotation: 0.0,
                 mask: None,
                 corners: None,
+                model: None,
             });
         }
     }
@@ -500,6 +507,8 @@ mod caret_tests {
         app.init_resource::<Assets<Image>>();
         app.init_resource::<PortraitImages>();
         app.init_resource::<crate::portrait::BoothPanes>();
+        app.init_resource::<crate::model_frame::ModelFrameRects>();
+        app.init_resource::<crate::model_frame::ModelFrameAlphas>();
         app.init_resource::<crate::ui_models::UiModelTiles>();
         app.init_resource::<crate::minimap::MinimapWidget>();
         app.init_resource::<crate::ui_script::UiFrameCost>();

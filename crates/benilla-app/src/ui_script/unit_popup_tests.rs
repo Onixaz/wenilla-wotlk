@@ -2,7 +2,8 @@
 //! frame through the real hit paths. All drive `UnitPopup.lua`; a chat name goes through
 //! `SetItemRef`'s player branch to the FRIEND dropdown in `FriendsFrame.xml`.
 
-use benilla_ui::script::{FollowRequest, PartyRequest, UiScript, UnitState};
+use super::test_live::PetAnswersExt;
+use benilla_ui::script::{FollowRequest, PartyRequest, ScriptCall, UiScript, UnitState};
 
 use super::test_ui::load_ui as load_xml;
 
@@ -316,14 +317,14 @@ fn solo_target_trade_click_queues_an_initiate() {
     s.mouse_button(tx as f32, ty as f32, "LeftButton", true);
     s.mouse_button(tx as f32, ty as f32, "LeftButton", false);
     assert_eq!(
-        s.take_trade_initiates(),
-        vec!["target".to_string()],
-        "clicking Trade queues an initiate against the target token"
+        s.take_trade_initiates().len(),
+        1,
+        "clicking Trade asks the target's guid for a trade"
     );
     assert!(s.errors().is_empty(), "script errors: {:?}", s.errors());
 }
 
-/// Clicking Follow calls `FollowByName("Ally", 1)` (`UnitPopup.lua:623`): the `1` asks for an
+/// Clicking Follow calls `FollowUnit("Ally", 1)` (`UnitPopup.lua:1325`): the `1` asks for an
 /// exact match, so the menu never prefix-matches onto a bystander as `/follow rag` may.
 #[test]
 #[ignore = "reads 1.12.1 data; port to the 3.3.5a install (#51)"]
@@ -377,15 +378,17 @@ fn solo_target_follow_click_queues_an_exact_by_name_follow() {
     let (fx, fy) = s
         .eval::<(f64, f64)>("return DropDownList1Button6:GetCenter()")
         .unwrap();
-    s.mouse_button(fx as f32, fy as f32, "LeftButton", true);
-    s.mouse_button(fx as f32, fy as f32, "LeftButton", false);
+    let (_, calls) = s.record_calls(|s| {
+        s.mouse_button(fx as f32, fy as f32, "LeftButton", true);
+        s.mouse_button(fx as f32, fy as f32, "LeftButton", false);
+    });
     assert_eq!(
-        s.take_follow_requests(),
-        vec![FollowRequest::ByName {
+        calls,
+        vec![ScriptCall::Follow(FollowRequest {
             name: "Ally".into(),
             exact: true,
-        }],
-        "the popup follows by NAME and exactly — not by unit token, and not prefix-matched"
+        })],
+        "the popup follows by NAME and exactly, not prefix-matched"
     );
     assert!(s.errors().is_empty(), "script errors: {:?}", s.errors());
 }
@@ -1031,7 +1034,7 @@ fn the_target_menus_set_focus_row_shows_the_focus_frame() {
 }
 
 /// The target menu's Duel and Trade rows reach their verbs: `StartDuel("target", 1)` resolves the
-/// target's guid (#341), `InitiateTrade("target")` queues the token.
+/// target's guid (#341), `InitiateTrade("target")` the same (`0x522627`).
 #[test]
 fn the_target_menus_duel_and_trade_rows_queue_their_verbs() {
     benilla_formats::wow_data_or_skip!();
@@ -1043,7 +1046,7 @@ fn the_target_menus_duel_and_trade_rows_queue_their_verbs() {
         vec![benilla_ui::script::DuelRequest::ChallengeGuid(2)]
     );
     menu_row(&mut s, "TargetFrame", "TRADE");
-    assert_eq!(s.take_trade_initiates(), vec!["target".to_string()]);
+    assert_eq!(s.take_trade_initiates(), [2]);
     let errors = s.take_errors();
     assert!(errors.is_empty(), "row errors: {errors:#?}");
 }

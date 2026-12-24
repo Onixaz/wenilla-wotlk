@@ -5,7 +5,7 @@
 //! no Stop keeps moving, a Stop clears the bit whichever input set it, and a one-shot fires once
 //! per call.
 
-use benilla_ui::script::{BindingInput, FiredInput, HeldInput};
+use benilla_ui::script::{BindingInput, HeldInput};
 
 use super::BindingsState;
 
@@ -33,20 +33,6 @@ pub(crate) enum Input {
     Ascend,
     /// `SitStandOrDescendStart`/`DescendStop`, 3.3.5a's bit `0x4000`.
     Descend,
-    /// `JumpOrAscendStart()`'s ground jump.
-    Jump,
-    /// `ToggleRun()`, the walk toggle.
-    ToggleRun,
-    /// `ToggleAutoRun()`.
-    ToggleAutoRun,
-    /// `SitStandOrDescendStart()`'s stand toggle.
-    SitOrStand,
-    /// `ToggleSheath()`.
-    ToggleSheath,
-    /// `CameraZoomIn([yards])`, its yards in [`BindingsState::amount`].
-    CameraZoomIn,
-    /// `CameraZoomOut([yards])`, its yards in [`BindingsState::amount`].
-    CameraZoomOut,
 }
 
 /// The bit a Start or Stop names.
@@ -65,54 +51,56 @@ fn held_input(input: HeldInput) -> Input {
     }
 }
 
-/// The one-shot a fire names, and its amount: a zoom's yards, else 1.0.
-fn fired_input(input: FiredInput) -> (Input, f32) {
-    match input {
-        FiredInput::Jump => (Input::Jump, 1.0),
-        FiredInput::ToggleRun => (Input::ToggleRun, 1.0),
-        FiredInput::ToggleAutoRun => (Input::ToggleAutoRun, 1.0),
-        FiredInput::SitOrStand => (Input::SitOrStand, 1.0),
-        FiredInput::ToggleSheath => (Input::ToggleSheath, 1.0),
-        FiredInput::CameraZoomIn(yards) => (Input::CameraZoomIn, yards),
-        FiredInput::CameraZoomOut(yards) => (Input::CameraZoomOut, yards),
-    }
-}
-
 impl BindingsState {
-    /// Apply Lua's binding calls, in call order.
-    pub(super) fn apply_script_input(&mut self, inputs: Vec<BindingInput>) {
-        for input in inputs {
-            match input {
-                // The set helper early-outs on a bit already set, so a Start on a held bit is no
-                // new edge.
-                BindingInput::Start(held) => {
-                    let i = held_input(held);
-                    if !self.pressed(i) {
-                        self.just.push(i);
-                        self.held.push(i);
-                        self.control_changed = true;
-                    }
-                }
-                // The clear helper clears the bit whoever set it, so a second key still down on the
-                // same command stops too, and its release is a no-op second Stop. A Stop that
-                // clears its bit also hands the camera its keep-smoothing argument (`0x5fa450`),
-                // which the look's end reads.
-                BindingInput::Stop(held, keep_smoothing) => {
-                    let i = held_input(held);
-                    if self.pressed(i) {
-                        self.held.retain(|&h| h != i);
-                        self.control_changed = true;
-                        self.keep_smoothing = keep_smoothing;
-                    }
-                }
-                // A one-shot is its own press edge.
-                BindingInput::Fire(fired) => {
-                    let (i, amount) = fired_input(fired);
-                    self.fired.push(i);
-                    self.just.push(i);
-                    self.amounts.push((i, amount));
+    /// The held bits of the input control's word (`[InputControl+4]`).
+    pub(crate) fn control_word(&self) -> u32 {
+        self.held
+            .iter()
+            .map(|i| match i {
+                Input::TurnOrAction => HeldInput::TurnOrAction.bit(),
+                Input::CameraOrSelectOrMove => HeldInput::CameraOrSelectOrMove.bit(),
+                Input::MoveForward => HeldInput::MoveForward.bit(),
+                Input::MoveBackward => HeldInput::MoveBackward.bit(),
+                Input::StrafeLeft => HeldInput::StrafeLeft.bit(),
+                Input::StrafeRight => HeldInput::StrafeRight.bit(),
+                Input::TurnLeft => HeldInput::TurnLeft.bit(),
+                Input::TurnRight => HeldInput::TurnRight.bit(),
+                Input::Ascend => HeldInput::Ascend.bit(),
+                Input::Descend => HeldInput::Descend.bit(),
+            })
+            .fold(0, |w, b| w | b)
+    }
+
+    /// The input control's world enter clears every held bit, the started ones too (`0x5fa450` at
+    /// `0x5fac72`, mask `-1`).
+    pub(crate) fn clear_held(&mut self) {
+        self.held.clear();
+    }
+
+    /// Apply one of Lua's binding calls' bit inside its call; a one-shot moves no bit, its engine
+    /// half acting in the call ([`crate::script_calls`]).
+    pub(crate) fn apply_script_input(&mut self, input: BindingInput) {
+        match input {
+            // The set helper early-outs on a bit already set, so a Start on a held bit is no
+            // new edge.
+            BindingInput::Start(held) => {
+                let i = held_input(held);
+                if !self.pressed(i) {
+                    self.held.push(i);
                 }
             }
+            // The clear helper clears the bit whoever set it, so a second key still down on the
+            // same command stops too, and its release is a no-op second Stop. A Stop that
+            // clears its bit also hands the camera its keep-smoothing argument (`0x5fa450`),
+            // which the look's end reads.
+            BindingInput::Stop(held, keep_smoothing) => {
+                let i = held_input(held);
+                if self.pressed(i) {
+                    self.held.retain(|&h| h != i);
+                    self.keep_smoothing = keep_smoothing;
+                }
+            }
+            BindingInput::Fire(_) => {}
         }
     }
 }

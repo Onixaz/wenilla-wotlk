@@ -121,7 +121,15 @@ fn trace(what: &str, part: Entity, tag: u32) {
 /// The depth-prime lane's registration.
 pub fn plugin(app: &mut App) {
     // PostUpdate, after every Update-side tag writer, so a twin arms on its episode's first frame.
-    app.add_systems(PostUpdate, sync_zfill_twins);
+    // The render's depth prime (`0x4f8ea0`).
+    app.add_systems(
+        PostUpdate,
+        sync_zfill_twins
+            // Ahead of Bevy's bounds and mesh-change marks, which take the twin's mesh this frame.
+            .before(bevy::camera::visibility::VisibilitySystems::CalculateBounds)
+            .before(bevy::mesh::mark_3d_meshes_as_changed_if_their_assets_changed)
+            .in_set(crate::schedule::WorldWork::Render),
+    );
 }
 
 #[cfg(test)]
@@ -143,6 +151,8 @@ mod tests {
                     blend: Handle::default(),
                     bake_blend: None,
                     zfill: Some(Handle::default()),
+                    always_transparent: false,
+                    instance_alpha: 1.0,
                 },
                 MeshTag(crate::mesh_tag::with_alpha(0, 0.5)),
                 Mesh3d(Handle::default()),

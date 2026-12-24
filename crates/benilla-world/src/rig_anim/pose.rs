@@ -37,6 +37,12 @@ pub struct RigPose {
     pub anchors: Vec<(u16, Entity)>,
     /// `locals` changed since the last world pass; starts raised so the bind pose is written.
     pub pose_dirty: bool,
+    /// The root frame the last world pass composed the rows from, so a moved root re-poses the
+    /// skin even when `pose_dirty` is clear (a tile or booth settled after the passes).
+    pub(crate) last_root: Option<Affine3A>,
+    /// Out of the scene's animate list: no frame pass poses it (`0x821a20` walks linked models
+    /// only), whether or not it has parked.
+    pub(crate) unlinked: bool,
 }
 
 impl RigPose {
@@ -66,6 +72,8 @@ impl RigPose {
                 .any(|j| j.billboard.is_some() || j.parent_arm.is_some()),
             anchors: Vec::new(),
             pose_dirty: true,
+            last_root: None,
+            unlinked: false,
         };
         rig.compose();
         rig
@@ -91,6 +99,20 @@ impl RigPose {
                 None => parent,
             } * local;
         }
+    }
+
+    /// Take the rig off the frame's pose passes, or back on with its pose due.
+    pub fn set_unlinked(rig: &mut Mut<Self>, unlinked: bool) {
+        if rig.unlinked != unlinked {
+            let rig = rig.bypass_change_detection();
+            rig.unlinked = unlinked;
+            rig.pose_dirty |= !unlinked;
+        }
+    }
+
+    /// Whether `bone` is `root` or descends from it in this rig's hierarchy.
+    pub fn in_bone_subtree(&self, bone: u16, root: u16) -> bool {
+        in_rig_subtree(&self.parents, usize::from(bone), usize::from(root))
     }
 
     /// `bone`'s model-space pivot at bind pose: the bind translations summed up its chain.
@@ -193,72 +215,230 @@ struct Active {
     cursor: usize,
 }
 
-/// Pose every live rig where `animate_targets` runs, after `advance_animations`.
-fn evaluate_rig_poses(
-    mut rigs: Query<(&AnimationPlayer, &ModelAnimations, &mut RigPose), Without<AnimParked>>,
-) {
-    // Parallel: a rig reads shared clips and writes only its own pose.
-    rigs.par_iter_mut().for_each(|(player, anims, mut rig)| {
-        let src = &anims.pose;
-        // The contributing animations in node order, in one scratch per worker thread.
-        thread_local! {
-            static ACTIVE: std::cell::RefCell<Vec<Active>> =
-                const { std::cell::RefCell::new(Vec::new()) };
+/// One active per-key-bone animation slot (`0x756f80`, `0x735820`): plays a sequence clip on a
+/// single key bone's subtree over the rig's base animation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KeyBoneAnim {
+    /// M2 `KeyBoneID` (`0..35`, excluding 26).
+    pub key_bone: u8,
+    /// Index into `ModelAnimations.clips` and `PoseSource.clips`.
+    pub clip: usize,
+    /// Current playback time (seconds).
+    pub elapsed: f32,
+    /// Previous frame's playback time (seconds), for scanning clip events (`$VG0`..`$VG8`).
+    pub prev_elapsed: f32,
+    /// Clip duration (seconds).
+    pub duration: f32,
+    /// Whether the clip loops (`true` for seat ride loops) or runs once (`false` for enter/exit).
+    pub looping: bool,
+    /// Whether a one-shot has finished playing.
+    pub finished: bool,
+}
+
+/// Active per-key-bone animations on a rig (`0x756f80`), sparse because only vehicles use them.
+#[derive(Component, Default, Debug)]
+#[component(storage = "SparseSet")]
+pub struct KeyBoneAnims {
+    pub slots: Vec<KeyBoneAnim>,
+}
+
+impl KeyBoneAnims {
+    /// Arm `clip` on `key_bone`, replacing any prior slot on that key bone.
+    pub fn play(&mut self, key_bone: u8, clip: usize, duration: f32, looping: bool) {
+        let slot = KeyBoneAnim {
+            key_bone,
+            clip,
+            elapsed: 0.0,
+            prev_elapsed: 0.0,
+            duration: duration.max(0.0),
+            looping,
+            finished: false,
+        };
+        if let Some(existing) = self.slots.iter_mut().find(|s| s.key_bone == key_bone) {
+            *existing = slot;
+        } else {
+            self.slots.push(slot);
         }
-        ACTIVE.with(|cell| {
-            let mut active = cell.borrow_mut();
-            active.clear();
-            for (&node, anim) in player.playing_animations() {
-                // Bevy's exact gate: a weight of literal 0.0 skips the node (paused does not).
-                if anim.weight() == 0.0 {
-                    continue;
-                }
-                let Some(pn) = src.node(node) else { continue };
-                if src.clips.get(pn.clip as usize).is_none() {
-                    continue;
-                }
-                active.push(Active {
-                    node: node.index(),
-                    clip: pn.clip as usize,
-                    mask: pn.mask,
-                    weight: anim.weight(),
-                    seek: anim.seek_time(),
-                    cursor: 0,
-                });
+    }
+
+    /// Clear `key_bone`'s slot (`0x735820`).
+    pub fn stop(&mut self, key_bone: u8) {
+        self.slots.retain(|s| s.key_bone != key_bone);
+    }
+
+    /// Look up the slot for `key_bone`.
+    pub fn get(&self, key_bone: u8) -> Option<&KeyBoneAnim> {
+        self.slots.iter().find(|s| s.key_bone == key_bone)
+    }
+}
+
+/// Whether `bone` is `root` or descends from `root` in `parents`.
+fn in_rig_subtree(parents: &[i16], mut bone: usize, root: usize) -> bool {
+    for _ in 0..parents.len() {
+        if bone == root {
+            return true;
+        }
+        match parents
+            .get(bone)
+            .copied()
+            .and_then(|p| usize::try_from(p).ok())
+            .filter(|&p| p < bone)
+        {
+            Some(p) => bone = p,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// What the evaluator reads and writes per rig.
+pub(super) type RigInputs = (
+    &'static AnimationPlayer,
+    &'static ModelAnimations,
+    &'static mut RigPose,
+    Option<&'static mut KeyBoneAnims>,
+);
+
+/// Pose every live rig where `animate_targets` runs, after `advance_animations`.
+pub fn evaluate_rig_poses(time: Res<Time>, mut rigs: Query<RigInputs, Without<AnimParked>>) {
+    pose_rigs(Some(time.delta_secs()), &mut rigs);
+}
+
+/// The evaluator over `rigs`; `step` advances the key-bone clocks by that many seconds.
+fn pose_rigs<F: bevy::ecs::query::QueryFilter>(step: Option<f32>, rigs: &mut Query<RigInputs, F>) {
+    // Parallel: a rig reads shared clips and writes only its own pose.
+    rigs.par_iter_mut()
+        .for_each(|(player, anims, mut rig, key_bones)| {
+            if rig.unlinked {
+                return;
             }
-            active.sort_unstable_by_key(|a| a.node);
-            match active.as_mut_slice() {
-                [] => {}
-                [one] => {
-                    // One contribution commits at full value whatever its weight.
-                    rig.pose_dirty = true;
-                    for pb in &src.clips[one.clip].bones {
-                        if src.bone_masks.get(pb.bone as usize).copied().unwrap_or(0) & one.mask
-                            != 0
-                        {
-                            continue;
-                        }
-                        let Some(tf) = rig.locals.get_mut(pb.bone as usize) else {
-                            continue;
-                        };
-                        if let Some(v) = pb.translation.sample(one.seek) {
-                            tf.translation = v;
-                        }
-                        if let Some(v) = pb.rotation.sample(one.seek) {
-                            tf.rotation = v;
-                        }
-                        if let Some(v) = pb.scale.sample(one.seek) {
-                            tf.scale = v;
-                        }
+            pose_one(step, player, anims, &mut rig, key_bones);
+        });
+}
+
+/// One rig posed from its player, then its key-bone overrides layered (`0x756f80`).
+pub(super) fn pose_one(
+    step: Option<f32>,
+    player: &AnimationPlayer,
+    anims: &ModelAnimations,
+    rig: &mut Mut<RigPose>,
+    key_bones: Option<Mut<KeyBoneAnims>>,
+) {
+    let src = &anims.pose;
+    // The contributing animations in node order, in one scratch per worker thread.
+    thread_local! {
+        static ACTIVE: std::cell::RefCell<Vec<Active>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    ACTIVE.with(|cell| {
+        let mut active = cell.borrow_mut();
+        active.clear();
+        for (&node, anim) in player.playing_animations() {
+            // Bevy's exact gate: a weight of literal 0.0 skips the node (paused does not).
+            if anim.weight() == 0.0 {
+                continue;
+            }
+            let Some(pn) = src.node(node) else { continue };
+            if src.clips.get(pn.clip as usize).is_none() {
+                continue;
+            }
+            active.push(Active {
+                node: node.index(),
+                clip: pn.clip as usize,
+                mask: pn.mask,
+                weight: anim.weight(),
+                seek: anim.seek_time(),
+                cursor: 0,
+            });
+        }
+        active.sort_unstable_by_key(|a| a.node);
+        match active.as_mut_slice() {
+            [] => {}
+            [one] => {
+                // One contribution commits at full value whatever its weight.
+                rig.pose_dirty = true;
+                for pb in &src.clips[one.clip].bones {
+                    if src.bone_masks.get(pb.bone as usize).copied().unwrap_or(0) & one.mask != 0 {
+                        continue;
+                    }
+                    let Some(tf) = rig.locals.get_mut(pb.bone as usize) else {
+                        continue;
+                    };
+                    if let Some(v) = pb.translation.sample(one.seek) {
+                        tf.translation = v;
+                    }
+                    if let Some(v) = pb.rotation.sample(one.seek) {
+                        tf.rotation = v;
+                    }
+                    if let Some(v) = pb.scale.sample(one.seek) {
+                        tf.scale = v;
                     }
                 }
-                many => {
-                    rig.pose_dirty = true;
-                    blend_rig(src, many, &mut rig);
+            }
+            many => {
+                rig.pose_dirty = true;
+                blend_rig(src, many, rig);
+            }
+        }
+    });
+    // Per-key-bone overrides (`0x756f80`) layer onto their key bone's subtree.
+    if let Some(mut key_bones) = key_bones {
+        for slot in &mut key_bones.slots {
+            let Some(dt) = step else {
+                // Held: the slot re-layers at its clock.
+                if slot.finished && !slot.looping {
+                    continue;
+                }
+                key_bone_layer(rig, src, slot);
+                continue;
+            };
+            slot.prev_elapsed = slot.elapsed;
+            if slot.looping {
+                if slot.duration > 0.0 {
+                    slot.elapsed = (slot.elapsed + dt) % slot.duration;
+                }
+            } else if !slot.finished {
+                slot.elapsed += dt;
+                if slot.elapsed >= slot.duration {
+                    slot.elapsed = slot.duration;
+                    slot.finished = true;
                 }
             }
-        });
-    });
+            if slot.finished && !slot.looping {
+                continue;
+            }
+            key_bone_layer(rig, src, slot);
+        }
+    }
+}
+
+/// One key-bone slot's clip layered onto its key bone's subtree at the slot's clock; a slot whose
+/// key bone or clip the model lacks ends, unless it loops.
+fn key_bone_layer(rig: &mut RigPose, src: &PoseSource, slot: &mut KeyBoneAnim) {
+    let (Some(root), Some(clip)) = (src.key_bone(slot.key_bone), src.clips.get(slot.clip)) else {
+        slot.finished = !slot.looping;
+        return;
+    };
+    let root = usize::from(root);
+    for pb in &clip.bones {
+        let bone = usize::from(pb.bone);
+        if !in_rig_subtree(&rig.parents, bone, root) {
+            continue;
+        }
+        let Some(tf) = rig.locals.get_mut(bone) else {
+            continue;
+        };
+        rig.pose_dirty = true;
+        if let Some(v) = pb.translation.sample(slot.elapsed) {
+            tf.translation = v;
+        }
+        if let Some(v) = pb.rotation.sample(slot.elapsed) {
+            tf.rotation = v;
+        }
+        if let Some(v) = pb.scale.sample(slot.elapsed) {
+            tf.scale = v;
+        }
+    }
 }
 
 /// Several animations: merge-walk the bone-sorted clips, folding each property in node order.
@@ -324,8 +504,17 @@ pub fn plugin(app: &mut App) {
     app.add_systems(
         PostUpdate,
         evaluate_rig_poses
+            // The scene render's animate (`0x821a20` at `0x79ac13`): each model's bones; its
+            // later effect pass (`0x821bee`-`0x821c07` -> `0x828a00`: lights, cameras, ribbons,
+            // particles, attached children) is the particle, ribbon and render systems: their
+            // emitters and ribbons tick from the animate list's linked models and draw by the
+            // draw set.
+            .in_set(crate::schedule::WorldWork::Scene)
             .in_set(AnimationSystems)
-            .after(bevy::animation::advance_animations)
+            // The scene's time advance (`0x81c9c0` at `0x79ac08`) ahead of the animate that samples
+            // the bones off it (`0x821a20` at `0x79ac13`): the clocks stepped and their ended blends
+            // dropped.
+            .after(bevy::animation::transition::expire_completed_transitions)
             .before(TransformSystems::Propagate),
     );
 }
@@ -503,6 +692,7 @@ mod tests {
                 .collect(),
             spine_bone: None,
             head_bone: None,
+            wheel_bones: [None; 8],
         };
         app.world_mut().entity_mut(ours).insert((
             model_anims(graph.clone(), pose.clone()),
@@ -638,6 +828,61 @@ mod tests {
             step(&mut app, 0.06);
             assert_twins_equal(&mut app, &oj, ours);
         }
+    }
+
+    /// A player seeked after the passes and re-posed by `repose_now` holds the pose the passes
+    /// give a twin seeked before them: the same locals, folded into the same model frames.
+    #[test]
+    fn a_reposed_rig_matches_the_rig_passes() {
+        let mut app = app();
+        super::super::compose::plugin(&mut app);
+        app.init_resource::<crate::rig_palette::RigPalettes>()
+            .init_asset::<bevy::mesh::skinning::SkinnedMeshInverseBindposes>();
+        let spec = ClipSpec {
+            bones: vec![(
+                1,
+                BoneSpec {
+                    t: vec![(0.0, Vec3::ZERO), (0.8, Vec3::new(1.0, 2.0, 0.0))],
+                    r: vec![(0.0, Quat::IDENTITY), (0.8, Quat::from_rotation_y(2.0))],
+                    s: vec![],
+                },
+            )],
+            mask: 0,
+        };
+        let (graph, nodes, pose) = build(&mut app, &[spec], vec![0, 0]);
+        let (_, _, late) = twin_rigs(&mut app, 2, &graph, &pose);
+        let (_, _, early) = twin_rigs(&mut app, 2, &graph, &pose);
+        // Bone 1 under bone 0, so the model fold shows.
+        for rig in [late, early] {
+            let mut e = app.world_mut().entity_mut(rig);
+            let mut pose = e.get_mut::<RigPose>().unwrap();
+            pose.parents = vec![-1, 0];
+            pose.locals[0] = Transform::from_xyz(0.0, 0.5, 0.0);
+        }
+        app.update();
+        drive(&mut app, &[late, early], |p, _| {
+            p.play(nodes[0]).pause();
+        });
+        app.update();
+        let seek = |app: &mut App, rig: Entity| {
+            let mut e = app.world_mut().entity_mut(rig);
+            let mut player = e.get_mut::<AnimationPlayer>().unwrap();
+            player.animation_mut(nodes[0]).unwrap().seek_to(0.6);
+        };
+        // After the passes: the write, then the repose.
+        seek(&mut app, late);
+        super::super::repose_now(app.world_mut(), &[late]);
+        let got = {
+            let rig = app.world().entity(late).get::<RigPose>().unwrap();
+            (rig.locals.clone(), rig.model.clone())
+        };
+        // Before the passes: the twin's write, then the frame.
+        seek(&mut app, early);
+        app.update();
+        let rig = app.world().entity(early).get::<RigPose>().unwrap();
+        assert_ne!(rig.locals[1], Transform::IDENTITY, "the clip posed bone 1");
+        assert_eq!(got.0, rig.locals, "the locals");
+        assert_eq!(got.1, rig.model, "the model frames");
     }
 
     #[test]

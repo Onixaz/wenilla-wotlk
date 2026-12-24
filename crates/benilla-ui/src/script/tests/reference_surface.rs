@@ -15,16 +15,9 @@ const BEYOND_REFERENCE: &[&str] = &[
     "__framescript_meta",
     "AssistByName",
     "ChannelModerate",
-    "CheckPetUntrainerDist",
-    "ConfirmPetUnlearn",
-    "FollowByName",
-    "GetPetLoyalty",
-    "GetPetTrainingPoints",
     "PlayerHasSpells",
-    "SetInventoryPortaitTexture",
     "TargetByName",
     "ToggleMouseMove",
-    "TutorialsEnabled",
     "UnitIsCivilian",
     "UnitIsPlusMob",
 ];
@@ -433,10 +426,11 @@ fn region_set_parent_relinks_the_draw_owner_and_leaves_anchors_alone() {
     );
 }
 
-/// FontString's `SetNonSpaceWrap`/`CanNonSpaceWrap`: on by default, the getter answers `1` or nil,
+/// FontString's `SetNonSpaceWrap`/`CanNonSpaceWrap`: off from the constructor's style `0x212`
+/// (`0x48530d`), whose bit `0x1000` the getter tests (`0x48e010`); the getter answers `1` or nil,
 /// and a bare `SetNonSpaceWrap()` turns it on.
 #[test]
-fn non_space_wrap_defaults_on_and_answers_one_or_nil() {
+fn non_space_wrap_defaults_off_and_answers_one_or_nil() {
     let s = crate::script::UiScript::new().unwrap();
     s.run(r#"f = CreateFrame("Frame", "NSF") fs = f:CreateFontString("NSFText", "ARTWORK")"#)
         .unwrap();
@@ -444,9 +438,11 @@ fn non_space_wrap_defaults_on_and_answers_one_or_nil() {
     assert_eq!(
         s.eval::<Option<i64>>("return NSFText:CanNonSpaceWrap()")
             .unwrap(),
-        Some(1),
-        "default on, answered as 1"
+        None,
+        "default off, answered as nil"
     );
+
+    s.run("NSFText:SetNonSpaceWrap(true)").unwrap();
     assert!(
         !s.eval::<bool>("return NSFText:CanNonSpaceWrap() == true")
             .unwrap(),
@@ -915,7 +911,7 @@ fn get_inventory_slot_info_folds_case_and_flags_only_the_ranged_slot() {
 #[test]
 fn every_region_map_method_is_callable_on_a_texture_and_a_fontstring() {
     /// All of them, `GetObjectType`/`IsObjectType` among them.
-    const REGION_MAP: [&str; 26] = crate::script::REGION_MAP_METHODS;
+    const REGION_MAP: [&str; 29] = crate::script::REGION_MAP_METHODS;
     let mut s = crate::script::UiScript::new().unwrap();
     s.set_screen_size(800.0, 600.0);
     s.run(
@@ -982,6 +978,17 @@ fn the_region_map_readers_answer_the_way_the_edges_do() {
         .eval("return RRPlate:GetLeft(), RRPlate:GetRight(), RRPlate:GetTop(), RRPlate:GetBottom()")
         .unwrap();
     assert_eq!((cx, cy), ((l + r) * 0.5, (t + b) * 0.5));
+    // GetRect (`0x49ce50`) is left, bottom, width, height, on a region and on its frame.
+    let rect: (f64, f64, f64, f64) = s.eval("return RRPlate:GetRect()").unwrap();
+    assert_eq!(rect, (l, b, r - l, t - b));
+    let frame: (f64, f64, f64, f64) = s.eval("return RRFrame:GetRect()").unwrap();
+    assert_eq!(frame, (100.0, 200.0, 200.0, 100.0));
+    assert_eq!(
+        s.eval::<i64>("return select('#', CreateFrame('Frame'):GetRect())")
+            .unwrap(),
+        0,
+        "an unresolved frame answers nothing"
+    );
 
     assert_eq!(s.eval::<i64>("return RRPlate:GetNumPoints()").unwrap(), 1);
     assert_eq!(

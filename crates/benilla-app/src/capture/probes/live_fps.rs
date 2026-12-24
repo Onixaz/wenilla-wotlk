@@ -52,7 +52,10 @@ impl Plugin for LiveFpsPlugin {
             occluded_now: false,
             occluded_frames: 0,
         })
-        .add_systems(Update, drive_live_fps);
+        .add_systems(
+            PostUpdate,
+            drive_live_fps.in_set(crate::game_loop::Probe::Read),
+        );
         WorldCensus::churn_counters(app);
         // The UI pass's material joins the engine's churn tally.
         WorldCensus::count_churn::<crate::ui_pass::UiQuadMaterial>(app, "uiquad");
@@ -115,8 +118,8 @@ type ScreenParams<'w, 's> = (
     Option<Res<'w, crate::perf::WgpuCensusShared>>,
     // Every camera, for `views=`: active views, each its own pass set.
     Query<'w, 's, &'static Camera>,
-    // The UI's live texture-identity runs (`ui_batches=`): one `Mesh2d` draw each in the 2D pass.
-    Query<'w, 's, (), With<crate::ui_pass::UiQuadBatch>>,
+    // The UI's live texture-identity runs (`ui_batches=`): one draw each in the custom 2D UI lane.
+    Option<Res<'w, crate::ui_pass_render::UiDrawFrame>>,
     // Every view-visible `Mesh3d` by lane (`vis_terrain/model/liquid/other=`); `drawn=` counts
     // model submeshes only, and terrain is one entity per ADT chunk.
     Query<
@@ -525,23 +528,6 @@ fn drive_live_fps(
                 .ribbons
                 .map(|(n, d)| format!(" ribbons={n} ribbons_drawn={d}"))
                 .unwrap_or_default();
-            let culled = match seen.cull.as_ref() {
-                Some(v) => format!(
-                    " cull_windows={} cull_frusta={} cull_tested={} cull_hidden={} \
-                     cull_unbounded={} cull_bodies={} cull_bodies_hidden={} \
-                     cull_liquid={} cull_liquid_hidden={}",
-                    v.windows,
-                    v.frusta,
-                    v.tested,
-                    v.hidden,
-                    v.unbounded,
-                    v.bodies,
-                    v.bodies_hidden,
-                    v.liquid,
-                    v.liquid_hidden
-                ),
-                None => String::new(),
-            };
             let rigs = palettes
                 .map(|p| {
                     let (s, b, ps, pb) = p.occupancy();
@@ -578,7 +564,7 @@ fn drive_live_fps(
                 seen.uv_anims,
                 seen.tint_anims,
                 cameras.iter().filter(|c| c.is_active).count(),
-                ui_batches.iter().count(),
+                ui_batches.as_ref().map_or(0, |f| f.run_count()),
                 vis = {
                     let mut n = [0usize; 4];
                     // Model parts in the transparent pass (M2 `Blend`), which never batch.
@@ -610,7 +596,7 @@ fn drive_live_fps(
                 stacked = seen.stacked_parts,
             );
             println!(
-                "FPS_PROBE scenario=live frames={} mean_ms={mean:.2} p50_ms={:.2} p95_ms={:.2} p99_ms={:.2} max_ms={:.2} fps={:.1} emitters={} active={} particles={} submeshes={} drawn={} streamed={} parked={} entities={}{rigs}{residency_line} px={}x{}{cpu}{sys}{present}{display}{gpu_line} occluded_frames={}{at_pin}{cam_pose}{gate}{sky}{ribbons}{culled}",
+                "FPS_PROBE scenario=live frames={} mean_ms={mean:.2} p50_ms={:.2} p95_ms={:.2} p99_ms={:.2} max_ms={:.2} fps={:.1} emitters={} active={} particles={} submeshes={} drawn={} streamed={} parked={} entities={}{rigs}{residency_line} px={}x{}{cpu}{sys}{present}{display}{gpu_line} occluded_frames={}{at_pin}{cam_pose}{gate}{sky}{ribbons}",
                 v.len(),
                 at(0.50),
                 at(0.95),

@@ -1,6 +1,6 @@
-//! Each held unit's threat list as the app keeps it from `SMSG_*THREAT*`, and its readers:
-//! `UnitThreatSituation` (`0x613a60`), `UnitDetailedThreatSituation` (`0x613b40`) and the unit
-//! tooltip's threat line. The lists are plain data; the app owns their updates.
+//! A held unit's threat list as the app keeps it from `SMSG_*THREAT*`, read through the live view
+//! at the call by `UnitThreatSituation` (`0x613a60`), `UnitDetailedThreatSituation` (`0x613b40`)
+//! and the unit tooltip's threat line. The lists are the app's; it fires their events.
 
 use std::collections::HashMap;
 
@@ -17,7 +17,8 @@ pub struct ThreatEntry {
     /// The server's value as sent, read signed.
     pub threat: i32,
     /// Within the list owner's melee range, `max(reachA + reachB + 4/3, 5)` (`0x4f5f40`) against
-    /// the squared distance, which scales the percent to pull (`0x737560`); the app measures it.
+    /// the squared distance, which scales the percent to pull (`0x737575`); the app measures it at
+    /// the read.
     pub in_melee: bool,
 }
 
@@ -79,42 +80,68 @@ impl ThreatList {
     }
 }
 
-/// Every held unit's list, by its guid; a unit that despawns takes its list with it.
+/// The threat colours by status (`0xad2d70`), RGB; each entry's alpha byte is 0xff.
+pub(crate) const THREAT_STATUS_COLORS: [u32; 5] =
+    [0xffffff, 0xb0b0b0, 0xffff77, 0xff9900, 0xff0000];
+
+/// `0x61a4f0`: the colour of a status, entry 1 for one past 4, each channel over 255.
+pub(crate) fn threat_status_color(status: u8) -> [f32; 4] {
+    let rgb = THREAT_STATUS_COLORS
+        .get(usize::from(status))
+        .copied()
+        .unwrap_or(THREAT_STATUS_COLORS[1]);
+    let channel = |shift: u32| ((rgb >> shift) & 0xff) as f32 / 255.0;
+    [channel(16), channel(8), channel(0), 1.0]
+}
+
+/// Every held unit's list, by its guid, as a test's view answers them.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ThreatView {
     pub lists: HashMap<u64, ThreatList>,
 }
 
-impl ThreatView {
-    /// `0x52a1a0` over `0x519d50`: the highest status `guid` holds on any list, where a 3 (tanking
-    /// with someone at or over it) outranks a 4 (tanking alone); 0 on none.
-    pub fn max_level(&self, guid: u64) -> u8 {
-        let mut level = 0;
-        for list in self.lists.values() {
-            if list.entry(guid).is_none() {
-                continue;
-            }
-            let status = list.calculate(guid).1.status;
-            if level <= 2 {
-                level = level.max(status);
-            } else if level == 4 && status == 3 {
-                level = 3;
-            }
+/// `0x52a1a0` over `0x519d50`: the highest status `guid` holds on `lists`, where a 3 (tanking
+/// with someone at or over it) outranks a 4 (tanking alone); 0 on none.
+pub fn max_threat_level<'a>(lists: impl IntoIterator<Item = &'a ThreatList>, guid: u64) -> u8 {
+    let mut level = 0;
+    for list in lists {
+        if list.entry(guid).is_none() {
+            continue;
         }
-        level
+        let status = list.calculate(guid).1.status;
+        if level <= 2 {
+            level = level.max(status);
+        } else if level == 4 && status == 3 {
+            level = 3;
+        }
+    }
+    level
+}
+
+impl ThreatView {
+    /// [`max_threat_level`] over every list.
+    pub fn max_level(&self, guid: u64) -> u8 {
+        max_threat_level(self.lists.values(), guid)
     }
 }
 
 impl super::UiScript {
-    /// Replace the threat lists; the app fires the threat events itself.
-    pub fn set_threat(&mut self, view: ThreatView) {
-        set_field!(self, threat, view);
-    }
-
     /// `IsThreatWarningEnabled`'s flag (`0x519df0`), which gates the tooltip's threat line, the
     /// threat tutorial and the overhead threat text.
     pub fn threat_warning_enabled(&self) -> bool {
         super::instance::threat_warning_enabled(&self.model_ref())
+    }
+
+    /// The overhead threat text's gates (`0x719226`-`0x719291`): the warning flag (`0xbd08c0`),
+    /// then `threatWorldText`'s integer value (`[cvar+0x30]`, an `atoi`; default 1).
+    pub fn threat_world_text_on(&self) -> bool {
+        let model = self.model_ref();
+        super::instance::threat_warning_enabled(&model)
+            && model
+                .cvars
+                .get("threatworldtext")
+                .map_or(1, |c| super::instance::atoi(&c.value))
+                != 0
     }
 }
 
@@ -122,11 +149,11 @@ impl super::UiScript {
 /// highest, `THREAT_TOOLTIP` filled with `trunc(percent - 0.5)`, and the colour of the status, 1
 /// for one past the table.
 pub(super) fn tooltip_line(model: &super::Model, mob: u64) -> Option<(i64, u8)> {
-    let me = model.unit_guids.player;
+    let me = model.player_guid();
     if me == 0 || !super::instance::threat_warning_enabled(model) {
         return None;
     }
-    let (ok, r) = model.threat.lists.get(&mob)?.calculate(me);
+    let (ok, r) = super::read_live(|l| l.threat_list(mob))??.calculate(me);
     ok.then(|| {
         let status = if r.status >= 5 { 1 } else { r.status };
         ((r.percent - 0.5) as i64, status)

@@ -4,7 +4,6 @@
 use benilla_formats::{ModelBlend, WmoBatchClass};
 use bevy::asset::AssetId;
 use bevy::mesh::MeshTag;
-use bevy::pbr::ExtendedMaterial;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Buffer, Face};
 
@@ -16,8 +15,11 @@ pub mod park;
 mod sort;
 mod visibility;
 
-pub use batch::{BatchVariants, EntityUvLane, M2BatchMaterials, ModelMaterials, SkyboxBatch};
-pub use sort::{M2BatchSort, SortOrigin};
+pub use batch::{
+    BatchVariants, EntityUvLane, M2BatchMaterials, ModelMaterials, OffWorldBatch, SkyboxBatch,
+};
+pub use sort::{EffectKind, EffectSort, M2BatchSort, SortOrigin};
+pub use visibility::is_partial_alpha;
 
 /// Yards of transparent sort bias per authored batch step: a model's coplanar batches tie on one
 /// mesh centre, and the reference keeps their authored order inside the instance's sort key. Under
@@ -280,7 +282,7 @@ pub fn model_material(
     };
     let handle = lazy::defer(
         materials,
-        ExtendedMaterial {
+        WowModelMaterial {
             base,
             extension: WowModelExt {
                 // x, y, w are the clutter fade (0 here); z packs the markers `specialize` keys on.
@@ -293,7 +295,8 @@ pub fn model_material(
                     // (DST_COLOR, ZERO) and 8 Mod2x (DST_COLOR, SRC_COLOR), exact because the
                     // framebuffer holds gamma as in the reference, 10 twin cutout (the source
                     // alpha-tests: 224/255 on the unfaded alpha; an Opaque source has no test), 12
-                    // env map, 13 sky depth.
+                    // env map, 13 sky depth, 15 opaque fade (a faded single-stage Opaque batch
+                    // takes its alpha from the primary colour alone, `0x836600`).
                     f32::from(
                         u16::from(no_depth_write)
                             | (u16::from(no_depth_test) << 1)
@@ -308,7 +311,13 @@ pub fn model_material(
                             | (u16::from(blend == ModelBlend::Mod2x) << 8)
                             | (u16::from(fade_variant && source_cutout) * TWIN_CUTOUT_MARKER)
                             | (u16::from(env_map) * ENV_MAP_MARKER)
-                            | (u16::from(sky_depth) * SKY_DEPTH_MARKER),
+                            | (u16::from(sky_depth) * SKY_DEPTH_MARKER)
+                            | (u16::from(opaque_fade_marker(
+                                blend,
+                                fade_variant,
+                                is_additive,
+                                stage2.is_some(),
+                            )) * OPAQUE_FADE_MARKER),
                     ),
                     0.0,
                 ),
@@ -420,18 +429,54 @@ pub(crate) const ENV_MAP_MARKER: u16 = 1 << 12;
 /// vertex with no raster bias; a `WowModelKey` axis, so every other draw keeps its real depth.
 pub(crate) const SKY_DEPTH_MARKER: u16 = 1 << 13;
 
-/// [`BATCH_ORDER_SORT_EPS`] for the WMO skybox lane: at the −6e4 rung the f32 ulp is 0.0039, so
-/// 1e-3 would round away; this step is 4 ulps. Every skybox batch pair ties, being eye-anchored.
-pub(crate) const SKYBOX_ORDER_EPS: f32 = 0.015625;
+/// `clutter_fade.z` marker bit 15: a single-stage `ModelBlend::Opaque` fade twin. Blend 0 forces
+/// stage 0 to op 0 (`0x836980`), whose program samples only the texture's rgb and passes the
+/// primary alpha (`0x836600`, alpha-op table `0xaf59e8`); faded, the batch blends as Alpha
+/// (`0x81fe90`, table `0xa453b0`), so the fragment outputs `obj_fade` alone. Fragment-only, not a
+/// `WowModelKey` axis.
+pub(crate) const OPAQUE_FADE_MARKER: u16 = 1 << 15;
 
-/// The skybox band's ceiling: with [`FAR_KEY_PULL`] every batch lands on one pipeline-key integer.
-/// It ties past index 57; the largest skybox, `CavernsOfTimeSky.m2`, has 21 batches.
-pub(crate) const SKYBOX_ORDER_CAP: f32 = 0.9;
+/// Whether a material carries [`OPAQUE_FADE_MARKER`]: single-stage `ModelBlend::Opaque` fade twin,
+/// not additive, with no two-stage combiner.
+#[inline]
+pub(crate) fn opaque_fade_marker(
+    blend: ModelBlend,
+    fade_variant: bool,
+    is_additive: bool,
+    has_combiner: bool,
+) -> bool {
+    blend == ModelBlend::Opaque && fade_variant && !is_additive && !has_combiner
+}
 
-/// A batch's slot in the skybox band: the rung, pulled onto one pipeline key, plus its order.
-fn skybox_sort_bias(batch_order: u16) -> f32 {
-    crate::sky_order::WMO_SKYBOX_BIAS - FAR_KEY_PULL
-        + (f32::from(batch_order) * SKYBOX_ORDER_EPS).min(SKYBOX_ORDER_CAP)
+/// [`BATCH_ORDER_SORT_EPS`] for the skybox lane: one f32 ulp at the −6e4 rung (2⁻⁸), since 1e-3
+/// would round away there. Every sky batch shares the camera's translation (the bones are baked into
+/// the mesh), so the sort adds one view-z to every bias and adjacent steps never tie or swap.
+pub(crate) const SKYBOX_ORDER_EPS: f32 = 0.003_906_25;
+
+/// The skybox band's ceiling within a rung: with [`FAR_KEY_PULL`] every batch of a rung lands on
+/// one pipeline-key integer. It ties past index 250; the largest sky, `ShadowmoonIllidan.m2`, has
+/// 143 batches.
+pub(crate) const SKYBOX_ORDER_CAP: f32 = 0.98;
+
+/// The batch-order field's stride per sky rung ([`skybox_order`]): above any sky's batch count.
+pub(crate) const SKYBOX_RUNG_STRIDE: u16 = 256;
+
+/// A sky batch's order key: the draw rung (blend slot 0 to 2, then the override sky,
+/// [`crate::skybox::SKY_RUNGS`]) and the authored batch order + 1, in one `u16` so the material
+/// cache keys rungs apart.
+pub fn skybox_order(rung: usize, batch_order: u16) -> u16 {
+    let rung = u16::try_from(rung).unwrap_or(u16::MAX / SKYBOX_RUNG_STRIDE);
+    rung.saturating_mul(SKYBOX_RUNG_STRIDE)
+        .saturating_add(batch_order.min(SKYBOX_RUNG_STRIDE - 1))
+}
+
+/// A batch's slot in the skybox band: its rung's pipeline-key integer plus its batch order, so each
+/// sky draws whole before the next, as the sky render does (`0x7f09b0`).
+fn skybox_sort_bias(order: u16) -> f32 {
+    let rung = f32::from(order / SKYBOX_RUNG_STRIDE);
+    let batch = order % SKYBOX_RUNG_STRIDE;
+    crate::sky_order::WMO_SKYBOX_BIAS + rung - FAR_KEY_PULL
+        + (f32::from(batch) * SKYBOX_ORDER_EPS).min(SKYBOX_ORDER_CAP)
 }
 
 /// The depth-prime twin's sort bias in yards (negative draws earlier), past the spread of one
@@ -502,7 +547,7 @@ pub fn zfill_material(
     };
     let handle = lazy::defer(
         materials,
-        ExtendedMaterial {
+        WowModelMaterial {
             base,
             extension: WowModelExt {
                 clutter_fade: Vec4::new(
@@ -788,8 +833,47 @@ type PartItem<'a> = (
     bool,
 );
 
-/// Classify one batch. `used` collects the live near identities for the twin GC's mark; the
-/// reactive path passes `None`.
+/// Gives each parked batch the model walk left to the draws its mesh for this frame's fill, the draw
+/// reading the flag and the alpha as it draws (`0x821c7f`, `0x821ea3`-`0x821efd`), on the side of
+/// the water it stands on, which [`classify_water_side`] passes over while it is parked.
+#[allow(clippy::type_complexity)] // `PartItem`'s query
+pub(crate) fn take_up_shown(
+    mut shown: ResMut<crate::scene_draw::ShownParts>,
+    interleave: crate::particles::WaterInterleave,
+    clips: Res<crate::straddle::WaterClips>,
+    mut twins: ResMut<FarSideTwins>,
+    mut materials: ResMut<Assets<WowModelMaterial>>,
+    mut commands: Commands,
+    mut parts: Query<
+        (
+            Entity,
+            &GlobalTransform,
+            Option<&bevy::camera::visibility::RenderLayers>,
+            &mut MeshMaterial3d<WowModelMaterial>,
+            Has<crate::model_fade::DoodadFade>,
+            Has<FarSideOfWater>,
+            Option<&MeshTag>,
+            Has<crate::straddle::StraddlesWater>,
+        ),
+        Without<crate::straddle::StraddleTwinOf>,
+    >,
+) {
+    for batch in shown.unparked() {
+        if let Ok(item) = parts.get_mut(batch) {
+            classify_part(
+                &interleave,
+                &clips,
+                &mut twins,
+                &mut materials,
+                &mut commands,
+                None,
+                item,
+            );
+        }
+        commands.entity(batch).queue_silenced(park::take_up_mesh);
+    }
+}
+
 /// The billboard cards [`classify_water_side`] re-classifies: a card moves with its owner
 /// (`BillboardCard::re_place`, a card write) or along its own translation track; its scale pulse
 /// changes the transform without moving it, and re-classifies nothing.
@@ -835,6 +919,8 @@ impl CardMoves<'_, '_> {
     }
 }
 
+/// Classify one batch. `used` collects the live near identities for the twin GC's mark; the
+/// reactive path passes `None`.
 fn classify_part(
     interleave: &crate::particles::WaterInterleave,
     clips: &crate::straddle::WaterClips,
@@ -979,21 +1065,39 @@ pub fn replace_fog_policy(z: f32, policy: benilla_formats::FogPolicy) -> f32 {
 /// The model-render lane's registrations.
 pub fn plugin(app: &mut App) {
     sort::plugin(app);
-    // Before `ModelVisSet`, so the authority's pick sees this frame's side, and after the fade
-    // resolve. The self feather is unordered: it composes the same marker and can lag one frame
-    // as the eye crosses the surface.
-    app.init_resource::<FarSideTwins>().add_systems(
-        Update,
-        classify_water_side
-            .after(crate::liquid::SubmersionVerdict)
-            .after(crate::model_fade::apply_render_fade)
-            .before(crate::model_render::ModelVisSet),
+    app.init_resource::<crate::scene_draw::ShownParts>();
+    app.init_resource::<crate::ext_shadow::EntityCasts>();
+    // The scene render's animate (`0x821a20` at `0x79ac13`): before the visibility authority, so
+    // its pick sees this frame's side, after the fade resolve, and after the batch's sampled
+    // colour alpha so the authority skips on this frame's composed product (`0x821ea3`-`0x821efd`).
+    // The self feather composes the same marker and can lag one frame as the eye crosses the
+    // surface; the liquid verdict is decided in the world update ahead of it.
+    app.configure_sets(
+        PostUpdate,
+        ModelVisSet
+            .in_set(crate::schedule::ModelAlphaSet)
+            .after(crate::schedule::ModelAlphaComposeSet),
+    )
+    .configure_sets(
+        PostUpdate,
+        crate::schedule::ModelAlphaComposeSet
+            .in_set(crate::schedule::ModelAlphaSet)
+            .after(crate::doodad_anim::sample_mat_anim),
     );
-    // The model-`Visibility` authority, the one writer, after the portal PVS it reads.
+    app.init_resource::<FarSideTwins>().add_systems(
+        PostUpdate,
+        classify_water_side
+            .in_set(crate::schedule::ModelAlphaSet)
+            .after(crate::schedule::ModelAlphaComposeSet)
+            .before(ModelVisSet),
+    );
+    // The model-`Visibility` authority, the one writer, after the batch-alpha writers: it skips
+    // a batch below the reference's full-alpha floor (`0x821ef0`-`0x821efd`); the portal PVS it
+    // reads is decided in the world update ahead of the scene.
     app.add_systems(
-        Update,
-        visibility::apply_model_visibility
-            .after(crate::wmo_portal::WmoPvsSet)
+        PostUpdate,
+        (visibility::apply_model_visibility, take_up_shown)
+            .chain()
             .in_set(ModelVisSet),
     );
     // `WOW_VIS_TRACE=<label>` traces one model's placements.
@@ -1001,23 +1105,48 @@ pub fn plugin(app: &mut App) {
         app.insert_resource(trace);
     }
     app.add_systems(
-        Update,
-        visibility::trace_model_visibility.after(ModelVisSet),
+        PostUpdate,
+        visibility::trace_model_visibility
+            // An instrument with no 12340 counterpart, with the render that reads the cull.
+            .in_set(crate::schedule::WorldWork::Render)
+            .before(crate::scene_draw::ViewFill),
     );
     // The material dedup cache and its evictors: by distance, and whole on a cross-map transition.
-    app.init_resource::<ModelMaterials>()
-        .add_systems(Update, (scope_model_materials, evict_model_materials));
-    // A material becomes an asset the frame something visible binds it: before the store
-    // publishes its queued `Added` event and before `VisibilityPropagate` clears what it reads.
+    app.init_resource::<ModelMaterials>().add_systems(
+        Update,
+        // A cache's upkeep, no 12340 counterpart: the whole-map drop, then the distance sweep.
+        (evict_model_materials, scope_model_materials)
+            .chain()
+            .in_set(crate::schedule::WorldWork::Update),
+    );
+    // A material becomes an asset the frame something visible binds it, after the scene animate's
+    // batch-alpha writers that can move a part onto its blend twin (`ModelAlphaSet`): before the
+    // store publishes its queued `Added` event and before the views' fill moves what it
+    // reads, so a twin first bound in the animate draws on that frame.
     app.add_systems(
         PostUpdate,
         lazy::realize_bound
+            // Model streaming, no 12340 counterpart: the realized material is the one the
+            // scene's draws bind.
+            .in_set(crate::schedule::WorldWork::Scene)
+            .after(crate::schedule::ModelAlphaSet)
             .before(bevy::asset::AssetEventSystems)
-            .before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
+            .before(crate::scene_draw::ViewFill),
     );
-    // A long-hidden streamed part puts its `Mesh3d` down, on last frame's propagated verdict.
+    // A long-hidden streamed part puts its `Mesh3d` down, and one its body's cull keeps again takes
+    // it up for this frame's walk and draw.
     if park::enabled() {
-        app.add_systems(Update, park::park_hidden_parts.after(ModelVisSet));
+        app.add_systems(
+            PostUpdate,
+            park::park_hidden_parts
+                // Between the scene's culls, which the time advance follows, and the animate's
+                // batch walk (`0x81c9c0` at `0x79ac08`, `0x821a20` at `0x79ac13`).
+                .in_set(crate::schedule::WorldWork::Scene)
+                .after(crate::schedule::SceneModels)
+                .after(bevy::app::AnimationSystems)
+                .before(crate::schedule::ModelAlphaSet)
+                .before(crate::doodad_anim::sample_mat_anim),
+        );
     }
 }
 
@@ -1080,9 +1209,36 @@ pub struct ForcedProjection;
 
 /// A spawned model submesh's subsystem and blend layer, which the panel toggles on.
 #[derive(Component, Clone, Copy)]
+#[require(crate::scene_list::SceneKept)]
+#[component(on_add = crate::scene_draw::part_lands)]
 pub struct ModelPart {
     pub kind: ModelKind,
     pub blend: ModelBlend,
+}
+
+/// A base model's batch, not an attached model's: its unit root and the model flag `0x4000` the
+/// unit pre-animate copies `UNIT_FIELD_FLAGS_2` bit `0x2` into (`0x73e3e1`-`0x73e3fe`), which the
+/// scene's draw walk tests to skip the model's batches (`0x821c7f`-`0x821c86`).
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BaseModelPart {
+    /// The unit root whose `UNIT_FIELD_FLAGS_2` drives the flag.
+    pub unit: Entity,
+    /// The model flag `0x4000`: the visibility authority skips the batch.
+    pub hidden: bool,
+}
+
+/// The unit visibility check's result (`0x730f30`): the base model's flag `0x4000` is set and no
+/// attached model shows (`0x730fa4`-`0x730fd9`), keeping the unit out of the model list
+/// (`0x4f8d57`-`0x4f8e32`, the hit test) and its base model out of the particle list
+/// (`0x4f8e7e`-`0x4f8e8c`, `0x828f05`). With a mount model the handoff writes the world model's
+/// bits from that result (`0x731027`-`0x731082`) and clears hidden (`0x73106a`, `0x731085`).
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[component(storage = "SparseSet")]
+pub struct UnitModelHidden {
+    /// Out of the model list (`0x4f8d57`-`0x4f8e32`).
+    pub hidden: bool,
+    /// The world model's particle-list bit is clear (`0x828f05`).
+    pub particles_off: bool,
 }
 
 /// Why the streamer left this submesh on the entity path, one static label per batch for the
@@ -1092,7 +1248,8 @@ pub struct ModelPart {
 #[component(storage = "SparseSet")]
 pub struct EntityPathWhy(pub &'static str);
 
-/// The model-`Visibility` authority's set; the first-person self hide runs after it and wins.
+/// The model-`Visibility` authority's set: the batch-alpha writers compose before it, and it
+/// skips a batch below the reference's full-alpha floor (`0x821ef0`-`0x821efd`).
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ModelVisSet;
 
@@ -1185,29 +1342,40 @@ mod tests {
     }
 
     #[test]
-    fn the_skybox_band_orders_its_batches_on_one_pipeline_key() {
-        // `CavernsOfTimeSky.m2` is 21 batches; `order` is the index + 1.
-        let band: Vec<f32> = (0..=21).map(super::skybox_sort_bias).collect();
+    fn the_skybox_band_orders_its_batches_on_one_pipeline_key_per_rung() {
+        // `ShadowmoonIllidan.m2` is 143 batches, the largest sky; `order` is the index + 1.
+        let rung_band = |rung: usize| -> Vec<f32> {
+            (0..=143u16)
+                .map(|b| super::skybox_sort_bias(super::skybox_order(rung, b)))
+                .collect()
+        };
 
-        // 1. Strictly increasing: at −6e4 the ordinary 1e-3 eps would round onto one f32.
-        for pair in band.windows(2) {
-            assert!(
-                pair[1] > pair[0],
-                "skybox batch order does not resolve at the rung's magnitude: {pair:?} — \
-                 SKYBOX_ORDER_EPS is under the f32 ulp there"
-            );
+        for rung in 0..crate::skybox::SKY_RUNGS {
+            let band = rung_band(rung);
+            // 1. Strictly increasing: at −6e4 the ordinary 1e-3 eps would round onto one f32.
+            for pair in band.windows(2) {
+                assert!(
+                    pair[1] > pair[0],
+                    "rung {rung}: skybox batch order does not resolve at the rung's magnitude: \
+                     {pair:?} — SKYBOX_ORDER_EPS is under the f32 ulp there"
+                );
+            }
+            // 2. One pipeline key per rung (`depth_bias as i32` is a key axis), for any batch
+            //    order: the cap holds it.
+            let key = band[0] as i32;
+            for order in [0u16, 1, 21, 143, 250, 255, 1000, u16::MAX] {
+                assert_eq!(
+                    super::skybox_sort_bias(super::skybox_order(rung, order)) as i32,
+                    key,
+                    "rung {rung}, batch order {order} mints a second skybox pipeline"
+                );
+            }
         }
-
-        // 2. One pipeline key for the whole band (`depth_bias as i32` is a key axis), for any
-        //    u16 order: the cap holds it.
-        let key = band[0] as i32;
-        for order in [0u16, 1, 21, 57, 58, 1000, u16::MAX] {
-            assert_eq!(
-                super::skybox_sort_bias(order) as i32,
-                key,
-                "batch order {order} mints a second skybox pipeline"
-            );
+        // The sky render's order (`0x7f09b0`): every batch of a rung before any of the next.
+        for rung in 1..crate::skybox::SKY_RUNGS {
+            assert!(rung_band(rung)[0] > *rung_band(rung - 1).last().unwrap());
         }
+        let band = rung_band(crate::skybox::SKY_RUNGS - 1);
 
         // 3. Under every world transparent, even with the skybox's shell radius (~94 yd for
         //    Caverns of Time) on its rung and a world draw at the far plane.
@@ -1305,8 +1473,38 @@ mod tests {
             src,
             "every other marker preserved"
         );
-        // The marker word stays f32-exact with every bit up to `FAR_SIDE_MARKER` set.
-        let all = src | super::FAR_SIDE_MARKER | 0x0f;
+        // The marker word stays f32-exact with every bit up to `OPAQUE_FADE_MARKER` set.
+        let all = src | super::FAR_SIDE_MARKER | super::OPAQUE_FADE_MARKER | 0x0f;
         assert_eq!(f32::from(all) as u16, all);
+        assert_eq!(
+            super::replace_fog_policy(f32::from(all), benilla_formats::FogPolicy::Off) as u16
+                & super::OPAQUE_FADE_MARKER,
+            super::OPAQUE_FADE_MARKER,
+            "relighting for off-world booths preserves OPAQUE_FADE_MARKER"
+        );
+    }
+
+    /// Only a single-stage `ModelBlend::Opaque` fade twin carries the marker (`0x836600`): a steady
+    /// batch is opaque anyway, a combiner resolves its own alpha, and AlphaTest and Blend keep
+    /// `tex0.a × fade` (`Combiners_Mod`). The shader tests the same bit.
+    #[test]
+    fn opaque_fade_marker_marks_only_single_stage_opaque_fade_twins() {
+        use super::{opaque_fade_marker, ModelBlend, OPAQUE_FADE_MARKER};
+        assert!(opaque_fade_marker(ModelBlend::Opaque, true, false, false));
+        assert!(!opaque_fade_marker(ModelBlend::Opaque, false, false, false));
+        assert!(!opaque_fade_marker(ModelBlend::Opaque, true, false, true));
+        assert!(!opaque_fade_marker(
+            ModelBlend::AlphaTest,
+            true,
+            false,
+            false
+        ));
+        assert!(!opaque_fade_marker(ModelBlend::Blend, true, false, false));
+        let shader = include_str!("../../benilla-assets/src/shaders/wow_model.wgsl");
+        let literal = format!("u32(m.clutter_fade.z) & {}u", OPAQUE_FADE_MARKER);
+        assert!(
+            shader.contains(&literal),
+            "wow_model.wgsl must test the marker as `{literal}`"
+        );
     }
 }

@@ -39,15 +39,11 @@ impl AimRec {
 }
 
 impl super::super::UiScript {
-    /// `s_vehicleAimNormPower`, the launch power the trajectory reads.
+    /// The launch power as a fixture's verbs set it, where no view is lent.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn vehicle_aim_norm_power(&self) -> f32 {
-        self.model_ref().vehicle_aim_power
+        self.model_ref().vehicles.aim_power
     }
-}
-
-fn model_of(lua: &Lua) -> mlua::AppDataRef<'_, super::super::ModelCell> {
-    lua.app_data_ref::<super::super::ModelCell>()
-        .expect("model app_data")
 }
 
 /// The number at `v`, `lua_isnumber`'s way, or `None`.
@@ -66,6 +62,18 @@ fn norm_angle(aim: &AimUnit) -> f32 {
     }
 }
 
+/// `VehicleAimSetNormPower`'s write (`0x5f9f37`): through the lent view, else a fixture's.
+fn set_power(lua: &Lua, power: f32) {
+    if super::super::write_live(|l| l.set_vehicle_aim_power(power)) == Some(true) {
+        return;
+    }
+    #[cfg(any(test, feature = "fixtures"))]
+    {
+        super::super::model_mut_of(lua).vehicles.aim_power = power;
+    }
+    let _ = lua;
+}
+
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     let g = lua.globals();
     for (name, bit) in [
@@ -75,8 +83,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         g.set(
             name,
             lua.create_function(move |lua, ()| {
-                let model = model_of(lua);
-                let rec = model.vehicles.aim.and_then(|a| a.rec);
+                let rec = super::read_in(lua, |v| v.aim().and_then(|a| a.rec));
                 Ok(super::super::binding_abi::flag(
                     rec.is_some_and(|r| r.flags & bit != 0),
                 ))
@@ -87,7 +94,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "VehicleAimGetAngle",
         lua.create_function(|lua, ()| {
             Ok(f64::from(
-                model_of(lua).vehicles.aim.map_or(0.0, |a| a.pitch),
+                super::read_in(lua, |v| v.aim()).map_or(0.0, |a| a.pitch),
             ))
         })?,
     )?;
@@ -95,7 +102,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "VehicleAimGetNormAngle",
         lua.create_function(|lua, ()| {
             Ok(f64::from(
-                model_of(lua).vehicles.aim.map_or(0.0, |a| norm_angle(&a)),
+                super::read_in(lua, |v| v.aim()).map_or(0.0, |a| norm_angle(&a)),
             ))
         })?,
     )?;
@@ -104,14 +111,16 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "VehicleAimRequestAngle",
         lua.create_function(|lua, angle: Value| {
             let angle = number(lua, angle)?;
-            let mut model = super::super::model_mut_of(lua);
-            let mover = model.vehicles.mover_aim;
+            let mover = super::read_in(lua, |v| v.mover_aim());
             if let (Some(m), Some(angle)) = (mover, angle) {
                 if m.rec.is_some_and(|r| r.flags & 0x400 != 0) {
-                    model.vehicle_requests.push(VehicleRequest::Pitch {
-                        unit: m.guid,
-                        pitch: angle as f32,
-                    });
+                    super::request(
+                        lua,
+                        VehicleRequest::Pitch {
+                            unit: m.guid,
+                            pitch: angle as f32,
+                        },
+                    );
                 }
             }
             Ok(())
@@ -122,8 +131,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "VehicleAimRequestNormAngle",
         lua.create_function(|lua, norm: Value| {
             let norm = number(lua, norm)?;
-            let mut model = super::super::model_mut_of(lua);
-            let Some(aim) = model.vehicles.aim else {
+            let Some(aim) = super::read_in(lua, |v| v.aim()) else {
                 return Ok(());
             };
             let Some(rec) = aim.rec.filter(|r| r.flags & 0x400 != 0) else {
@@ -131,10 +139,13 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             };
             if let Some(norm) = norm {
                 let (min, max) = rec.limits();
-                model.vehicle_requests.push(VehicleRequest::Pitch {
-                    unit: aim.guid,
-                    pitch: (norm * f64::from(max - min) + f64::from(min)) as f32,
-                });
+                super::request(
+                    lua,
+                    VehicleRequest::Pitch {
+                        unit: aim.guid,
+                        pitch: (norm * f64::from(max - min) + f64::from(min)) as f32,
+                    },
+                );
             }
             Ok(())
         })?,
@@ -145,47 +156,50 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             name,
             lua.create_function(move |lua, delta: Value| {
                 let delta = number(lua, delta)?.unwrap_or(0.1);
-                super::super::model_mut_of(lua)
-                    .vehicle_requests
-                    .push(VehicleRequest::AimChange((sign * delta) as f32));
+                super::request(lua, VehicleRequest::AimChange((sign * delta) as f32));
                 Ok(())
             })?,
         )?;
     }
+    // The pitch keys' functions are these four under their own names too (`0x5fc8e0`,
+    // `0x5fc570`, `0x5fc920`, `0x5fc5c0`), so `PITCHUP` and `PITCHDOWN` drive the same bits.
     for (name, up, held) in [
         ("VehicleAimUpStart", true, true),
         ("VehicleAimUpStop", true, false),
         ("VehicleAimDownStart", false, true),
         ("VehicleAimDownStop", false, false),
+        ("PitchUpStart", true, true),
+        ("PitchUpStop", true, false),
+        ("PitchDownStart", false, true),
+        ("PitchDownStop", false, false),
     ] {
         g.set(
             name,
             lua.create_function(move |lua, ()| {
-                super::super::model_mut_of(lua)
-                    .vehicle_requests
-                    .push(VehicleRequest::PitchKey { up, held });
+                super::request(lua, VehicleRequest::PitchKey { up, held });
                 Ok(())
             })?,
         )?;
     }
     g.set(
         "VehicleAimGetNormPower",
-        lua.create_function(|lua, ()| Ok(f64::from(model_of(lua).vehicle_aim_power)))?,
+        lua.create_function(|lua, ()| Ok(f64::from(super::read_in(lua, |v| v.aim_power()))))?,
     )?;
-    // `VehicleAimSetNormPower(power)`: with an aim unit, clamped to 0..1.
+    // `VehicleAimSetNormPower(power)`: with an aim unit, clamped to 0..1 (`0x5f9f10`).
     g.set(
         "VehicleAimSetNormPower",
         lua.create_function(|lua, power: Value| {
             let power = number(lua, power)?;
-            let mut model = super::super::model_mut_of(lua);
-            if let (Some(_), Some(p)) = (model.vehicles.aim, power) {
-                model.vehicle_aim_power = if p < 0.0 {
+            let aims = super::read_in(lua, |v| v.aim().is_some());
+            if let (true, Some(p)) = (aims, power) {
+                let p = if p < 0.0 {
                     0.0
                 } else if p >= 1.0 {
                     1.0
                 } else {
                     p as f32
                 };
+                set_power(lua, p);
             }
             Ok(())
         })?,

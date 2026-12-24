@@ -2,7 +2,6 @@
 //!
 //! Based on github.com/keplerproject/lua-compat-5.3
 
-use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_void};
 use std::{mem, ptr};
 
@@ -70,60 +69,10 @@ unsafe fn compat53_checkmode(
     LUA_OK
 }
 
-unsafe fn compat53_findfield(L: *mut lua_State, objidx: c_int, level: c_int) -> c_int {
-    if level == 0 || lua_istable(L, -1) == 0 {
-        return 0; // not found
-    }
-
-    lua_pushnil(L); // start 'next' loop
-    while lua_next(L, -2) != 0 {
-        // for each pair in table
-        if lua_type(L, -2) == LUA_TSTRING {
-            // ignore non-string keys
-            if lua_rawequal(L, objidx, -1) != 0 {
-                // found object?
-                lua_pop(L, 1); // remove value (but keep name)
-                return 1;
-            } else if compat53_findfield(L, objidx, level - 1) != 0 {
-                // stack: lib_name, lib_table, field_name (top)
-                lua_pushliteral(L, c"."); // place '.' between the two names
-                lua_replace(L, -3); // (in the slot occupied by table)
-                lua_concat(L, 3); // lib_name.field_name
-                return 1;
-            }
-        }
-        lua_pop(L, 1); // remove value
-    }
-    0 // not found
-}
-
-unsafe fn compat53_pushglobalfuncname(L: *mut lua_State, L1: *mut lua_State, ar: *mut lua_Debug) -> c_int {
-    let top = lua_gettop(L);
-    lua_getinfo(L1, cstr!("f"), ar); // push function
-    lua_xmove(L1, L, 1); // and move onto L
-    lua_pushvalue(L, LUA_GLOBALSINDEX);
-    luaL_checkstack(L, 6, cstr!("not enough stack")); // slots for 'findfield'
-    if compat53_findfield(L, top + 1, 2) != 0 {
-        let name = lua_tostring(L, -1);
-        if CStr::from_ptr(name).to_bytes().starts_with(b"_G.") {
-            lua_pushstring(L, name.add(3)); // push name without prefix
-            lua_remove(L, -2); // remove original name
-        }
-        lua_copy(L, -1, top + 1); // move name to proper place
-        lua_settop(L, top + 1); // remove pushed values
-        1
-    } else {
-        lua_settop(L, top); // remove function and global table
-        0
-    }
-}
-
-unsafe fn compat53_pushfuncname(L: *mut lua_State, L1: *mut lua_State, ar: *mut lua_Debug) {
-    // try first a global name
-    if compat53_pushglobalfuncname(L, L1, ar) != 0 {
-        lua_pushfstring(L, cstr!("function '%s'"), lua_tostring(L, -1));
-        lua_remove(L, -2); // remove name
-    } else if *(*ar).namewhat != b'\0' as c_char {
+unsafe fn compat53_pushfuncname(L: *mut lua_State, _L1: *mut lua_State, ar: *mut lua_Debug) {
+    // benilla: no search of the globals two tables deep for the frame's function, run for every
+    // frame of each Rust function's error (`third_party/mlua-sys/BENILLA.md`).
+    if *(*ar).namewhat != b'\0' as c_char {
         // use name from code
         lua_pushfstring(L, cstr!("%s '%s'"), (*ar).namewhat, (*ar).name);
     } else if *(*ar).what == b'm' as c_char {

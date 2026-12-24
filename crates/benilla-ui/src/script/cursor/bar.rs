@@ -1,50 +1,84 @@
 //! The action-bar cursor verbs. The bar is client-authoritative: placing onto an occupied slot hops
-//! the displaced action onto the cursor (`PlaceAction`). `model.actions` is an optimistic mirror of
-//! the app's table; each change queues one `CMSG_SET_ACTION_BUTTON`, so a drag-swap is two sends.
+//! the displaced action onto the cursor (`PlaceAction`). Each write goes to the app's bar inside
+//! the call, which stores and sends it (one `CMSG_SET_ACTION_BUTTON`, so a drag-swap is two sends),
+//! and the verb signals `ACTIONBAR_SLOT_CHANGED` for each slot it wrote before it returns.
 
 use mlua::Lua;
 
 use crate::script::action::{ACTION_KIND_ITEM, ACTION_KIND_MACRO, ACTION_KIND_SPELL};
-use crate::script::{ActionSlot, Model};
+use crate::script::action_slots::{self, Word};
+use crate::script::ui_errors::Line;
 
-use super::{queue_cursor_update, CursorAction, CursorPayload};
+use super::{clear_cursor, set_cursor, CursorAction, CursorPayload};
 
 /// The passive-spell refusal's error, errorId `0x9e`: entry of the table (stride `0x14`) names this
 /// key.
 const PASSIVE_ON_BAR_ERROR: &str = "ERR_PASSIVE_ABILITY";
 
-/// The `CMSG_SET_ACTION_BUTTON` slot word.
-fn pack(kind: u8, action: u32) -> u32 {
-    (u32::from(kind) << 24) | (action & 0x00FF_FFFF)
-}
+/// The temporary bar's Lua actions, which a pickup leaves alone (`0x5abe9d`).
+const TEMP_BAR: std::ops::RangeInclusive<u32> = 121..=132;
 
-/// `PickupAction(id)`, the slot's shift-click and drag start (`ActionBarFrame.xml:12-38`). With a
-/// payload held it places instead; a pickup also clears the slot on the wire at once. Returns
-/// whether to repaint.
-pub(super) fn pickup_action(model: &mut Model, id: u32) -> bool {
-    if model.cursor.is_some() {
-        return place_action(model, id);
+/// `PickupAction(id)` (`0x5abe70`), the slot's shift-click and drag start
+/// (`ActionBarFrame.xml:12-38`). With a spell, an item, a macro or a set held it places instead
+/// (`0x5abeae`-`0x5abeec`); else the slot's action goes onto the cursor through its setter, which
+/// clears whatever else was held, and then the slot is removed, sent and signalled (`0x5abf44`),
+/// which a locked bar refuses while the cursor keeps the action. The temporary bar's slots are
+/// refused. Returns whether to repaint; each slot written is pushed to `changed`; a place's
+/// refusal is handed back as [`place_action`]'s.
+pub(super) fn pickup_action(
+    model: &mut crate::script::ModelGuard<'_>,
+    id: u32,
+    changed: &mut Vec<u32>,
+) -> Result<bool, Line> {
+    if TEMP_BAR.contains(&id) {
+        return Ok(false);
     }
-    let Some(slot) = model.actions.get(&id) else {
-        return false;
+    if places(&model.cursor) {
+        return place_action(model, id, changed);
+    }
+    let Some(slot) = action_slots::word(model, id) else {
+        return Ok(false);
     };
     let payload = CursorAction {
         src_slot: id,
         kind: slot.kind,
         action: slot.action,
-        texture: slot.texture.clone(),
+        texture: action_slots::texture(model, id, &|_| None),
     };
-    model.actions.remove(&id);
-    model.cursor = Some(CursorPayload::Action(payload));
-    model.action_sets.push((id, 0));
-    queue_cursor_update(model);
-    true
+    set_cursor(model, CursorPayload::Action(payload));
+    if action_slots::write(model, id, None, None) {
+        changed.push(id);
+    }
+    Ok(true)
 }
 
-/// `PlaceAction(id)`, the slot's `OnReceiveDrag` and `UseAction(id, 1)`'s place fork. An occupied
-/// slot's action hops onto the cursor with `id` as its source; an item stays in its bag, since a
-/// bar item is a reference, not a move. Returns whether to repaint.
-pub(crate) fn place_action(model: &mut Model, id: u32) -> bool {
+/// Whether the cursor holds what the bar takes: a spell, an item, a macro, a bar item or a set.
+fn places(cursor: &Option<CursorPayload>) -> bool {
+    matches!(
+        cursor,
+        Some(
+            CursorPayload::Spell(_)
+                | CursorPayload::Item(_)
+                | CursorPayload::Macro(_)
+                | CursorPayload::EquipmentSet(_)
+                | CursorPayload::Action(_)
+        )
+    )
+}
+
+/// `PlaceAction(id)` (`0x5ab120`), the slot's `OnReceiveDrag` and `UseAction(id, 1)`'s place fork.
+/// The slot's own action dropped on it just clears the cursor (`0x5ab32c`, `0x5ab3bd`). Else the
+/// cursor changes first: an occupied slot's action goes up through its setter with `id` as its
+/// source, an empty slot clears it; then the slot is written, sent and signalled (`0x5ab7da`),
+/// which a locked bar refuses with the cursor already changed. An item stays in its bag, since a
+/// bar item is a reference, not a move. Returns whether to repaint; each slot written is pushed to
+/// `changed`. A refusal with a line is handed back for the caller to show at once; nothing has
+/// changed by then.
+pub(crate) fn place_action(
+    model: &mut crate::script::ModelGuard<'_>,
+    id: u32,
+    changed: &mut Vec<u32>,
+) -> Result<bool, Line> {
     // The two accept filters refuse with a bare return: nothing stored or sent, and the payload
     // stays held. An item needs an on-use spell or an equip slot, so a bag is placeable; a passive
     // spell (`Attributes & 0x40`) also raises errorId `0x9e` through the error display, where the
@@ -56,94 +90,88 @@ pub(crate) fn place_action(model: &mut Model, id: u32) -> bool {
             Some(CursorPayload::Action(a)) if a.kind == ACTION_KIND_SPELL => Some(a.action),
             _ => None,
         };
-        let fits = spell.and_then(|s| crate::script::multicast::totem_fits(model, id, s));
+        let fits = spell.and_then(|s| crate::script::multicast::totem_fits(id, s));
         let on_totem = crate::script::multicast::action_category(id).is_some();
         if on_totem && fits != Some(true) {
-            crate::script::multicast::refuse_totem(model, id);
-            return false;
+            return match crate::script::multicast::totem_refusal(id) {
+                Some(line) => Err(line),
+                None => Ok(false),
+            };
         }
     }
     match &model.cursor {
-        Some(CursorPayload::Item(i)) if !i.bar_placeable => return false,
+        Some(CursorPayload::Item(i)) if !i.bar_placeable => return Ok(false),
         Some(CursorPayload::Spell(s)) if s.passive => {
-            model.ui_errors.push(PASSIVE_ON_BAR_ERROR);
-            return false;
+            return Err((PASSIVE_ON_BAR_ERROR, None));
         }
         _ => {}
     }
-    let Some(held) = model.cursor.take() else {
-        return false;
-    };
-    let placeable = match &held {
-        CursorPayload::Action(a) => Some((a.kind, a.action, a.texture.clone())),
-        CursorPayload::Item(i) => Some((ACTION_KIND_ITEM, i.item_id, i.texture.clone())),
-        CursorPayload::Spell(s) => Some((ACTION_KIND_SPELL, s.spell_id, s.texture.clone())),
+    let placeable = match &model.cursor {
+        None => return Ok(false),
+        Some(CursorPayload::Action(a)) => Some((a.kind, a.action, a.texture.clone())),
+        Some(CursorPayload::Item(i)) => Some((ACTION_KIND_ITEM, i.item_id, i.texture.clone())),
+        Some(CursorPayload::Spell(s)) => Some((ACTION_KIND_SPELL, s.spell_id, s.texture.clone())),
         // `PlaceAction` accepts modes 1, 3, 7 and 8: a macro, mode 8, packs its id under the macro
         // tag. Pet actions (4), coins (2), stabled pets (10) and vendor rows (5) are refused and
         // stay held.
-        CursorPayload::Macro(m) => Some((ACTION_KIND_MACRO, m.index, m.texture.clone())),
+        Some(CursorPayload::Macro(m)) => Some((ACTION_KIND_MACRO, m.index, m.texture.clone())),
         // Mode 13, a set, packs its id under the set tag.
-        CursorPayload::EquipmentSet(e) => Some((
+        Some(CursorPayload::EquipmentSet(e)) => Some((
             crate::script::action::ACTION_KIND_EQUIPMENT_SET,
             e.id,
             e.texture.clone(),
         )),
-        CursorPayload::PetAction(_) => None,
-        CursorPayload::StablePet(_) => None,
-        CursorPayload::Money(_) => None,
-        CursorPayload::Merchant(_) => None,
-        // Modes 11 and 12, guild bank items and money, are refused too.
-        CursorPayload::GuildBankItem(_) | CursorPayload::GuildBankMoney(_) => None,
+        Some(
+            CursorPayload::PetAction(_)
+            | CursorPayload::StablePet(_)
+            | CursorPayload::Money(_)
+            | CursorPayload::Merchant(_)
+            // Modes 11 and 12, guild bank items and money, are refused too.
+            | CursorPayload::GuildBankItem(_)
+            | CursorPayload::GuildBankMoney(_),
+        ) => None,
     };
     let Some((kind, action, texture)) = placeable else {
-        model.cursor = Some(held);
-        return false;
+        return Ok(false);
     };
-    let displaced = model.actions.insert(
-        id,
-        ActionSlot {
-            texture,
-            kind,
-            action,
-            // Count and consumable wait for the app's next-frame re-feed, which knows the item.
-            count: 0,
-            consumable: false,
-            stackable: false,
-            pet_spell: None,
-        },
-    );
-    model.action_sets.push((id, pack(kind, action)));
-    model.cursor = displaced.map(|d| {
-        CursorPayload::Action(CursorAction {
-            src_slot: id,
-            kind: d.kind,
-            action: d.action,
-            texture: d.texture,
-        })
-    });
-    queue_cursor_update(model);
-    true
+    let displaced =
+        action_slots::word(model, id).map(|d| (d, action_slots::texture(model, id, &|_| None)));
+    match displaced {
+        Some((d, _)) if d.kind == kind && d.action == action => {
+            clear_cursor(model);
+            return Ok(true);
+        }
+        Some((d, texture)) => set_cursor(
+            model,
+            CursorPayload::Action(CursorAction {
+                src_slot: id,
+                kind: d.kind,
+                action: d.action,
+                texture,
+            }),
+        ),
+        None => clear_cursor(model),
+    }
+    if action_slots::write(model, id, Some(Word { kind, action }), texture) {
+        changed.push(id);
+    }
+    Ok(true)
 }
 
 /// `UseAction`'s place fork (`0x5abbe1`-`0x5abc2c`): a press outside a key binding, on a slot
 /// outside 121-132, with a spell, an item, a macro or a picked-up action held places it there
-/// instead of using the slot, refused or not. Whether the fork took the press.
-pub(crate) fn use_action_places(model: &mut Model, id: u32, in_binding: bool) -> bool {
-    let held = matches!(
-        model.cursor,
-        Some(
-            CursorPayload::Spell(_)
-                | CursorPayload::Item(_)
-                | CursorPayload::Macro(_)
-                | CursorPayload::EquipmentSet(_)
-                | CursorPayload::Action(_)
-        )
-    );
-    if in_binding || (121..=132).contains(&id) || !held {
-        return false;
+/// instead of using the slot, refused or not. Whether the fork took the press, with the place's
+/// refusal if it had one.
+pub(crate) fn use_action_places(
+    model: &mut crate::script::ModelGuard<'_>,
+    id: u32,
+    in_binding: bool,
+    changed: &mut Vec<u32>,
+) -> Option<Option<Line>> {
+    if in_binding || TEMP_BAR.contains(&id) || !places(&model.cursor) {
+        return None;
     }
-    place_action(model, id);
-    true
+    Some(place_action(model, id, changed).err())
 }
 
 /// Register `PickupAction` and `PlaceAction` as globals.
@@ -153,15 +181,33 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "PickupAction",
         lua.create_function(|lua, id: u32| {
-            let mut model = crate::script::model_mut_of(lua);
-            Ok(pickup_action(&mut model, id))
+            let mut changed = Vec::new();
+            let placed = pickup_action(&mut crate::script::model_mut_of(lua), id, &mut changed);
+            let repaint = match placed {
+                Ok(repaint) => repaint,
+                Err(line) => {
+                    crate::script::ui_errors::show_line_now(lua, line);
+                    false
+                }
+            };
+            action_slots::signal_all(lua, changed);
+            Ok(repaint)
         })?,
     )?;
     g.set(
         "PlaceAction",
         lua.create_function(|lua, id: u32| {
-            let mut model = crate::script::model_mut_of(lua);
-            Ok(place_action(&mut model, id))
+            let mut changed = Vec::new();
+            let placed = place_action(&mut crate::script::model_mut_of(lua), id, &mut changed);
+            let repaint = match placed {
+                Ok(repaint) => repaint,
+                Err(line) => {
+                    crate::script::ui_errors::show_line_now(lua, line);
+                    false
+                }
+            };
+            action_slots::signal_all(lua, changed);
+            Ok(repaint)
         })?,
     )?;
 
@@ -278,7 +324,7 @@ mod tests {
         // 0x80<<24 | 117.
         assert_eq!(s.take_action_sets(), vec![(4, 0x8000_0000 | 117)]);
         assert!(
-            s.take_container_moves().is_empty(),
+            s.waiting_moves().is_empty(),
             "a bar item action is a reference, not a move"
         );
     }
@@ -322,8 +368,9 @@ mod tests {
         assert_eq!(s.take_action_sets(), vec![(5, 111)]);
     }
 
+    /// The grid shows from the spell setter and hides from the clear, a hop's setter clearing first: hide, then show (`0x519447`-`0x51945f`, `0x520a38`).
     #[test]
-    fn showgrid_hidegrid_fire_on_gain_and_loss_not_on_a_hop() {
+    fn showgrid_hidegrid_fire_from_the_setter_and_the_clear() {
         let mut s = UiScript::new().unwrap();
         s.set_action(1, Some(action_slot("Interface\\Icons\\Spell_A", 0x00, 111)));
         s.set_action(2, Some(action_slot("Interface\\Icons\\Spell_B", 0x00, 222)));
@@ -342,19 +389,16 @@ mod tests {
         .unwrap();
 
         s.run("PickupAction(1)").unwrap(); // None -> Some: SHOW
-        s.tick(0.01);
         assert_eq!(s.eval::<i64>("return shows").unwrap(), 1);
         assert_eq!(s.eval::<i64>("return hides").unwrap(), 0);
 
-        s.run("PlaceAction(2)").unwrap(); // Some -> Some (hop): neither
-        s.tick(0.01);
-        assert_eq!(s.eval::<i64>("return shows").unwrap(), 1);
-        assert_eq!(s.eval::<i64>("return hides").unwrap(), 0);
+        s.run("PlaceAction(2)").unwrap(); // a hop: the setter's clear hides, the setter shows
+        assert_eq!(s.eval::<i64>("return shows").unwrap(), 2);
+        assert_eq!(s.eval::<i64>("return hides").unwrap(), 1);
 
         s.run("ClearCursor()").unwrap(); // Some -> None: HIDE
-        s.tick(0.01);
-        assert_eq!(s.eval::<i64>("return shows").unwrap(), 1);
-        assert_eq!(s.eval::<i64>("return hides").unwrap(), 1);
+        assert_eq!(s.eval::<i64>("return shows").unwrap(), 2);
+        assert_eq!(s.eval::<i64>("return hides").unwrap(), 2);
     }
 
     #[test]
@@ -380,7 +424,7 @@ mod tests {
             "a refused payload stays on the cursor — the reference never clears it"
         );
         assert!(
-            s.take_ui_errors().is_empty(),
+            s.take_shown().is_empty(),
             "the ITEM refusal is MUTE — only the SPELL arm raises an error; a \
              toast here would be ours, not the reference's"
         );
@@ -402,13 +446,28 @@ mod tests {
         assert!(s.take_action_sets().is_empty());
         assert!(matches!(s.cursor_payload(), Some(CursorPayload::Spell(_))));
         assert_eq!(
-            s.take_ui_errors(),
+            s.take_shown(),
             vec![super::PASSIVE_ON_BAR_ERROR],
             "the ref's errorId 0x9e toast — 'You can't put a passive ability in the action bar.'"
         );
         assert!(
-            s.take_ui_errors().is_empty(),
+            s.take_shown().is_empty(),
             "…and the queue drains, so the toast fires once per refusal"
+        );
+        // The refusal is raised while the verb holds the bar, and fires before it returns.
+        s.run(
+            "Log = {} local f = CreateFrame('Frame') f:RegisterEvent('UI_ERROR_MESSAGE') \
+             f:SetScript('OnEvent', function(_, _, t) Log[#Log + 1] = t end)",
+        )
+        .unwrap();
+        s.lua()
+            .globals()
+            .set(super::PASSIVE_ON_BAR_ERROR, "passive")
+            .unwrap();
+        s.run("PlaceAction(4) Log[#Log + 1] = 'after'").unwrap();
+        assert_eq!(
+            s.eval::<Vec<String>>("return Log").unwrap(),
+            ["passive", "after"]
         );
     }
 
@@ -425,7 +484,7 @@ mod tests {
 
         assert!(s.eval::<bool>("return PlaceAction(4)").unwrap());
         assert!(s.eval::<bool>("return HasAction(4)").unwrap());
-        assert!(s.take_ui_errors().is_empty());
+        assert!(s.take_shown().is_empty());
     }
 
     #[test]

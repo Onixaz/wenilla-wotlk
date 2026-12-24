@@ -34,6 +34,42 @@ fn positional_format_reorders_and_mix_is_an_error() {
         .eval(r#"return pcall(format, "%1$s %s", "a", "b")"#)
         .unwrap();
     assert!(!mixed_ok, "mixed positional+sequential must error");
+    // non-string format arg blames the caller as `'format'`, not `[benilla wow stdlib]` as `'_format'` (`0x853c50`)
+    let err = s
+        .run_chunk_named(
+            b"local function boom() local r = format(nil, 1) return r end\nboom()",
+            "@Caller.lua",
+        )
+        .unwrap_err();
+    let bare = crate::script::lua_message(&err);
+    assert!(
+        bare.contains("Caller.lua:1:")
+            && bare.contains("bad argument #1 to 'format' (string expected, got nil)"),
+        "expected caller attribution for format(nil), got: {bare}"
+    );
+    assert!(
+        !bare.contains("benilla wow stdlib") && !bare.contains("'_format'"),
+        "{bare}"
+    );
+    // numbers still coerce to string as `luaL_checklstring` does
+    assert_eq!(s.eval::<String>("return format(42)").unwrap(), "42");
+    // missing arg #1 and bad conversion arg #2 both blame `'format'`
+    let no_arg = s.run_chunk_named(b"format()", "@Caller.lua").unwrap_err();
+    assert!(
+        crate::script::lua_message(&no_arg)
+            .contains("bad argument #1 to 'format' (string expected, got no value)"),
+        "{}",
+        crate::script::lua_message(&no_arg)
+    );
+    let bad_arg2 = s
+        .run_chunk_named(b"format('%d', 'notnum')", "@Caller.lua")
+        .unwrap_err();
+    assert!(
+        crate::script::lua_message(&bad_arg2)
+            .contains("bad argument #2 to 'format' (number expected, got string)"),
+        "{}",
+        crate::script::lua_message(&bad_arg2)
+    );
 }
 
 // ── getglobal and the alias layer ──
@@ -413,6 +449,35 @@ fn a_runscript_error_reaches_the_handler_and_not_the_caller() {
 
 // ── Handler errors ──
 
+/// An error a Rust function raises carries mlua's traceback, built at the raise, its frames named
+/// from their call sites: the globals are not searched for each frame's function.
+#[test]
+fn a_host_functions_error_traceback_does_not_search_the_globals() {
+    let s = script();
+    s.run_chunk_named(
+        b"function BenillaRaisingGlobal() local r = UnitDetailedThreatSituation() return r end \
+          function BenillaRaisingCaller() local r = BenillaRaisingGlobal() return r end",
+        "=probe",
+    )
+    .unwrap();
+    let caller: mlua::Function = s.lua().globals().get("BenillaRaisingCaller").unwrap();
+    let e = caller.call::<()>(()).unwrap_err().to_string();
+    assert!(
+        e.contains("Usage: UnitDetailedThreatSituation"),
+        "the message: {e}"
+    );
+    for name in ["UnitDetailedThreatSituation", "BenillaRaisingGlobal"] {
+        assert!(
+            e.contains(&format!("in global '{name}'")),
+            "{name}'s frame is named from its call site: {e}"
+        );
+        assert!(
+            !e.contains(&format!("in function '{name}'")),
+            "{name}'s frame is not looked up in the globals: {e}"
+        );
+    }
+}
+
 /// A handler's error carries its message and a traceback named from call sites, 5.1's way, and
 /// an error raised from the host keeps its own text.
 #[test]
@@ -444,7 +509,7 @@ fn a_handler_error_carries_a_call_site_traceback_and_a_host_error_its_cause() {
     let errors = s.take_errors();
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(
-        errors[0].contains("SetScript: unsupported script 'OnNoSuchScript'"),
+        errors[0].contains("<unnamed> doesn't have a \"OnNoSuchScript\" script"),
         "the host's error text survives: {}",
         errors[0]
     );

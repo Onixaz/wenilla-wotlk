@@ -1,6 +1,6 @@
-//! The character-window feed: the [`UnitCombatStats`] and `InventorySlots` snapshots the paper
-//! doll's Lua bindings read, built from our avatar's descriptor and item stores; the events that
-//! repaint it; and the booth's yaw from the stock `CharacterModelFrame`. [`unit_combat_stats`] is
+//! The character window's reads: the [`UnitCombatStats`] figures and the slot views the paper
+//! doll's Lua bindings read at the call, built from our avatar's descriptor and item stores; the
+//! skill list; and the booth's yaw from the stock `CharacterModelFrame`. [`unit_combat_stats`] is
 //! the half any unit shares: a creature has no player fields, so those read absent and keep their
 //! defaults.
 
@@ -11,19 +11,17 @@ use bevy::prelude::*;
 use benilla_formats::{GameTableId, GameTables};
 use benilla_protocol::messages::{PLAYER_COMBAT_RATINGS, PLAYER_SKILL_SLOTS};
 use benilla_ui::script::{
-    weapon_subclass_skill, BankBagSlots, InvSlotView, InventorySlots, ScriptValue, SkillEntry,
-    SkillsState, UiScript, UnitCombatStats, BANK_BAG_SLOT_COUNT, EQUIPMENT_BAG, SKILL_DEFENSE,
-    SKILL_UNARMED,
+    weapon_subclass_skill, InvSlotView, ScriptValue, SkillEntry, SkillLive, SkillsState, UiScript,
+    UnitCombatStats, SKILL_DEFENSE, SKILL_UNARMED,
 };
-use benilla_ui::strings::Arg;
 
 use crate::entities::ItemDisplays;
+use crate::game_loop::RenderStep;
 use crate::items::Items;
-use crate::net::{ClientCommand, NetCommands, ObjectStore, Objects, SelfPlayer};
+use crate::net::{NetCommands, ObjectStore, Objects, SelfPlayer};
 use crate::pending_item_ops::PendingItemOps;
 use crate::portrait::PaperDollBooth;
 use crate::ui_items::{find_equip_slot, item_link};
-use crate::ui_script::{gate, UiFeed, UiInput};
 
 /// Equipment slots, 0-based (`EQUIPMENT_SLOT_*`): main hand, off hand, ranged.
 const SLOT_MAIN_HAND: u8 = 15;
@@ -107,238 +105,256 @@ fn combat_rating_bonus(store: &ObjectStore, gt: &GameTables) -> [f32; 25] {
     })
 }
 
-/// An f32 snapshot field as a diff key, quantized to 1/32 so equal wire values compare equal.
-fn fixed(v: f32) -> i64 {
-    (v * 32.0).round() as i64
-}
-
-/// The last snapshots pushed, so events fire on transitions only; held per VM
-/// ([`crate::ui_script::VmMemo`]), so a `/reload` re-pushes and re-fires as a login does.
+/// The client's skill list (`0xc22ae8`-`0xc22b18`): set up by the game start (`0x52b81e` -> `0x5ce880`), written by the rebuild (`0x5cd9b0`), kept across a UI reload, freed by the game shutdown (`0x5291c2` -> `0x5cd3a0`).
 #[derive(Resource, Default)]
-pub(crate) struct CharFeedState {
-    vm: crate::ui_script::VmMemo<CharFeedMemo>,
-}
+pub(crate) struct SkillInfo(pub(crate) benilla_ui::script::SkillList);
 
-/// The per-VM half of [`CharFeedState`]: the transition-diff bases.
-#[derive(Default)]
-struct CharFeedMemo {
-    last_stats: Option<UnitCombatStats>,
-    last_inv: Option<InventorySlots>,
-    last_bank_bags: Option<BankBagSlots>,
-    /// The bag guid in each bank bag slot, `PLAYERBANKSLOTS_CHANGED`'s discriminator: the pushed
-    /// view cannot tell two copies of one bag apart, and the reference fires when they swap.
-    last_bank_bag_guids: [u64; BANK_BAG_SLOT_COUNT],
-    /// Counters for the stores whose lazy resolves poison `is_changed` (item templates, creator
-    /// names); item objects are entities, watched through [`crate::items::ItemChanges`].
-    items_templates: gate::Watch,
-    names_generation: gate::Watch,
-    /// `ItemChanges::countdown_steps`: one step per displayed-second change, the final elapse too.
-    enchant_deadlines: gate::Watch,
-    /// `PendingItemOps::epoch`, beside `!is_empty()`: that holds the gate open while an op is in
-    /// flight, this catches the frame a lock clears with no object moving
-    /// (`SMSG_INVENTORY_CHANGE_FAILURE`).
-    pending_epoch: gate::Watch,
-}
-
-/// The character-window feed; its bindings are `benilla-ui`'s `char_stats`.
+/// The character window's booth and the skill list; the bindings are `benilla-ui`'s `char_stats` and `skills`.
 pub(crate) struct UiCharPlugin;
 
 impl Plugin for UiCharPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<CharFeedState>().add_systems(
-            Update,
-            (
-                // Before `feed_containers`: a `BAG_UPDATE` handler may read the bag item's own
-                // row (`GetInventoryItemLink("player", ContainerIDToInventoryID(bag))`), so the
-                // inventory push lands first.
-                feed_char
-                    .before(crate::ui_items::feed::feed_containers)
-                    .in_set(UiFeed),
-                watch_skill_ups.in_set(UiFeed),
-                feed_skills.in_set(UiFeed),
-                drain_skill_abandons.after(UiInput),
-            ),
-        );
-    }
-}
-
-/// The skill block [`watch_skill_ups`] last announced: the self guid and its `skillId → value`
-/// map, the diff base for the chat lines and the event.
-type SkillBlock = Option<(u64, std::collections::HashMap<u16, u16>)>;
-
-/// One skill-up chat line, `ERR_SKILL_UP_SI` or `ERR_SKILL_GAINED_S`, pushed as `CHAT_MSG_SKILL`.
-/// The server sends no skill-up message; the reference's watcher on the skill value words prints
-/// these, silent for a line whose `SkillRaceClassInfo` flags carry `0x402` or that no row admits
-/// for this race and class, so a level-up prints none. Not `ui_action::show_messages`: that sink
-/// sends every chat row as `CHAT_MSG_SYSTEM`, and these two ask for `CHAT_MSG_SKILL` (23).
-fn skill_line(script: &UiScript, chat: &mut crate::ui_chat::ChatLog, key: &str, args: &[Arg<'_>]) {
-    let Some(template) = script
-        .lua()
-        .globals()
-        .get::<String>(key)
-        .ok()
-        .filter(|t| !t.is_empty())
-    else {
-        return;
-    };
-    chat.push_event(crate::ui_chat::ChatEvent::text_only(
-        crate::ui_chat::ChatEventKind::Skill,
-        benilla_ui::strings::fill(&template, args),
-    ));
-}
-
-fn watch_skill_ups(
-    script: Option<NonSendMut<UiScript>>,
-    self_guid: Res<crate::net::SelfGuid>,
-    self_store: Query<&ObjectStore, With<SelfPlayer>>,
-    skill_lines: Option<Res<crate::ui_spellbook::SkillLines>>,
-    mut chat: ResMut<crate::ui_chat::ChatLog>,
-    mut prev: Local<crate::ui_script::VmMemo<SkillBlock>>,
-) {
-    let (Some(guid), Ok(store)) = (self_guid.0, self_store.single()) else {
-        return;
-    };
-    // The memo is per VM and a new VM re-seeds silently; with no VM nothing is diffed, or a stale
-    // skill-up would replay at the next login. `SKILL_LINES_CHANGED` fires here only when a line is
-    // added, removed or changes value; the reference fires it at the end of every skill-list
-    // rebuild, which its value, max, permanent-bonus and temporary-bonus watchers run, and from
-    // both header collapse and expand verbs.
-    let Some(mut script) = script else {
-        return;
-    };
-    let prev = prev.get(&script);
-    let mut cur = std::collections::HashMap::new();
-    for i in 0..PLAYER_SKILL_SLOTS {
-        if let Some(s) = store.0.player_skill(i) {
-            if s.skill_id != 0 {
-                cur.insert(s.skill_id, s.value);
-            }
-        }
-    }
-    match prev.as_ref() {
-        // First fill: seed silently, no lines; the event fires once.
-        None => {
-            if cur.is_empty() {
-                return;
-            }
-            script.fire_event("SKILL_LINES_CHANGED", vec![]);
-            *prev = Some((guid, cur));
-        }
-        Some((prev_guid, _)) if *prev_guid != guid => {
-            // A different character: re-seed, never diff across characters.
-            script.fire_event("SKILL_LINES_CHANGED", vec![]);
-            *prev = Some((guid, cur));
-        }
-        Some((_, prev_map)) => {
-            if *prev_map == cur {
-                return;
-            }
-            // The `0x402` gate reads the player's own race and class row, as `skills_row` does.
-            let (race, class) = (
-                store.0.unit_race().unwrap_or(0),
-                store.0.unit_class().unwrap_or(0),
+        app.init_resource::<SkillInfo>()
+            // The model frame's render (`0x960240`), in the UI render after every `OnUpdate`.
+            .add_systems(PostUpdate, sync_char_booth.in_set(RenderStep::UiRender))
+            // After the UI shutdown's `PLAYER_LEAVING_WORLD` and `PLAYER_LOGOUT` (`0x529160`: `0x528f00`, then `0x5291c2`).
+            .add_systems(
+                OnExit(crate::char_select::ClientState::InWorld),
+                free_skills.after(crate::ui_script::end_ui_session),
             );
-            for (&id, &value) in &cur {
-                let line_id = u32::from(id);
-                let name = || {
-                    skill_lines
-                        .as_ref()
-                        .and_then(|s| s.catalog.line(line_id))
-                        .map(|l| l.name.clone())
-                };
-                let announces = || {
-                    skill_lines
-                        .as_ref()
-                        .is_some_and(|s| s.catalog.announces_skill_ups(line_id, race, class))
-                };
-                match prev_map.get(&id) {
-                    // A rank-up: `ERR_SKILL_UP_SI` (catalog row 54), not `SKILL_RANK_UP`, the
-                    // same enUS sentence with no catalog row.
-                    Some(&old) if value > old => {
-                        if let Some(name) = name() {
-                            if announces() {
-                                debug!("chat: skill-up announced ({name} {old}→{value})");
-                                skill_line(
-                                    &script,
-                                    &mut chat,
-                                    "ERR_SKILL_UP_SI",
-                                    &[Arg::S(&name), Arg::D(i64::from(value))],
-                                );
-                            } else {
-                                debug!("chat: skill-up silenced ({name} {old}→{value}, the 0x402 gate)");
-                            }
-                        }
-                    }
-                    // A new line: `ERR_SKILL_GAINED_S` (catalog row 53).
-                    None => {
-                        if let Some(name) = name() {
-                            if announces() {
-                                debug!("chat: skill-gain announced ({name} at {value})");
-                                skill_line(
-                                    &script,
-                                    &mut chat,
-                                    "ERR_SKILL_GAINED_S",
-                                    &[Arg::S(&name)],
-                                );
-                            } else {
-                                debug!(
-                                    "chat: skill-gain silenced ({name} at {value}, the 0x402 gate)"
-                                );
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            script.fire_event("SKILL_LINES_CHANGED", vec![]);
-            *prev = Some((guid, cur));
+    }
+}
+
+/// The game shutdown's free of the skill list (`0x5cd3a0`).
+fn free_skills(mut list: ResMut<SkillInfo>) {
+    *list = SkillInfo::default();
+}
+
+/// The yaw `CharacterModelFrame` draws onto the booth, read each frame as the shown model frame renders (`0x960240`; a hidden frame leaves the render, `0x49187b`), the facing its rotate buttons write (`0x9606e0`); written only on change, so the booth is not marked changed every frame.
+pub(crate) fn sync_char_booth(
+    script: Option<NonSend<UiScript>>,
+    mut booth: ResMut<PaperDollBooth>,
+) {
+    let Some(script) = script else {
+        return;
+    };
+    if let Some((_, yaw)) = script.shown_model_pane("CharacterModelFrame") {
+        if booth.yaw != yaw {
+            booth.yaw = yaw;
         }
     }
 }
 
-/// The skills-pane feed: every `PLAYER_SKILL_INFO` line the reference lists, as a flat
-/// [`SkillEntry`] pushed through `set_skills` on change; the engine groups, sorts and folds.
-fn feed_skills(
-    script: Option<NonSendMut<UiScript>>,
-    self_store: Query<Ref<ObjectStore>, With<SelfPlayer>>,
-    skill_lines: Option<Res<crate::ui_spellbook::SkillLines>>,
-    mut last: Local<crate::ui_script::VmMemo<Option<SkillsState>>>,
-) {
-    let Some(mut script) = script else {
-        return;
-    };
-    let last = last.get(&script);
-    let lines_moved = skill_lines.as_ref().is_some_and(|l| l.is_changed());
-    let (Ok(store), Some(skill_lines)) = (self_store.single(), skill_lines.as_deref()) else {
-        return;
-    };
-    // A pure function of the descriptor and the catalog: with both still, nothing can differ.
-    if last.is_some() && !store.is_changed() && !lines_moved {
-        return;
-    }
+/// The character page's world entry (`0x5281bd` -> `0x5eaf30`): the alert recompute with its events (`0x5eaf5e` -> `0x5e90d0`), in turn after the bar's entry (`0x5281b8`).
+pub(crate) fn enter_world(world: &mut World) {
+    crate::ui_script::live::in_turn(world, update_inventory_alerts);
+}
+
+/// The alert recompute (`0x5e90d0`) over the slots read at the step, `UPDATE_INVENTORY_ALERTS` on a changed status then `UPDATE_INVENTORY_DURABILITY`.
+pub(crate) fn update_inventory_alerts(world: &mut World) {
+    crate::ui_script::live::with_live_world(world, |script| script.update_inventory_alerts());
+}
+
+/// The skill list as the rebuild makes it (`0x5cd9b0`): each held line its `SkillLine.dbc`, race and class row and category admit, in slot order.
+pub(crate) fn skills_state(
+    fields: &benilla_protocol::ObjectFields,
+    catalog: Option<&benilla_formats::SkillLineCatalog>,
+) -> SkillsState {
     let (race, class) = (
-        store.0.unit_race().unwrap_or(0),
-        store.0.unit_class().unwrap_or(0),
+        fields.unit_race().unwrap_or(0),
+        fields.unit_class().unwrap_or(0),
     );
-    let level = store.0.unit_level().unwrap_or(0);
-    let mut entries = Vec::new();
-    for i in 0..PLAYER_SKILL_SLOTS {
-        let Some(slot) = store.0.player_skill(i) else {
-            continue;
+    let level = fields.unit_level().unwrap_or(0);
+    let entries = catalog.map_or_else(Vec::new, |catalog| {
+        (0..PLAYER_SKILL_SLOTS)
+            .filter_map(|i| fields.player_skill(i))
+            .filter_map(|slot| skills_row(&slot, catalog, race, class, level))
+            .collect()
+    });
+    SkillsState {
+        entries,
+        points: fields.player_free_professions().unwrap_or(0),
+    }
+}
+
+/// The skill list's rebuild (`0x5cd9b0`): with the active player held, the list rebuilt off its fields, every group expanded, then `SKILL_LINES_CHANGED` (`0x5cd5e0`); run in turn with the step's other raises.
+pub(crate) fn rebuild_skills(world: &mut World) {
+    let state = {
+        let mut me = world.query_filtered::<&ObjectStore, With<SelfPlayer>>();
+        let Some(store) = me.iter(world).next() else {
+            return;
         };
-        if let Some(e) = skills_row(&slot, &skill_lines.catalog, race, class, level) {
-            entries.push(e);
+        let catalog = world
+            .get_resource::<crate::ui_spellbook::SkillLines>()
+            .map(|l| l.catalog.clone());
+        skills_state(&store.0, catalog.as_deref())
+    };
+    if let Some(mut list) = world.get_resource_mut::<SkillInfo>() {
+        list.0.rebuild(state);
+    }
+    match world.get_resource_mut::<crate::ui_script::live::UiEvents>() {
+        Some(mut ui) => ui.fire("SKILL_LINES_CHANGED", Vec::new()),
+        None => {
+            crate::ui_script::live::with_live_world(world, |script| {
+                script.fire_event("SKILL_LINES_CHANGED", Vec::new());
+            });
         }
     }
-    let fresh = SkillsState {
-        entries,
-        points: store.0.player_free_professions().unwrap_or(0),
-    };
-    if last.as_ref() == Some(&fresh) {
-        return;
+}
+
+/// The slot the skill readers index for line `skill_id` (`0x6dc1c0`): a miss turns into index -1 (`0x6dc218`-`0x6dc222`), whose reads land on the words before the array: id|step on `PLAYER_FIELD_KNOWN_CURRENCIES`' second word, value|max on `PLAYER_XP`, temp|perm on `PLAYER_NEXT_LEVEL_XP`.
+pub(crate) fn found_skill_slot(
+    fields: &benilla_protocol::ObjectFields,
+    skill_id: u32,
+) -> benilla_protocol::messages::PlayerSkillSlot {
+    (0..PLAYER_SKILL_SLOTS)
+        .filter_map(|i| fields.player_skill(i))
+        .find(|s| u32::from(s.skill_id) == skill_id)
+        .unwrap_or_else(|| {
+            let halves = |w: u32| (w as u16, (w >> 16) as u16);
+            let (id, step) = halves((fields.player_known_currencies() >> 32) as u32);
+            let (value, max) = halves(fields.player_xp().unwrap_or(0));
+            let (temp, perm) = halves(fields.player_next_level_xp().unwrap_or(0));
+            benilla_protocol::messages::PlayerSkillSlot {
+                skill_id: id,
+                step,
+                value,
+                max,
+                temp_bonus: temp as i16,
+                perm_bonus: perm as i16,
+            }
+        })
+}
+
+/// Line `skill_id`'s slot as `GetSkillLineInfo` reads it at the call (`0x5cdfe7`-`0x5ce00a`): the ranks, the bonuses, the abandon flag off the step (`0x5ce147`) and the tier it opens (`0x5ce16d`); a line the player lacks reads slot -1 unchecked ([`found_skill_slot`]).
+pub(crate) fn skill_slot(
+    fields: &benilla_protocol::ObjectFields,
+    catalog: Option<&benilla_formats::SkillLineCatalog>,
+    skill_id: u32,
+) -> SkillLive {
+    let slot = found_skill_slot(fields, skill_id);
+    let (race, class) = (
+        fields.unit_race().unwrap_or(0),
+        fields.unit_class().unwrap_or(0),
+    );
+    let rc = catalog.and_then(|c| c.race_class(skill_id, race, class).map(|rc| (c, rc)));
+    let tier_cost = rc.map_or(0, |(c, rc)| {
+        if rc.flags & 8 != 0 || (slot.step == 0 && rc.flags & 4 != 0) {
+            c.tier_cost(rc.tier_id, u32::from(slot.step))
+        } else {
+            0
+        }
+    });
+    SkillLive {
+        value: u32::from(slot.value),
+        max: u32::from(slot.max),
+        temp_bonus: i32::from(slot.temp_bonus),
+        perm_bonus: i32::from(slot.perm_bonus),
+        abandonable: slot.step != 0 && rc.is_some_and(|(_, rc)| rc.unlearnable()),
+        tier_cost,
     }
-    script.set_skills(fresh.clone());
-    *last = Some(fresh);
+}
+
+/// The three skill stat events (`0x6cef40`): `UNIT_ATTACK`, `UNIT_DEFENSE` and `UNIT_RANGED_ATTACK_POWER` with `"player"`.
+pub(crate) fn fire_skill_stat_events(ui: &mut crate::ui_script::live::UiEvents) {
+    for event in ["UNIT_ATTACK", "UNIT_DEFENSE", "UNIT_RANGED_ATTACK_POWER"] {
+        ui.fire(event, vec![ScriptValue::Str("player".into())]);
+    }
+}
+
+/// A line's `(rank, max)` as the trade-link builder reads them (`0x5db120`-`0x5db134`), a missing line's slot -1 passed on unchecked ([`found_skill_slot`]): the value (`0x51a250`) and the max (`0x594710`) each add the permanent bonus when positive.
+pub(crate) fn link_ranks(fields: &benilla_protocol::ObjectFields, skill_id: u32) -> (u32, u32) {
+    let slot = found_skill_slot(fields, skill_id);
+    let perm = slot.perm_bonus as u16;
+    let read = |half: u16| u32::from(half) + if half > 0 { u32::from(perm) } else { 0 };
+    (read(slot.value), read(slot.max))
+}
+
+/// The skill value reader (`0x51a250`): the value half (`0x51a286`), plus the permanent-bonus half read unsigned when the value is positive (`0x51a291`-`0x51a299`).
+pub(crate) fn skill_value_read(slot: &benilla_protocol::messages::PlayerSkillSlot) -> i32 {
+    let value = i32::from(slot.value);
+    if value > 0 {
+        value + i32::from(slot.perm_bonus as u16)
+    } else {
+        value
+    }
+}
+
+/// The skill value watch (`0x6da4a0`) on slot `slot`, its old raw value half `old`: a read (`0x6da4fa`) that differs from `old` fires the stat events (`0x6da509`), rebuilds the list (`0x6da531`) and raises the gain or rank line (`0x6da59f`); then the trainer's refresh (`0x6da5f3`), the trade-skill list's refresh in place (`0x6da5fa`) and the merchant's (`0x6da602`).
+pub(crate) fn skill_value_watch(world: &mut World, slot: u8, old: u16) {
+    let moved = {
+        let mut me = world.query_filtered::<&ObjectStore, With<SelfPlayer>>();
+        me.iter(world).next().and_then(|s| {
+            let skill = s.0.player_skill(slot)?;
+            let read = skill_value_read(&skill);
+            let race_class = (s.0.unit_race().unwrap_or(0), s.0.unit_class().unwrap_or(0));
+            (read != i32::from(old)).then_some((u32::from(skill.skill_id), read, race_class))
+        })
+    };
+    if let Some((skill_id, read, (race, class))) = moved {
+        if let Some(mut ui) = world.get_resource_mut::<crate::ui_script::live::UiEvents>() {
+            fire_skill_stat_events(&mut ui);
+        }
+        crate::ui_script::live::in_turn(world, rebuild_skills);
+        // The display at its step (`0x6da5b4`, `0x6da5d9`), its `CHAT_MSG_SKILL` added inside it (`0x52183c`).
+        if let Some(line) = skill_line(world, skill_id, race, class, old, read) {
+            match world.get_resource_mut::<crate::ui_script::live::UiEvents>() {
+                Some(mut ui) => crate::ui_action::show_in_turn(&mut ui, "skills", line),
+                None => crate::ui_action::show_line_in_world(world, "skills", line),
+            }
+        }
+    }
+    crate::ui_script::live::in_turn(world, crate::ui_trainer::refresh);
+    crate::ui_script::live::in_turn(world, crate::ui_tradeskill::refresh_in_place);
+    crate::ui_script::live::in_turn(world, crate::ui_merchant::refresh);
+}
+
+/// The skill max and permanent-bonus watch (`0x6cddb0`): the trainer's refresh, the trade-skill list's refresh in place (`0x6cddb7`), then the rebuild (`0x6cddbf`).
+pub(crate) fn skill_max_watch(world: &mut World) {
+    crate::ui_script::live::in_turn(world, crate::ui_trainer::refresh);
+    crate::ui_script::live::in_turn(world, crate::ui_tradeskill::refresh_in_place);
+    crate::ui_script::live::in_turn(world, rebuild_skills);
+}
+
+/// The skill temporary-bonus watch (`0x6d1bc0`): with the player held, the three stat events (`0x6d1bf2`-`0x6d1c17`), then the rebuild (`0x6d1c1f`).
+pub(crate) fn skill_temp_watch(world: &mut World) {
+    let held = world
+        .query_filtered::<(), With<SelfPlayer>>()
+        .iter(world)
+        .next()
+        .is_some();
+    if held {
+        if let Some(mut ui) = world.get_resource_mut::<crate::ui_script::live::UiEvents>() {
+            fire_skill_stat_events(&mut ui);
+        }
+    }
+    crate::ui_script::live::in_turn(world, rebuild_skills);
+}
+
+/// The value watch's line for the message display (`0x5216f0`): `ERR_SKILL_GAINED_S` from a raw 0 (`0x6da5b4`), else `ERR_SKILL_UP_SI` with the read value when positive (`0x6da5c6`-`0x6da5d9`); none for a line with no record, or whose race and class row is missing or carries `0x402` (`0x6da597`-`0x6da5a6`).
+fn skill_line(
+    world: &World,
+    skill_id: u32,
+    race: u8,
+    class: u8,
+    old: u16,
+    read: i32,
+) -> Option<crate::ui_action::UiError> {
+    use crate::ui_action::{FillArg, UiError};
+    let lines = world.get_resource::<crate::ui_spellbook::SkillLines>()?;
+    let name = lines.catalog.line(skill_id)?.name.clone();
+    if !lines.catalog.announces_skill_ups(skill_id, race, class) {
+        debug!("chat: skill line {skill_id} silenced ({old} -> {read}, the 0x402 gate)");
+        return None;
+    }
+    match (old, read) {
+        (0, _) => Some(UiError::s("ERR_SKILL_GAINED_S", name)),
+        (_, v) if v > 0 => Some(UiError::args(
+            "ERR_SKILL_UP_SI",
+            vec![FillArg::S(name), FillArg::D(i64::from(v))],
+        )),
+        _ => None,
+    }
 }
 
 /// One skill slot as a Skills-tab row, or `None` where the reference's list build skips it; the
@@ -392,26 +408,6 @@ pub(crate) fn skills_row(
     })
 }
 
-/// Each queued `AbandonSkill` becomes one `CMSG_UNLEARN_SKILL`; nothing changes locally, as the
-/// server's `SetSkill(id, 0, 0)` (vmangos `SkillHandler.cpp:69`) returns as a skill-field update.
-fn drain_skill_abandons(script: Option<NonSendMut<UiScript>>, commands: Res<NetCommands>) {
-    let Some(mut script) = script else {
-        return;
-    };
-    for skill_id in script.take_skill_abandons() {
-        debug!("ui_char: abandon skill line {skill_id}");
-        let _ = commands.0.send(ClientCommand::UnlearnSkill { skill_id });
-    }
-    for request in script.take_skill_requests() {
-        let _ = commands.0.send(match request {
-            benilla_ui::script::SkillRequest::BuyRanks(lines) => {
-                ClientCommand::SkillBuyRank { lines }
-            }
-            benilla_ui::script::SkillRequest::BuyTier(line) => ClientCommand::SkillBuyStep { line },
-        });
-    }
-}
-
 /// The item entry in an equipped slot; `None` for an empty slot or an item not yet streamed.
 fn slot_entry(store: &ObjectStore, objects: &Objects, slot0: u8) -> Option<u32> {
     let guid = store.0.player_inv_slot(slot0)?;
@@ -462,12 +458,6 @@ fn skill_pair(store: &ObjectStore, skill_id: u32) -> (i32, i32) {
     (0, 0)
 }
 
-/// A swing time in ms, with 0 or absent read as not yet streamed: the vanilla 2000, never zero,
-/// as the reference divides damage by it.
-fn base_swing(streamed: Option<u32>) -> u32 {
-    streamed.filter(|&ms| ms != 0).unwrap_or(2000)
-}
-
 pub(crate) fn unit_combat_stats(
     store: &ObjectStore,
     tables: Option<&SheetTables>,
@@ -497,6 +487,7 @@ pub(crate) fn unit_combat_stats(
     let (ap_pos, ap_neg) = f.unit_attack_power_mods();
     let (rap_pos, rap_neg) = f.unit_ranged_attack_power_mods();
 
+    let is_player = store.0.object_type() == Some(benilla_protocol::messages::ObjectType::Player);
     UnitCombatStats {
         stats,
         stat_pos,
@@ -511,17 +502,23 @@ pub(crate) fn unit_combat_stats(
         physical_bonus_pos: f.player_mod_damage_done_pos(0).unwrap_or(0),
         physical_bonus_neg: f.player_mod_damage_done_neg(0).unwrap_or(0),
         damage_percent: f.player_mod_damage_done_pct(0).unwrap_or(1.0),
-        // `0` counts as unstreamed: a created store reads an absent in-block field as `Some(0)`,
-        // so a plain `unwrap_or` would leave `damage / speed` infinite.
-        main_attack_time_ms: base_swing(f.unit_base_attack_time(0)),
-        offhand_attack_time_ms: base_swing(f.unit_base_attack_time(1)),
+        // `0x61073e`-`0x61075a` (non-player: 0, 0, 1.0) and `0x61067d`-`0x610721` (other player:
+        // 0, 0, 0.0); `combat_stats` fills the active player's weapon-school mods.
+        ranged_bonus_pos: 0,
+        ranged_bonus_neg: 0,
+        ranged_damage_percent: if is_player { 0.0 } else { 1.0 },
+        // `0x610a00`, `0x610550`: raw descriptor swing times with no floor or default.
+        main_attack_time_ms: f.unit_base_attack_time(0).unwrap_or(0),
+        offhand_attack_time_ms: f.unit_base_attack_time(1).unwrap_or(0),
         attack_power: f.unit_attack_power().unwrap_or(0),
         attack_power_pos: i32::from(ap_pos),
         attack_power_neg: i32::from(ap_neg),
+        attack_power_multiplier: f.unit_attack_power_multiplier().unwrap_or(0.0),
         ranged_attack_power: f.unit_ranged_attack_power().unwrap_or(0),
         ranged_attack_power_pos: i32::from(rap_pos),
         ranged_attack_power_neg: i32::from(rap_neg),
-        ranged_attack_time_ms: base_swing(f.unit_ranged_attack_time()),
+        ranged_attack_power_multiplier: f.unit_ranged_attack_power_multiplier().unwrap_or(0.0),
+        ranged_attack_time_ms: f.unit_ranged_attack_time().unwrap_or(0),
         ranged_min_damage: f.unit_min_ranged_damage().unwrap_or(0.0),
         ranged_max_damage: f.unit_max_ranged_damage().unwrap_or(0.0),
         // The equipment and skill half is `combat_stats`'s; any other unit keeps these defaults.
@@ -543,30 +540,53 @@ pub(crate) fn unit_combat_stats(
 
 /// The player's snapshot: [`unit_combat_stats`] plus the equipment flags, the skill pairs and the
 /// 3.3.5a sheet's player fields.
-fn combat_stats(
+pub(crate) fn combat_stats(
     store: &ObjectStore,
     objects: &Objects,
     items: &Items,
     commands: &NetCommands,
     tables: Option<&SheetTables>,
     classes: Option<&benilla_formats::ChrClasses>,
+    dual_wields: bool,
 ) -> UnitCombatStats {
     let f = &store.0;
     let class = (f.unit_bytes_0().unwrap_or(0) >> 8) & 0xff;
-    // The off hand counts only as a weapon (a shield does not swing); both flags read false
-    // until the template lands.
-    let has_offhand = slot_entry(store, objects, SLOT_OFF_HAND)
-        .and_then(|e| items.template(e, 0, commands))
-        .is_some_and(|t| t.class == ITEM_CLASS_WEAPON);
+    // `UnitAttackSpeed` (`0x610ac9`-`0x610ae5`): off-hand weapon (class 2) and, for our active
+    // player, the dual-wield check (`0x6ceb00`).
+    let has_offhand = dual_wields
+        && slot_entry(store, objects, SLOT_OFF_HAND)
+            .and_then(|e| items.template(e, 0, commands))
+            .is_some_and(|t| t.class == ITEM_CLASS_WEAPON);
+    // `HasWandEquipped` reads the inventory slot's item alone.
     let has_wand = slot_entry(store, objects, SLOT_RANGED)
         .and_then(|e| items.template(e, 0, commands))
         .is_some_and(|t| t.class == ITEM_CLASS_WEAPON && t.subclass == SUBCLASS_WAND);
+    // `UnitRangedDamage` (`0x610611`-`0x61073c`): the visible ranged item (`0x6de330` with 17);
+    // the first of its two damage entries with `min > 0` picks the school (default 0) for the
+    // active player's damage-done mods.
+    let ranged_school = f
+        .player_visible_item_entry(SLOT_RANGED)
+        .filter(|&e| e != 0)
+        .and_then(|e| items.template(e, 0, commands))
+        .and_then(|t| {
+            t.damages
+                .iter()
+                .take(2)
+                .find(|d| d.min > 0.0)
+                .map(|d| d.school)
+        })
+        .and_then(|s| u8::try_from(s).ok())
+        .filter(|&s| s < 7)
+        .unwrap_or(0);
 
     let main_skill = weapon_skill_id(store, objects, items, commands, SLOT_MAIN_HAND);
     let offhand_skill = weapon_skill_id(store, objects, items, commands, SLOT_OFF_HAND);
     let ranged_skill = weapon_skill_id(store, objects, items, commands, SLOT_RANGED);
 
     UnitCombatStats {
+        ranged_bonus_pos: f.player_mod_damage_done_pos(ranged_school).unwrap_or(0),
+        ranged_bonus_neg: f.player_mod_damage_done_neg(ranged_school).unwrap_or(0),
+        ranged_damage_percent: f.player_mod_damage_done_pct(ranged_school).unwrap_or(1.0),
         has_offhand,
         has_wand,
         main_weapon_skill: skill_pair(store, main_skill),
@@ -613,6 +633,14 @@ fn combat_stats(
                 f.unit_power_regen(0, true).unwrap_or(0.0),
             ]
         }),
+        power_regen: {
+            let power = f.unit_power_type();
+            let base = power_regen_base(power);
+            [
+                base[0] + f.unit_power_regen(power, false).unwrap_or(0.0),
+                base[1] + f.unit_power_regen(power, true).unwrap_or(0.0),
+            ]
+        },
         damage_bonus_stat: classes.and_then(|c| c.damage_bonus_stat(class)),
         form_agility_attack_power: tables.is_some_and(|t| {
             t.form_flags
@@ -620,6 +648,18 @@ fn combat_stats(
                 .is_some_and(|flags| flags & 0x20 != 0)
         }),
         ..unit_combat_stats(store, tables)
+    }
+}
+
+/// A power type's regen base, out of casting and while casting (`0x4f5300`'s table at
+/// `0xb6ba80`): rage and runic power decay 12.5 a second out of combat, focus regains 5 and energy
+/// 10; every other type, and a type past the table, 0.
+fn power_regen_base(power: u8) -> [f32; 2] {
+    match power {
+        1 | 6 => [-12.5, 0.0],
+        2 => [5.0, 5.0],
+        3 => [10.0, 10.0],
+        _ => [0.0, 0.0],
     }
 }
 
@@ -633,18 +673,18 @@ fn slot_view(
     rolls: crate::items::RollCatalogs,
     commands: &NetCommands,
     pending: &PendingItemOps,
-    names: &crate::names::NameCache,
+    names: Option<&crate::names::NameCache>,
     // `ItemSubClass.dbc`, for the count gate below; absent, every bag counts 0.
     sub_classes: Option<&crate::ui_items::ItemSubClasses>,
     // The player's `ChrClasses.dbc` relic flag, which decides `find_equip_slot`'s INVSLOT 17.
     has_relic_slot: bool,
     guid: u64,
-    live_id: u32,
 ) -> Option<InvSlotView> {
     let countdowns = objects.countdowns(guid);
+    // The remaining times read at the call.
     let enchant_ms: [Option<u64>; crate::items::ENCHANT_SLOTS] =
-        std::array::from_fn(|s| countdowns.and_then(|c| c.enchant_remaining_display_ms(s as u32)));
-    let duration_ms = countdowns.and_then(|c| c.lifetime_remaining_display_ms());
+        std::array::from_fn(|s| countdowns.and_then(|c| c.enchant_remaining_ms(s as u32)));
+    let duration_ms = countdowns.and_then(|c| c.lifetime_remaining_ms());
     let obj = objects.object(guid)?;
     let entry = obj.object_entry()?;
     let count = obj.item_stack_count().unwrap_or(1).max(1);
@@ -667,7 +707,7 @@ fn slot_view(
     let creator = obj
         .item_creator()
         .filter(|&g| g != 0)
-        .and_then(|g| names.resolve(g, commands).map(str::to_string));
+        .and_then(|g| names?.resolve(g, commands).map(str::to_string));
     // All twelve enchant slots: our own gear streams as item objects, where an inspected player's
     // descriptor carries only two.
     let enchants = crate::items::enchant_lines(
@@ -720,9 +760,7 @@ fn slot_view(
             0
         }
     });
-    let icon = icons
-        .and_then(|i| i.catalog.get(display))
-        .and_then(|d| d.icon.clone());
+    let icon = crate::ui_items::item_icon(icons, display);
     Some(InvSlotView {
         item_id: entry,
         guid,
@@ -736,7 +774,7 @@ fn slot_view(
         durability,
         flags,
         already_bound,
-        locked: pending.contains(EQUIPMENT_BAG, live_id),
+        locked: pending.is_locked(guid),
         equip_slots,
         bar_placeable,
         creator,
@@ -774,28 +812,33 @@ fn ammo_count(store: &ObjectStore, objects: &Objects, ammo_id: u32) -> u32 {
     n
 }
 
-/// The 24-wide inventory snapshot by `GetInventorySlotInfo` id: 0 ammo, 1..=19 the equipment,
-/// 20..=23 the equipped bags themselves (inv slots 19..22).
-fn inventory_slots(
+/// The reads a slot's view takes beside the player's store and the held objects.
+#[derive(Clone, Copy)]
+pub(crate) struct SlotReads<'a> {
+    pub(crate) items: &'a Items,
+    pub(crate) icons: Option<&'a ItemDisplays>,
+    pub(crate) rolls: crate::items::RollCatalogs<'a>,
+    pub(crate) commands: &'a NetCommands,
+    pub(crate) pending: &'a PendingItemOps,
+    pub(crate) names: Option<&'a crate::names::NameCache>,
+    pub(crate) sub_classes: Option<&'a crate::ui_items::ItemSubClasses>,
+    pub(crate) classes: Option<&'a benilla_formats::ChrClasses>,
+}
+
+/// Doll id `live` (`GetInventorySlotInfo`'s: 0 ammo, 1..=19 the equipment, 20..=23 the equipped
+/// bags, inv slots 19..22) read off the player's slot field and its item at the call (`0x5e7c00`).
+fn inventory_slot(
     store: &ObjectStore,
     objects: &Objects,
-    items: &Items,
-    icons: Option<&ItemDisplays>,
-    rolls: crate::items::RollCatalogs,
-    commands: &NetCommands,
-    pending: &PendingItemOps,
-    names: &crate::names::NameCache,
-    sub_classes: Option<&crate::ui_items::ItemSubClasses>,
-    classes: Option<&benilla_formats::ChrClasses>,
-) -> InventorySlots {
-    let has_relic_slot = store
-        .0
-        .unit_class()
-        .is_some_and(|c| classes.is_some_and(|t| t.has_relic_slot(u32::from(c))));
-    let mut inv: InventorySlots = Default::default();
-    let ammo_id = store.0.player_ammo_id().unwrap_or(0);
-    if ammo_id != 0 {
-        let t = items.template(ammo_id, 0, commands);
+    r: SlotReads<'_>,
+    live: usize,
+) -> Option<InvSlotView> {
+    if live == 0 {
+        let ammo_id = store.0.player_ammo_id().unwrap_or(0);
+        if ammo_id == 0 {
+            return None;
+        }
+        let t = r.items.template(ammo_id, 0, r.commands);
         let (name, quality, display, link) = match t {
             Some(t) => (
                 Some(t.name.clone()),
@@ -805,10 +848,8 @@ fn inventory_slots(
             ),
             None => (None, 0, 0, None),
         };
-        let icon = icons
-            .and_then(|i| i.catalog.get(display))
-            .and_then(|d| d.icon.clone());
-        inv[0] = Some(InvSlotView {
+        let icon = t.and(crate::ui_items::item_icon(r.icons, display));
+        return Some(InvSlotView {
             guid: 0,
             gems: [0; 3],
             durability: None,
@@ -833,399 +874,57 @@ fn inventory_slots(
             duration_ms: None,
         });
     }
-    // Equipment 1..=19, then `Bag0Slot`..`Bag3Slot` (20..=23 in `PaperDollItemFrame.dbc`), the
-    // equipped bag items: the live id is the inv slot plus one across the band.
-    for live in 1..=23u32 {
-        let Some(guid) = store.0.player_inv_slot(live as u8 - 1).filter(|g| *g != 0) else {
-            continue;
-        };
-        inv[live as usize] = slot_view(
-            objects,
-            items,
-            icons,
-            rolls,
-            commands,
-            pending,
-            names,
-            sub_classes,
-            has_relic_slot,
-            guid,
-            live,
-        );
+    if live > 23 {
+        return None;
     }
-    inv
+    let guid = store
+        .0
+        .player_inv_slot(live as u8 - 1)
+        .filter(|g| *g != 0)?;
+    let has_relic_slot = store
+        .0
+        .unit_class()
+        .is_some_and(|c| r.classes.is_some_and(|t| t.has_relic_slot(u32::from(c))));
+    slot_view(
+        objects,
+        r.items,
+        r.icons,
+        r.rolls,
+        r.commands,
+        r.pending,
+        r.names,
+        r.sub_classes,
+        has_relic_slot,
+        guid,
+    )
 }
 
-/// The seven bank-bag slots' views (live ids 68..=74). They are inventory slots, streamed whether
-/// or not a banker is open, and the stock bank reads them through `BankButtonIDToInvSlotID(i, 1)`
-/// (`BankFrame.lua:28-35, 199-204`), so they ride this feed rather than the bank window's state.
-fn bank_bag_slots(
+/// Bank bag slot `i` (live ids 68..=74) read at the call: a player slot streamed whether or not a
+/// banker is open, which the stock bank reads through `BankButtonIDToInvSlotID(i, 1)`
+/// (`BankFrame.lua:28-35, 199-204`).
+fn bank_bag_slot(
     store: &ObjectStore,
     objects: &Objects,
-    items: &Items,
-    icons: Option<&ItemDisplays>,
-    rolls: crate::items::RollCatalogs,
-    commands: &NetCommands,
-    pending: &PendingItemOps,
-    names: &crate::names::NameCache,
-    sub_classes: Option<&crate::ui_items::ItemSubClasses>,
-) -> BankBagSlots {
-    let mut bags: BankBagSlots = Default::default();
-    for (i, bag) in bags.iter_mut().enumerate() {
-        let Some(guid) = store.0.player_bank_bag_slot(i as u8).filter(|g| *g != 0) else {
-            continue;
-        };
-        *bag = slot_view(
-            objects,
-            items,
-            icons,
-            rolls,
-            commands,
-            pending,
-            names,
-            sub_classes,
-            // A bank bag slot holds a bag; the relic flag decides INVSLOT 17 alone.
-            false,
-            guid,
-            BANK_BAG_LIVE_FIRST + i as u32,
-        );
-    }
-    bags
-}
-
-/// `BankButtonIDToInvSlotID(5, isBag)`: the first of the seven bank-bag slots' live ids.
-const BANK_BAG_LIVE_FIRST: u32 = 68;
-
-/// Fire the paper doll's repaint events for one unit's snapshot transition, `arg1 = token`: the
-/// eight unit-stat events both pages register (`PaperDollFrame.lua:14-28`,
-/// `PetPaperDollFrame.lua:12-20`), each when a value its handlers read moved. A first snapshot
-/// fires them all.
-pub(crate) fn fire_stat_transitions(
-    script: &mut UiScript,
-    token: &str,
-    prev: Option<&UnitCombatStats>,
-    stats: &UnitCombatStats,
-) {
-    let tok = || ScriptValue::Str(token.to_string());
-    let changed = |sel: fn(&UnitCombatStats) -> Vec<i64>| prev.is_none_or(|p| sel(p) != sel(stats));
-    if changed(|s| {
-        let mut v: Vec<i64> = s.stats.iter().map(|&x| i64::from(x)).collect();
-        v.extend(
-            s.stat_pos
-                .iter()
-                .chain(s.stat_neg.iter())
-                .map(|&x| i64::from(x)),
-        );
-        v
-    }) {
-        script.fire_event("UNIT_STATS", vec![tok()]);
-    }
-    if changed(|s| {
-        s.resistances
-            .iter()
-            .chain(s.resistance_pos.iter())
-            .chain(s.resistance_neg.iter())
-            .map(|&x| i64::from(x))
-            .collect()
-    }) {
-        script.fire_event("UNIT_RESISTANCES", vec![tok()]);
-    }
-    if changed(|s| {
-        vec![
-            fixed(s.min_damage),
-            fixed(s.max_damage),
-            fixed(s.min_offhand_damage),
-            fixed(s.max_offhand_damage),
-            i64::from(s.physical_bonus_pos),
-            i64::from(s.physical_bonus_neg),
-            fixed(s.damage_percent),
-        ]
-    }) {
-        script.fire_event("UNIT_DAMAGE", vec![tok()]);
-    }
-    if changed(|s| {
-        vec![
-            i64::from(s.main_attack_time_ms),
-            i64::from(s.offhand_attack_time_ms),
-            i64::from(s.has_offhand),
-        ]
-    }) {
-        script.fire_event("UNIT_ATTACK_SPEED", vec![tok()]);
-    }
-    if changed(|s| {
-        vec![
-            i64::from(s.attack_power),
-            i64::from(s.attack_power_pos),
-            i64::from(s.attack_power_neg),
-        ]
-    }) {
-        script.fire_event("UNIT_ATTACK_POWER", vec![tok()]);
-    }
-    if changed(|s| {
-        vec![
-            i64::from(s.ranged_attack_power),
-            i64::from(s.ranged_attack_power_pos),
-            i64::from(s.ranged_attack_power_neg),
-            i64::from(s.has_wand),
-        ]
-    }) {
-        script.fire_event("UNIT_RANGED_ATTACK_POWER", vec![tok()]);
-    }
-    if changed(|s| {
-        vec![
-            fixed(s.ranged_min_damage),
-            fixed(s.ranged_max_damage),
-            i64::from(s.ranged_attack_time_ms),
-        ]
-    }) {
-        script.fire_event("UNIT_RANGEDDAMAGE", vec![tok()]);
-    }
-    if changed(|s| {
-        vec![
-            i64::from(s.main_weapon_skill.0),
-            i64::from(s.main_weapon_skill.1),
-            i64::from(s.ranged_weapon_skill.0),
-            i64::from(s.ranged_weapon_skill.1),
-        ]
-    }) {
-        script.fire_event("UNIT_ATTACK", vec![tok()]);
-    }
-    if token != "player" {
-        return;
-    }
-    // The player's mirror handlers (`0x6e5775`-`0x6e57f9`): the damage and healing mods, the
-    // block-to-spell-crit run and the regen floats fire `PLAYER_DAMAGE_DONE_MODS` with "player".
-    if changed(|s| {
-        let mut v = vec![
-            i64::from(s.physical_bonus_pos),
-            i64::from(s.physical_bonus_neg),
-            fixed(s.damage_percent),
-            i64::from(s.spell_healing_bonus),
-            fixed(s.block_percent),
-            fixed(s.dodge_percent),
-            fixed(s.parry_percent),
-            i64::from(s.expertise[0]),
-            i64::from(s.expertise[1]),
-            fixed(s.crit_percent),
-            fixed(s.ranged_crit_percent),
-        ];
-        v.extend(s.spell_damage_bonus.iter().map(|&x| i64::from(x)));
-        v.extend(s.spell_crit_percent[..5].iter().map(|&x| fixed(x)));
-        v.extend(s.mana_regen.iter().flatten().map(|&x| fixed(x)));
-        v
-    }) {
-        script.fire_event("PLAYER_DAMAGE_DONE_MODS", vec![tok()]);
-    }
-    // The ratings, shield block and target resistance fire `COMBAT_RATING_UPDATE`, no argument.
-    if changed(|s| {
-        let mut v: Vec<i64> = s.combat_ratings.iter().map(|&x| i64::from(x)).collect();
-        v.push(i64::from(s.shield_block));
-        v.push(i64::from(s.target_resistance_mod));
-        v
-    }) {
-        script.fire_event("COMBAT_RATING_UPDATE", vec![]);
-    }
-}
-
-pub(crate) fn feed_char(
-    // `ChrClasses.dbc` field 16, the relic flag `find_equip_slot` reads; absent, no class has one.
-    classes: Option<Res<crate::chr_classes::ChrClassTable>>,
-    script: Option<NonSendMut<UiScript>>,
-    mut inv: crate::items::Inventory,
-    items: Res<Items>,
-    icons: Option<Res<ItemDisplays>>,
-    enchants: Option<Res<crate::items::Enchants>>,
-    props: Option<Res<crate::items::RandomProperties>>,
-    commands: Res<NetCommands>,
-    mut feed: ResMut<CharFeedState>,
-    mut booth: ResMut<PaperDollBooth>,
-    pending: Res<PendingItemOps>,
-    names: Res<crate::names::NameCache>,
-    // `ItemSubClass.dbc`, for `GetInventoryItemCount`'s container count bit.
-    sub_classes: Option<Res<crate::ui_items::ItemSubClasses>>,
-    // The gt tables and form flags behind the sheet's derived figures.
-    sheet_tables: Option<Res<SheetTables>>,
-) {
-    let Some(mut script) = script else {
-        return;
-    };
-    // The stock `CharacterModelFrame` owns the yaw (`Model_Rotate*` call `SetRotation`); the booth
-    // mirrors it, written only on change so it is not marked changed every frame.
-    let yaw = script.model_pane_facing("CharacterModelFrame");
-    if booth.yaw != yaw {
-        booth.yaw = yaw;
-    }
-
-    // Per VM: after a `/reload` both snapshots re-push and their events re-fire.
-    let (memo, vm_reset) = feed.vm.get_reset(&script);
-
-    let Some(store) = inv.self_store.iter().next() else {
-        // No self store is no data, not an empty inventory: it happens in the logout frames, where
-        // `PLAYER_LOGOUT` handlers still read equipment, so nothing is cleared (the next session
-        // starts a fresh VM).
-        return;
-    };
-
-    // `GetWeaponEnchantInfo`'s data, pushed every frame outside the gate: the remaining time is a
-    // live countdown, which the reference also recomputes per call. Pushed first, so handlers the
-    // snapshots fire read the fresh value.
-    let objects = &inv.objects;
-    script.set_weapon_enchants(
-        weapon_enchant(store, objects, EQUIPMENT_SLOT_MAINHAND),
-        weapon_enchant(store, objects, EQUIPMENT_SLOT_OFFHAND),
-    );
-
-    // The gate, around the two snapshot builds only.
-    let objects_moved = inv.changes.moved();
-    let templates_moved = memo.items_templates.moved(items.template_epoch());
-    let names_moved = memo.names_generation.moved(names.generation());
-    // The display epoch, not a per-frame hold-open: the views read whole-second countdowns, so
-    // they can change only when it steps.
-    let deadlines_moved = memo.enchant_deadlines.moved(inv.changes.countdown_steps());
-    let self_changed = !inv.self_changed.is_empty();
-    // `is_added`, not `is_changed`: only the load-once icon column is read, and the model-cache
-    // half churns every frame.
-    let icons_added = icons.as_ref().is_some_and(|r| r.is_added());
-    // Both catalogs load once at startup; one input covers the pair.
-    let enchants_changed = enchants.as_ref().is_some_and(|r| r.is_changed())
-        || props.as_ref().is_some_and(|r| r.is_changed());
-    let pending_held = !pending.is_empty();
-    let pending_moved = memo.pending_epoch.moved(pending.epoch());
-    // Both load once at startup, after the first snapshot can already be out.
-    let tables_added = sheet_tables.as_ref().is_some_and(|r| r.is_added())
-        || classes.as_ref().is_some_and(|r| r.is_added());
-    gate::trace(
-        "feed_char",
-        &[
-            ("vm_reset", vm_reset),
-            ("objects", objects_moved),
-            ("templates", templates_moved),
-            ("names", names_moved),
-            ("deadlines", deadlines_moved),
-            ("self", self_changed),
-            ("icons", icons_added),
-            ("enchants", enchants_changed),
-            ("pending", pending_held),
-            ("pending-epoch", pending_moved),
-            ("tables", tables_added),
-        ],
-    );
-    let gate = gate::Gate::new(
-        vm_reset
-            || objects_moved
-            || templates_moved
-            || names_moved
-            || deadlines_moved
-            || self_changed
-            || icons_added
-            || enchants_changed
-            || pending_held
-            || pending_moved
-            || tables_added,
-    );
-    if gate.skip() {
-        return;
-    }
-
-    let stats = combat_stats(
-        store,
+    r: SlotReads<'_>,
+    i: usize,
+) -> Option<InvSlotView> {
+    let guid = store
+        .0
+        .player_bank_bag_slot(u8::try_from(i).ok()?)
+        .filter(|g| *g != 0)?;
+    slot_view(
         objects,
-        &items,
-        &commands,
-        sheet_tables.as_deref(),
-        classes.as_deref().map(|t| &t.0),
-    );
-    if memo.last_stats.as_ref() != Some(&stats) {
-        gate.audit("feed_char", "the combat-stats snapshot");
-        // Push before firing: handlers run synchronously and would paint the old values.
-        let prev = memo.last_stats.take();
-        script.set_player_combat_stats(Some(stats.clone()));
-        fire_stat_transitions(&mut script, "player", prev.as_ref(), &stats);
-        memo.last_stats = Some(stats);
-    }
-
-    let inv = inventory_slots(
-        store,
-        objects,
-        &items,
-        icons.as_deref(),
-        crate::items::RollCatalogs {
-            enchants: enchants.as_deref(),
-            props: props.as_deref(),
-        },
-        &commands,
-        &pending,
-        &names,
-        sub_classes.as_deref(),
-        classes.as_deref().map(|t| &t.0),
-    );
-    let bank_bags = bank_bag_slots(
-        store,
-        objects,
-        &items,
-        icons.as_deref(),
-        crate::items::RollCatalogs {
-            enchants: enchants.as_deref(),
-            props: props.as_deref(),
-        },
-        &commands,
-        &pending,
-        &names,
-        sub_classes.as_deref(),
-    );
-    // Both bands push under one `UNIT_INVENTORY_CHANGED`: one wire update, one event.
-    // `PLAYERBANKSLOTS_CHANGED(slot)`'s two producers, planned off the old memo: the descriptor
-    // watcher (`0x6dedd0`: a bag arrived, left or was swapped) and the item-object path
-    // (`0x5e84c0`: the same bag's own fields changed), both naming the bank slot, 29-35 for the
-    // bags (player slot less 38, `0x5e857f`).
-    let bank_bag_guids: [u64; BANK_BAG_SLOT_COUNT] =
-        std::array::from_fn(|i| store.0.player_bank_bag_slot(i as u8).unwrap_or(0));
-    let repainted: Vec<i64> = (0..BANK_BAG_SLOT_COUNT)
-        .filter(|&i| {
-            let was = memo.last_bank_bags.as_ref().and_then(|b| b[i].as_ref());
-            bank_bag_guids[i] != memo.last_bank_bag_guids[i]
-                || !same_item(was, bank_bags[i].as_ref())
-        })
-        .map(|i| BANK_BAG_EVENT_FIRST + i as i64)
-        .collect();
-    memo.last_bank_bag_guids = bank_bag_guids;
-    if memo.last_inv.as_ref() != Some(&inv) || memo.last_bank_bags.as_ref() != Some(&bank_bags) {
-        gate.audit("feed_char", "the inventory snapshot");
-        script.set_inventory_slots(inv.clone());
-        script.set_bank_bag_slots(bank_bags.clone());
-        script.fire_event(
-            "UNIT_INVENTORY_CHANGED",
-            vec![ScriptValue::Str("player".to_string())],
-        );
-        // The bank bag buttons repaint only on this and `BANKFRAME_OPENED` (`BankFrame.lua`).
-        memo.last_inv = Some(inv);
-        memo.last_bank_bags = Some(bank_bags);
-    }
-    // Outside the push block: an identical-bag swap moves no view at all.
-    if !repainted.is_empty() {
-        gate.audit("feed_char", "a bank bag slot transition");
-    }
-    for slot in repainted {
-        script.fire_event("PLAYERBANKSLOTS_CHANGED", vec![ScriptValue::Int(slot)]);
-    }
-}
-
-/// `PLAYERBANKSLOTS_CHANGED`'s slot for the first bank bag: after the 28 vault slots.
-const BANK_BAG_EVENT_FIRST: i64 = 29;
-
-/// Whether two bank-bag views hold the same item; `locked` is `ITEM_LOCK_CHANGED`'s business.
-fn same_item(a: Option<&InvSlotView>, b: Option<&InvSlotView>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(a), Some(b)) => {
-            let unlocked = |v: &InvSlotView| InvSlotView {
-                locked: false,
-                ..v.clone()
-            };
-            unlocked(a) == unlocked(b)
-        }
-        _ => false,
-    }
+        r.items,
+        r.icons,
+        r.rolls,
+        r.commands,
+        r.pending,
+        r.names,
+        r.sub_classes,
+        // A bank bag slot holds a bag; the relic flag decides INVSLOT 17 alone.
+        false,
+        guid,
+    )
 }
 
 /// The 0-based weapon slots `GetWeaponEnchantInfo` reads; the frames' live ids are one higher.
@@ -1257,17 +956,200 @@ fn weapon_enchant(
     })
 }
 
+/// What the sheet verbs read at the call beside the live view's own tables: the held objects the worn weapons resolve through, the gt tables, and the catalogs a slot's view reads.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct CharLive<'w, 's> {
+    objects: Objects<'w, 's>,
+    tables: Option<Res<'w, SheetTables>>,
+    icons: Option<Res<'w, ItemDisplays>>,
+    props: Option<Res<'w, crate::items::RandomProperties>>,
+    names: Option<Res<'w, crate::names::NameCache>>,
+    sub_classes: Option<Res<'w, crate::ui_items::ItemSubClasses>>,
+}
+
+impl CharLive<'_, '_> {
+    /// The player's sheet figures off `store` at the call (`0x610300`, `0x60ddb0`).
+    pub(crate) fn combat_stats(
+        &self,
+        store: &ObjectStore,
+        items: &Items,
+        commands: &NetCommands,
+        classes: Option<&benilla_formats::ChrClasses>,
+        dual_wields: bool,
+    ) -> UnitCombatStats {
+        combat_stats(
+            store,
+            &self.objects,
+            items,
+            commands,
+            self.tables.as_deref(),
+            classes,
+            dual_wields,
+        )
+    }
+
+    /// Any held unit's descriptor-only combat stats at the call (`0x610300`, `0x610ec0`).
+    pub(crate) fn unit_combat_stats(&self, store: &ObjectStore) -> UnitCombatStats {
+        unit_combat_stats(store, self.tables.as_deref())
+    }
+
+    /// The pet page's figures off the pet's `store` at the call: its descriptor-only core, with the
+    /// health and power modifiers of [`crate::ui_pet_doll::pet_modifiers`].
+    pub(crate) fn pet_combat_stats(
+        &self,
+        store: &ObjectStore,
+        owner_class: Option<u8>,
+    ) -> UnitCombatStats {
+        let mut stats = unit_combat_stats(store, self.tables.as_deref());
+        if let Some(names) = self.names.as_deref() {
+            (stats.health_modifier, stats.power_modifier) =
+                crate::ui_pet_doll::pet_modifiers(store, owner_class, names);
+        }
+        stats
+    }
+
+    /// The reads a slot's view takes, this side's catalogs beside the live view's.
+    fn slot_reads<'a>(
+        &'a self,
+        items: &'a Items,
+        enchants: Option<&'a crate::items::Enchants>,
+        commands: &'a NetCommands,
+        pending: &'a PendingItemOps,
+        classes: Option<&'a benilla_formats::ChrClasses>,
+    ) -> SlotReads<'a> {
+        SlotReads {
+            items,
+            icons: self.icons.as_deref(),
+            rolls: crate::items::RollCatalogs {
+                enchants,
+                props: self.props.as_deref(),
+            },
+            commands,
+            pending,
+            names: self.names.as_deref(),
+            sub_classes: self.sub_classes.as_deref(),
+            classes,
+        }
+    }
+
+    /// Doll id `live` of the player off `store` at the call (`0x5e7c00`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn inventory_slot(
+        &self,
+        store: &ObjectStore,
+        items: &Items,
+        enchants: Option<&crate::items::Enchants>,
+        commands: &NetCommands,
+        pending: &PendingItemOps,
+        classes: Option<&benilla_formats::ChrClasses>,
+        live: usize,
+    ) -> Option<InvSlotView> {
+        let r = self.slot_reads(items, enchants, commands, pending, classes);
+        inventory_slot(store, &self.objects, r, live)
+    }
+
+    /// Bank bag slot `i` of the player off `store` at the call (`0x5e7c00`).
+    pub(crate) fn bank_bag_slot(
+        &self,
+        store: &ObjectStore,
+        items: &Items,
+        enchants: Option<&crate::items::Enchants>,
+        commands: &NetCommands,
+        pending: &PendingItemOps,
+        i: usize,
+    ) -> Option<InvSlotView> {
+        let r = self.slot_reads(items, enchants, commands, pending, None);
+        bank_bag_slot(store, &self.objects, r, i)
+    }
+
+    /// Both weapons' temporary enchantment off `store` at the call, main hand then off hand (`0x5eaca0`).
+    pub(crate) fn weapon_enchants(
+        &self,
+        store: &ObjectStore,
+    ) -> [Option<benilla_ui::script::WeaponEnchant>; 2] {
+        [
+            weapon_enchant(store, &self.objects, EQUIPMENT_SLOT_MAINHAND),
+            weapon_enchant(store, &self.objects, EQUIPMENT_SLOT_OFFHAND),
+        ]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use benilla_protocol::messages::ObjectFields;
     use bevy::ecs::system::RunSystemOnce;
 
+    /// The trade link's ranks (`0x5db120`-`0x5db134`): each half adds the permanent bonus when positive, and a line the player lacks reads slot -1 (`0x6dc222`), the words before the array.
+    #[test]
+    fn the_trade_link_reads_the_slot_at_the_call_and_slot_minus_one_for_a_missing_line() {
+        use benilla_protocol::field::{
+            FIELD_PLAYER_CHARACTER_POINTS2, FIELD_PLAYER_KNOWN_CURRENCIES,
+            FIELD_PLAYER_NEXT_LEVEL_XP, FIELD_PLAYER_XP,
+        };
+        const F_SKILL: u16 = benilla_protocol::field::FIELD_PLAYER_SKILL_INFO_1_1;
+        let pair = |lo: u16, hi: u16| u32::from(lo) | (u32::from(hi) << 16);
+        // Slot 0: Tailoring (197) 150/225, +5 permanent; slot 1: Mining (186) 0/75, +7 permanent.
+        let mut pairs = vec![
+            (F_SKILL, pair(197, 2)),
+            (F_SKILL + 1, pair(150, 225)),
+            (F_SKILL + 2, pair(0, 5)),
+            (F_SKILL + 3, pair(186, 0)),
+            (F_SKILL + 4, pair(0, 75)),
+            (F_SKILL + 5, pair(0, 7)),
+            // Slot 128's words, which the miss never reads.
+            (FIELD_PLAYER_CHARACTER_POINTS2, 2),
+            // Slot -1: value|max on PLAYER_XP.
+            (FIELD_PLAYER_XP, pair(1234, 3)),
+        ];
+        let fields = ObjectFields::from_pairs(&pairs);
+        assert_eq!(link_ranks(&fields, 197), (155, 230));
+        assert_eq!(link_ranks(&fields, 186), (0, 82));
+        assert_eq!(link_ranks(&fields, 171), (1234, 3));
+        // PLAYER_NEXT_LEVEL_XP's high half is slot -1's permanent bonus.
+        pairs.push((FIELD_PLAYER_NEXT_LEVEL_XP, pair(0, 4)));
+        let fields = ObjectFields::from_pairs(&pairs);
+        assert_eq!(link_ranks(&fields, 171), (1238, 7));
+        assert_eq!(F_SKILL - 3 + 1, FIELD_PLAYER_XP);
+        assert_eq!(F_SKILL - 3 + 2, FIELD_PLAYER_NEXT_LEVEL_XP);
+        assert_eq!(F_SKILL - 3, FIELD_PLAYER_KNOWN_CURRENCIES + 1);
+    }
+
+    /// `GetSkillLineInfo`'s slot (`0x5cdfe7`) for a line the player lacks: slot -1 unchecked (`0x6dc222`), the step off `PLAYER_FIELD_KNOWN_CURRENCIES`' high half (`0x594794`), the bonuses off `PLAYER_NEXT_LEVEL_XP`.
+    #[test]
+    fn a_missing_line_reads_slot_minus_one_at_the_call() {
+        use benilla_protocol::field::{
+            FIELD_PLAYER_KNOWN_CURRENCIES, FIELD_PLAYER_NEXT_LEVEL_XP, FIELD_PLAYER_XP,
+        };
+        let pair = |lo: u16, hi: u16| u32::from(lo) | (u32::from(hi) << 16);
+        let fields = ObjectFields::from_pairs(&[
+            (FIELD_PLAYER_KNOWN_CURRENCIES + 1, pair(0, 1)),
+            (FIELD_PLAYER_XP, pair(500, 9)),
+            (FIELD_PLAYER_NEXT_LEVEL_XP, pair(0xfffe, 6)),
+        ]);
+        let slot = found_skill_slot(&fields, 171);
+        assert_eq!(
+            (
+                slot.step,
+                slot.value,
+                slot.max,
+                slot.temp_bonus,
+                slot.perm_bonus
+            ),
+            (1, 500, 9, -2, 6)
+        );
+        let live = skill_slot(&fields, None, 171);
+        assert_eq!(
+            (live.value, live.max, live.temp_bonus, live.perm_bonus),
+            (500, 9, -2, 6)
+        );
+    }
+
     /// The reference's split; a value-0 line skips the permanent add.
     #[test]
     fn a_skill_pair_folds_the_permanent_bonus_into_the_base() {
         /// `PLAYER_SKILL_INFO_1_1`: id|step, value|max, temp|perm per slot.
-        const F_SKILL: u16 = 718;
+        const F_SKILL: u16 = benilla_protocol::field::FIELD_PLAYER_SKILL_INFO_1_1;
         let pair = |lo: u16, hi: u16| u32::from(lo) | (u32::from(hi) << 16);
         // Slot 0: Defense (95) at 300, +10 temporary, +5 permanent.
         // Slot 1: Swords (43) at 0, with a +7 permanent that must not surface.
@@ -1307,7 +1189,7 @@ mod tests {
     #[test]
     fn a_hands_skill_line_follows_the_item_in_it() {
         /// `PLAYER_FIELD_INV_SLOT_HEAD`, one guid pair per slot.
-        const F_INV_SLOT_HEAD: u16 = 486;
+        const F_INV_SLOT_HEAD: u16 = benilla_protocol::field::FIELD_PLAYER_INV_SLOT_HEAD;
         const SWORD: u64 = 0x4000_0000_0000_0001;
         const SHIELD: u64 = 0x4000_0000_0000_0002;
         let mut app = App::new();
@@ -1357,46 +1239,45 @@ mod tests {
     }
 
     /// `PLAYER_FIELD_BANK_BAG_SLOT_1`, bank bag slot 0's guid pair.
-    const F_BANK_BAG_1: u16 = 1572;
+    const F_BANK_BAG_1: u16 = benilla_protocol::field::FIELD_PLAYER_BANK_BAG_SLOT_1;
     /// `OBJECT_FIELD_ENTRY` on the item object.
-    const F_OBJECT_ENTRY: u16 = 3;
-    /// `ITEM_FIELD_STACK_COUNT`, one of the six item fields the reference's watcher covers.
-    const F_ITEM_STACK_COUNT: u16 = 14;
+    const F_OBJECT_ENTRY: u16 = benilla_protocol::field::FIELD_OBJECT_ENTRY;
     /// Any container entry ("Traveler's Backpack"); the feed only needs it to resolve.
     const BAG_ENTRY: u32 = 4500;
     const BAG: u64 = 0x4000_0000_0000_0abc;
 
-    /// Re-stream a live item object's fields as a values update does, moving its change tick.
-    fn restream(app: &mut App, guid: u64, fields: ObjectFields) {
-        let entity = app
-            .world()
-            .resource::<crate::net::GuidIndex>()
-            .0
-            .get(&guid)
-            .copied()
-            .expect("the item was streamed");
-        *app.world_mut().get_mut::<ObjectStore>(entity).unwrap() = ObjectStore(fields);
-    }
+    /// Our player's guid in the test world.
+    const ME: u64 = 0x1;
 
-    /// A world with `bag`, or nothing, in the first bank bag slot, and a frame recording events.
+    /// A world with `bag`, or nothing, in the first bank bag slot of our held player, and a frame recording events.
     fn world_with_bank_bag(bag: Option<u64>) -> App {
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut app = App::new();
-        app.init_resource::<CharFeedState>()
-            .init_resource::<PaperDollBooth>()
+        app.init_resource::<PaperDollBooth>()
             .init_resource::<PendingItemOps>()
             .init_resource::<Items>()
-            .init_resource::<crate::net::GuidIndex>()
             .init_resource::<crate::names::NameCache>()
+            .insert_resource(crate::net::SelfGuid(Some(ME)))
             .insert_resource(NetCommands(tx));
-        let fields = match bag {
+        // `OBJECT_FIELD_TYPE` with the player bit, as the live view's player lookup reads it.
+        let mut fields = match bag {
             Some(g) => ObjectFields::from_pairs(&[
+                (2, 0x19),
                 (F_BANK_BAG_1, g as u32),
                 (F_BANK_BAG_1 + 1, (g >> 32) as u32),
             ]),
-            None => ObjectFields::from_pairs(&[(F_BANK_BAG_1, 0), (F_BANK_BAG_1 + 1, 0)]),
+            None => {
+                ObjectFields::from_pairs(&[(2, 0x19), (F_BANK_BAG_1, 0), (F_BANK_BAG_1 + 1, 0)])
+            }
         };
-        app.world_mut().spawn((SelfPlayer, ObjectStore(fields)));
+        fields = fields.into_created(benilla_protocol::messages::ObjectType::Player);
+        let me = app
+            .world_mut()
+            .spawn((SelfPlayer, crate::net::Guid(ME), ObjectStore(fields)))
+            .id();
+        let mut index = crate::net::GuidIndex::default();
+        index.0.insert(ME, me);
+        app.insert_resource(index);
         if let Some(g) = bag {
             // The bag is an item entity; its template lives on `Items`.
             crate::items::test_spawn_item(
@@ -1418,7 +1299,7 @@ mod tests {
                 local f = CreateFrame("Frame")
                 f:RegisterEvent("PLAYERBANKSLOTS_CHANGED")
                 f:RegisterEvent("UNIT_INVENTORY_CHANGED")
-                f:SetScript("OnEvent", function(self, event, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9)
+                f:SetScript("OnEvent", function(self, event, arg1)
                     table.insert(SEEN, event .. " " .. tostring(arg1))
                 end)
             "#,
@@ -1435,144 +1316,183 @@ mod tests {
         out
     }
 
-    #[test]
-    fn a_bank_bag_slot_filling_fires_playerbankslots_changed() {
-        let mut app = world_with_bank_bag(Some(BAG));
-        app.world_mut().run_system_once(feed_char).unwrap();
-        let events = seen(&mut app);
-        assert!(
-            events.contains(&"PLAYERBANKSLOTS_CHANGED 29".to_string()),
-            "the repaint event names bank slot 29, the first bag's (`0x5e857f`). Got {events:?}"
-        );
-        assert!(
-            events.contains(&"UNIT_INVENTORY_CHANGED player".to_string()),
-            "and the doll's, unchanged, got {events:?}"
-        );
+    /// `IsInventoryItemLocked` with the `World` lent, read at the call.
+    fn locked_at_call(app: &mut App, slot: u32) -> bool {
+        crate::ui_script::live::with_live_world(app.world_mut(), |script| {
+            script
+                .eval::<bool>(&format!(
+                    "return IsInventoryItemLocked({slot}) and true or false"
+                ))
+                .unwrap()
+        })
+        .unwrap()
     }
 
-    /// A bag's own field moving is the item-object path (`0x5e84c0`), which names the slot too.
+    /// The slot verbs read the lock at the call (`0x5e7c00`): a lock and its clear show at once, and neither fires an inventory event.
     #[test]
-    fn a_bank_bags_own_field_moving_fires_the_item_object_producer() {
+    fn a_bank_bag_lock_reads_at_the_call_and_fires_nothing() {
         let mut app = world_with_bank_bag(Some(BAG));
-        app.world_mut().run_system_once(feed_char).unwrap();
-        assert!(seen(&mut app).contains(&"PLAYERBANKSLOTS_CHANGED 29".to_string()));
-
-        // The same bag guid, restacked: only the item object moved.
-        restream(
-            &mut app,
-            BAG,
-            ObjectFields::from_pairs(&[(F_OBJECT_ENTRY, BAG_ENTRY), (F_ITEM_STACK_COUNT, 3)]),
-        );
-        app.world_mut().run_system_once(feed_char).unwrap();
-        let events = seen(&mut app);
+        assert!(!locked_at_call(&mut app, 68), "nothing in flight");
+        app.world_mut().resource_mut::<PendingItemOps>().lock(BAG);
         assert!(
-            events.contains(&"PLAYERBANKSLOTS_CHANGED 29".to_string()),
-            "the item path names the slot, got {events:?}"
-        );
-    }
-
-    /// Identical bags push identical views; the reference watches the guids and fires twice.
-    #[test]
-    fn two_identical_bags_swapped_between_bank_bag_slots_still_announce() {
-        let mut app = world_with_bank_bag(Some(BAG));
-        // A second, byte-identical bag in bank bag slot 2.
-        const BAG2: u64 = 0x4000_0000_0000_0abd;
-        // Rewritten wholesale: `ObjectFields` has no setter.
-        let set_slots = |app: &mut App, a: u64, b: u64| {
-            let mut q = app
-                .world_mut()
-                .query_filtered::<&mut ObjectStore, With<SelfPlayer>>();
-            let mut store = q.single_mut(app.world_mut()).unwrap();
-            *store = ObjectStore(ObjectFields::from_pairs(&[
-                (F_BANK_BAG_1, a as u32),
-                (F_BANK_BAG_1 + 1, (a >> 32) as u32),
-                (F_BANK_BAG_1 + 2, b as u32),
-                (F_BANK_BAG_1 + 3, (b >> 32) as u32),
-            ]));
-        };
-        set_slots(&mut app, BAG, BAG2);
-        crate::items::test_spawn_item(
-            app.world_mut(),
-            BAG2,
-            ObjectFields::from_pairs(&[(F_OBJECT_ENTRY, BAG_ENTRY)]),
-            true,
-        );
-        app.world_mut().run_system_once(feed_char).unwrap();
-        let _ = seen(&mut app);
-
-        // Exchange them. Every pushed view is equal before and after.
-        set_slots(&mut app, BAG2, BAG);
-        app.world_mut().run_system_once(feed_char).unwrap();
-        let events = seen(&mut app);
-        assert!(
-            events.contains(&"PLAYERBANKSLOTS_CHANGED 29".to_string())
-                && events.contains(&"PLAYERBANKSLOTS_CHANGED 30".to_string()),
-            "one event per slot whose guid moved, got {events:?}"
-        );
-    }
-
-    /// A lock flip is `ITEM_LOCK_CHANGED`'s, not a slot change.
-    #[test]
-    fn a_lock_flip_alone_does_not_fire_the_repaint_event() {
-        let mut app = world_with_bank_bag(Some(BAG));
-        app.world_mut().run_system_once(feed_char).unwrap();
-        let _ = seen(&mut app);
-
-        // The same bag, now locked by an outbound move.
-        app.world_mut().resource_mut::<PendingItemOps>().add([(
-            EQUIPMENT_BAG,
-            BANK_BAG_LIVE_FIRST,
-            BAG,
-            1,
-        )]);
-        app.world_mut().run_system_once(feed_char).unwrap();
-        let events = seen(&mut app);
-        assert!(
-            events.contains(&"UNIT_INVENTORY_CHANGED player".to_string()),
-            "the snapshot did move — `locked` is part of it, got {events:?}"
-        );
-        assert!(
-            !events
-                .iter()
-                .any(|e| e.starts_with("PLAYERBANKSLOTS_CHANGED")),
-            "…but the ITEM did not change, so the repaint event stays quiet, got {events:?}"
-        );
-    }
-
-    /// The frame a lock clears, `!pending.is_empty()` already reads false;
-    /// [`PendingItemOps::epoch`] is what still runs the feed.
-    #[test]
-    fn the_frame_a_lock_clears_still_repushes_the_slot() {
-        let mut app = world_with_bank_bag(Some(BAG));
-        app.world_mut().resource_mut::<PendingItemOps>().add([(
-            EQUIPMENT_BAG,
-            BANK_BAG_LIVE_FIRST,
-            BAG,
-            1,
-        )]);
-        app.world_mut().run_system_once(feed_char).unwrap();
-        let _ = seen(&mut app);
-        assert!(
-            app.world_mut()
-                .non_send_resource_mut::<UiScript>()
-                .eval::<bool>(r#"return IsInventoryItemLocked(68) and true or false"#)
-                .unwrap(),
+            locked_at_call(&mut app, 68),
             "in flight, the slot reads locked"
         );
-
         // A refusal: the lock clears without any object moving.
-        let cleared = app
-            .world_mut()
-            .resource_mut::<PendingItemOps>()
-            .clear_by_failure(BAG);
-        assert_eq!(cleared, vec![(EQUIPMENT_BAG, BANK_BAG_LIVE_FIRST)]);
-        app.world_mut().run_system_once(feed_char).unwrap();
+        assert!(app.world_mut().resource_mut::<PendingItemOps>().unlock(BAG));
         assert!(
-            !app.world_mut()
-                .non_send_resource_mut::<UiScript>()
-                .eval::<bool>(r#"return IsInventoryItemLocked(68) and true or false"#)
-                .unwrap(),
-            "the unlock has to reach the VM in the same frame it happened"
+            !locked_at_call(&mut app, 68),
+            "the unlock reads at the next call, no frame between"
         );
+        let events = seen(&mut app);
+        assert!(
+            events.is_empty(),
+            "a lock flip is `ITEM_LOCK_CHANGED`'s, not a slot change, got {events:?}"
+        );
+    }
+
+    /// An empty bank bag slot reads empty at the call.
+    #[test]
+    fn an_empty_bank_bag_slot_reads_empty() {
+        let mut app = world_with_bank_bag(None);
+        let link = crate::ui_script::live::with_live_world(app.world_mut(), |script| {
+            script
+                .eval::<Option<String>>("return GetInventoryItemLink('player', 68)")
+                .unwrap()
+        })
+        .unwrap();
+        assert_eq!(link, None);
+    }
+
+    /// `#1939`, `#1940`, `#1941`: ranged school damage mods follow the equipped ranged weapon's
+    /// first non-zero damage slot for the active player (`0x610611`-`0x61073c`), off-hand gates on
+    /// dual-wield (`0x610ade`), and zero swing fields stay zero (`0x610a00`, `0x610550`).
+    #[test]
+    fn combat_stats_ranged_school_dual_wield_and_zero_swing() {
+        use crate::net::GuidIndex;
+        use benilla_protocol::field;
+        use benilla_protocol::messages::{ItemDamage, ItemInfo};
+        use benilla_protocol::ObjectFields;
+        use bevy::ecs::system::RunSystemOnce;
+
+        const WAND_ENTRY: u32 = 5075;
+        const BOW_ENTRY: u32 = 2504;
+        const OFFHAND_ENTRY: u32 = 2207;
+        const OFFHAND_GUID: u64 = 0x4000_0000_0000_0099;
+
+        let mut world = World::new();
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        world.insert_resource(NetCommands(tx));
+        let mut items = Items::default();
+        items.insert_template(
+            WAND_ENTRY,
+            Some(ItemInfo {
+                class: 2,
+                subclass: 19,
+                inventory_type: 26,
+                damages: vec![ItemDamage {
+                    min: 10.0,
+                    max: 20.0,
+                    school: 2, // Fire
+                }],
+                ..crate::items::test_template("Fire Wand")
+            }),
+        );
+        items.insert_template(
+            BOW_ENTRY,
+            Some(ItemInfo {
+                class: 2,
+                subclass: 2,
+                inventory_type: 15,
+                damages: vec![ItemDamage {
+                    min: 5.0,
+                    max: 11.0,
+                    school: 0, // Physical
+                }],
+                ..crate::items::test_template("Short Bow")
+            }),
+        );
+        items.insert_template(
+            OFFHAND_ENTRY,
+            Some(ItemInfo {
+                class: 2,
+                subclass: 15,
+                inventory_type: 13,
+                ..crate::items::test_template("Dagger")
+            }),
+        );
+        world.insert_resource(items);
+        let mut index = GuidIndex::default();
+        let offhand_e = world
+            .spawn(ObjectStore(ObjectFields::from_pairs(&[(
+                field::FIELD_OBJECT_ENTRY,
+                OFFHAND_ENTRY,
+            )])))
+            .id();
+        index.0.insert(OFFHAND_GUID, offhand_e);
+        world.insert_resource(index);
+
+        let inv_offhand = field::player_inv_slot_field(SLOT_OFF_HAND);
+        let visible_ranged = field::player_visible_item_entry_field(SLOT_RANGED);
+        let base_pairs = [
+            (field::FIELD_OBJECT_TYPE, 0x19u32), // Player
+            (inv_offhand, OFFHAND_GUID as u32),
+            (inv_offhand + 1, (OFFHAND_GUID >> 32) as u32),
+            (field::FIELD_UNIT_BASEATTACKTIME + 1, 1800),
+            (field::FIELD_PLAYER_MOD_DAMAGE_DONE_POS, 7),
+            (field::FIELD_PLAYER_MOD_DAMAGE_DONE_NEG, 1),
+            (field::FIELD_PLAYER_MOD_DAMAGE_DONE_PCT, 1.10f32.to_bits()),
+            (field::FIELD_PLAYER_MOD_DAMAGE_DONE_POS + 2, 42),
+            (field::FIELD_PLAYER_MOD_DAMAGE_DONE_NEG + 2, 3),
+            (
+                field::FIELD_PLAYER_MOD_DAMAGE_DONE_PCT + 2,
+                1.25f32.to_bits(),
+            ),
+        ];
+
+        let run = |world: &mut World, store: ObjectStore, can_dw: bool| {
+            world
+                .run_system_once(
+                    move |objects: Objects, items: Res<Items>, commands: Res<NetCommands>| {
+                        combat_stats(&store, &objects, &items, &commands, None, None, can_dw)
+                    },
+                )
+                .unwrap()
+        };
+
+        let mut wand_pairs = base_pairs.to_vec();
+        wand_pairs.push((visible_ranged, WAND_ENTRY));
+        let wand_store = ObjectStore(ObjectFields::from_pairs(&wand_pairs));
+        let s = run(&mut world, wand_store.clone(), false);
+        assert_eq!(s.ranged_bonus_pos, 42);
+        assert_eq!(s.ranged_bonus_neg, 3);
+        assert!((s.ranged_damage_percent - 1.25).abs() < 1e-6);
+        // The school reads the visible item (`0x6de330`); the wand test reads the slot alone.
+        assert!(
+            !s.has_wand,
+            "a visible wand with no slot object is not equipped"
+        );
+        assert!(!s.has_offhand, "off-hand requires dual-wield capability");
+        assert_eq!(s.main_attack_time_ms, 0, "missing swing stays 0");
+        assert_eq!(s.offhand_attack_time_ms, 1800);
+        assert_eq!(s.ranged_attack_time_ms, 0);
+
+        let s_dw = run(&mut world, wand_store.clone(), true);
+        assert!(s_dw.has_offhand);
+
+        let mut bow_pairs = base_pairs.to_vec();
+        bow_pairs.push((visible_ranged, BOW_ENTRY));
+        let bow_store = ObjectStore(ObjectFields::from_pairs(&bow_pairs));
+        let s_bow = run(&mut world, bow_store, false);
+        assert_eq!(s_bow.ranged_bonus_pos, 7);
+        assert_eq!(s_bow.ranged_bonus_neg, 1);
+        assert!((s_bow.ranged_damage_percent - 1.10).abs() < 1e-6);
+        assert!(!s_bow.has_wand);
+
+        // Other player: ranged damage modifiers stay (0, 0, 0.0) (`0x61067d`-`0x610721`).
+        let s_other = unit_combat_stats(&wand_store, None);
+        assert_eq!(s_other.ranged_bonus_pos, 0);
+        assert_eq!(s_other.ranged_bonus_neg, 0);
+        assert_eq!(s_other.ranged_damage_percent, 0.0);
     }
 }

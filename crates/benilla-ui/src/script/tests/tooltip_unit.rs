@@ -115,7 +115,7 @@ fn the_skinnable_line_reads_its_kind_and_a_player_has_none() {
 }
 
 /// A creature just seen: its descriptor fields are in, but the record fields (name, subtitle, type,
-/// rank, civilian) wait for the `SMSG_CREATURE_QUERY_RESPONSE` that fills unit `+0xb30`.
+/// rank, civilian) wait for the `SMSG_CREATURE_QUERY_RESPONSE` that fills unit `+0x964`.
 fn unqueried_wolf() -> UnitState {
     UnitState {
         exists: true,
@@ -131,7 +131,7 @@ fn unqueried_wolf() -> UnitState {
     }
 }
 
-/// The unit's name getter reads the name, as for `UnitName`, and every miss, a null unit `+0xb30`
+/// The unit's name getter reads the name, as for `UnitName`, and every miss, a null unit `+0x964`
 /// among them, ends at the GlobalString `UNKNOWNOBJECT`. The `"player"` fast path is the binding's.
 #[test]
 fn a_pending_name_titles_unknownobject_and_the_answer_replaces_it() {
@@ -228,11 +228,18 @@ fn a_pending_name_titles_unknownobject_and_the_answer_replaces_it() {
 fn the_tooltip_title_is_the_chosen_title_name() {
     let mut s = script();
     s.set_screen_size(800.0, 600.0);
-    s.set_title_rows(vec![TitleRow {
-        mask_id: 46,
-        name: "%s the Explorer".into(),
-        name1: "%s the Exploress".into(),
-    }]);
+    let mut view = crate::script::live::TestView {
+        char_titles: vec![TitleRow {
+            mask_id: 46,
+            name: "%s the Explorer".into(),
+            name1: "%s the Exploress".into(),
+        }],
+        ..Default::default()
+    };
+    crate::script::live::lending(&mut view, || tooltip_titles(&mut s));
+}
+
+fn tooltip_titles(s: &mut UiScript) {
     let player = |sex: u8, chosen_title: i32| UnitState {
         exists: true,
         is_player: true,
@@ -242,7 +249,6 @@ fn the_tooltip_title_is_the_chosen_title_name() {
         race: Some("Human".into()),
         class: Some("Warrior".into()),
         sex,
-        pvp_rank: 7,
         chosen_title,
         ..Default::default()
     };
@@ -259,12 +265,12 @@ fn the_tooltip_title_is_the_chosen_title_name() {
 
     s.set_unit("target", Some(player(2, 46)));
     s.run(r#"assert(TT:SetUnit("target") == 1)"#).unwrap();
-    assert_eq!(title(&s), "Pfedh the Explorer");
+    assert_eq!(title(s), "Pfedh the Explorer");
 
     s.set_unit("target", Some(player(3, 46)));
     s.run(r#"assert(TT:SetUnit("target") == 1)"#).unwrap();
     assert_eq!(
-        title(&s),
+        title(s),
         "Pfedh the Exploress",
         "the unit's sex picks the form"
     );
@@ -272,7 +278,7 @@ fn the_tooltip_title_is_the_chosen_title_name() {
     s.set_unit("target", Some(player(2, 0)));
     s.run(r#"assert(TT:SetUnit("target") == 1)"#).unwrap();
     assert_eq!(
-        title(&s),
+        title(s),
         "Pfedh",
         "no chosen title, and the rank byte decorates nothing"
     );
@@ -282,7 +288,7 @@ fn the_tooltip_title_is_the_chosen_title_name() {
     s.set_unit("target", Some(protector));
     s.run(r#"assert(TT:SetUnit("target") == 1)"#).unwrap();
     assert_eq!(
-        title(&s),
+        title(s),
         "Pfedh the Explorer
 Guardian of Stormwind",
         "the medal rides a second line"
@@ -292,7 +298,7 @@ Guardian of Stormwind",
     beast.chosen_title = 46;
     s.set_unit("target", Some(beast));
     s.run(r#"assert(TT:SetUnit("target") == 1)"#).unwrap();
-    assert_eq!(title(&s), "Timber Wolf", "a creature takes no title");
+    assert_eq!(title(s), "Timber Wolf", "a creature takes no title");
     assert!(s.take_errors().is_empty());
 }
 
@@ -451,7 +457,7 @@ fn level_line_variants() {
             level: 63,
             reaction: 2,
             creature_type_name: Some("Demon".into()),
-            rank: 3,
+            is_boss: true,
             ..Default::default()
         }),
     );
@@ -460,6 +466,28 @@ fn level_line_variants() {
         TT:SetOwner(UF2, "ANCHOR_RIGHT")
         TT:SetUnit("target")
         assert(TTTextLeft2:GetText() == "[LEVEL_CLASS_TYPE ?? Demon [BOSS]]", "got " .. TTTextLeft2:GetText())
+    "#,
+    )
+    .unwrap();
+    // Rank 3 without the boss type flag (`0x715d70`) shows its level and no BOSS word (`0xad2e6c`).
+    s.set_unit(
+        "target",
+        Some(UnitState {
+            exists: true,
+            name: Some("RankThree".into()),
+            level: 63,
+            reaction: 4,
+            creature_type_name: Some("Demon".into()),
+            rank: 3,
+            is_boss: false,
+            ..Default::default()
+        }),
+    );
+    s.run(
+        r#"
+        TT:SetOwner(UF2, "ANCHOR_RIGHT")
+        TT:SetUnit("target")
+        assert(TTTextLeft2:GetText() == "[LEVEL_CLASS 63 Demon]", "got " .. TTTextLeft2:GetText())
     "#,
     )
     .unwrap();
@@ -492,12 +520,21 @@ fn level_line_variants() {
     "#,
     )
     .unwrap();
-    // Players never read "??".
+    // A hostile player 10+ levels above also reads "??" (`0x62173a`-`0x621766`, no player skip).
     s.set_unit("target", Some(ten_up(2, true)));
     s.run(
         r#"
         TT:SetOwner(UF2, "ANCHOR_RIGHT"); TT:SetUnit("target")
-        assert(TTTextLeft2:GetText() == "[LEVEL_CLASS_TYPE 70 Orc Shaman [PLAYER]]", "hostile player, got " .. TTTextLeft2:GetText())
+        assert(TTTextLeft2:GetText() == "[LEVEL_CLASS_TYPE ?? Orc Shaman [PLAYER]]", "hostile player, got " .. TTTextLeft2:GetText())
+    "#,
+    )
+    .unwrap();
+    // A friendly player 10+ levels above keeps their level.
+    s.set_unit("target", Some(ten_up(5, true)));
+    s.run(
+        r#"
+        TT:SetOwner(UF2, "ANCHOR_RIGHT"); TT:SetUnit("target")
+        assert(TTTextLeft2:GetText() == "[LEVEL_CLASS_TYPE 70 Orc Shaman [PLAYER]]", "friendly player, got " .. TTTextLeft2:GetText())
     "#,
     )
     .unwrap();
@@ -550,6 +587,25 @@ fn a_players_level_line_ignores_the_snapshots_creature_type() {
         }
     }
     assert!(s.take_errors().is_empty());
+}
+
+/// The track's unit pick fires `UPDATE_MOUSEOVER_UNIT` whether the plate built or not
+/// (`0x51f8c0`-`0x51f8c6`): a pick the builder cannot render still signals the event.
+#[test]
+fn the_mouseover_event_does_not_wait_on_the_plate() {
+    let mut s = script();
+    s.run(
+        r#"
+        seen = 0
+        local tt = CreateFrame("GameTooltip", "GameTooltip")
+        tt:Hide()
+        tt:RegisterEvent("UPDATE_MOUSEOVER_UNIT")
+        tt:SetScript("OnEvent", function() seen = seen + 1 end)
+    "#,
+    )
+    .unwrap();
+    assert!(!s.world_tooltip_unit("mouseover"), "no plate");
+    assert_eq!(s.eval::<i64>("return seen").unwrap(), 1);
 }
 
 /// `world_tooltip_unit` fires the default anchor, renders, then fires `UPDATE_MOUSEOVER_UNIT`.
@@ -608,14 +664,19 @@ fn world_hover_drive_and_health_watcher() {
                   "plate at the default corner, got " .. tostring(GameTooltip:GetRight()) .. "," .. tostring(GameTooltip:GetBottom()))"#,
     )
     .unwrap();
-    // A health push for the live token re-drives the bar without a rebuild.
-    let mut hurt = wolf();
-    hurt.health = 12;
-    s.set_unit("mouseover", Some(hurt));
+    // The unit's HEALTH watcher re-drives the bar without a rebuild (`0x61bf10`).
+    let guid = wolf().guid;
+    s.unit_health(guid, 12, 50);
     s.run(
-        r#"assert(GameTooltipStatusBar:GetValue() == 12, "the health watcher tracked the push")"#,
+        r#"assert(GameTooltipStatusBar:GetValue() == 12, "the health watcher tracked the field")"#,
     )
     .unwrap();
+    // A token push is no watcher: the bar keeps the field's value.
+    let mut pushed = wolf();
+    pushed.health = 20;
+    s.set_unit("mouseover", Some(pushed));
+    s.run(r#"assert(GameTooltipStatusBar:GetValue() == 12, "a push drives no bar")"#)
+        .unwrap();
     // Hover lost: the fade arms and `"mouseover"` names nobody, yet the fading plate keeps its bar,
     // whose watcher follows the unit's guid, not the token.
     s.world_tooltip_fade();
@@ -631,28 +692,60 @@ fn world_hover_drive_and_health_watcher() {
     "#,
     )
     .unwrap();
-    // The same unit pushed under another token still drives the bar.
-    let mut as_target = wolf();
-    as_target.health = 8;
-    s.set_unit("target", Some(as_target));
+    // The watcher is keyed on the guid, so the fading plate's bar still follows the field; another
+    // unit's moves nothing.
+    s.unit_health(guid, 8, 50);
+    s.unit_health(guid + 1, 3, 50);
     s.run(r#"assert(GameTooltipStatusBar:GetValue() == 8, "the watcher follows the guid")"#)
         .unwrap();
-    s.tick(0.5);
-    s.run(r#"assert(not GameTooltip:IsShown(), "faded out after the ramp")"#)
+    s.tick(2.0);
+    s.run(r#"assert(not GameTooltip:IsShown(), "faded out after the 2 s countdown")"#)
         .unwrap();
     assert!(s.take_errors().is_empty());
 }
 
-/// The minimap blip tooltip (`minimap_tooltip`): refused without `UIParent`, otherwise one line
-/// seated above the cursor, world-owned so the shared fade hides it on hover loss.
+/// The values handler moves a hovered unit's HEALTH: the bar takes the value and its
+/// `OnValueChanged` runs inside the set, before the handler goes on (`0x961890`).
 #[test]
-fn minimap_blip_tooltip_shows_and_fades() {
+fn a_health_watch_fires_the_bars_handler_inside_the_set() {
+    let mut s = script();
+    s.set_screen_size(800.0, 600.0);
+    s.set_unit("mouseover", Some(wolf()));
+    s.run(
+        r#"
+        changed = {}
+        UIParent = CreateFrame("Frame", "UIParent"); UIParent:SetAllPoints()
+        local tt = CreateFrame("GameTooltip", "GameTooltip"); tt:Hide()
+        tt:SetScript("OnTooltipSetDefaultAnchor", function()
+            GameTooltip:SetOwner(UIParent, "ANCHOR_NONE")
+            GameTooltip:SetPoint("BOTTOMRIGHT", "UIParent", "BOTTOMRIGHT", -13, 70)
+        end)
+        local bar = CreateFrame("StatusBar", "GameTooltipStatusBar", tt)
+        bar:SetScript("OnValueChanged", function(self, v) changed[#changed + 1] = v end)
+    "#,
+    )
+    .unwrap();
+    assert!(s.world_tooltip_unit("mouseover"), "the hover shows");
+    s.run("changed = {}").unwrap();
+    s.unit_health(wolf().guid, 12, 50);
+    s.run(
+        r#"assert(#changed == 1 and changed[1] == 12 and GameTooltipStatusBar:GetValue() == 12,
+                  "the value lands and the handler ran inside the set")"#,
+    )
+    .unwrap();
+    assert!(s.take_errors().is_empty());
+}
+
+/// The minimap blip tooltip (`minimap_tooltip`): refused without `UIParent`, otherwise one line
+/// in `ANCHOR_CURSOR` (`0x57d181`) that follows the pointer, hidden at once on hover loss.
+#[test]
+fn minimap_blip_tooltip_follows_the_cursor_and_hides_on_loss() {
     let mut s = script();
     s.set_screen_size(800.0, 600.0);
     s.run(r#"CreateFrame("GameTooltip", "GameTooltip")"#)
         .unwrap();
     assert!(
-        !s.minimap_tooltip("Stormwind", 700.0, 500.0, false),
+        !s.minimap_tooltip("Stormwind"),
         "no UIParent yet: the show refuses"
     );
     s.run(
@@ -662,11 +755,13 @@ fn minimap_blip_tooltip_shows_and_fades() {
     "#,
     )
     .unwrap();
-    assert!(s.minimap_tooltip("Stormwind", 795.0, 500.0, false));
+    s.mouse_move(795.0, 500.0);
+    assert!(s.minimap_tooltip("Stormwind"));
     s.run(
         r#"
         assert(GameTooltipTextLeft1:GetText() == "Stormwind")
         assert(GameTooltip:IsShown(), "the blip tooltip shows")
+        assert(GameTooltip:GetAnchorType() == "ANCHOR_CURSOR", "cursor mode")
     "#,
     )
     .unwrap();
@@ -682,13 +777,16 @@ fn minimap_blip_tooltip_shows_and_fades() {
         r#"assert(GameTooltip:GetRight() <= 800, "clamped inside the screen, got " .. tostring(GameTooltip:GetRight()))"#,
     )
     .unwrap();
-    s.world_tooltip_move(400.0, 300.0);
-    s.run(r#"assert(GameTooltipTextLeft1:GetText() == "Stormwind", "content survives a move")"#)
-        .unwrap();
-    // Hover loss rides the shared world fade.
-    s.world_tooltip_fade();
-    s.tick(0.6);
-    s.run(r#"assert(not GameTooltip:IsShown(), "faded out after the ramp")"#)
+    s.mouse_move(400.0, 300.0);
+    s.resolve();
+    s.run(
+        r#"assert(GameTooltip:GetBottom() == 300, "the plate follows the pointer")
+           assert(GameTooltipTextLeft1:GetText() == "Stormwind", "content survives a move")"#,
+    )
+    .unwrap();
+    // Hover loss is a plain Hide, not a fade.
+    s.minimap_tooltip_hide();
+    s.run(r#"assert(not GameTooltip:IsShown(), "hidden at once")"#)
         .unwrap();
     assert!(s.take_errors().is_empty());
 }
@@ -738,4 +836,55 @@ fn set_unit_fires_on_tooltip_set_unit_and_is_unit_matches_by_guid() {
     assert_eq!(g, 1.0, "the handler's tint stands");
     let e = s.run("TTSet:IsUnit({})").unwrap_err().to_string();
     assert!(e.contains("Usage: TTSet:IsUnit(\"unit\")"), "{e}");
+}
+
+/// A destructible building's plate carries its health on the bar (`0x626720`), on `0..1`, and the
+/// field watcher (`0x61bf80`) keeps it live; other content hides it, and a plate for any other
+/// object has none.
+#[test]
+fn a_building_plate_shows_its_health_and_follows_it() {
+    let mut s = script();
+    s.run(
+        r#"
+        UIParent = CreateFrame("Frame", "UIParent"); UIParent:SetAllPoints()
+        local tt = CreateFrame("GameTooltip", "GameTooltip"); tt:Hide()
+        tt:SetScript("OnTooltipSetDefaultAnchor", function()
+            GameTooltip:SetOwner(UIParent, "ANCHOR_NONE")
+        end)
+        local bar = CreateFrame("StatusBar", "GameTooltipStatusBar", tt)
+        bar:SetPoint("TOPLEFT", tt, "BOTTOMLEFT", 2, -1); bar:SetWidth(100); bar:SetHeight(8)
+        changed = 0
+        bar:SetScript("OnValueChanged", function() changed = changed + 1 end)
+    "#,
+    )
+    .unwrap();
+    let wall = 0xF110_0000_0002_E72B;
+    assert!(s.world_tooltip_gameobject("Wintergrasp Fortress Wall", &[], false));
+    assert!(s.world_tooltip_object_health(wall, 0.5));
+    s.run(
+        r#"
+        assert(GameTooltipStatusBar:IsShown(), "the building's plate shows the bar")
+        local lo, hi = GameTooltipStatusBar:GetMinMaxValues()
+        assert(lo == 0 and hi == 1, "on 0..1")
+        assert(GameTooltipStatusBar:GetValue() == 0.5, "at its health")
+        assert(changed == 1, "OnValueChanged colours the fill")
+    "#,
+    )
+    .unwrap();
+    // The watcher follows the building, not the hover; another object's push changes nothing.
+    s.object_health(wall, 0.25);
+    s.object_health(wall + 1, 0.0);
+    s.run(r#"assert(GameTooltipStatusBar:GetValue() == 0.25, "the bar follows the building")"#)
+        .unwrap();
+    // A plain object's plate clears the subject and hides the bar.
+    assert!(s.world_tooltip_gameobject("Bench", &[], false));
+    s.object_health(wall, 0.75);
+    s.run(
+        r#"
+        assert(not GameTooltipStatusBar:IsShown(), "no bar on a plain object")
+        assert(GameTooltipStatusBar:GetValue() == 0.25, "the old subject no longer drives it")
+    "#,
+    )
+    .unwrap();
+    assert!(s.take_errors().is_empty());
 }

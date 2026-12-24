@@ -20,11 +20,12 @@
 //! targeting, the pick flags come from the word alone, so a click over a unit with a dest-only word
 //! commits on the ground behind it.
 //!
-//! Cancels: ESC through `UIParent.lua:1490` ([`feed_targeting_to_vm`],
+//! Cancels: ESC through `UIParent.lua:1490` (`SpellStopTargeting`,
 //! [`ScriptCursor::stop_targeting`]), the right-button down edge
 //! ([`cancel_targeting_on_right_press`]), a new spell's press, which aborts and proceeds (the cast
-//! attempt), and the bar's re-press of the same spell (`UseAction`). A cancel clears the word and
-//! sends nothing; movement never cancels.
+//! attempt), and the bar's re-press of the same spell (`UseAction`). Each is the stop
+//! ([`SpellTargeting::stop`]): the word cleared, nothing sent, the cursor's cast ended quietly and
+//! a craft repeat stopped. Movement never cancels.
 
 mod corpse;
 mod cursor;
@@ -36,13 +37,15 @@ mod world;
 pub(crate) use corpse::fixture as corpse_fixture;
 pub(crate) use corpse::{corpse_pick_admits, publish_corpse_pick, CorpsePick};
 pub(crate) use cursor::{drive_targeting_cursor, ground_cast_radius};
-pub(crate) use item::{commit_item_cast_on_pick, EnchantConfirmItem};
+pub(crate) use item::{commit_item_pick, EnchantConfirmItem};
 pub(crate) use pick::{publish_unit_pick, PickChecks, UnitPick};
-pub(crate) use world::{commit_ground_cast_on_click, commit_object_cast_on_click};
+pub(crate) use world::{
+    commit_ground_cast_on_click, commit_object_cast_on_click, location_cast_takes,
+};
 
 use bevy::prelude::*;
 
-use benilla_world::interact::WorldRightPress;
+use crate::ui_action::CastRefusals;
 
 /// The inputs of the target bind's unit and corpse arms and of their read-only mirror
 /// ([`SpellTargeting::can_target_unit`], [`bind_target_unit`],
@@ -89,12 +92,28 @@ impl BindChecks<'_, '_> {
     /// and then its relation checks ([`super::cast_target::unit_binds`]). An unknown spell has no
     /// row to gate on.
     fn unit_binds(&self, spell_id: u32, word: u32, entity: Entity) -> bool {
+        let def = self.spells.as_deref().and_then(|s| s.catalog.get(spell_id));
+        super::cast_target::unit_binds(def, word, self.is_self(entity), &self.relations(entity))
+    }
+
+    /// Whether the player may assist this unit (`0x7293d0`), the send's rank pick's gate.
+    fn assists(&self, entity: Entity) -> bool {
+        self.relations(entity).assistable(self.is_self(entity))
+    }
+
+    /// The unit's descriptor fields, once it has streamed.
+    fn fields(&self, entity: Entity) -> Option<&benilla_protocol::messages::ObjectFields> {
+        self.stores.get(entity).ok().map(|s| &s.0)
+    }
+
+    /// The player's relations toward this unit, as the bind's checks read them.
+    fn relations(&self, entity: Entity) -> super::cast_target::TargetRelations<'_> {
         let target_store = self.stores.get(entity).ok();
         let owner_store =
             |store| super::cast_target::owner_store(store, self.index.as_deref(), &self.stores);
         let me = self.self_q.iter().next();
         let self_store = me.and_then(|(_, store)| store);
-        let rel = super::cast_target::TargetRelations {
+        super::cast_target::TargetRelations {
             target_store,
             target_owner_store: owner_store(target_store),
             self_store,
@@ -112,9 +131,7 @@ impl BindChecks<'_, '_> {
                 self_owner_store: owner_store(self_store),
                 roster: self.roster.as_deref(),
             },
-        };
-        let def = self.spells.as_deref().and_then(|s| s.catalog.get(spell_id));
-        super::cast_target::unit_binds(def, word, self.is_self(entity), &rel)
+        }
     }
 
     /// The spell's min/max range against this unit, through the one compare the pre-send gate
@@ -201,9 +218,10 @@ pub(crate) enum TargetingWants {
     Glyph,
 }
 
-/// The unit-shaped bits of the flag_word, the first gate `SpellCanTargetUnit` tests before it runs
-/// the candidate through the unit arm's relation and liveness checks.
-const UNIT_WORD_BITS: u32 = 0x0002 | 0x0004 | 0x0008 | 0x0080 | 0x0100 | 0x0200 | 0x0400 | 0x8000;
+/// The unit-shaped bits of the flag_word (`0x1878e`, `0x7fd655`), the first gate `SpellCanTargetUnit`
+/// tests before it runs the candidate through the unit arm's relation and liveness checks.
+const UNIT_WORD_BITS: u32 =
+    0x0002 | 0x0004 | 0x0008 | 0x0080 | 0x0100 | 0x0200 | 0x0400 | 0x8000 | 0x1_0000;
 
 impl TargetingWants {
     fn matches(self, word: u32) -> bool {
@@ -223,12 +241,21 @@ impl TargetingWants {
 /// explicit gate and the ally corpse, never enemy (`0x80`) or enemy corpse (`0x200`).
 const SELF_PICK_BITS: u32 = 0x850e;
 
-/// The targeting mode, `Some` while the flag_word is nonzero. Entered by the cast-send path
-/// ([`super::cast_target::CastWireTarget::Targeting`]), cleared by a commit or a cancel.
-#[derive(Resource, Default)]
-pub(crate) struct SpellTargeting(Option<Targeting>);
+/// The unit leg of [`SpellTargeting::can_target_unit`]: `word` binds the unit and no range refusal stands.
+fn unit_in_reach(checks: &BindChecks, spell_id: u32, word: u32, entity: Entity) -> bool {
+    checks.unit_binds(spell_id, word, entity) && checks.range_refusal(spell_id, entity).is_none()
+}
 
-struct Targeting {
+/// The targeting mode, `Some` while the flag_word is nonzero. Entered by the cast-send path
+/// ([`super::cast_target::CastWireTarget::Targeting`]), cleared by a commit or a cancel. The third
+/// field is a stopped cursor's record while its end signals (`0x7fee2c` before `0x7fee85`), the
+/// fourth whether the first is that record standing again for a verb called inside the end.
+#[derive(Resource, Default)]
+pub(crate) struct SpellTargeting(Option<CursorRecord>, u32, Option<CursorRecord>, bool);
+
+/// The cursor's pending cast record, `[0xd3f4e4]`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CursorRecord {
     spell_id: u32,
     /// The whole pending cast survives the cursor, the cast item's guid included, so the reference
     /// still sends `CMSG_USE_ITEM` for a grenade, a poison bottle or a key.
@@ -237,6 +264,18 @@ struct Targeting {
     word: u32,
     /// What the pending send does ahead of the cast (`0x80ac90`), kept for the click's commit.
     prelude: super::cast_send::CastPrelude,
+    /// The pending record's `castCount`, which the click's commit sends (`0x80cda4`).
+    count: u8,
+}
+
+impl CursorRecord {
+    pub(crate) fn spell_id(&self) -> u32 {
+        self.spell_id
+    }
+
+    pub(crate) fn count(&self) -> u8 {
+        self.count
+    }
 }
 
 impl SpellTargeting {
@@ -256,14 +295,66 @@ impl SpellTargeting {
         self.0.as_ref().is_some_and(|t| wants.matches(t.word))
     }
 
+    /// The spell and word the VM's reads of `0xd3f4e4` answer from: the standing cursor's, else a stopped one's while its end signals (`0x7fee2c` before `0x7fee85`).
+    fn script_word(&self) -> Option<(u32, u32)> {
+        self.0
+            .as_ref()
+            .or(self.2.as_ref())
+            .map(|t| (t.spell_id, t.word))
+    }
+
+    /// `SpellIsTargeting`'s test (`0x7fd620`), a stopped cursor's word still standing at its end's signal.
+    pub(crate) fn script_active(&self) -> bool {
+        self.script_word().is_some()
+    }
+
+    /// [`Self::wants`] as the VM reads it, through [`Self::script_word`].
+    pub(crate) fn script_wants(&self, wants: TargetingWants) -> bool {
+        self.script_word()
+            .is_some_and(|(_, word)| wants.matches(word))
+    }
+
+    /// [`Self::can_target_unit`] as the VM reads it, through [`Self::script_word`].
+    pub(crate) fn script_can_target_unit(&self, entity: Entity, checks: &BindChecks) -> bool {
+        self.script_word()
+            .is_some_and(|(spell_id, word)| unit_in_reach(checks, spell_id, word, entity))
+    }
+
+    /// Hold a stopped cursor's record for its end's signal (`0x7fee2c`), the word not yet cleared (`0x7fee85`).
+    pub(crate) fn hold_while_ending(&mut self, record: CursorRecord) {
+        self.2 = Some(record);
+    }
+
+    /// The end clears the stopped cursor's word (`0x7fee7c`-`0x7fee85`).
+    pub(crate) fn end_stopped(&mut self) {
+        self.2 = None;
+    }
+
+    /// A verb that acts on `[0xd3f4e4]` called inside a stopped cursor's end finds the record still there (`0x80dc43`, `0x8007f5`, `0x5e8ac9`): it stands again for the call; the arm count to hand [`Self::park_ending`].
+    pub(crate) fn resume_ending(&mut self) -> Option<u32> {
+        if self.0.is_some() {
+            return None;
+        }
+        self.0 = Some(self.2.take()?);
+        self.3 = true;
+        Some(self.1)
+    }
+
+    /// After that call: a record still standing is held for the end again; one the call sent or cleared is gone, as is one a new arm replaced, so the end leaves the word alone (`0x7fee74`).
+    pub(crate) fn park_ending(&mut self, arms: u32) {
+        if self.3 && self.1 == arms {
+            self.2 = self.0.take();
+        }
+        self.3 = false;
+    }
+
     /// `SpellCanTargetUnit`'s predicate, its unit leg, with the range flag both callers pass (the
     /// Lua `SpellCanTargetUnit`): the target bind's gates and relation checks, then min² ≤ d² ≤
     /// max², so a unit inside the minimum is out too. There is no line-of-sight test.
     pub(crate) fn can_target_unit(&self, entity: Entity, checks: &BindChecks) -> bool {
-        self.0.as_ref().is_some_and(|t| {
-            checks.unit_binds(t.spell_id, t.word, entity)
-                && checks.range_refusal(t.spell_id, entity).is_none()
-        })
+        self.0
+            .as_ref()
+            .is_some_and(|t| unit_in_reach(checks, t.spell_id, t.word, entity))
     }
 
     /// Whether the world pick takes the local player, the pick flag `0x20` that the reference
@@ -292,13 +383,36 @@ impl SpellTargeting {
             .map(|t| t.spell_id)
     }
 
+    /// How many times the cursor has armed, each arm writing the Cast base mode over any other
+    /// (`0x80d7f7`), so repair mode armed before the latest arm has ended.
+    pub(crate) fn arms(&self) -> u32 {
+        self.1
+    }
+
     pub(crate) fn enter(&mut self, spell_id: u32, commit: super::cast_send::CastCommit, word: u32) {
-        self.0 = Some(Targeting {
+        self.1 = self.1.wrapping_add(1);
+        // The arm writes `[0xd3f4e4]` (`0x80d7f1`) over a stopped record its end still held.
+        self.2 = None;
+        self.3 = false;
+        self.0 = Some(CursorRecord {
             spell_id,
             commit,
             word,
             prelude: super::cast_send::CastPrelude::default(),
+            count: 0,
         });
+    }
+
+    /// Hold the standing cast's record `castCount` for its commit: the click re-enters the cast attempt with the record, which keeps its count (`0x80cda4`).
+    pub(crate) fn count_at_commit(&mut self, count: u8) {
+        if let Some(t) = &mut self.0 {
+            t.count = count;
+        }
+    }
+
+    /// The standing cast's record `castCount`.
+    pub(crate) fn count(&self) -> u8 {
+        self.0.as_ref().map_or(0, |t| t.count)
     }
 
     /// Hold what the standing cast's commit does first, as the pending send does (`0x80ac90`).
@@ -311,6 +425,18 @@ impl SpellTargeting {
     /// What the standing cast's commit does first.
     pub(crate) fn prelude(&self) -> Option<&super::cast_send::CastPrelude> {
         self.0.as_ref().map(|t| &t.prelude)
+    }
+
+    /// The standing targeting spell and, for an item cast, the cast item's guid (`[0xd3f4e4]`).
+    pub(crate) fn active_spell(&self) -> Option<(u32, Option<u64>)> {
+        let t = self.0.as_ref()?;
+        let item = match t.commit {
+            super::cast_send::CastCommit::Item { item_guid, .. } if item_guid != 0 => {
+                Some(item_guid)
+            }
+            _ => None,
+        };
+        Some((t.spell_id, item))
     }
 
     /// The pending cast when the standing word answers `wants`, so no commit fires on a word its
@@ -341,28 +467,109 @@ impl SpellTargeting {
 
     pub(crate) fn clear(&mut self) {
         self.0 = None;
+        self.3 = false;
+    }
+
+    /// The targeting stop (`0x809a60` -> `0x806200`, reason `0x1b`), the word cleared: its edges in order, none for an idle cursor.
+    pub(crate) fn stop(&mut self) -> Vec<crate::ui_cast::CastBarEdge> {
+        use crate::ui_cast::CastBarEdge;
+        // A stop called inside a stopped cursor's end finds that record still in `[0xd3f4e4]` (`0x809e41`, `0x809a60`) and cancels it again (`0x809e5b`, `0x5e8ac4` -> `0x806200`).
+        let (t, signal) = match (self.0.take(), self.3) {
+            (Some(t), resumed) => (t, !resumed),
+            (None, _) => match self.2.take() {
+                Some(t) => (t, false),
+                None => return Vec::new(),
+            },
+        };
+        self.3 = false;
+        // The guid of the item whose use raised the cursor, which the cancel hands on (`0x809a70` -> `0x80624d`).
+        let item = match t.commit {
+            super::cast_send::CastCommit::Item { item_guid, .. } => Some(item_guid),
+            _ => None,
+        }
+        .filter(|&g| g != 0);
+        let caster = match t.commit {
+            super::cast_send::CastCommit::Pet { caster } => Some(caster),
+            _ => None,
+        };
+        // The trade's enchanting item is released first (`0x806258`); the cursor's cast skips the send (`0x806260`).
+        item.map(CastBarEdge::CastItemCancelled)
+            .into_iter()
+            .chain([CastBarEdge::CursorStop {
+                caster,
+                record: t,
+                signal,
+            }])
+            .collect()
     }
 }
 
-/// Right-click cancels on the down edge (WorldFrame `OnMouseDown` → the targeting stop), sends
-/// nothing and consumes nothing: the press still turns the camera. A held cursor payload pre-empts
-/// it, and a press over a UI frame never reaches it. Whether a UI-frame right-click also cancels in
-/// the reference is untraced. The rotate-placement skip on flag (effect `0x51`) is not built.
-pub(crate) fn cancel_targeting_on_right_press(
-    mut presses: MessageReader<WorldRightPress>,
-    payload_held: Res<crate::ui_script::CursorPayloadHeld>,
-    mut targeting: ResMut<SpellTargeting>,
+/// The world frame's right mouse-down stops targeting (`0x809a60` at `0x51fb25`), sending
+/// nothing, its edges fired as the step returns ([`crate::player::camera::world_right_press`]).
+/// The rotate-placement arm, for a targeting spell with effect 81 (`0x80d865`, read by `0x7fd7f0`
+/// at `0x51fb15`), is not built.
+pub(crate) fn cancel_targeting_on_right_press(world: &mut World) {
+    crate::script_calls::raising_step(world, cancel_targeting_on_right_press_body);
+}
+
+/// [`cancel_targeting_on_right_press`]'s body: what it raises fires as the step returns.
+fn cancel_targeting_on_right_press_body(
+    targeting: Option<ResMut<SpellTargeting>>,
+    ui: Option<ResMut<crate::ui_script::live::UiEvents>>,
 ) {
-    if !targeting.active() {
-        // A press buffered while idle must not replay as a cancel once the mode turns on.
-        presses.clear();
+    let Some(mut targeting) = targeting.filter(|t| t.active()) else {
         return;
-    }
-    if presses.read().last().is_none() || payload_held.0 {
-        return;
-    }
+    };
     debug!("ui_action: targeting cancelled (right-click)");
-    targeting.clear();
+    let edges = targeting.stop();
+    if let Some(mut ui) = ui {
+        for edge in edges {
+            ui.cast_edge(edge);
+        }
+    }
+}
+
+/// The targeting stop (`0x809a60`) over the world, its edges fired in turn: the game's destroy ahead of the object manager's (`0x6b21b0`/`0x4daa8e` -> `0x406510` (`0x4065fc`)) and a new world's load (`0x403b9d`), with our player still held.
+pub(crate) fn stop_targeting_in_world(world: &mut World) {
+    let Some(mut targeting) = world.get_resource_mut::<SpellTargeting>() else {
+        return;
+    };
+    let edges = targeting.stop();
+    if edges.is_empty() {
+        return;
+    }
+    if let Some(mut ui) = world.get_resource_mut::<crate::ui_script::live::UiEvents>() {
+        for edge in edges {
+            ui.cast_edge(edge);
+        }
+    }
+    crate::ui_script::live::fire_handler_events(world);
+}
+
+/// Run `call`, a verb that acts on `[0xd3f4e4]`, on a stopped cursor's record when it is made inside that cursor's end, as 12340's record is still set there (`0x7fee2c` before `0x7fee85`): `SpellTargetUnit` (`0x80dc43`), `SpellTargetItem` (`0x8007f5`) and `UseInventoryItem` (`0x5e8ab2`, `0x5e8ac9`).
+pub(crate) fn on_held_record<R>(world: &mut World, call: impl FnOnce(&mut World) -> R) -> R {
+    let ending = world
+        .get_resource::<SpellTargeting>()
+        .is_some_and(|t| t.0.is_none() && t.2.is_some());
+    let arms = ending
+        .then(|| world.resource_mut::<SpellTargeting>().resume_ending())
+        .flatten();
+    let out = call(world);
+    if let Some(arms) = arms {
+        world.resource_mut::<SpellTargeting>().park_ending(arms);
+    }
+    out
+}
+
+/// The cast cancel by our caster (`0x809ac0` -> `0x806390`) over the cursor's record: it matches the record's caster, the item for an item's use and the unit for a spell (`0x80cdc1`-`0x80cdd1`), so only our own spell's cursor ends, as a stop does (`0x8063c1`-`0x8063c8`); the list links new records at its head (`0x8050ac`), so it ends ahead of any older cast.
+pub(crate) fn stop_own_spell_cursor_in_world(world: &mut World) {
+    let own = world
+        .get_resource::<SpellTargeting>()
+        .and_then(|t| t.0.as_ref())
+        .is_some_and(|t| matches!(t.commit, super::cast_send::CastCommit::Spell));
+    if own {
+        stop_targeting_in_world(world);
+    }
 }
 
 /// [`SpellTargeting::picks_self`] as the frame began, which the world pick reads
@@ -383,41 +590,23 @@ pub(crate) fn publish_picks_self(
     }
 }
 
-/// Push the targeting state into the VM each frame, before the input pass, so a word armed last
-/// frame stands for this frame's clicks: the ESC chain's word, the bag and doll pickup reroute's
-/// item half, and `CURRENT_SPELL_CAST_CHANGED` on each edge. That event hides the enchant confirm
-/// popups (`UIParent.lua:449`); its one emitter is called from the cast arm, abort and bind sites,
-/// the targeting stop among them. It fires on the spell changing, so a cancel and re-arm in one
-/// frame still counts.
-pub(crate) fn feed_targeting_to_vm(
-    targeting: Res<SpellTargeting>,
+/// The cursor's click on a unit (`0x80bc80` with the unit, 0) as the selection setter makes it in
+/// place of its write (`0x524ce9`): the target bind's unit arm, its edges fired at its step.
+pub(crate) fn click_unit_in_world(world: &mut World, entity: Entity, guid: u64) {
+    crate::script_calls::press_step(world, click_unit_step, (entity, guid));
+}
+
+fn click_unit_step(
+    In((entity, guid)): In<(Entity, u64)>,
     checks: BindChecks,
-    tokens: crate::ui_unit::UnitTokens,
-    mut last: Local<crate::ui_script::VmMemo<Option<u32>>>,
-    script: Option<NonSendMut<benilla_ui::script::UiScript>>,
+    mut ui: ResMut<crate::ui_script::live::UiEvents>,
+    mut ladder: crate::spell::CastLadder,
 ) {
-    if let Some(mut script) = script {
-        let last = last.get(&script);
-        script.set_spell_targeting(targeting.active());
-        script.set_item_pick_armed(targeting.wants(TargetingWants::Item));
-        // `SpellCanTargetUnit(unit)`: the VM resolves the token to a guid, and the reference's unit
-        // leg answers for that guid. The units to ask are the held ones the resolver's inputs list,
-        // the `target` chains' included.
-        let targetable: Vec<u64> = script
-            .held_unit_guids()
-            .into_iter()
-            .filter(|&guid| {
-                tokens
-                    .held(guid)
-                    .is_some_and(|(entity, _)| targeting.can_target_unit(entity, &checks))
-            })
-            .collect();
-        script.set_spell_targetable_units(targetable);
-        if *last != targeting.spell() {
-            *last = targeting.spell();
-            script.fire_event("CURRENT_SPELL_CAST_CHANGED", vec![]);
-        }
+    if !ladder.ground.active() {
+        return;
     }
+    bind_target_unit(&mut ladder, &checks, entity, guid);
+    ladder.press.defer(&mut ui);
 }
 
 /// The target bind's unit arm, for the world click and `SpellTargetUnit`: a unit the gates or the
@@ -429,13 +618,31 @@ fn bind_target_unit(
     entity: Entity,
     guid: u64,
 ) {
-    let Some((spell_id, commit, word)) = ladder.ground.pending() else {
+    let held = ladder.ground.pending();
+    let Some((spell_id, commit, word)) = held else {
         return;
     };
     if !checks.unit_binds(spell_id, word, entity) {
         return;
     }
     let range = checks.range_refusal(spell_id, entity);
+    // The send's rank pick (`0x53d9d0`) on the bound unit. The player's assist check stands in for
+    // a pet caster's: the bind's relations are the player's.
+    let spell_id = match (range, commit) {
+        (None, super::cast_send::CastCommit::Spell) => ladder.rank_for(
+            spell_id,
+            None,
+            checks.fields(entity),
+            checks.assists(entity),
+        ),
+        (None, super::cast_send::CastCommit::Pet { caster }) => ladder.rank_for(
+            spell_id,
+            Some(caster),
+            checks.fields(entity),
+            checks.assists(entity),
+        ),
+        _ => spell_id,
+    };
     merge(
         ladder,
         spell_id,
@@ -459,7 +666,7 @@ fn merge(
 ) {
     if let Some(reason) = range {
         debug!("ui_action: cast {spell_id} not bound at {bound:x?} — range ({reason:#x})");
-        ladder.cast_errors.push_local(spell_id, reason);
+        ladder.press.push_local(spell_id, reason);
         return;
     }
     debug!("ui_action: cast {spell_id} committed at {bound:x?}");
@@ -470,7 +677,8 @@ fn merge(
 #[derive(bevy::ecs::system::SystemParam)]
 pub(crate) struct ScriptCursor<'w, 's> {
     tokens: crate::ui_unit::UnitTokens<'w, 's>,
-    selection: Res<'w, crate::target::Selection>,
+    /// Read beside the press appliers' own write of it, at each call.
+    selection: Option<Res<'w, crate::target::Selection>>,
     checks: BindChecks<'w, 's>,
     ladder: crate::spell::CastLadder<'w, 's>,
 }
@@ -480,19 +688,25 @@ impl ScriptCursor<'_, '_> {
     /// dropped a call made while not targeting. Here a token that names no unit raises "Out of
     /// range." (0x59) and ends targeting, as the reference's abort clears the word, and a unit goes
     /// to [`bind_target_unit`].
-    pub(crate) fn spell_target_unit(&mut self, token: &str) {
+    pub(crate) fn spell_target_unit(&mut self, token: &str, vm: &benilla_ui::script::UiScript) {
         // An earlier call may have bound or ended the cast: not targeting, no-op.
-        let Some(spell_id) = self.ladder.ground.spell() else {
+        let held = self.ladder.ground.spell();
+        let Some(spell_id) = held else {
             return;
         };
-        match self.tokens.resolve(token, &self.selection) {
+        let selection = self.selection.as_deref().cloned().unwrap_or_default();
+        match self
+            .tokens
+            .resolve(token, &selection, crate::ui_unit::VmUnits::of(vm))
+        {
             Some((entity, guid)) => bind_target_unit(&mut self.ladder, &self.checks, entity, guid),
             None => {
                 debug!("ui_action: SpellTargetUnit({token}) names no unit — cast {spell_id} ends");
                 self.ladder
-                    .cast_errors
+                    .press
                     .push_local(spell_id, super::validator::ERR_OUT_OF_RANGE);
                 self.ladder.ground.clear();
+                self.ladder.press.selection();
             }
         }
     }
@@ -500,7 +714,9 @@ impl ScriptCursor<'_, '_> {
     /// The ESC chain's `SpellStopTargeting()`: the targeting stop, word cleared, no packet.
     pub(crate) fn stop_targeting(&mut self) {
         debug!("ui_action: targeting cancelled (ESC chain)");
-        self.ladder.ground.clear();
+        // The verb's own call of the stop's cancel (`0x809e5b` -> `0x806200`, reason `0x1b`).
+        let stop = self.ladder.ground.stop();
+        self.ladder.press.cursor_stop(stop);
     }
 
     /// `PlaceGlyphInSocket(index)` (`0x5b75a0` → the glyph click, `0x80c3e0`), judged by the VM: a
@@ -508,15 +724,17 @@ impl ScriptCursor<'_, '_> {
     /// takes the socket and clears the word's glyph bit, and the emptied word commits (`0x80c596`).
     /// A word without the bit only keeps the socket, which nothing sends.
     pub(crate) fn place_glyph(&mut self, socket: u32, verdict: benilla_ui::script::GlyphPlacement) {
-        let Some((spell_id, commit, word)) = self.ladder.ground.pending() else {
+        let held = self.ladder.ground.pending();
+        let Some((spell_id, commit, word)) = held else {
             return;
         };
         match verdict {
             benilla_ui::script::GlyphPlacement::Fail(reason) => {
                 debug!("ui_action: glyph cast {spell_id} refused at socket {socket} ({reason:#x})");
                 let shared = benilla_protocol::messages::wotlk_cast_fail_shared(reason);
-                self.ladder.cast_errors.push_local(spell_id, shared);
+                self.ladder.press.push_local(spell_id, shared);
                 self.ladder.ground.clear();
+                self.ladder.press.selection();
             }
             // No 12340 spell carries the glyph bit beside another, so it is the whole word.
             benilla_ui::script::GlyphPlacement::Bind
@@ -543,6 +761,49 @@ mod tests {
     use std::collections::HashMap;
 
     const HEAL: u32 = 2050;
+
+    /// The stop's signal flag on each record it can find (docs/DEVIATIONS.md): a standing cursor's
+    /// end is signalled; the record whose end is signalling, held or standing again for a verb, is
+    /// stopped unsignalled and its word cleared; a record armed inside the end is signalled.
+    #[test]
+    fn a_stop_signals_every_record_but_the_one_whose_end_signals() {
+        let signal = |edges: Vec<crate::ui_cast::CastBarEdge>| match edges.as_slice() {
+            [crate::ui_cast::CastBarEdge::CursorStop { signal, .. }] => Some(*signal),
+            [] => None,
+            other => panic!("{other:?}"),
+        };
+        let spell = super::super::cast_send::CastCommit::Spell;
+        let mut t = SpellTargeting::default();
+        assert_eq!(signal(t.stop()), None, "idle");
+        t.enter(HEAL, spell, 0x2);
+        let Some(crate::ui_cast::CastBarEdge::CursorStop {
+            record,
+            signal: true,
+            ..
+        }) = t.stop().pop()
+        else {
+            panic!("a standing cursor's stop is signalled");
+        };
+        t.hold_while_ending(record.clone());
+        assert!(t.script_active(), "the end's signal reads the word");
+        assert_eq!(signal(t.stop()), Some(false), "the held record");
+        assert!(!t.script_active(), "the nested stop clears the word");
+        t.hold_while_ending(record.clone());
+        let arms = t
+            .resume_ending()
+            .expect("the held record stands for the verb");
+        assert_eq!(signal(t.stop()), Some(false), "the record standing again");
+        t.park_ending(arms);
+        assert!(!t.script_active());
+        t.hold_while_ending(record);
+        t.enter(BANDED, spell, 0x2);
+        assert_eq!(
+            signal(t.stop()),
+            Some(true),
+            "a record armed inside the end"
+        );
+        assert!(!t.script_active(), "the arm replaced the held record");
+    }
     /// A spell that excludes its caster (`AttributesEx & 0x80000`).
     const NOT_SELF: u32 = 2051;
     /// A spell on row 114, 8 to 35 yd, which the reaches pad to 11 to 38.
@@ -564,9 +825,9 @@ mod tests {
         world.init_resource::<crate::spell::QueuedMeleeSpell>();
         world.init_resource::<crate::spell::Cooldowns>();
         world.init_resource::<crate::spell::SpellModifiers>();
-        world.init_resource::<crate::ui_action::CastErrors>();
+        world.init_resource::<crate::ui_action::RefusalsSeen>();
+        world.init_resource::<crate::ui_cast::PressEdges>();
         world.init_resource::<crate::spell::AutoRepeatActive>();
-        world.init_resource::<crate::ui_tradeskill::TradeSkillOpens>();
         world.init_resource::<SpellTargeting>();
         world.init_resource::<crate::spell::HeldForPick>();
         world.init_resource::<Messages<crate::creature_anim::SheathRequest>>();
@@ -601,7 +862,12 @@ mod tests {
         ]));
         world.insert_resource(spells);
         // `UNIT_FIELD_HEALTH` 100: a store with no health reads dead to the target bind's gates.
-        let live = || ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[(22, 100)]));
+        let live = || {
+            ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[(
+                benilla_protocol::field::FIELD_UNIT_HEALTH,
+                100,
+            )]))
+        };
         world.spawn((SelfPlayer, Guid(ME), GlobalTransform::default(), live()));
         let ally = world
             .spawn((
@@ -615,9 +881,7 @@ mod tests {
             guid: Some(ALLY),
             ..Default::default()
         });
-        let mut script = UiScript::new().expect("a VM");
-        script.set_spell_targeting(true);
-        world.insert_non_send_resource(script);
+        world.insert_non_send_resource(UiScript::new().expect("a VM"));
         (world, rx, ally)
     }
 
@@ -658,15 +922,16 @@ mod tests {
 
     /// Queue `SpellTargetUnit(token)` in the VM, then apply it.
     fn spell_target_unit(world: &mut World, token: &str) {
-        world
-            .non_send_resource_mut::<UiScript>()
-            .run(&format!("SpellTargetUnit({token:?})"))
-            .expect("a known token");
+        crate::ui_script::live::with_live_world(world, |s| {
+            s.run(&format!("SpellTargetUnit({token:?})"))
+        })
+        .expect("a VM")
+        .expect("a known token");
         world
             .run_system_cached(
                 |mut script: NonSendMut<UiScript>, mut cursor: ScriptCursor| {
                     for token in script.take_spell_target_unit() {
-                        cursor.spell_target_unit(&token);
+                        cursor.spell_target_unit(&token, &script);
                     }
                 },
             )
@@ -674,7 +939,7 @@ mod tests {
     }
 
     fn errors(world: &mut World) -> Vec<crate::ui_action::CastFail> {
-        std::mem::take(&mut world.resource_mut::<crate::ui_action::CastErrors>().0)
+        crate::ui_action::take_refusals(world)
     }
 
     /// The reference past the binding's checks: a token naming no unit ends the cast with "Out of
@@ -738,12 +1003,103 @@ mod tests {
             Ok(ClientCommand::CastSpell {
                 spell_id: HEAL,
                 target: Some(ALLY),
+                ..
             })
         ));
         assert!(errors(&mut world).is_empty());
         assert!(!world.resource::<SpellTargeting>().active());
         let selection = world.resource::<crate::target::Selection>();
         assert_eq!((selection.target, selection.guid), (Some(ally), Some(ALLY)));
+    }
+
+    /// The cursor's unit bind runs the send's rank pick (`0x53d9d0`) on the bound unit: Renew rank
+    /// 3 (level 20) cursor-bound to a level-9 ally of our faction goes out, and guards, as rank 2
+    /// (level 14), the rank the server casts and its go names.
+    #[test]
+    fn the_cursor_bind_sends_the_rank_the_unit_takes() {
+        use benilla_formats::{FactionCatalog, FactionTemplate, SpellDisplay};
+        use benilla_protocol::field::{
+            FIELD_OBJECT_TYPE, FIELD_UNIT_FACTIONTEMPLATE, FIELD_UNIT_FLAGS, FIELD_UNIT_HEALTH,
+            FIELD_UNIT_LEVEL,
+        };
+        const RENEW_2: u32 = 6074;
+        const RENEW_3: u32 = 6075;
+        let (mut world, rx, ally) = unit_world(10.0);
+        let renew = |id, spell_level| SpellDisplay {
+            id,
+            name: "Renew".into(),
+            spell_level,
+            range_index: 5,
+            implicit_target_a1: 21,
+            effect_apply_aura: [8, 0, 0],
+            ..Default::default()
+        };
+        let mut spells = std::mem::replace(
+            &mut *world.resource_mut::<crate::ui_action::Spells>(),
+            crate::ui_action::Spells::empty_for_tests(),
+        );
+        spells.catalog = benilla_formats::SpellCatalog::from_displays(HashMap::from([
+            (RENEW_2, renew(RENEW_2, 14)),
+            (RENEW_3, renew(RENEW_3, 20)),
+        ]));
+        world.insert_resource(spells);
+        world.insert_resource(crate::ui_action::PlayerActions {
+            spells: [RENEW_2, RENEW_3].into(),
+            ..Default::default()
+        });
+        world.insert_resource(crate::target::Factions::from_catalog(
+            FactionCatalog::from_rows(
+                HashMap::from([(
+                    1,
+                    FactionTemplate {
+                        faction: 1,
+                        group_mask: 3,
+                        friend_group_mask: 2,
+                        enemy_group_mask: 12,
+                        enemies: [0; 4],
+                        friends: [0; 4],
+                    },
+                )]),
+                HashMap::new(),
+            ),
+        ));
+        // Live, player-controlled players of faction template 1, which assists its own kind.
+        let player = |level: u32| {
+            ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[
+                (FIELD_OBJECT_TYPE, 0x19),
+                (FIELD_UNIT_FACTIONTEMPLATE, 1),
+                (FIELD_UNIT_FLAGS, 0x8),
+                (FIELD_UNIT_HEALTH, 100),
+                (FIELD_UNIT_LEVEL, level),
+            ]))
+        };
+        let me = world
+            .query_filtered::<Entity, With<SelfPlayer>>()
+            .single(&world)
+            .expect("the player");
+        world.entity_mut(me).insert(player(20));
+        world.entity_mut(ally).insert(player(9));
+        arm(&mut world, RENEW_3, 0x0100);
+        spell_target_unit(&mut world, "target");
+        let sent = rx
+            .try_iter()
+            .find(|c| matches!(c, ClientCommand::CastSpell { .. }));
+        assert!(
+            matches!(
+                sent,
+                Some(ClientCommand::CastSpell {
+                    spell_id: RENEW_2,
+                    target: Some(ALLY),
+                    ..
+                })
+            ),
+            "rank 2 goes out at the ally: {sent:?}"
+        );
+        assert_eq!(
+            world.resource::<crate::spell::PendingCast>().committed(),
+            Some(RENEW_2)
+        );
+        assert!(errors(&mut world).is_empty());
     }
 
     /// `SpellTargetUnit` takes a `target` chain as the resolver does: `"pettarget"` and
@@ -755,22 +1111,32 @@ mod tests {
         // `OBJECT_FIELD_TYPE` and `UNIT_FIELD_TARGET`, the latter a 2-field guid.
         let unit = |kind: u32, target: u64| {
             ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[
-                (2, kind),
-                (16, target as u32),
-                (17, (target >> 32) as u32),
+                (benilla_protocol::field::FIELD_OBJECT_TYPE, kind),
+                (benilla_protocol::field::FIELD_UNIT_TARGET, target as u32),
+                (
+                    benilla_protocol::field::FIELD_UNIT_TARGET + 1,
+                    (target >> 32) as u32,
+                ),
             ]))
         };
         let seat = |world: &mut World, ally: Entity| {
-            // We and our pet target the ally; the ally targets nobody.
+            // We and our pet target the ally; the ally targets nobody. Our summon names the pet (`0x60acc3`-`0x60acd3`).
             let me = world
                 .query_filtered::<Entity, With<SelfPlayer>>()
                 .single(world)
                 .unwrap();
-            world.entity_mut(me).insert(unit(0x19, ALLY));
+            use benilla_protocol::field::{
+                FIELD_OBJECT_TYPE, FIELD_UNIT_SUMMON, FIELD_UNIT_TARGET,
+            };
+            let ours = ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[
+                (FIELD_OBJECT_TYPE, 0x19),
+                (FIELD_UNIT_TARGET, ALLY as u32),
+                (FIELD_UNIT_TARGET + 1, (ALLY >> 32) as u32),
+                (FIELD_UNIT_SUMMON, PET as u32),
+                (FIELD_UNIT_SUMMON + 1, (PET >> 32) as u32),
+            ]));
+            world.entity_mut(me).insert(ours);
             let pet = world.spawn((Guid(PET), unit(0x09, ALLY))).id();
-            let mut bar = crate::ui_pet::PetBar::default();
-            bar.spells.pet_guid = PET;
-            world.insert_resource(bar);
             let mut index = world.resource_mut::<crate::net::GuidIndex>();
             index.0.insert(ME, me);
             index.0.insert(ALLY, ally);
@@ -788,6 +1154,7 @@ mod tests {
                     Ok(ClientCommand::CastSpell {
                         spell_id: HEAL,
                         target: Some(ALLY),
+                        ..
                     })
                 ),
                 "{token} binds the ally"
@@ -812,14 +1179,14 @@ mod tests {
     /// selection; with no window open it names no unit and the cast ends with "Out of range.".
     #[test]
     fn spell_target_unit_binds_the_interaction_npc() {
-        use crate::ui_session::InteractNpc;
+        use crate::ui_session::InteractTarget;
 
         let (mut world, rx, ally) = unit_world(10.0);
         world
             .resource_mut::<crate::net::GuidIndex>()
             .0
             .insert(ALLY, ally);
-        world.insert_resource(InteractNpc(Some(ally), Some(ALLY)));
+        world.insert_resource(InteractTarget::holding(ALLY));
         arm(&mut world, HEAL, 0x0002);
         spell_target_unit(&mut world, "npc");
         assert!(matches!(
@@ -827,6 +1194,7 @@ mod tests {
             Ok(ClientCommand::CastSpell {
                 spell_id: HEAL,
                 target: Some(ALLY),
+                ..
             })
         ));
         assert!(errors(&mut world).is_empty());
@@ -837,7 +1205,7 @@ mod tests {
             .resource_mut::<crate::net::GuidIndex>()
             .0
             .insert(ALLY, ally);
-        world.init_resource::<InteractNpc>();
+        world.init_resource::<InteractTarget>();
         arm(&mut world, HEAL, 0x0002);
         spell_target_unit(&mut world, "npc");
         assert!(rx.try_recv().is_err(), "no window, no send");
@@ -857,10 +1225,13 @@ mod tests {
         // `OBJECT_FIELD_TYPE`, `UNIT_FIELD_HEALTH` and `UNIT_FIELD_TARGET`, the last a 2-field guid.
         let unit = |kind: u32, target: u64| {
             ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[
-                (2, kind),
-                (22, 100),
-                (16, target as u32),
-                (17, (target >> 32) as u32),
+                (benilla_protocol::field::FIELD_OBJECT_TYPE, kind),
+                (benilla_protocol::field::FIELD_UNIT_HEALTH, 100),
+                (benilla_protocol::field::FIELD_UNIT_TARGET, target as u32),
+                (
+                    benilla_protocol::field::FIELD_UNIT_TARGET + 1,
+                    (target >> 32) as u32,
+                ),
             ]))
         };
         let can = |distance: f32, token: &str| {
@@ -893,13 +1264,11 @@ mod tests {
                     ..Default::default()
                 },
             );
-            world
-                .run_system_cached(feed_targeting_to_vm)
-                .expect("the feed runs");
-            world
-                .non_send_resource::<UiScript>()
-                .eval::<bool>(&format!("return SpellCanTargetUnit({token:?}) == 1"))
-                .expect("a boolean")
+            crate::ui_script::live::with_live_world(&mut world, |s| {
+                s.eval::<bool>(&format!("return SpellCanTargetUnit({token:?}) == 1"))
+            })
+            .expect("a VM")
+            .expect("a boolean")
         };
         for token in ["pettarget", "playertarget", "PETTARGET", "target"] {
             assert!(can(10.0, token), "{token}: the ally in range");
@@ -927,10 +1296,10 @@ mod tests {
         const SPELL: u32 = 3000;
         /// Absolute descriptor indices: `OBJECT_FIELD_ENTRY`, `UNIT_FIELD_HEALTH`,
         /// `UNIT_FIELD_FLAGS` and `UNIT_DYNAMIC_FLAGS`.
-        const ENTRY: u16 = 3;
-        const HEALTH: u16 = 22;
-        const FLAGS: u16 = 46;
-        const DYNAMIC_FLAGS: u16 = 143;
+        const ENTRY: u16 = benilla_protocol::field::FIELD_OBJECT_ENTRY;
+        const HEALTH: u16 = benilla_protocol::field::FIELD_UNIT_HEALTH;
+        const FLAGS: u16 = benilla_protocol::field::FIELD_UNIT_FLAGS;
+        const DYNAMIC_FLAGS: u16 = benilla_protocol::field::FIELD_UNIT_DYNAMIC_FLAGS;
         const HUMANOID: u32 = 69;
         const BEAST: u32 = 70;
 
@@ -1084,13 +1453,11 @@ mod tests {
 
             // The hover verdict.
             publish_guids(&mut world);
-            world
-                .run_system_cached(feed_targeting_to_vm)
-                .expect("the feed runs");
-            let hover = world
-                .non_send_resource::<UiScript>()
-                .eval::<bool>(&format!("return SpellCanTargetUnit({token:?}) == 1"))
-                .expect("a boolean");
+            let hover = crate::ui_script::live::with_live_world(&mut world, |s| {
+                s.eval::<bool>(&format!("return SpellCanTargetUnit({token:?}) == 1"))
+            })
+            .expect("a VM")
+            .expect("a boolean");
             assert_eq!(hover, binds, "{label}: the hover verdict");
 
             // The click, through `SpellTargetUnit`.
@@ -1100,6 +1467,7 @@ mod tests {
                 Ok(ClientCommand::CastSpell {
                     spell_id: SPELL,
                     target: Some(sent),
+                    ..
                 }) if sent == guid
             );
             assert_eq!(clicked, binds, "{label}: the cursor's click");
@@ -1304,6 +1672,7 @@ mod tests {
                             group.members = vec![member(1)];
                         }
                     }
+                    group.reseat_party();
                 }
                 world
                     .run_system_once(publish_group_roster)
@@ -1323,13 +1692,11 @@ mod tests {
 
                 // The hover verdict.
                 publish_guids(&mut world);
-                world
-                    .run_system_cached(feed_targeting_to_vm)
-                    .expect("the feed runs");
-                let hover = world
-                    .non_send_resource::<UiScript>()
-                    .eval::<bool>(&format!("return SpellCanTargetUnit({token:?}) == 1"))
-                    .expect("a boolean");
+                let hover = crate::ui_script::live::with_live_world(&mut world, |s| {
+                    s.eval::<bool>(&format!("return SpellCanTargetUnit({token:?}) == 1"))
+                })
+                .expect("a VM")
+                .expect("a boolean");
                 assert_eq!(hover, binds, "{label}: the hover verdict");
 
                 // The click, through `SpellTargetUnit`.
@@ -1339,6 +1706,7 @@ mod tests {
                     Ok(ClientCommand::CastSpell {
                         spell_id: SPELL,
                         target: Some(sent),
+                        ..
                     }) if sent == guid
                 );
                 assert_eq!(clicked, binds, "{label}: the cursor's click");
@@ -1376,13 +1744,11 @@ mod tests {
             let (mut world, _rx, _) = unit_world(distance);
             arm(&mut world, spell, 0x0002);
             publish_guids(&mut world);
-            world
-                .run_system_cached(feed_targeting_to_vm)
-                .expect("the feed runs");
-            world
-                .non_send_resource::<UiScript>()
-                .eval::<bool>(&format!("return SpellCanTargetUnit({token:?}) == 1"))
-                .expect("a boolean")
+            crate::ui_script::live::with_live_world(&mut world, |s| {
+                s.eval::<bool>(&format!("return SpellCanTargetUnit({token:?}) == 1"))
+            })
+            .expect("a VM")
+            .expect("a boolean")
         };
         assert!(can(10.0, HEAL, "target"), "in range");
         assert!(!can(40.0, HEAL, "target"), "out of range answers nil");

@@ -1,59 +1,59 @@
 //! The `LoggingChat`/`LoggingCombat` files, `WoWChatLog.txt` and `WoWCombatLog.txt`: the stock
-//! `/chatlog` and `/combatlog` flip the VM's flag and print the notice (`ChatFrame.lua:675-695`);
-//! this appends each line as the window shows it to `Logs\`, as an SLog line: stamped
-//! `M/D HH:MM:SS.mmm` in local time, two spaces, the text, CRLF. A file that fails to open leaves
-//! the flag set: Lua already printed "enabled".
+//! `/chatlog` and `/combatlog` flip the VM's flag and print the notice (`ChatFrame.lua:675-695`),
+//! and the verb opens its file inside the call (`0x4fbcb1`); this appends to `Logs\` each chat line
+//! the add composes for the log while the flag is on (`0x50a975`), and each combat-log entry as
+//! `0x74e880` packs it (`0x4fb3c0`), as log lines: stamped `M/D HH:MM:SS.mmm` in local time, two
+//! spaces, the text, CRLF. A file that fails to open clears its flag (`0x4fbcba`), after Lua
+//! already printed "enabled". A flag turned off leaves its file open, as the verb never closes it;
+//! the session end closes both (`0x5072b0`).
 
 use std::io::Write as _;
 
 use bevy::prelude::*;
 
-use benilla_ui::script::UiScript;
-
-/// The open log files, kept on the chat windows since every line passes [`super::frames::route`].
-#[derive(Default)]
-pub(crate) struct ChatLogFiles {
-    chat: Option<std::fs::File>,
-    combat: Option<std::fs::File>,
+/// One `Logs\` file, open while its flag is on.
+pub(crate) struct LogFile {
+    name: &'static str,
+    file: Option<std::fs::File>,
 }
 
-impl ChatLogFiles {
-    /// Append a rendered line to the combat or the chat log, when that file is open.
-    pub(super) fn record(&mut self, combat: bool, line: &str) {
-        let slot = if combat {
-            &mut self.combat
-        } else {
-            &mut self.chat
-        };
-        if let Some(file) = slot.as_mut() {
-            if write!(file, "{}  {line}\r\n", stamp()).is_err() {
-                *slot = None;
+impl LogFile {
+    const fn new(name: &'static str) -> Self {
+        Self { name, file: None }
+    }
+
+    /// Whether the file is open: the add composes its line only then (`0x50a975`).
+    pub(crate) fn is_open(&self) -> bool {
+        self.file.is_some()
+    }
+
+    /// Append a line's bytes as they are, when the file is open.
+    pub(crate) fn record(&mut self, line: &[u8]) {
+        if let Some(file) = self.file.as_mut() {
+            let mut out = format!("{}  ", stamp()).into_bytes();
+            out.extend_from_slice(line);
+            out.extend_from_slice(b"\r\n");
+            if file.write_all(&out).is_err() {
+                self.file = None;
             }
         }
     }
 
-    fn set(&mut self, combat: bool, on: bool) {
-        let name = if combat {
-            "WoWCombatLog.txt"
-        } else {
-            "WoWChatLog.txt"
-        };
-        let slot = if combat {
-            &mut self.combat
-        } else {
-            &mut self.chat
-        };
-        if !on {
-            *slot = None;
-            return;
-        }
-        if slot.is_some() {
-            return;
+    /// Close the file: the session end (`0x5072b0`).
+    pub(crate) fn close(&mut self) {
+        self.file = None;
+    }
+
+    /// Open the file when it is not open yet (`0x4fbc95`, `0x4fbcb1`); false when it cannot be.
+    /// Without a state folder (a hermetic capture) it stays closed and the flag stands.
+    pub(crate) fn open(&mut self) -> bool {
+        if self.file.is_some() {
+            return true;
         }
         let Some(dir) = crate::local_state::logs_dir() else {
-            return; // hermetic capture, or no state folder
+            return true;
         };
-        let path = dir.join(name);
+        let path = dir.join(self.name);
         let opened = std::fs::create_dir_all(&dir).and_then(|()| {
             std::fs::OpenOptions::new()
                 .create(true)
@@ -63,10 +63,56 @@ impl ChatLogFiles {
         match opened {
             Ok(file) => {
                 info!("chat: logging to {}", path.display());
-                *slot = Some(file);
+                self.file = Some(file);
+                true
             }
-            Err(e) => warn!("chat: cannot open {}: {e}", path.display()),
+            Err(e) => {
+                warn!("chat: cannot open {}: {e}", path.display());
+                false
+            }
         }
+    }
+}
+
+#[cfg(test)]
+impl LogFile {
+    /// A log already open on `path`, for tests that read back what was written.
+    pub(crate) fn at(path: &std::path::Path) -> Self {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        Self {
+            name: "test.txt",
+            file: Some(file),
+        }
+    }
+}
+
+/// `WoWChatLog.txt`, kept on the chat windows, which the chat add writes (`0x50a975`).
+pub(crate) struct ChatLogFile(pub(crate) LogFile);
+
+impl Default for ChatLogFile {
+    fn default() -> Self {
+        Self(LogFile::new("WoWChatLog.txt"))
+    }
+}
+
+/// `WoWCombatLog.txt`, where each combat-log entry is written as it fires (`0x74f910`).
+#[derive(Resource)]
+pub(crate) struct CombatLogFile(pub(crate) LogFile);
+
+impl CombatLogFile {
+    /// Append an entry's line to the file `LoggingCombat` opened in its call (`0x4fbcb1`).
+    pub(crate) fn record(&mut self, line: &[u8]) {
+        self.0.record(line);
+    }
+}
+
+impl Default for CombatLogFile {
+    fn default() -> Self {
+        Self(LogFile::new("WoWCombatLog.txt"))
     }
 }
 
@@ -176,28 +222,8 @@ fn local_fields(secs: i64) -> LocalTime {
     }
 }
 
-/// The VM's two flags → the two files, on the frame either flag moves.
-pub(super) fn sync_chat_logging(
-    script: Option<NonSendMut<UiScript>>,
-    mut windows: ResMut<super::frames::ChatWindows>,
-) {
-    let Some(mut script) = script else { return };
-    if !script.take_logging_changes() {
-        return;
-    }
-    let (chat, combat) = script.logging_flags();
-    windows.logs.set(false, chat);
-    windows.logs.set(true, combat);
-}
-
 pub(super) fn plugin(app: &mut App) {
-    app.add_systems(
-        Update,
-        // After the UI tick, so a flag Lua moved is read the same frame.
-        sync_chat_logging
-            .after(crate::ui_script::UiInput)
-            .in_set(crate::char_select::InWorldGated),
-    );
+    app.init_resource::<CombatLogFile>();
 }
 
 #[cfg(all(test, unix))]

@@ -15,6 +15,10 @@ authors = ["Juozas Polikevičius <onixaz@gmail.com>"]
 [workspace.lints.clippy]
 too_many_arguments = "allow"
 
+# `pgo_train` is the cfg `scripts/pgo-train.sh` passes in the training build's rustflags.
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(pgo_train)'] }
+
 [workspace.dependencies]
 anyhow = "1.0.102"
 # bevy's default features spelled out without `audio`: `2d`, `3d` and `ui` each pull `bevy_audio`
@@ -25,10 +29,7 @@ bevy = { version = "0.18.1", default-features = false, features = [
     "default_platform",
     "2d_bevy_render",
     "3d_bevy_render",
-    "ui_api",
-    "ui_bevy_render",
     "scene",
-    "picking",
     # Names systems and parameters in ECS diagnostics (else "Enable the debug feature to see the
     # name"), which `benilla-worldview` reports; in every build, so dev and player share Bevy.
     "debug",
@@ -42,8 +43,6 @@ sha1 = "0.10.6"
 # reference facts and the command that checks them: `third_party/lua-src/BENILLA.md`.
 [patch.crates-io]
 lua-src = { path = "third_party/lua-src" }
-# The browser build keeps `lua_Integer = i64` on wasm32 — one-line fork, see third_party/mlua-sys/BENILLA.md.
-mlua-sys = { path = "third_party/mlua-sys" }
 # kira 0.12.4, patched to compute spatial gains and the volume tween per output chunk and
 # interpolate them, not per sample frame (`third_party/kira/BENILLA.md`).
 kira = { path = "third_party/kira" }
@@ -56,6 +55,17 @@ wgpu-hal = { path = "third_party/wgpu-hal" }
 # bevy_ecs 0.18.1, patched so a query walks only the archetypes that hold an entity
 # (`third_party/bevy_ecs/BENILLA.md`).
 bevy_ecs = { path = "third_party/bevy_ecs" }
+# Tick only active animations in `advance_animations` (`third_party/bevy_animation/BENILLA.md`).
+bevy_animation = { path = "third_party/bevy_animation" }
+# Avoid rebuilding a `QueryState<&mut ViewVisibility>` per frame (`third_party/bevy_light/BENILLA.md`).
+bevy_light = { path = "third_party/bevy_light" }
+# bevy_asset 0.18.1, with the asset flush public so benilla runs it again after the render
+# (`third_party/bevy_asset/BENILLA.md`).
+bevy_asset = { path = "third_party/bevy_asset" }
+# mlua-sys 0.10.0, whose 5.1 traceback names a frame from its call site, with no search of the
+# globals for its function, and whose `lua_Integer` stays `i64` on wasm32
+# (`third_party/mlua-sys/BENILLA.md`).
+mlua-sys = { path = "third_party/mlua-sys" }
 
 # Two builds. `dev` (`cargo dev`): every run, probe, test and gate builds it, so they share one
 # set of compiled artifacts. `release` is built, never tested: to play (`cargo play`), to ship

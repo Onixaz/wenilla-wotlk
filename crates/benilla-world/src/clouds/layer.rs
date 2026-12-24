@@ -172,22 +172,33 @@ pub(super) fn setup_cloud_layer(
     commands.insert_resource(CloudLayer { image, material });
 }
 
-/// Hides the dome with the rest of the sky: under a WMO skybox past weight 0.99, as the sky render
+/// Hides the dome with the rest of the sky: under a skybox past weight 0.99, as the sky render
 /// skips all six sky elements on one flag, and while submerged, as the scene skips the sky render.
 pub(super) fn apply_cloud_visibility(
     debug: Res<DebugState>,
     skybox: Res<crate::skybox::SkyboxWeight>,
     underwater: Res<crate::liquid::Underwater>,
-    mut dome: Query<&mut Visibility, With<CloudDome>>,
+    // The cloud dome alone, never the sky dome or a sun, moon or star sprite beside it.
+    mut dome: Query<
+        &mut Visibility,
+        (
+            With<CloudDome>,
+            Without<crate::sky::Sky>,
+            crate::sun::NotCelestial,
+        ),
+    >,
 ) {
     if let Ok(mut vis) = dome.single_mut() {
-        *vis =
+        let want =
             if debug.lighting.disable_sky_dome || skybox.replaces_celestial() || underwater.0.any()
             {
                 Visibility::Hidden
             } else {
                 Visibility::Inherited
             };
+        if *vis != want {
+            *vis = want;
+        }
     }
 }
 
@@ -198,7 +209,7 @@ pub(super) fn follow_cloud_dome(
     cam: Query<(&GlobalTransform, &Projection), With<WorldCamera>>,
     mut dome: Query<
         (&mut Transform, &mut GlobalTransform),
-        (With<CloudDome>, Without<WorldCamera>),
+        (With<CloudDome>, crate::view::SceneObject),
     >,
 ) {
     let Some((cam_gt, proj)) = cam.iter().next() else {
@@ -211,10 +222,14 @@ pub(super) fn follow_cloud_dome(
         Projection::Perspective(p) => p.far,
         _ => 3000.0,
     };
-    tf.translation = cam_gt.translation();
-    tf.rotation = Quat::IDENTITY;
-    tf.scale = Vec3::splat(far * 0.87);
-    *gt = GlobalTransform::from(*tf);
+    let eye = cam_gt.translation();
+    let scale = Vec3::splat(far * 0.87);
+    if tf.translation != eye || tf.rotation != Quat::IDENTITY || tf.scale != scale {
+        tf.translation = eye;
+        tf.rotation = Quat::IDENTITY;
+        tf.scale = scale;
+        *gt = GlobalTransform::from(*tf);
+    }
 }
 
 #[cfg(test)]

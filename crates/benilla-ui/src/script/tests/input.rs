@@ -121,10 +121,10 @@ fn onclick_fires_on_press_release_same_frame_not_when_release_lands_elsewhere() 
     s.run(
         r#"
         clicks_a, clicks_b, click_btn = 0, 0, nil
-        local a = CreateFrame("Frame", "A")   -- left half
+        local a = CreateFrame("Button", "A")   -- left half
         a:SetPoint("BOTTOMLEFT", 0, 0); a:SetWidth(400); a:SetHeight(600); a:EnableMouse(true)
         a:SetScript("OnClick", function(self, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9) local self, button, down = this, arg1, arg2 clicks_a = clicks_a + 1; click_btn = button end)
-        local b = CreateFrame("Frame", "B")   -- right half
+        local b = CreateFrame("Button", "B")   -- right half
         b:SetPoint("BOTTOMLEFT", 400, 0); b:SetWidth(400); b:SetHeight(600); b:EnableMouse(true)
         b:SetScript("OnClick", function(self, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9) local self, button, down = this, arg1, arg2 clicks_b = clicks_b + 1 end)
     "#,
@@ -533,7 +533,7 @@ fn a_half_finished_double_click_survives_the_cursor_leaving_the_window() {
     );
 }
 
-/// A name in `SCRIPT_KINDS` must have something that fires it, so this asserts the fire.
+/// A script name a type carries must have something that fires it, so this asserts the fire.
 #[test]
 fn set_script_on_double_click_is_accepted_because_something_fires_it() {
     let mut s = script();
@@ -584,7 +584,7 @@ fn a_pointer_crossing_a_link_span_fires_enter_then_leave() {
     s.run(
         r#"
         seen = {}
-        F = CreateFrame("Frame", "Spanned", UIParent)
+        F = CreateFrame("ScrollingMessageFrame", "Spanned", UIParent)
         F:SetPoint("BOTTOMLEFT", 0, 0); F:SetWidth(100); F:SetHeight(100); F:EnableMouse(true)
         F:SetScript("OnHyperlinkEnter", function(self, link, text) seen[#seen + 1] = "in " .. link end)
         F:SetScript("OnHyperlinkLeave", function(self, link, text) seen[#seen + 1] = "out " .. text end)
@@ -605,24 +605,31 @@ fn a_pointer_crossing_a_link_span_fires_enter_then_leave() {
     );
 }
 
-/// Script names nothing fires still raise; a name leaves this list only when something fires it.
+/// Script names nothing fires still raise, each on the type that carries it; a name leaves this
+/// list only when something fires it.
 #[test]
 fn the_unfired_script_kinds_still_raise_rather_than_silently_accepting() {
     let s = script();
-    s.run(r#"Raiser = CreateFrame("EditBox", "RaiserBox")"#)
-        .unwrap();
-    // Real slots that benilla does not fire.
-    for name in [
-        "OnMessageScrollChanged",
-        "OnTooltipSetFrameStack",
-        "OnMovieFinished",
+    // Real slots that benilla does not fire, on their own types.
+    for (ty, name) in [
+        ("ScrollingMessageFrame", "OnMessageScrollChanged"),
+        ("GameTooltip", "OnTooltipSetFrameStack"),
+        ("EditBox", "OnCharComposition"),
     ] {
+        s.run(&format!(r#"Raiser = CreateFrame("{ty}", "Raiser{ty}")"#))
+            .unwrap();
         let err = s
             .run(&format!(r#"Raiser:SetScript("{name}", function() end)"#))
             .unwrap_err();
         assert!(
-            err.to_string().contains(name),
-            "{name} must raise by name, got {err}"
+            err.to_string()
+                .contains(&format!("Raiser{ty} doesn't have a \"{name}\" script")),
+            "{ty} {name} must raise by name, got {err}"
+        );
+        assert!(
+            s.eval::<bool>(&format!(r#"return Raiser:HasScript("{name}") == nil"#))
+                .unwrap(),
+            "{ty} {name} reads as absent"
         );
     }
 }
@@ -748,6 +755,89 @@ fn the_repick_re_hovers_without_a_mouse_move() {
     assert!(s.errors().is_empty(), "{:?}", s.errors());
 }
 
+/// Under a still cursor (`0x4945fb`–`0x494619` -> `0x494663`), `mouse_move` at the saved position
+/// walks nothing and leaves `visual_epoch` unchanged.
+#[test]
+fn still_cursor_takes_no_walk_and_leaves_epoch_quiet() {
+    let mut s = script();
+    s.set_screen_size(800.0, 600.0);
+    s.run(
+        r#"
+        entered = 0
+        local b = CreateFrame("Button", "StillBtn")
+        b:SetPoint("BOTTOMLEFT", 100, 100); b:SetWidth(100); b:SetHeight(100); b:EnableMouse(true)
+        b:SetScript("OnEnter", function() entered = entered + 1 end)
+    "#,
+    )
+    .unwrap();
+    s.resolve();
+    let id = s.mouse_move(150.0, 150.0);
+    assert!(id.is_some());
+    assert_eq!(s.eval::<i64>("return entered").unwrap(), 1);
+    let epoch_before = s.visual_epoch();
+    assert_eq!(s.mouse_move(150.0, 150.0), id);
+    assert_eq!(
+        s.visual_epoch(),
+        epoch_before,
+        "still cursor must not bump visual_epoch"
+    );
+    // Moving within the same frame without changing hover also keeps visual_epoch quiet.
+    assert_eq!(s.mouse_move(160.0, 160.0), id);
+    assert_eq!(
+        s.visual_epoch(),
+        epoch_before,
+        "hover-preserving move must not bump visual_epoch"
+    );
+    assert_eq!(s.eval::<i64>("return entered").unwrap(), 1);
+}
+
+/// While a frame moves (`0x494633` -> `0x49465e` -> `0x494663`), `mouse_move` advances the move
+/// and runs no hover hit test (`OnEnter`/`OnLeave` stay silent).
+#[test]
+fn moving_frame_runs_no_hover_walk() {
+    let mut s = script();
+    s.set_screen_size(800.0, 600.0);
+    s.run(
+        r#"
+        log = {}
+        local mover = CreateFrame("Frame", "Mover")
+        mover:SetPoint("BOTTOMLEFT", 50, 50); mover:SetWidth(80); mover:SetHeight(80)
+        mover:SetMovable(true); mover:EnableMouse(true)
+        mover:SetScript("OnLeave", function() table.insert(log, "leave:mover") end)
+        local target = CreateFrame("Button", "Target")
+        target:SetPoint("BOTTOMLEFT", 300, 300); target:SetWidth(100); target:SetHeight(100)
+        target:EnableMouse(true)
+        target:SetScript("OnEnter", function() table.insert(log, "enter:target") end)
+    "#,
+    )
+    .unwrap();
+    s.resolve();
+    s.mouse_move(80.0, 80.0);
+    s.run("Mover:StartMoving()").unwrap();
+    s.mouse_move(350.0, 350.0);
+    assert_eq!(
+        s.eval::<String>("return table.concat(log, ',')").unwrap(),
+        "",
+        "no OnLeave/OnEnter while a frame is moving"
+    );
+}
+
+/// `request_hover_repick` (`0x512dd8`) arms the tick's repick walk at the saved position without
+/// bumping `visual_epoch` on its own.
+#[test]
+fn request_hover_repick_arms_tick_walk_quietly() {
+    let mut s = script();
+    s.set_screen_size(800.0, 600.0);
+    s.resolve();
+    s.mouse_move(150.0, 150.0);
+    let epoch = s.visual_epoch();
+    s.request_hover_repick();
+    assert_eq!(s.visual_epoch(), epoch);
+    assert!(s.model_ref().hover_repick);
+    s.tick(0.016);
+    assert!(!s.model_ref().hover_repick);
+}
+
 // ── The mouse-up dispatch ──
 
 /// Two side-by-side frames, each recording every `OnMouseDown`/`OnMouseUp` it gets.
@@ -777,7 +867,7 @@ fn log_of(s: &mut crate::script::UiScript) -> String {
     s.eval::<String>("return table.concat(log, ' ')").unwrap()
 }
 
-/// The reference reads the capture `[mgr+0x80]` at entry and never the hover `[mgr+0x7c]`, so the
+/// The reference reads the capture `[mgr+0x80]` at entry and never the hover `[mgr+0x78]`, so the
 /// release reaches the pressed frame wherever the cursor is; a chat resize grip's `FCF_StopResize`
 /// relies on it (`FloatingChatFrame.xml:292`).
 #[test]
@@ -945,7 +1035,7 @@ fn showing_a_frame_with_no_mouse_does_not_repick_the_hover() {
 
 /// A disabled Button fires neither `OnEnter` nor `OnLeave`: the button's enter and leave notifies
 /// test `[esi+0x328]` and skip the base notify. It still takes the hover: the walk sets
-/// `[root+0x7c]` before the notify.
+/// `[root+0x78]` before the notify (`0x4946f1`).
 #[test]
 fn a_disabled_button_takes_the_hover_but_fires_no_enter_or_leave() {
     let mut s = script();
@@ -1036,5 +1126,164 @@ fn is_mouse_button_down_reads_the_held_buttons_by_name_index_or_any() {
     // A pointer that left the window feeds no release: nothing reads as held after.
     s.pointer_left_window();
     assert_eq!(ask(&mut s, ""), None);
+    assert!(s.errors().is_empty(), "{:?}", s.errors());
+}
+
+/// The names among `Tex` and `Txt`, the HIGHLIGHT-layer regions [`highlight_probe`] makes, that
+/// draw, one entry per quad.
+fn lit(s: &mut crate::script::UiScript) -> Vec<&'static str> {
+    use crate::script::QuadContent;
+    s.resolve();
+    let mut out: Vec<_> = s
+        .extract()
+        .iter()
+        .filter_map(|q| match &q.content {
+            QuadContent::Texture { path: Some(p), .. } if p == "Hi.blp" => Some("Tex"),
+            QuadContent::Text { text: Some(t), .. } if t == "hi" => Some("Txt"),
+            _ => None,
+        })
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+/// A mouse-enabled `kind` named `F` over (0, 0)-(100, 100) with a HIGHLIGHT texture and string.
+fn highlight_probe(kind: &str) -> crate::script::UiScript {
+    let mut s = script();
+    s.set_screen_size(800.0, 600.0);
+    s.run(&format!(
+        r#"
+        F = CreateFrame("{kind}", "F")
+        F:SetPoint("BOTTOMLEFT", 0, 0); F:SetWidth(100); F:SetHeight(100); F:EnableMouse(true)
+        local tex = F:CreateTexture(nil, "HIGHLIGHT")
+        tex:SetTexture("Hi.blp"); tex:SetAllPoints(F)
+        local txt = F:CreateFontString(nil, "HIGHLIGHT")
+        txt:SetFont("Fonts\\FRIZQT__.TTF", 12); txt:SetText("hi"); txt:SetPoint("CENTER")
+    "#
+    ))
+    .unwrap();
+    s.resolve();
+    s
+}
+
+const LIT: [&str; 2] = ["Tex", "Txt"];
+
+/// Every frame type is born with its HIGHLIGHT layer off (`0x49263e`); the mouse focus entering
+/// turns it on (`0x490938`) and leaving turns it off (`0x4909d5`), a hide, an `EnableMouse(false)`
+/// and the move into relative mode being leaves too (`0x4959e0`, `0x493fd7`).
+#[test]
+fn the_highlight_layer_draws_only_under_the_mouse_on_every_frame_type() {
+    for kind in [
+        "Frame",
+        "StatusBar",
+        "Slider",
+        "EditBox",
+        "ScrollFrame",
+        "Button",
+        "CheckButton",
+    ] {
+        let mut s = highlight_probe(kind);
+        assert!(lit(&mut s).is_empty(), "{kind}: at rest");
+        s.mouse_move(50.0, 50.0);
+        assert_eq!(lit(&mut s), LIT, "{kind}: hovered");
+        s.mouse_move(400.0, 300.0);
+        assert!(lit(&mut s).is_empty(), "{kind}: left");
+
+        s.mouse_move(50.0, 50.0);
+        s.run("F:Hide() F:Show()").unwrap();
+        assert!(lit(&mut s).is_empty(), "{kind}: hidden while hovered");
+        s.tick(0.016); // the pump's re-pick; the cursor has not moved
+        assert_eq!(lit(&mut s), LIT, "{kind}: hovered again");
+        s.run("F:EnableMouse(false)").unwrap();
+        assert!(lit(&mut s).is_empty(), "{kind}: out of the mouse's reach");
+        s.run("F:EnableMouse(true)").unwrap();
+        s.tick(0.016); // the pump's re-pick; the cursor has not moved
+        assert_eq!(lit(&mut s), LIT, "{kind}: back in reach");
+        s.mouse_focus_to_world();
+        assert!(lit(&mut s).is_empty(), "{kind}: relative mode");
+        assert!(s.errors().is_empty(), "{kind}: {:?}", s.errors());
+    }
+}
+
+/// `EnableDrawLayer` and `DisableDrawLayer` write the hover's own flag (`0x490607`, `0x490627`), so
+/// the last writer wins, and the hover writes ahead of `OnEnter` (`0x490938` before `0x49096f`) and
+/// `OnLeave` (`0x4909d5` before `0x490a17`).
+#[test]
+fn the_highlight_layer_is_one_flag_for_the_hover_and_the_draw_layer_verbs() {
+    let mut s = highlight_probe("Frame");
+    s.run(r#"F:EnableDrawLayer("HIGHLIGHT")"#).unwrap();
+    assert_eq!(lit(&mut s), LIT, "enabled by Lua with no hover");
+    s.mouse_move(50.0, 50.0);
+    s.mouse_move(400.0, 300.0);
+    assert!(lit(&mut s).is_empty(), "the leave turns it off again");
+    s.mouse_move(50.0, 50.0);
+    s.run(r#"F:DisableDrawLayer("HIGHLIGHT")"#).unwrap();
+    assert!(lit(&mut s).is_empty(), "disabled by Lua under the hover");
+    s.mouse_move(400.0, 300.0);
+
+    s.run(
+        r#"
+        F:SetScript("OnEnter", function(self) self:DisableDrawLayer("HIGHLIGHT") end)
+        F:SetScript("OnLeave", function(self) self:EnableDrawLayer("HIGHLIGHT") end)
+    "#,
+    )
+    .unwrap();
+    s.mouse_move(50.0, 50.0);
+    assert!(lit(&mut s).is_empty(), "OnEnter runs after the hover step");
+    s.mouse_move(400.0, 300.0);
+    assert_eq!(lit(&mut s), LIT, "OnLeave runs after the hover step");
+    assert!(s.errors().is_empty(), "{:?}", s.errors());
+}
+
+/// `LockHighlight` lights a button's HIGHLIGHT layer and holds it through a hover (`0x490a4a`,
+/// `0x49092b`, `0x4909c9`); `UnlockHighlight` darkens it unless the button is the mouse focus
+/// (`0x490a63`).
+#[test]
+fn a_highlight_lock_holds_the_layer_through_a_hover() {
+    let mut s = highlight_probe("Button");
+    s.run("F:LockHighlight()").unwrap();
+    assert_eq!(lit(&mut s), LIT, "locked with no hover");
+    s.mouse_move(50.0, 50.0);
+    s.mouse_move(400.0, 300.0);
+    assert_eq!(lit(&mut s), LIT, "the leave spares a locked button");
+    s.run("F:UnlockHighlight()").unwrap();
+    assert!(lit(&mut s).is_empty(), "unlocked with no hover");
+
+    s.mouse_move(50.0, 50.0);
+    s.run("F:LockHighlight() F:UnlockHighlight()").unwrap();
+    assert_eq!(lit(&mut s), LIT, "unlocked under the hover");
+    s.mouse_move(400.0, 300.0);
+    assert!(lit(&mut s).is_empty(), "and the leave darkens it");
+    assert!(s.errors().is_empty(), "{:?}", s.errors());
+}
+
+/// `Disable` darkens the layer (`0x9704be`) and a disabled button's hover leaves it dark, its motion
+/// scripts running or not (`0x96fca6`); `Enable` lights it on a hovered (`0x970480`) or locked
+/// button (`0x97048f`) alone.
+#[test]
+fn a_disabled_button_keeps_its_highlight_layer_dark() {
+    let mut s = highlight_probe("Button");
+    s.run(
+        r#"
+        entered = 0
+        F:SetScript("OnEnter", function() entered = entered + 1 end)
+        F:Disable() F:SetMotionScriptsWhileDisabled(true)
+    "#,
+    )
+    .unwrap();
+    s.mouse_move(50.0, 50.0);
+    assert_eq!(s.eval::<i64>("return entered").unwrap(), 1);
+    assert!(lit(&mut s).is_empty(), "disabled under the hover");
+    s.run("F:Enable()").unwrap();
+    assert_eq!(lit(&mut s), LIT, "enabled under the hover");
+    s.run("F:Disable()").unwrap();
+    s.mouse_move(400.0, 300.0);
+    s.run("F:Enable()").unwrap();
+    assert!(lit(&mut s).is_empty(), "enabled with no hover");
+
+    s.run("F:LockHighlight() F:Disable()").unwrap();
+    assert!(lit(&mut s).is_empty(), "a disable darkens a locked button");
+    s.run("F:Enable()").unwrap();
+    assert_eq!(lit(&mut s), LIT, "and an enable lights it");
     assert!(s.errors().is_empty(), "{:?}", s.errors());
 }

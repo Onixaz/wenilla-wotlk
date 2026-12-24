@@ -41,13 +41,13 @@ fn granted_modes(modes: Option<&crate::net::UnitMoveModes>) -> Option<String> {
     let named = [
         (f::ROOT, "rooted"),
         (f::HOVER, "hover"),
-        (f::WATER_WALKING, "waterwalk"),
-        (f::SAFE_FALL, "feather"),
-        (f::WALK_MODE, "walk-mode"),
+        (f::WATERWALKING, "waterwalk"),
+        (f::FALLING_SLOW, "feather"),
+        (f::WALKING, "walk-mode"),
         (f::SWIMMING, "swim"),
     ]
     .into_iter()
-    .filter(|(bit, _)| w & bit != 0)
+    .filter(|(bit, _)| w.intersects(*bit))
     .map(|(_, name)| name)
     .collect::<Vec<_>>();
     (!named.is_empty()).then(|| format!("granted {}", named.join("+")))
@@ -68,8 +68,8 @@ type MotionReadout = (
     Option<&'static crate::net::Spline>,
     Option<&'static crate::net::RemoteMotion>,
     Option<&'static crate::net::UnitMoveModes>,
-    // The ground clamp's memo, for the card's `ground` line.
-    Option<&'static crate::net::GroundClamped>,
+    // The unit's movement body, for the card's `ground` line.
+    Option<&'static crate::net::UnitBody>,
     // Where the unit stands now, which the `ground` line reads the terrain against.
     &'static Transform,
 );
@@ -122,6 +122,11 @@ pub(super) struct InspectStores<'w, 's> {
     /// The GO template cache: a TEXT object's page and the tooltip ladder's highlight column
     /// and name.
     go_templates: Res<'w, crate::go_templates::GameObjectTemplates>,
+    destructibles: Option<Res<'w, crate::entities::destructible::Destructibles>>,
+    /// The trap arm's inputs, for the `interact` verdict.
+    locks: Option<Res<'w, crate::go_templates::Locks>>,
+    guid_index: Res<'w, crate::net::GuidIndex>,
+    self_guid: Res<'w, crate::net::SelfGuid>,
     /// The published GameObject mouseover the tooltip reads; the card's own dev pick bypasses the
     /// publish, so this shows when the two differ.
     hovered_go: Res<'w, crate::target::HoveredObject>,
@@ -208,7 +213,10 @@ pub(super) fn inspect_ui(
         (&*stores.reputations, &stores.plates.0, &*stores.plate_mode);
     let party = crate::target::party_of(stores.group.as_deref());
     let go_templates = &*stores.go_templates;
+    let destructibles = stores.destructibles.as_deref();
     let hovered_go = &*stores.hovered_go;
+    let (guid_index, self_guid) = (&*stores.guid_index, stores.self_guid.0);
+    let (locks, group) = (stores.locks.as_deref(), stores.group.as_deref());
     // The picked submesh's shading payload, off the hit entity itself.
     let tag_line = mouseover
         .entity
@@ -342,10 +350,29 @@ pub(super) fn inspect_ui(
             let reaction =
                 crate::target::cursor_mode::go_reaction(factions, s.0.gameobject_faction(), self_store);
             let go_guid = net_entity.and_then(|p| guids.get(p).ok()).map(|g| g.0);
+            let traps = crate::target::trap::TrapViewer {
+                locks: locks.map(|l| &l.0),
+                me: self_store.map(|s| &s.0),
+                self_guid,
+                group,
+            };
+            let lock_id = go_guid
+                .and_then(|g| go_templates.get(g))
+                .map_or(0, |t| t.lock_id);
+            let creator = |g| {
+                let &e = guid_index.0.get(&g)?;
+                stores.get(e).ok().map(|s| &s.0)
+            };
             let overrides = crate::target::cursor_mode::GoOverrides {
                 channel_owned: crate::target::cursor_mode::fishing_channel_owned(
                     self_store, go_guid,
                 ),
+                creator_refused: crate::target::cursor_mode::creator_only_refuses(
+                    go_guid.and_then(|g| go_templates.get(g)),
+                    s,
+                    self_store,
+                ),
+                trap_open: traps.trap_open(&s.0, lock_id, creator),
             };
             let interact = if crate::target::cursor_mode::go_highlightable(s, reaction, overrides) {
                 "interact ✓"
@@ -364,7 +391,7 @@ pub(super) fn inspect_ui(
                 s.0.gameobject_type_id(),
                 flags,
                 s.0.gameobject_dynamic_flags(),
-                tmpl.map(|t| t.highlight_column),
+                tmpl.map(|t| t.mouseover_column(destructibles)),
                 reaction,
                 overrides,
             );
@@ -526,25 +553,21 @@ pub(super) fn inspect_ui(
                 None => moving,
             }
         });
-    // The ground clamp's memo ([`crate::net::GroundClamped`]): `z` is drawn, `seat` the server's
-    // last pose, `drop` = `seat - z` the clamp's correction, `terrain` the MCNK height. `walk` is
-    // the swept step on a server path and `idle` the settle from the seat; an idle miss stays at
-    // the seat, a walk miss descends.
+    // The movement body ([`crate::net::UnitBody`]): `z` is drawn, `listed` whether it still
+    // steps each frame, `flags` its movement word, `terrain` the MCNK height under it.
     let ground_line = net_entity
         .filter(|_| is_unit)
         .and_then(|p| motion.get(p).ok())
-        .and_then(|(_, _, _, clamped, t)| clamped.map(|c| (c, t)))
-        .map(|(c, t)| {
+        .and_then(|(_, _, _, body, t)| body.map(|b| (b, t)))
+        .map(|(b, t)| {
             let z = t.translation.y;
             format!(
-                "ground z {z:.2} · seat {:.2} (drop {:+.2}) · terrain {} · {} {}",
-                c.seat_y,
-                c.seat_y - z,
+                "ground z {z:.2} · {} · flags {:#010x} · terrain {}",
+                if b.listed { "listed" } else { "still" },
+                b.block.flags,
                 points
                     .terrain_height_under(t.translation)
                     .map_or_else(|| "none".to_string(), |v| format!("{v:.2}")),
-                if c.walking() { "walk" } else { "idle" },
-                if c.hit { "hit" } else { "MISS" },
             )
         });
     // An `AnimationData` id by name, for both anim lines.

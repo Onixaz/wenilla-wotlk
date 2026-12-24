@@ -1,27 +1,1051 @@
-//! The one point in the frame where the script calls that touch the selection, the player's cast or
-//! the targeting cursor take effect, in the order the script made them. In the reference each such
-//! call is done when it returns (the macro runner fires every line in one pass; `TargetByName` and
-//! `TargetUnit` commit through the selection setter; `CastSpellByName` casts at the selection as it
-//! stands then), so `/target Bob` then `/cast Flash Heal` heals Bob, and `/cast` then `/target`
-//! casts at the old target. A fixed order between per-kind drains cannot give both, so the VM keeps
-//! one queue ([`ScriptCall`]) and this system applies it front to back, each call through its
-//! owner's applier.
-
-use std::collections::VecDeque;
+//! Where the script calls that touch the selection, the player's cast or the targeting cursor
+//! take effect. In the reference each such call is done when it returns (the macro runner fires
+//! every line in one pass; `TargetByName` and `TargetUnit` commit through the selection setter
+//! `0x524bf0`; `CastSpellByName` casts at the selection as it stands then), so `/target Bob` then
+//! `/cast Flash Heal` heals Bob, and `/cast` then `/target` casts at the old target. A system that
+//! runs Lua with the `World` lent ([`crate::ui_script::safe_world`]) has each call applied inside
+//! the Lua call that made it ([`apply_in_call`]), each through its owner's applier. Nothing holds
+//! a call past the verb that made it.
 
 use bevy::prelude::*;
 
 use benilla_ui::script::{ScriptCall, UiScript};
 
-/// How deep calls made while applying a call may nest in one frame: a macro whose line presses a
-/// macro, and so on. Past it (a macro that presses itself), what is left waits for the next frame,
-/// so a frame always ends.
-const MAX_NESTING: u8 = 8;
+/// What applying one call left to do once its appliers' borrows ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Applied {
+    /// The call is done.
+    Done,
+    /// `UseAction` on a macro slot: the 1-based macro, whose lines run inside the call (`0x5abdbc`).
+    Macro(u32),
+}
 
-/// Apply this frame's script calls in call order, in the target chain after the world clicks.
+/// Apply `call` inside the Lua call that made it, with the lent `World`; `false` in a world
+/// without the appliers' state, where nothing applies it. The applier raises nothing while it holds
+/// the `World`: its signals, lines and the press's edges queue, and fire as the call returns with
+/// the `World` lent again, so a listener's own call applies nested inside the raise.
+pub(crate) fn apply_in_call(lua: &mlua::Lua, call: ScriptCall) -> bool {
+    let applied = apply_call_in_call(lua, call);
+    // The CVar writes the step made fire and reach the mirror before the call goes on (`0x7668c0`).
+    if applied {
+        crate::ui_script::safe_world::with_world(|world| {
+            crate::cvars::after_host_step(world, lua);
+        });
+    }
+    applied
+}
+
+/// The machine facts `CMSG_BUG`'s environment text opens with (`0x6b22a0`), read at the send.
+struct BugReportMachine {
+    user: Option<String>,
+    computer: Option<String>,
+    processors: usize,
+    /// The CPUID vendor string, `None` off x86.
+    vendor: Option<String>,
+    /// Clocks per second: 12340 prints its async timer's rate, the TSC's on the common path
+    /// (`0x86ae70`), so the CPU clock stands for it; 0 when unknown.
+    clocks: u64,
+    memory_bytes: u64,
+}
+
+impl BugReportMachine {
+    fn read() -> Self {
+        use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
+        let sys = System::new_with_specifics(
+            RefreshKind::nothing()
+                .with_cpu(CpuRefreshKind::nothing().with_frequency())
+                .with_memory(MemoryRefreshKind::nothing().with_ram()),
+        );
+        let cpu = sys.cpus().first();
+        let user = ["USER", "USERNAME", "LOGNAME"]
+            .iter()
+            .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()));
+        Self {
+            user,
+            computer: System::host_name(),
+            processors: std::thread::available_parallelism().map_or(sys.cpus().len(), |n| n.get()),
+            vendor: cpu.map(|c| c.vendor_id().to_string()),
+            clocks: apple_silicon_clock()
+                .unwrap_or_else(|| cpu.map_or(0, |c| c.frequency() * 1_000_000)),
+            memory_bytes: sys.total_memory(),
+        }
+    }
+
+    /// The lines as 12340 prints them: the vendor through its table (`0xad93c0`), the clock in MHz
+    /// below 990 million clocks a second and in GHz from it (`0xad93b8`), the memory in MB, and the
+    /// OS as its version table names it (`0xb1d2b0`): `MacOSX`, `Linux`, and `WinNT_Other` for every
+    /// Windows NT past Vista (`0x86b2d0`'s classifier).
+    fn lines(&self) -> String {
+        use std::fmt::Write as _;
+        let mut s = String::new();
+        if let Some(user) = &self.user {
+            let _ = writeln!(s, "Username:\t{user}");
+        }
+        if let Some(computer) = &self.computer {
+            let _ = writeln!(s, "Computer:\t{computer}");
+        }
+        let _ = writeln!(s, "Processors:\t{}", self.processors);
+        let vendor = match self.vendor.as_deref() {
+            Some("GenuineIntel") => "intel",
+            Some("AuthenticAMD") => "AMD",
+            _ => "Unknown",
+        };
+        let _ = writeln!(s, "Processor vendor:\t{vendor}");
+        let (speed, unit) = if self.clocks < 990_000_000 {
+            (self.clocks / 1000, 'M')
+        } else {
+            (self.clocks / 1_000_000, 'G')
+        };
+        let _ = writeln!(s, "Processor speed:\t{:6.2}{unit}Hz", speed as f64 * 0.001);
+        let _ = writeln!(s, "Memory:\t{}MB", self.memory_bytes >> 20);
+        let os = if cfg!(target_os = "macos") {
+            "MacOSX"
+        } else if cfg!(target_os = "linux") {
+            "Linux"
+        } else if cfg!(windows) {
+            "WinNT_Other"
+        } else {
+            "Unknown"
+        };
+        let _ = writeln!(s, "OS:\t\t{os}");
+        s
+    }
+}
+
+/// Deviates: Apple silicon, which 3.3.5a predates, has no TSC for `0x86ae70` and no clock in
+/// `hw.cpufrequency`, and sysinfo's reader of it is compiled out by bevy's sandbox feature. Its
+/// top performance state, the last `(clock, voltage)` pair of the power manager's
+/// `voltage-states5-sram` table, stands for the clock: Hz through M3, kHz after, told apart by size.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn apple_silicon_clock() -> Option<u64> {
+    use std::ffi::{c_char, c_void};
+    type CfRef = *const c_void;
+    #[link(name = "IOKit", kind = "framework")]
+    extern "C" {
+        fn IOServiceMatching(name: *const c_char) -> CfRef;
+        fn IOServiceGetMatchingServices(main: u32, matching: CfRef, iter: *mut u32) -> i32;
+        fn IOIteratorNext(iter: u32) -> u32;
+        fn IORegistryEntryGetName(entry: u32, name: *mut c_char) -> i32;
+        fn IORegistryEntryCreateCFProperty(
+            entry: u32,
+            key: CfRef,
+            alloc: CfRef,
+            opts: u32,
+        ) -> CfRef;
+        fn IOObjectRelease(object: u32) -> i32;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFStringCreateWithCString(alloc: CfRef, s: *const c_char, encoding: u32) -> CfRef;
+        fn CFGetTypeID(cf: CfRef) -> usize;
+        fn CFDataGetTypeID() -> usize;
+        fn CFDataGetLength(data: CfRef) -> isize;
+        fn CFDataGetBytePtr(data: CfRef) -> *const u8;
+        fn CFRelease(cf: CfRef);
+    }
+    const UTF8: u32 = 0x0800_0100;
+    // SAFETY: every IOKit object taken is released once and every CF object created is released
+    // once; the data bytes are read within the length CF reports, before the release.
+    unsafe {
+        let matching = IOServiceMatching(c"AppleARMIODevice".as_ptr());
+        if matching.is_null() {
+            return None;
+        }
+        let mut iter = 0;
+        // The call consumes `matching`.
+        if IOServiceGetMatchingServices(0, matching, &mut iter) != 0 || iter == 0 {
+            return None;
+        }
+        let mut pmgr = 0;
+        loop {
+            let entry = IOIteratorNext(iter);
+            if entry == 0 {
+                break;
+            }
+            let mut name = [0 as c_char; 128];
+            if IORegistryEntryGetName(entry, name.as_mut_ptr()) == 0
+                && std::ffi::CStr::from_ptr(name.as_ptr()).to_bytes() == b"pmgr"
+            {
+                pmgr = entry;
+                break;
+            }
+            IOObjectRelease(entry);
+        }
+        IOObjectRelease(iter);
+        if pmgr == 0 {
+            return None;
+        }
+        let key =
+            CFStringCreateWithCString(std::ptr::null(), c"voltage-states5-sram".as_ptr(), UTF8);
+        let data = if key.is_null() {
+            std::ptr::null()
+        } else {
+            let data = IORegistryEntryCreateCFProperty(pmgr, key, std::ptr::null(), 0);
+            CFRelease(key);
+            data
+        };
+        IOObjectRelease(pmgr);
+        if data.is_null() {
+            return None;
+        }
+        let mut top = None;
+        if CFGetTypeID(data) == CFDataGetTypeID() {
+            let len = CFDataGetLength(data);
+            if len >= 8 {
+                let at = CFDataGetBytePtr(data).add(len as usize - 8);
+                let raw = u64::from(u32::from_le_bytes([
+                    *at,
+                    *at.add(1),
+                    *at.add(2),
+                    *at.add(3),
+                ]));
+                top = Some(if raw >= 100_000_000 { raw } else { raw * 1000 });
+            }
+        }
+        CFRelease(data);
+        top.filter(|&hz| hz > 0)
+    }
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+fn apple_silicon_clock() -> Option<u64> {
+    None
+}
+
+/// `CMSG_BUG`'s environment text (`0x6b22a0`): the machine lines, the version, then with an
+/// account the realm and the account, then with an active player its character, map, zone,
+/// position, target and auras, each line as 12340 prints it. It goes to the world server alone,
+/// which files it (AzerothCore: the `bugreport` table).
+fn bug_report_text(
+    machine: &str,
+    ui: &benilla_ui::script::BugReportUi,
+    account: Option<&str>,
+    map: Option<(u32, Option<String>)>,
+    place: Option<([f32; 3], f32)>,
+) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::from(machine);
+    s.push_str("Version:\tWoW [Release] Build 12340 (Jun 24 2010 23:54:57)\n");
+    let Some(account) = account else {
+        return s;
+    };
+    let _ = write!(s, "Realm:\t{}\nAccount:\t{account}\n", ui.realm);
+    let Some(character) = &ui.character else {
+        return s;
+    };
+    let _ = writeln!(s, "Character:\t{character}");
+    let (map, directory) = map.unwrap_or((0, None));
+    let _ = match directory {
+        Some(d) => writeln!(s, "Map:\t\t{map} ({d})"),
+        None => writeln!(s, "Map:\t\t{map}"),
+    };
+    if !ui.zone.is_empty() {
+        let _ = write!(s, "Zone:\t\t{}", ui.zone);
+        if !ui.subzone.is_empty() {
+            let _ = write!(s, " - {}", ui.subzone);
+        }
+        s.push('\n');
+    }
+    let ([x, y, z], facing) = place.unwrap_or_default();
+    let _ = writeln!(s, "Position:\t{x:.6} {y:.6} {z:.6}, {facing:.6}");
+    if let Some(target) = &ui.target {
+        let _ = writeln!(s, "Target:\t{target}");
+    }
+    s.push_str("Auras:\n");
+    for (name, id) in &ui.auras {
+        let _ = writeln!(s, "\t{}({id})", name.as_deref().unwrap_or("UNKNOWN"));
+    }
+    s
+}
+
+/// [`apply_in_call`]'s step, each call through its owner's applier.
+fn apply_call_in_call(lua: &mlua::Lua, call: ScriptCall) -> bool {
+    use crate::ui_script::safe_world::with_world;
+    // A CVar write, a registration and `RestartGx` act on the table inside the call (`0x514cd2` -> `0x7668c0`, `0x50ff39`, `0x4dd407`).
+    if let ScriptCall::CvarSet { name, value } = call {
+        return with_world(|world| crate::cvars::set_in_call(world, lua, &name, &value)).is_some();
+    }
+    if let ScriptCall::CvarRegister { name, default } = call {
+        return with_world(|world| crate::cvars::register_in_call(world, &name, &default))
+            .is_some();
+    }
+    if let ScriptCall::RestartGx = call {
+        return with_world(|world| in_call_step(world, crate::video::restart_gx_now)).is_some();
+    }
+    // A bag verb's send, its lock and its raises inside the call (`0x6df890`, `0x6dfc40`, `0x5e8d30`, `0x5223cb`).
+    if let ScriptCall::Bag(request) = call {
+        return with_world(|world| crate::ui_items::run_bag_request(world, request)).is_some();
+    }
+    // A loot verb acts and raises inside the call (`0x589140`, `0x589300`, `0x5893a0`, `0x523640`).
+    if let ScriptCall::Loot(verb) = call {
+        return with_world(|world| in_call_step(world, |w| crate::ui_loot::run_verb(w, verb)))
+            .is_some();
+    }
+    // A party verb's request: its send, store or line inside the call (`0x51ab20`, `0x51a6e0`, `0x573e10`, `0x50dc10`).
+    if let ScriptCall::Party(request) = call {
+        return with_world(|world| {
+            in_call_step(world, |w| crate::ui_party::run_request(w, request))
+        })
+        .is_some();
+    }
+    // A social verb's send, store or line inside the call (`0x6b44f0`, `0x6b5400`, `0x6b5630`, `0x50dfd0`).
+    if let ScriptCall::Social(request) = call {
+        return with_world(|world| {
+            in_call_step(world, |w| {
+                crate::ui_social::request::run_request(w, request)
+            })
+        })
+        .is_some();
+    }
+    // A dungeon finder verb's send inside the call (`0x5572d0`, `0x554450`, `0x558ed0`).
+    if let ScriptCall::Lfg(request) = call {
+        return with_world(|world| in_call_step(world, |w| crate::ui_lfg::send(w, request)))
+            .is_some();
+    }
+    // A guild verb's send inside the call (`0x5cb810`, `0x522a20`, `0x5cb170`, `0x5cc470`).
+    if let ScriptCall::Guild(request) = call {
+        return with_world(|world| {
+            in_call_step(world, |w| crate::ui_guild::request::run_request(w, request))
+        })
+        .is_some();
+    }
+    // A duel verb inside the call: the answers' sends (`0x5cfbd0`, `0x5cfc50`), `StartDuel`'s
+    // cast through the cast entry at its match (`0x5cf9a1` -> `0x80da40`), then the match stored
+    // as the challenger (`0x5cf9a9`).
+    if let ScriptCall::Duel(request) = call {
+        let Some(challenge) =
+            with_world(|world| in_call_step(world, |w| crate::ui_duel::run_request(w, request)))
+        else {
+            return false;
+        };
+        if let Some(challenge) = challenge {
+            if let Some(spell_id) = challenge.spell_id {
+                apply_call_in_call(
+                    lua,
+                    ScriptCall::CastSpell {
+                        spell_id,
+                        at: benilla_ui::script::CastAt::Guid(challenge.guid),
+                        via_book: false,
+                    },
+                );
+            }
+            with_world(|world| crate::ui_duel::store_challenge(world, challenge.guid));
+        }
+        return true;
+    }
+    // A battlefield verb's send or battlemaster drop inside the call (`0x54cc70`, `0x54dc27`,
+    // `0x54c2af`, `0x54c7d7`, `0x54ce30`, `0x549b40`).
+    if let ScriptCall::Battlefield(request) = call {
+        return with_world(|world| {
+            in_call_step(world, |w| crate::ui_battlefield::run_request(w, request))
+        })
+        .is_some();
+    }
+    // An arena team verb's send inside the call (`0x5a3600`, `0x515d9d`, `0x515e7a`, `0x6d4840`).
+    if let ScriptCall::ArenaTeam(request) = call {
+        return with_world(|world| {
+            in_call_step(world, |w| crate::ui_arena_team::run_request(w, request))
+        })
+        .is_some();
+    }
+    // A quest verb's send inside the call (`0x5e0d19`, `0x5e4f97`, `0x58c955`, `0x5b1be7`), or the tracking load's marker state (`0x57e0e0`).
+    if let ScriptCall::Quest(request) = call {
+        return with_world(|world| crate::ui_quest_log::run_request(world, request)).is_some();
+    }
+    // `FollowUnit`'s arm, its lines and its events inside the call (`0x5224c0`).
+    if let ScriptCall::Follow(request) = call {
+        return with_world(|world| {
+            in_call_step(world, |w| {
+                crate::ui_follow::follow_unit(w, request.name, request.exact)
+            })
+        })
+        .is_some();
+    }
+    // A vehicle verb's send, pitch or key inside the call (`0x5fb660`, `0x6139b0`, `0x5fb3a0`); a
+    // pitch key's bit change syncs the mover there (`0x5fa170` at `0x5fc904`).
+    if let ScriptCall::Vehicle(request) = call {
+        let key = matches!(request, benilla_ui::script::VehicleRequest::PitchKey { .. });
+        return with_world(|world| {
+            in_call_step(world, |w| {
+                crate::vehicle::run_request(w, request);
+                if key {
+                    crate::player::mover_sync::resync_mover(w);
+                }
+            })
+        })
+        .is_some();
+    }
+    // A session verb's send, set or close inside the call (`0x6b1930`, `0x6b18c0`, `0x510a00`, `0x5222e0`).
+    if let ScriptCall::Session(request) = call {
+        return with_world(|world| {
+            in_call_step(world, |w| crate::ui_logout::run_request(w, request))
+        })
+        .is_some();
+    }
+    // `GameMovieFinished`'s stop inside the call (`0x51d590` -> `0x518870`).
+    if let ScriptCall::GameMovieFinished = call {
+        return with_world(|world| in_call_step(world, crate::ui_movie::stop_movie)).is_some();
+    }
+    // `Screenshot`'s request stored inside the call (`0x5150e0` -> `0x4a8550`).
+    if let ScriptCall::Screenshot = call {
+        return with_world(|world| in_call_step(world, crate::screenshot::request_capture))
+            .is_some();
+    }
+    // A calendar send inside the call: the wire command, the mailbox re-query, a name ask or a complaint (`0x5bcb41`).
+    if let ScriptCall::Calendar(request) = call {
+        return with_world(|world| {
+            in_call_step(world, |w| crate::ui_calendar::run_request(w, request))
+        })
+        .is_some();
+    }
+    // The item seam's pick or a confirm's answer, its press inside the call (`0x5210d0`, `0x522f7f`, `0x5167c8`, `0x80c5f0`).
+    if let ScriptCall::ItemPick(pick) = call {
+        return with_world(|world| {
+            crate::spell::targeting::on_held_record(world, |w| {
+                crate::spell::targeting::commit_item_pick(w, pick);
+            });
+        })
+        .is_some();
+    }
+    // A binding function's bit, set or cleared inside its call (`0x5fa170`, `0x5fa450`), and each
+    // one-shot's engine half there: the stand toggle's setter (`0x51b223`, `0x51b22f`), the jump,
+    // the run and autorun toggles, the sheath toggle (`0x6e23a0`) and the zoom's motion
+    // (`0x5ff950`).
+    if let ScriptCall::Binding(input) = call {
+        use crate::player::mover_sync;
+        use benilla_ui::script::{BindingInput, FiredInput};
+        return with_world(|world| match input {
+            BindingInput::Start(held) => mover_sync::start(world, held),
+            BindingInput::Stop(..) => mover_sync::stop(world, input),
+            BindingInput::Fire(FiredInput::SitOrStand) => {
+                in_call_step(world, crate::player::sit_or_stand);
+            }
+            BindingInput::Fire(FiredInput::Jump) => in_call_step(world, mover_sync::jump),
+            BindingInput::Fire(FiredInput::ToggleRun) => mover_sync::toggle_run(world),
+            BindingInput::Fire(FiredInput::ToggleAutoRun { on }) => {
+                mover_sync::toggle_autorun(world, on);
+            }
+            BindingInput::Fire(FiredInput::ToggleSheath) => {
+                in_call_step(world, crate::player::toggle_sheath);
+            }
+            BindingInput::Fire(FiredInput::CameraZoomIn(yards)) => {
+                crate::player::camera_zoom::zoom_in_call(world, yards);
+            }
+            BindingInput::Fire(FiredInput::CameraZoomOut(yards)) => {
+                crate::player::camera_zoom::zoom_in_call(world, -yards);
+            }
+        })
+        .is_some();
+    }
+    // The verb's mover sync inside its call (`0x5fbbc0`).
+    if let ScriptCall::MoverResync = call {
+        return with_world(|world| in_call_step(world, crate::player::mover_sync::resync_mover))
+            .is_some();
+    }
+    // `MouselookStart` and `MouselookStop` disarm the pending click and move the channel inside the call (`0x5fcc10`, `0x5fc890`).
+    if let ScriptCall::Mouselook(on) = call {
+        return with_world(|world| crate::player::mover_sync::mouselook(world, on)).is_some();
+    }
+    // A UI sound and a music verb play inside the call (`0x9858da`, `0x98591b`, `0x9859ef`, `0x98598f`, `0x985a10`).
+    if let ScriptCall::Sound(sound) = call {
+        return with_world(|world| crate::sound::ui::play_request(world, sound)).is_some();
+    }
+    if let ScriptCall::Music(music) = call {
+        return with_world(|world| crate::sound::zone::run_music(world, music)).is_some();
+    }
+    // The sound system's shutdown and init inside the call (`0x985d32`, `0x985d43`).
+    if let ScriptCall::RestartSound = call {
+        return with_world(|world| in_call_step(world, crate::sound::engine::restart_now))
+            .is_some();
+    }
+    // A view verb moves the camera inside the call (`0x603a05`).
+    if let ScriptCall::CameraView(request) = call {
+        return with_world(|world| {
+            in_call_step(world, |w| {
+                crate::player::camera_view::run_request(w, request);
+            })
+        })
+        .is_some();
+    }
+    // Our aura's cancel inside the call (`0x802f80`): the critter's dismiss, the form drop and its listeners, then `CMSG_CANCEL_AURA` (`0x80306b`, `0x80324d`, `0x803458`).
+    if let ScriptCall::CancelAura(spell_id) = call {
+        return with_world(|world| {
+            in_call_step(world, |w| crate::ui_aura::cancel_own_aura(w, spell_id))
+        })
+        .is_some();
+    }
+    // `CMSG_CANCEL_TEMP_ENCHANTMENT` inside the call (`0x80224a` -> `0x6d7120`).
+    if let ScriptCall::CancelTempEnchant(slot) = call {
+        return with_world(|world| crate::ui_aura::cancel_temp_enchant(world, slot)).is_some();
+    }
+    // An equipment manager send inside the call (`0x5adfe1`, `0x5ae31e`, `0x5addd0`), the bar's copy following the manager's list.
+    if let ScriptCall::EquipmentSet(request) = call {
+        let held = UiScript::in_call(lua).equipment_sets();
+        return with_world(|world| {
+            crate::ui_action::equipment_sets::run_request(world, request, held)
+        })
+        .is_some();
+    }
+    // A pet menu verb through the lent view, then what its outcome raises (`0x5d4900`, `0x5d46f0`, `0x5d5670`).
+    if let ScriptCall::PetMenu(verb) = call {
+        if with_world(|_| ()).is_none() {
+            return false;
+        }
+        if !benilla_ui::script::run_pet_menu(lua, &verb) {
+            warn!("a pet menu verb found no view to take it");
+        }
+        return true;
+    }
+    // `DoEmote`'s gates, play and send (`0x500980`, sent `0x500ab4`), `ConsoleExec`'s line
+    // (`0x6082a9`) and a submitted line, each run inside its call as its own turn.
+    if let ScriptCall::Emote(request) = call {
+        return with_world(|world| {
+            own_turn(world, |w| crate::ui_chat::input::run_emote(w, request))
+        })
+        .is_some();
+    }
+    if let ScriptCall::Console(line) = call {
+        return with_world(|world| {
+            own_turn(world, |w| crate::ui_chat::input::run_console_line(w, line))
+        })
+        .is_some();
+    }
+    if let ScriptCall::ChatLine(line) = call {
+        return with_world(|world| {
+            own_turn(world, |w| crate::ui_chat::input::run_chat_line(w, &line))
+        })
+        .is_some();
+    }
+    // A glue verb's act on the glue manager, its events fired before the verb returns (`0x4d8a30`, `0x4d98d0`, `0x4d9bd0`).
+    if let ScriptCall::Glue(request) = call {
+        let vm = UiScript::in_call(lua);
+        return with_world(|world| {
+            own_turn(world, |w| {
+                crate::ui_script::glue_mgr::run_request(w, &vm, request);
+            })
+        })
+        .is_some();
+    }
+    // A trade verb's gates and send inside the call (`0x522638`, `0x703cf0`, `0x703f50`, `0x7043c0`, `0x7040b0`, `0x704040`).
+    if let ScriptCall::Trade(request) = call {
+        return with_world(|world| {
+            in_call_step(world, |w| crate::ui_trade::run_request(w, request))
+        })
+        .is_some();
+    }
+    // A guild bank verb's gates and send inside the call (`0x5a5886`, `0x5a5910`, `0x5a5b66`); a swap no host answered settles off its verdict (`0x5a53d3`, `0x5a5688`).
+    if let ScriptCall::GuildBank(request) = call {
+        let Some(verdict) = with_world(|world| {
+            world
+                .run_system_cached_with(crate::ui_guild_bank::decide, request)
+                .ok()
+        }) else {
+            return false;
+        };
+        // With no bank state the gates leave nothing, and the verb still settles.
+        let verdict = verdict.unwrap_or(benilla_ui::script::GuildBankVerdict::Nothing);
+        UiScript::in_call(lua).settle_guild_bank(verdict);
+        return true;
+    }
+    // `CMSG_SOCKET_GEMS` inside `AcceptSockets` (`0x5c50ab`).
+    if let ScriptCall::SocketGems { item, gems } = call {
+        return with_world(|world| crate::ui_socket::send_socket_gems(world, item, gems)).is_some();
+    }
+    // `CMSG_ITEM_REFUND` inside `ContainerRefundItemPurchase` (`0x5d92b3`).
+    if let ScriptCall::ItemRefund(item) = call {
+        return with_world(|world| crate::ui_socket::send_refund(world, item)).is_some();
+    }
+    // `CMSG_SUMMON_RESPONSE` inside `ConfirmSummon` (`0x51b0f1`) or `CancelSummon` (`0x51b17a`).
+    if let ScriptCall::SummonAnswer(agree) = call {
+        return with_world(|world| crate::ui_summon::answer(world, agree)).is_some();
+    }
+    // `UploadSettings()` (`0x511f90` -> `0x6b9c60`) and `DownloadSettings()` (`0x511fa0` -> `0x6b9ca0`).
+    if let ScriptCall::UploadSettings = call {
+        return with_world(crate::account_data::upload_settings).is_some();
+    }
+    if let ScriptCall::DownloadSettings = call {
+        return with_world(crate::account_data::download_settings).is_some();
+    }
+    // `ReportBug` (`0x510930`) and `ReportSuggestion` (`0x510980`) -> `CMSG_BUG` (`0x6b22a0`).
+    if let ScriptCall::ReportBug {
+        suggestion,
+        description,
+        report,
+    } = call
+    {
+        return with_world(|world| {
+            let account = crate::local_state::account().filter(|a| !a.is_empty());
+            let map = world
+                .get_resource::<benilla_world::world_map::CurrentMap>()
+                .map(|m| m.0);
+            let directory = map.and_then(|m| {
+                world
+                    .get_resource::<benilla_assets::MapCatalogRes>()
+                    .and_then(|c| c.0.directory(m).map(str::to_string))
+            });
+            let place = world
+                .get_resource::<crate::player::Player>()
+                .map(|p| (benilla_assets::coords::bevy_to_wow(p.pos), p.facing()));
+            let content = bug_report_text(
+                &BugReportMachine::read().lines(),
+                &report,
+                account.as_deref(),
+                map.map(|m| (m, directory)),
+                place,
+            );
+            if let Some(net) = world.get_resource::<crate::net::NetCommands>() {
+                let _ = net.0.send(crate::net::ClientCommand::ReportBug {
+                    suggestion,
+                    content,
+                    description,
+                });
+            }
+        })
+        .is_some();
+    }
+    // `ChangePlayerDifficulty(difficulty)` (`0x52e420` -> `0x52d8d0`).
+    if let ScriptCall::ChangePlayerDifficulty(difficulty) = call {
+        let mut vm = UiScript::in_call(lua);
+        return with_world(|world| {
+            crate::ui_transfer::change_player_difficulty(world, &mut vm, difficulty)
+        })
+        .is_some();
+    }
+    // A death verb sends, answers or uses its item inside the call (`0x51aab3`, `0x51b873`, `0x6d1d30`, `0x51ae30`, `0x51ae6d`).
+    if let ScriptCall::Death(action) = call {
+        return with_world(|world| crate::death::run_verb(world, action)).is_some();
+    }
+    // `UseInventoryItem`'s cursor legs inside the call (`0x5e8ab2`-`0x5e8ade`); a bind ends it.
+    if let ScriptCall::UseInventoryItem(id) = call {
+        let bound = with_world(|world| {
+            crate::spell::targeting::on_held_record(world, |w| {
+                crate::ui_items::worn_item_cursor(w, id)
+            })
+        });
+        if bound == Some(true) {
+            return true;
+        }
+    }
+    // `DropItemOnUnit` inside the call (`0x51bdd0`: player equip/trade and pet feed).
+    if let ScriptCall::DropItemOnUnit(token) = call {
+        return with_world(|world| crate::ui_action::drop_item::drop_on_unit(world, token))
+            .is_some();
+    }
+    // `SetHyperlink` on `trade:` (`0x62ddf3` -> `0x5de300`): opens the linked recipe book inside
+    // the call.
+    if let ScriptCall::SetTradeSkillLink(raw) = call {
+        return with_world(|world| {
+            in_call_step(world, |w| crate::ui_tradeskill::set_link(w, &raw))
+        })
+        .is_some();
+    }
+    // `Dismount()`'s send and the copy's drop or hold inside the call (`0x51d170` -> `0x7412e0`).
+    if let ScriptCall::Dismount = call {
+        return with_world(crate::ui_shapeshift::dismount).is_some();
+    }
+    // `SummonFriend(unit)` (`0x523260`): send selection to the friend when different (`0x5232cd`),
+    // cast the book's summon-friend spell through `0x80da40` (`0x5232e1`), then restore selection
+    // (`0x5232fb`).
+    if let ScriptCall::SummonFriend {
+        guid,
+        spell,
+        restore,
+    } = call
+    {
+        return with_world(|world| {
+            if restore.is_some() {
+                if let Some(net) = world.get_resource::<crate::net::NetCommands>() {
+                    let _ = net.0.send(crate::net::ClientCommand::SetSelection { guid });
+                }
+            }
+            if spell != 0 {
+                apply_generic(
+                    world,
+                    ScriptCall::CastSpell {
+                        spell_id: spell,
+                        at: benilla_ui::script::CastAt::Guid(guid),
+                        via_book: false,
+                    },
+                );
+            }
+            if let Some(prev) = restore {
+                if let Some(net) = world.get_resource::<crate::net::NetCommands>() {
+                    let _ = net
+                        .0
+                        .send(crate::net::ClientCommand::SetSelection { guid: prev });
+                }
+            }
+        })
+        .is_some();
+    }
+    // The verbs that press off a queued intent: their drain, each press at its own step.
+    if let ScriptCall::Press(verb) = call {
+        return with_world(|world| press_verb(world, verb)).is_some();
+    }
+    let on_record = matches!(call, ScriptCall::SpellTargetUnit(_));
+    let applied = with_world(|world| {
+        if on_record {
+            crate::spell::targeting::on_held_record(world, |w| apply_generic(w, call))
+        } else {
+            apply_generic(world, call)
+        }
+    })
+    .flatten();
+    match applied {
+        None => false,
+        Some(Applied::Done) => true,
+        // The macro's lines run through the chat input, as if typed, each line's call applying
+        // as the line runs (`0x564db0`, `0x564e5d`).
+        Some(Applied::Macro(index)) => {
+            if !crate::ui_macro::run_macro(&mut UiScript::in_call(lua), index) {
+                debug!("ui_action: macro {index} is empty");
+            }
+            true
+        }
+    }
+}
+
+/// A call through [`apply_one`], with the selection setter's tail and rest around it.
+fn apply_generic(world: &mut World, call: ScriptCall) -> Option<Applied> {
+    // The setter's tail at the selection write (`0x524f38`-`0x524f54`), then its rest
+    // (`0x524f59`-`0x524f98`), ahead of what the call raises after it: the cast's attack pick
+    // selects before the send (`0x80d661`, `0x80b556`).
+    step_then_fire(
+        world,
+        |world| {
+            crate::target::hold_setter_rest(world, |world| {
+                match world.run_system_cached_with(apply_one, call) {
+                    Ok(applied) => Some(applied),
+                    // The client's world (its loop and the selection) holds every applier's
+                    // state: a call that cannot apply there fails a debug build rather than
+                    // vanish; a test rig lending part of a world leaves it to the fixture's record.
+                    Err(e)
+                        if world.contains_resource::<crate::game_loop::IdleList>()
+                            && world.contains_resource::<crate::target::Selection>() =>
+                    {
+                        step_ran::<Applied, _>(Err(e))
+                    }
+                    Err(_) => None,
+                }
+            })
+        },
+        |world, &(_, rest)| crate::target::setter_tail(world, rest),
+    )
+    .0
+}
+
+/// Run `step`, a host step that holds the lent `World`, inside the Lua call that reached it: it
+/// raises nothing on the VM while it holds the `World` (a debug build fails one that does); its
+/// signals, lines and a press's edges queue on the handler queue, and fire as it returns with the
+/// `World` lent again, so a listener's own call applies nested.
+pub(crate) fn in_call_step<R>(world: &mut World, step: impl FnOnce(&mut World) -> R) -> R {
+    step_then_fire(world, step, |_, _| ())
+}
+
+/// Run `step`, which lends the `World` on for the Lua it runs, as its own turn inside the call that reached it: what it queues fires as it returns, an enclosing turn's queue set aside.
+fn own_turn<R>(world: &mut World, step: impl FnOnce(&mut World) -> R) -> R {
+    use crate::ui_script::live::UiEvents;
+    let earlier = world.get_resource_or_init::<UiEvents>().set_aside();
+    let out = step(world);
+    crate::ui_script::live::fire_handler_events(world);
+    world.resource_mut::<UiEvents>().put_back(earlier);
+    out
+}
+
+/// [`in_call_step`], with `tail` run on the step's result after its borrows end and ahead of its
+/// raises.
+fn step_then_fire<R>(
+    world: &mut World,
+    step: impl FnOnce(&mut World) -> R,
+    tail: impl FnOnce(&mut World, &R),
+) -> R {
+    use crate::ui_script::live::UiEvents;
+    if world.get_non_send_resource::<UiScript>().is_none() {
+        let out = step(world);
+        tail(world, &out);
+        return out;
+    }
+    // What an enclosing turn queued stays its own, fired by it.
+    let earlier = world.get_resource_or_init::<UiEvents>().set_aside();
+    let out = benilla_ui::script::world_loan::hold(|| step(world));
+    tail(world, &out);
+    // The step's raises with the `World` lent again, each last on its path or followed by its rest as a step (`0x5d8ad3`, `0x706feb`, `0x5216f0`, `0x80b556`, `0x806200`).
+    crate::ui_script::live::fire_handler_events(world);
+    world.resource_mut::<UiEvents>().put_back(earlier);
+    out
+}
+
+/// A verb's press inside its call: the drain of the intents it queued, each press at its own step ([`press_step`]), so the line after the call reads what it armed.
+fn press_verb(world: &mut World, verb: benilla_ui::script::VerbPress) {
+    use benilla_ui::script::VerbPress;
+    match verb {
+        VerbPress::TradeSkill => crate::ui_tradeskill::press_trade_skill_casts(world),
+    }
+}
+
+/// One press of an exclusive holder at its own step: its raises and edges fire with the `World` lent before the holder's next press, which reads what it armed (`0x80b556`, `0x80b583`); earlier queues stay set aside.
+pub(crate) fn press_step<I, O, M, S>(world: &mut World, system: S, input: I::Inner<'_>) -> Option<O>
+where
+    I: bevy::ecs::system::SystemInput + 'static,
+    O: 'static,
+    S: IntoSystem<I, O, M> + 'static,
+{
+    use crate::ui_script::live::UiEvents;
+    let earlier = world.get_resource_or_init::<UiEvents>().set_aside();
+    let out = benilla_ui::script::world_loan::hold(|| {
+        step_ran(world.run_system_cached_with(system, input))
+    });
+    crate::ui_script::live::fire_handler_events(world);
+    world.resource_mut::<UiEvents>().put_back(earlier);
+    out
+}
+
+/// A scheduled step that raises: `system` runs holding the `World`, and what it queued on the handler queue fires with the `World` lent as it returns, before any other system runs, as the event raise runs its listeners inside the raising code (`0x81b530`). A step whose parameters are absent (no window after a quit) is skipped silently, as the scheduler skips it.
+pub(crate) fn raising_step<M, S>(world: &mut World, system: S)
+where
+    S: IntoSystem<(), (), M> + 'static,
+{
+    raising_step_out(world, system);
+}
+
+/// [`raising_step`], with the step's output once its raises fired; `None` where it was skipped.
+pub(crate) fn raising_step_out<O, M, S>(world: &mut World, system: S) -> Option<O>
+where
+    O: 'static,
+    S: IntoSystem<(), O, M> + 'static,
+{
+    let out = match world.run_system_cached(system) {
+        Err(bevy::ecs::system::RegisteredSystemError::Skipped(_)) => return None,
+        ran => step_ran(ran),
+    };
+    crate::ui_script::live::fire_handler_events(world);
+    out
+}
+
+/// [`raising_step_out`] with an input the step takes.
+pub(crate) fn raising_step_out_with<I, O, M, S>(
+    world: &mut World,
+    system: S,
+    input: I::Inner<'_>,
+) -> Option<O>
+where
+    I: bevy::ecs::system::SystemInput + 'static,
+    O: 'static,
+    S: IntoSystem<I, O, M> + 'static,
+{
+    let out = match world.run_system_cached_with(system, input) {
+        Err(bevy::ecs::system::RegisteredSystemError::Skipped(_)) => return None,
+        ran => step_ran(ran),
+    };
+    crate::ui_script::live::fire_handler_events(world);
+    out
+}
+
+/// Answer a verb's ask inside the Lua call that made it, over the lent `World`; `None` in a world without the state it reads (a test's partial world), where the verb acts on nothing. A gate or a filing raises nothing here, and the verb signals what the answer leaves; the bind dialogs' answers run step by step, each raise fired at its own (`0x6e0273`, `0x6e02cd`).
+pub(crate) fn answer_in_call(
+    lua: &mlua::Lua,
+    ask: &benilla_ui::script::HostAsk,
+) -> Option<benilla_ui::script::HostAnswer> {
+    let answer = answer_step(lua, ask);
+    // The CVar writes the step made fire and reach the mirror before the call goes on (`0x7668c0`).
+    if answer.is_some() {
+        crate::ui_script::safe_world::with_world(|world| {
+            crate::cvars::after_host_step(world, lua);
+        });
+    }
+    answer
+}
+
+/// [`answer_in_call`]'s step.
+fn answer_step(
+    lua: &mlua::Lua,
+    ask: &benilla_ui::script::HostAsk,
+) -> Option<benilla_ui::script::HostAnswer> {
+    use benilla_ui::script::{HostAnswer, HostAsk};
+    // The mouse walk's Minimap track update, whose tooltip handlers run with no borrow held.
+    if let HostAsk::MinimapTrack(track) = ask {
+        crate::minimap::blips::track_update(lua, *track);
+        return Some(HostAnswer::Done);
+    }
+    // The world frame's exit, whose plate fade runs with no borrow held.
+    if matches!(ask, HostAsk::WorldFrameExit) {
+        crate::ui_tooltip::world_frame_exit(lua);
+        return Some(HostAnswer::Done);
+    }
+    crate::ui_script::safe_world::with_world(|world| {
+        match ask.clone() {
+        HostAsk::GuildBank(request) => world
+            .run_system_cached_with(crate::ui_guild_bank::decide, request)
+            .ok()
+            .map(HostAnswer::GuildBank),
+        HostAsk::BindSwap(mv) => world
+            .run_system_cached_with(crate::ui_bind_confirm::file_swap, mv)
+            .ok()
+            .map(HostAnswer::BindIndex),
+        HostAsk::BindAutoEquip { bag, slot } => world
+            .run_system_cached_with(crate::ui_bind_confirm::file_auto_equip, (bag, slot))
+            .ok()
+            .flatten()
+            .map(HostAnswer::BindIndex),
+        // The display's chat arm runs the chat add inside the call (`0x52183c` -> `0x509dd0`);
+        // what an enclosing turn queued stays its own.
+        HostAsk::ChatLine { chat_type, text } => {
+            let earlier = world
+                .get_resource_or_init::<crate::ui_script::live::UiEvents>()
+                .set_aside();
+            crate::ui_chat::add_chat_line_in_call(world, chat_type, text);
+            crate::ui_script::live::fire_handler_events(world);
+            world
+                .resource_mut::<crate::ui_script::live::UiEvents>()
+                .put_back(earlier);
+            Some(HostAnswer::Done)
+        }
+        // The word's autorun bit, read at the call (`0x5fc198`), as this pass's syncs left it.
+        HostAsk::Autorun => Some(
+            if world
+                .get_resource::<crate::player::Player>()
+                .is_some_and(|p| p.autorun)
+            {
+                HostAnswer::Done
+            } else {
+                HostAnswer::Declined
+            },
+        ),
+        // The active player's object, read at the call (`0x4d3790` -> `0x4d4db0`).
+        HostAsk::ActivePlayer => Some(
+            if world
+                .query_filtered::<(), (
+                    With<crate::net::ObjectStore>,
+                    With<crate::net::SelfPlayer>,
+                )>()
+                .iter(world)
+                .next()
+                .is_some()
+            {
+                HostAnswer::Done
+            } else {
+                HostAnswer::Declined
+            },
+        ),
+        // `SendChatMessage` past its argument reads, every line it adds added in the call
+        // (`0x50d170`).
+        // What an enclosing turn queued stays its own.
+        HostAsk::ChatSend(send) => {
+            let earlier = world
+                .get_resource_or_init::<crate::ui_script::live::UiEvents>()
+                .set_aside();
+            let refused =
+                crate::ui_chat::input::send_chat_message(world, &UiScript::in_call(lua), send);
+            crate::ui_script::live::fire_handler_events(world);
+            world
+                .resource_mut::<crate::ui_script::live::UiEvents>()
+                .put_back(earlier);
+            Some(refused.map_or(HostAnswer::Done, HostAnswer::LuaError))
+        }
+        // A channel verb's send inside its call.
+        HostAsk::Channel(cmd) => {
+            let earlier = world
+                .get_resource_or_init::<crate::ui_script::live::UiEvents>()
+                .set_aside();
+            // The calling VM's handle: the world-entry load runs its addons with the VM out of the
+            // `World`, and their joins claim and send as any other's (`0x507c47`, `0x507cc1`).
+            let went_on =
+                crate::ui_chat::input::run_channel_command(world, UiScript::in_call(lua), cmd);
+            crate::ui_script::live::fire_handler_events(world);
+            world
+                .resource_mut::<crate::ui_script::live::UiEvents>()
+                .put_back(earlier);
+            Some(if went_on {
+                HostAnswer::Done
+            } else {
+                HostAnswer::Declined
+            })
+        }
+        // The join's profanity test on its typed name, its line shown in the call (`0x50d9c7`,
+        // `0x50d9d8`).
+        HostAsk::ProfaneChannelName(name) => Some(
+            if crate::ui_chat::input::refuse_profane_channel_name(
+                world,
+                &UiScript::in_call(lua),
+                &name,
+            ) {
+                HostAnswer::Declined
+            } else {
+                HostAnswer::Done
+            },
+        ),
+        // `guildRecruitmentChannel`'s callback inside its `SetCVar` (`0x51275f` -> `0x508260`).
+        HostAsk::GuildRecruitmentMode(mode) => {
+            let earlier = world
+                .get_resource_or_init::<crate::ui_script::live::UiEvents>()
+                .set_aside();
+            crate::ui_chat::set_guild_recruitment_mode(world, &mut UiScript::in_call(lua), mode);
+            crate::ui_script::live::fire_handler_events(world);
+            world
+                .resource_mut::<crate::ui_script::live::UiEvents>()
+                .put_back(earlier);
+            Some(HostAnswer::Done)
+        }
+        // `SendAddonMessage`'s packet (`0x50071f`).
+        HostAsk::AddonSend(send) => {
+            crate::ui_chat::input::send_addon_message(world, send);
+            Some(HostAnswer::Done)
+        }
+        // `InteractUnit(unitToken[, exactMatch])` (`0x527f00` -> `0x5277b0`): resolves the target
+        // object and runs the world right-click (select + interact) inside the call.
+        HostAsk::InteractUnit { unit, exact } => {
+            match crate::target::resolve_interact_unit(world, UiScript::in_call(lua), unit, exact) {
+                crate::target::InteractResolve::NoActivePlayer => Some(HostAnswer::Done),
+                crate::target::InteractResolve::Target(None) => Some(HostAnswer::Declined),
+                crate::target::InteractResolve::Target(Some(entity)) => {
+                    step_then_fire(
+                        world,
+                        |world| {
+                            crate::target::hold_setter_rest(world, |world| {
+                                crate::target::right_click_entity_in_call(world, entity);
+                            })
+                        },
+                        |world, &(_, rest)| crate::target::setter_tail(world, rest),
+                    );
+                    Some(HostAnswer::Done)
+                }
+            }
+        }
+        // Answered above, outside the borrow.
+        HostAsk::MinimapTrack(_) | HostAsk::WorldFrameExit => None,
+    }
+    })
+    .flatten()
+}
+
+/// A verb or host step the client's VM ran with nothing lent, which 12340 runs inside its call on
+/// its one Lua state (loaded at `0x81acc9`): lost, a hard failure in a debug build.
+pub(crate) fn lost_verb(what: &str) {
+    step_ran::<(), _>(Err(format!("a verb ran with no World lent: {what}")));
+}
+
+/// A press that did not run drops its whole press silently: a hard failure in a debug build.
+pub(crate) fn step_ran<O, E: std::fmt::Display>(ran: Result<O, E>) -> Option<O> {
+    match ran {
+        Ok(out) => Some(out),
+        Err(e) if cfg!(debug_assertions) => panic!("a press or handler step did not run: {e}"),
+        Err(e) => {
+            warn!("a press or handler step did not run: {e}");
+            None
+        }
+    }
+}
+
+/// Apply one call in its owner's applier; its raises and edges queue on `ui` for the caller to fire once its borrows end.
 #[allow(clippy::type_complexity)] // the appliers, one per owner of the state a call touches
-pub(crate) fn apply_script_calls(
-    script: Option<NonSendMut<UiScript>>,
+fn apply_one(
+    In(call): In<ScriptCall>,
+    (mut script, merchant, mut ui, player): (
+        NonSendMut<UiScript>,
+        Option<Res<crate::ui_merchant::MerchantOpen>>,
+        ResMut<crate::ui_script::live::UiEvents>,
+        Option<Res<crate::player::Player>>,
+    ),
     mut appliers: ParamSet<(
         crate::target::ScriptSelect,
         crate::spell::ScriptCursor,
@@ -32,108 +1056,306 @@ pub(crate) fn apply_script_calls(
         crate::ui_pet::PetPress,
         crate::ui_action::AttackPress,
     )>,
-) {
-    let Some(mut script) = script else {
-        return;
-    };
-    in_call_order(&mut script, |script, call| {
+) -> Applied {
+    let script = &mut *script;
+    let ui = &mut StepSink(&mut ui);
+    let mut applied = Applied::Done;
+    {
         match call {
-            ScriptCall::Select(request) => appliers.p0().select(request, script),
+            ScriptCall::Select(request) => appliers.p0().select(request, script, ui.0),
             ScriptCall::TargetByName { name, exact } => {
-                appliers.p0().target_by_name(&name, exact, script);
+                appliers.p0().target_by_name(&name, exact, ui.0);
             }
             ScriptCall::TargetNearest { mode, reverse } => {
-                appliers.p0().target_nearest(mode, reverse);
+                appliers.p0().target_nearest(mode, reverse, ui.0);
             }
-            ScriptCall::TargetLastTarget => appliers.p0().target_last_target(script),
-            ScriptCall::ClearTarget => appliers.p0().clear_target(),
-            ScriptCall::AttackTarget => appliers.p7().attack_target(),
-            ScriptCall::StartAttack { unit: None, .. } => appliers.p7().start_attack(),
+            ScriptCall::TargetDirection {
+                facing,
+                cone,
+                enemy,
+            } => {
+                appliers.p0().target_direction(facing, cone, enemy, ui.0);
+            }
+            ScriptCall::TargetDirectionFinished => {
+                appliers.p0().target_direction_finished();
+            }
+            ScriptCall::TargetTotem(slot) => {
+                appliers.p0().target_totem(slot, ui.0);
+            }
+            ScriptCall::TargetLastTarget => appliers.p0().target_last_target(ui.0),
+            ScriptCall::ClearTarget => appliers.p0().clear_target(ui.0),
+            ScriptCall::AttackTarget => appliers.p7().attack_target(ui),
+            ScriptCall::StartAttack { unit: None, .. } => appliers.p7().start_attack(ui),
             ScriptCall::StartAttack {
                 unit: Some(unit),
                 exact,
             } => {
-                let named = appliers.p0().attack_unit(&unit, exact);
-                if appliers.p7().may_start() {
+                let named = appliers.p0().attack_unit(&unit, exact, script);
+                if appliers.p7().may_start(ui) {
                     match named {
                         Some((entity, guid)) => {
-                            appliers.p0().select_for_attack(entity, guid);
-                            appliers.p7().swing_at_selection();
+                            appliers.p0().select_for_attack(entity, guid, ui.0);
+                            appliers.p7().swing_at_selection(ui);
                         }
-                        None => appliers.p7().no_attack_target(),
+                        None => crate::ui_action::AttackPress::no_attack_target(ui),
                     }
                 }
             }
-            ScriptCall::StopAttack => appliers.p7().stop_attack(),
-            ScriptCall::Dismount => crate::ui_shapeshift::dismount(&mut appliers.p3()),
+            ScriptCall::StopAttack => appliers.p7().stop_attack(ui),
             ScriptCall::CancelShapeshiftForm => {
                 crate::ui_shapeshift::cancel_form(&mut appliers.p3());
             }
-            ScriptCall::SpellTargetUnit(token) => appliers.p1().spell_target_unit(&token),
+            ScriptCall::SpellTargetUnit(token) => {
+                appliers.p1().spell_target_unit(&token, script);
+            }
             ScriptCall::SpellStopTargeting => appliers.p1().stop_targeting(),
             ScriptCall::PlaceGlyph { socket, verdict } => {
                 appliers.p1().place_glyph(socket, verdict);
             }
             ScriptCall::SpellStopCasting => appliers.p2().stop_casting(),
+            // Only the active player steering itself (`0x5faa70`-`0x5faa81`); a jump's abort is
+            // skipped while swimming or flying (`0x5fbfed`).
+            ScriptCall::CancelByMovement { unless_afloat } => {
+                if player.as_ref().is_some_and(|p| {
+                    p.foreign_mover.is_none() && !(unless_afloat && (p.swimming || p.flying))
+                }) {
+                    appliers.p2().cancel_by_movement();
+                }
+            }
             ScriptCall::CastSpell {
                 spell_id,
                 at,
                 via_book,
             } => {
-                crate::ui_spellbook::cast_spell(&mut appliers.p3(), spell_id, at, via_book);
+                if crate::ui_spellbook::cast_spell(
+                    &mut appliers.p3(),
+                    spell_id,
+                    at,
+                    via_book,
+                    script,
+                ) {
+                    appliers.p7().attack_target(ui);
+                }
             }
             ScriptCall::CastShapeshiftForm(spell_id) => {
                 crate::ui_shapeshift::cast_form(&mut appliers.p3(), spell_id);
             }
+            ScriptCall::Stuck => {
+                let mut cast = appliers.p3();
+                let spell_id = cast
+                    .ladder
+                    .spells
+                    .as_deref()
+                    .zip(cast.ladder.actions.as_deref())
+                    .and_then(|(s, a)| {
+                        s.learned_with_effect(&a.spells, crate::ui_gm_ticket::SPELL_EFFECT_STUCK)
+                    })
+                    .unwrap_or(0);
+                if spell_id != 0 {
+                    crate::ui_spellbook::cast_spell(
+                        &mut cast,
+                        spell_id,
+                        benilla_ui::script::CastAt::Selection,
+                        false,
+                        script,
+                    );
+                }
+            }
             ScriptCall::UseAction(press) => {
-                match crate::ui_action::use_action(&mut appliers.p4(), script, press) {
+                match crate::ui_action::use_action(&mut appliers.p4(), script, ui.0, press) {
                     crate::ui_action::UseOutcome::Done => {}
-                    crate::ui_action::UseOutcome::Attack => appliers.p7().attack_target(),
+                    crate::ui_action::UseOutcome::Macro(index) => applied = Applied::Macro(index),
+                    crate::ui_action::UseOutcome::Attack => appliers.p7().attack_target(ui),
                     // A pet-action slot sends the pet bar's action, at no unit (`0x5ac000` →
                     // `0x5d4210`).
                     crate::ui_action::UseOutcome::PetAction(index) => {
-                        let out = appliers.p6().press_slot(index + 1);
+                        // The pet arm sends a word that holds anything, then runs the bar's
+                        // selection signal (`0x5abe32`).
+                        let held = appliers
+                            .p6()
+                            .bar
+                            .as_ref()
+                            .spells
+                            .bar
+                            .get(index as usize)
+                            .is_some_and(|w| !w.is_empty());
+                        let out =
+                            pet_press(&mut appliers.p6(), ui, |p, s| p.press_slot(index + 1, s));
                         cast_as_pet(&mut appliers.p3(), out);
+                        if held {
+                            appliers.p3().ladder.press.defer(ui.0);
+                            ui.0.fire("ACTIONBAR_UPDATE_STATE", Vec::new());
+                        }
                     }
                 }
             }
-            ScriptCall::UseItem { bag, slot } => appliers.p5().use_item(script, bag, slot),
+            // Applied by the caller, which holds no borrow for its view write.
+            ScriptCall::Press(_)
+            | ScriptCall::Dismount
+            | ScriptCall::SummonFriend { .. }
+            | ScriptCall::Death(_)
+            | ScriptCall::DropItemOnUnit(_)
+            | ScriptCall::SetTradeSkillLink(_)
+            | ScriptCall::ItemPick(_)
+            | ScriptCall::Binding(_)
+            | ScriptCall::MoverResync
+            | ScriptCall::Mouselook(_)
+            | ScriptCall::Loot(_)
+            | ScriptCall::Bag(_)
+            | ScriptCall::Party(_)
+            | ScriptCall::Social(_)
+            | ScriptCall::Lfg(_)
+            | ScriptCall::Guild(_)
+            | ScriptCall::Duel(_)
+            | ScriptCall::Battlefield(_)
+            | ScriptCall::ArenaTeam(_)
+            | ScriptCall::Quest(_)
+            | ScriptCall::Follow(_)
+            | ScriptCall::Vehicle(_)
+            | ScriptCall::Session(_)
+            | ScriptCall::GameMovieFinished
+            | ScriptCall::Screenshot
+            | ScriptCall::Calendar(_)
+            | ScriptCall::Sound(_)
+            | ScriptCall::Music(_)
+            | ScriptCall::RestartSound
+            | ScriptCall::CameraView(_)
+            | ScriptCall::CvarSet { .. }
+            | ScriptCall::CvarRegister { .. }
+            | ScriptCall::RestartGx
+            | ScriptCall::CancelAura(_)
+            | ScriptCall::CancelTempEnchant(_)
+            | ScriptCall::EquipmentSet(_)
+            | ScriptCall::PetMenu(_)
+            | ScriptCall::Emote(_)
+            | ScriptCall::Console(_)
+            | ScriptCall::ChatLine(_)
+            | ScriptCall::Glue(_)
+            | ScriptCall::Trade(_)
+            | ScriptCall::GuildBank(_)
+            | ScriptCall::SocketGems { .. }
+            | ScriptCall::ItemRefund(_)
+            | ScriptCall::SummonAnswer(_)
+            | ScriptCall::UploadSettings
+            | ScriptCall::DownloadSettings
+            | ScriptCall::ReportBug { .. }
+            | ScriptCall::ChangePlayerDifficulty(_) => {}
+            ScriptCall::UseItem { bag, slot } => appliers.p5().use_item(ui.0, bag, slot),
+            ScriptCall::InteractObject(guid) => appliers.p0().interact_object(guid),
             ScriptCall::UseContainerItem { bag, slot } => {
-                appliers.p5().use_container_item(script, bag, slot);
+                // The vendor the bag click sells to (`0xbfa3e8`).
+                let vendor = merchant.as_ref().and_then(|m| m.vendor);
+                appliers.p5().use_container_item(ui.0, bag, slot, vendor);
             }
-            ScriptCall::UseInventoryItem(id) => appliers.p5().use_inventory_item(script, id),
+            ScriptCall::UseInventoryItem(id) => appliers.p5().use_inventory_item(ui.0, id),
             ScriptCall::UseItemAt { bag, slot, at } => {
                 let cast = appliers.p3();
-                let aim = cast.targeting.aim(&cast.tokens, &at);
-                appliers.p5().use_item_at(script, bag, slot, aim);
+                let aim =
+                    cast.targeting
+                        .aim(&cast.tokens, &at, crate::ui_unit::VmUnits::of(script));
+                appliers.p5().use_item_at(ui.0, bag, slot, aim);
             }
             ScriptCall::EquipItem { bag, slot, dst } => {
-                appliers.p5().equip_item(script, bag, slot, dst);
+                appliers.p5().equip_item(ui.0, bag, slot, dst);
             }
             ScriptCall::CastPetSpell { spell_id, on_self } => {
-                let out = crate::ui_pet_book::cast_pet_spell(&mut appliers.p6(), spell_id, on_self);
+                let out = pet_press(&mut appliers.p6(), ui, |p, s| {
+                    crate::ui_pet_book::cast_pet_spell(p, spell_id, on_self, s)
+                });
                 cast_as_pet(&mut appliers.p3(), out);
             }
             ScriptCall::PetAction(slot) => {
-                let out = appliers.p6().press_slot(slot);
+                let out = pet_press(&mut appliers.p6(), ui, |p, s| p.press_slot(slot, s));
                 cast_as_pet(&mut appliers.p3(), out);
             }
             ScriptCall::PetOrder(packed) => {
-                let out = appliers.p6().order(packed);
+                let out = pet_press(&mut appliers.p6(), ui, |p, s| p.order(packed, s));
                 cast_as_pet(&mut appliers.p3(), out);
             }
+            // A fixture's record of a verb run with no host lent, which no applier takes.
+            #[allow(unreachable_patterns)] // the player build has none of them
+            _ => {}
         }
-        // The cast attempt's attack pick can move the selection mid-cast, so a press held there is
-        // picked and resumed before the next call reads the selection.
-        let Some(held) = appliers.p3().ladder.take_held() else {
-            return;
-        };
-        if appliers.p7().pick_for_cast(held) {
-            let mut cast = appliers.p3();
-            let ctx = cast.targeting.context();
-            cast.ladder.resume_after_pick(held, &ctx);
+        // A harness without the press's step queue holds the attack pick here; with it, the pick and the rungs below it are steps of their own ([`crate::spell::attack_pick_step`]).
+        if let Some(held) = appliers.p3().ladder.take_held() {
+            if let Some(unit) = appliers.p7().pick_for_cast(held, ui) {
+                let mut cast = appliers.p3();
+                let ctx = cast
+                    .targeting
+                    .context_at(crate::spell::cast_target::Aim::Unit(Some(unit)));
+                cast.ladder.resume_after_pick(held, &ctx);
+            }
         }
-    });
+        // A press's cast-bar edges, queued in turn for the caller to fire as the call returns
+        // (`0x80b556`, `0x806200`); the cancel's share the ladder's queue.
+        appliers.p3().ladder.press.defer(ui.0);
+    }
+    applied
+}
+
+/// An applier's sink over the handler queue: its signals and lines queue, a line for the VM's own message display
+/// (`0x5216f0`), to fire once the applier's borrows end.
+pub(crate) struct StepSink<'a>(pub(crate) &'a mut crate::ui_script::live::UiEvents);
+
+impl crate::ui_action::signals::SignalSink for StepSink<'_> {
+    fn signal(&mut self, event: &'static str) {
+        self.0.fire(event, Vec::new());
+    }
+
+    fn fire(&mut self, event: &'static str, args: Vec<benilla_ui::script::ScriptValue>) {
+        self.0.fire(event, args);
+    }
+
+    fn unlock_item(&mut self, guid: u64) {
+        crate::ui_action::signals::SignalSink::unlock_item(self.0, guid);
+    }
+
+    fn ready_game_object(&mut self, guid: u64) {
+        crate::ui_action::signals::SignalSink::ready_game_object(self.0, guid);
+    }
+
+    fn line(&mut self, line: crate::ui_action::UiError) {
+        self.0
+            .write(move |script| crate::ui_action::signals::SignalSink::line(script, line));
+    }
+}
+
+/// A pet press, then the `PET_BAR_UPDATE`s its latch raised (`0x5d4530`) and what its cooldown start made (`0x805d70`): an on-hold start's usable update (`0x805ed1`), then the pet's cooldown flush (`0x805eda`), in turn on `ui` as the press returns; its `CMSG_PET_ACTION` after their listeners (`0x5d4556`).
+pub(crate) fn pet_press(
+    press: &mut crate::ui_pet::PetPress,
+    ui: &mut StepSink,
+    f: impl FnOnce(
+        &mut crate::ui_pet::PetPress,
+        &mut dyn crate::ui_action::signals::SignalSink,
+    ) -> crate::ui_pet::PetCast,
+) -> crate::ui_pet::PetCast {
+    let at = |press: &crate::ui_pet::PetPress| {
+        let bar = press.bar.as_ref();
+        (bar.bar_signals, bar.cooldowns.generation)
+    };
+    let (signals, generation) = at(press);
+    let out = f(press, ui);
+    let (now_signals, now_generation) = at(press);
+    if now_generation != generation {
+        press.cooldown_start_in_turn(ui.0);
+    }
+    crate::ui_pet::bar_signals_in_turn(ui.0, signals, now_signals);
+    if let crate::ui_pet::PetCast::Send {
+        packed,
+        target_guid,
+    } = out
+    {
+        ui.0.world(move |w| {
+            if let (Some(bar), Some(c)) = (
+                w.get_resource::<crate::ui_pet::PetBar>(),
+                w.get_resource::<crate::net::NetCommands>(),
+            ) {
+                crate::ui_pet::send_pet_action(bar, c, packed, target_guid);
+            }
+        });
+        return crate::ui_pet::PetCast::Done;
+    }
+    out
 }
 
 /// A pet press that forked to the cast ladder (`0x5d445a`): run it with the pet as caster.
@@ -156,33 +1378,60 @@ fn cast_as_pet(cast: &mut crate::spell::ScriptCast, out: crate::ui_pet::PetCast)
     }
 }
 
-/// Apply every queued call front to back. Applying one may queue more: a macro's lines run inside
-/// `UseAction`, so the calls they make go before the next one queued.
+/// A test rig's seam: the calls its chunk made with no `World` lent, which the fixture recorded
+/// ([`UiScript::take_script_calls`]), each through the in-call applier with the `World` lent, in
+/// call order; one this world has no state for stays on the record with those behind it, and one
+/// that acts only inside its own lent call (a send, a cursor write, a model file) is dropped. The
+/// app has no such step: every call into Lua lends the `World`.
+#[cfg(test)]
+pub(crate) fn apply_recorded_calls(world: &mut World) {
+    crate::ui_script::safe_world::lend(world, |script| {
+        let lua = script.lua().clone();
+        let mut calls = script.take_script_calls().into_iter();
+        while let Some(call) = calls.next() {
+            if matches!(
+                call,
+                ScriptCall::ChatSend(..)
+                    | ScriptCall::AddonSend(..)
+                    | ScriptCall::Send(..)
+                    | ScriptCall::Merchant(..)
+                    | ScriptCall::Mail(..)
+                    | ScriptCall::Auction(..)
+                    | ScriptCall::ActionWord { .. }
+                    | ScriptCall::Cursor(..)
+                    | ScriptCall::ModelFile(..)
+                    | ScriptCall::Channel(..)
+            ) {
+                continue;
+            }
+            if !apply_in_call(&lua, call.clone()) {
+                let mut left = vec![call];
+                left.extend(calls);
+                script.requeue_script_calls(left);
+                break;
+            }
+        }
+    });
+}
+
+/// Apply every recorded call front to back through `apply`, the calls one records ahead of the
+/// next, as a call applies inside the call that made it.
+#[cfg(test)]
 pub(crate) fn in_call_order(
     script: &mut UiScript,
     mut apply: impl FnMut(&mut UiScript, ScriptCall),
 ) {
-    let mut queue: VecDeque<(ScriptCall, u8)> = script
-        .take_script_calls()
-        .into_iter()
-        .map(|call| (call, 0))
-        .collect();
-    let mut next_frame = Vec::new();
-    while let Some((call, depth)) = queue.pop_front() {
+    let mut queue: std::collections::VecDeque<ScriptCall> = script.take_script_calls().into();
+    while let Some(call) = queue.pop_front() {
         apply(script, call);
-        let nested = script.take_script_calls();
-        if depth >= MAX_NESTING {
-            next_frame.extend(nested);
-            continue;
+        for call in script.take_script_calls().into_iter().rev() {
+            queue.push_front(call);
         }
-        for call in nested.into_iter().rev() {
-            queue.push_front((call, depth + 1));
-        }
-    }
-    if !next_frame.is_empty() {
-        script.requeue_script_calls(next_frame);
     }
 }
+
+#[cfg(test)]
+mod frame_tests;
 
 #[cfg(test)]
 mod tests {
@@ -194,8 +1443,7 @@ mod tests {
     use benilla_protocol::messages::{
         ActionButton, GroupMemberEntry, ACTION_KIND_MACRO, ACTION_KIND_SPELL,
     };
-    use benilla_ui::script::{PetBookState, SpellBookState, SpellSlotView, SpellTabView};
-    use bevy::ecs::system::RunSystemOnce;
+    use benilla_ui::script::{SpellBookState, SpellSlotView, SpellTabView};
     use crossbeam_channel::Receiver;
 
     const ME: u64 = 0x10;
@@ -208,14 +1456,44 @@ mod tests {
     /// A mob the TAB scan can pick: it alone carries a `NetEntity`.
     const MOB: u64 = 0x31;
     /// `UNIT_FIELD_FACTIONTEMPLATE`, `UNIT_FIELD_HEALTH`, `UNIT_FIELD_FLAGS`.
-    const TEMPLATE: u16 = 35;
-    const HEALTH: u16 = 22;
-    const FLAGS: u16 = 46;
+    const TEMPLATE: u16 = benilla_protocol::field::FIELD_UNIT_FACTIONTEMPLATE;
+    const HEALTH: u16 = benilla_protocol::field::FIELD_UNIT_HEALTH;
+    const FLAGS: u16 = benilla_protocol::field::FIELD_UNIT_FLAGS;
     /// The fixture's templates: ours (group 1, friendly toward group 2, enemy of group 4), a
     /// friendly NPC's (group 2) and a hostile mob's (group 4).
     const OURS: u32 = 1;
     const FRIEND: u32 = 2;
     const FOE: u32 = 3;
+
+    /// A press step whose system cannot run loses its whole press (its send, its GCD arm): a debug build fails on it.
+    #[test]
+    #[should_panic(expected = "a press or handler step did not run")]
+    fn a_press_step_that_cannot_run_fails_loudly() {
+        #[derive(Resource)]
+        struct Absent;
+        let mut world = World::new();
+        press_step(&mut world, |_: In<()>, _: Res<Absent>| {}, ());
+    }
+
+    /// A scheduled step whose `Single` matches nothing (the window gone after a quit) is skipped silently, as the scheduler skips it.
+    #[test]
+    fn a_raising_step_with_no_window_is_skipped_silently() {
+        #[derive(Component)]
+        struct Window;
+        #[derive(Resource, Default)]
+        struct Ran(bool);
+        let mut world = World::new();
+        world.init_resource::<Ran>();
+        raising_step(&mut world, |_: Single<&Window>, mut ran: ResMut<Ran>| {
+            ran.0 = true
+        });
+        assert!(!world.resource::<Ran>().0);
+        world.spawn(Window);
+        raising_step(&mut world, |_: Single<&Window>, mut ran: ResMut<Ran>| {
+            ran.0 = true
+        });
+        assert!(world.resource::<Ran>().0);
+    }
 
     struct Frame {
         app: App,
@@ -236,8 +1514,8 @@ mod tests {
                 Transform::from_xyz(x, 0.0, 0.0),
                 GlobalTransform::from_translation(Vec3::new(x, 0.0, 0.0)),
                 ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[
-                    (22, 100),
-                    (28, 100),
+                    (benilla_protocol::field::FIELD_UNIT_HEALTH, 100),
+                    (benilla_protocol::field::FIELD_UNIT_MAXHEALTH, 100),
                 ])),
             )
         };
@@ -247,10 +1525,10 @@ mod tests {
         world
             .entity_mut(me)
             .insert(ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[
-                (2, 0x19),
-                (22, 100),
-                (28, 100),
-                (46, 0x8),
+                (benilla_protocol::field::FIELD_OBJECT_TYPE, 0x19),
+                (benilla_protocol::field::FIELD_UNIT_HEALTH, 100),
+                (benilla_protocol::field::FIELD_UNIT_MAXHEALTH, 100),
+                (benilla_protocol::field::FIELD_UNIT_FLAGS, 0x8),
             ])));
         let old = world.spawn(unit(OLD, 5.0)).id();
         let new = world.spawn(unit(NEW, 6.0)).id();
@@ -269,6 +1547,9 @@ mod tests {
                 flags: 0,
                 roles: 0,
             });
+        world
+            .resource_mut::<crate::ui_party::GroupState>()
+            .reseat_party();
         if selected {
             *world.resource_mut::<Selection>() = Selection {
                 target: Some(old),
@@ -277,7 +1558,7 @@ mod tests {
             };
         }
         let mut script = UiScript::new().expect("a VM");
-        script.set_spellbook(SpellBookState {
+        world.insert_resource(crate::ui_spellbook::SpellBook::of(SpellBookState {
             tabs: vec![SpellTabView {
                 name: "Holy".into(),
                 texture: None,
@@ -290,7 +1571,7 @@ mod tests {
                 ..Default::default()
             }],
             ..Default::default()
-        });
+        }));
         if selected {
             // The frame's unit snapshot, as the feed pushed it before the input pass.
             script.set_unit(
@@ -305,24 +1586,21 @@ mod tests {
         Frame { app, rx }
     }
 
-    /// Run `lua` in the VM, then this frame's one application of what it queued.
+    /// Run `lua` in the VM with the `World` lent: each call applies inside it.
     fn run(f: &mut Frame, lua: &str) {
-        f.app
-            .world_mut()
-            .non_send_resource_mut::<UiScript>()
-            .run(lua)
-            .expect("the script runs");
-        f.app
-            .world_mut()
-            .run_system_once(apply_script_calls)
-            .expect("the calls apply as a one-shot system");
+        crate::ui_script::live::with_live_world(f.app.world_mut(), |s| {
+            s.run(lua).expect("the script runs")
+        })
+        .expect("the frame's VM");
     }
 
     /// The `CMSG_CAST_SPELL`s sent, as `(spell, target)`.
     fn casts(f: &Frame) -> Vec<(u32, Option<u64>)> {
         f.rx.try_iter()
             .filter_map(|c| match c {
-                ClientCommand::CastSpell { spell_id, target } => Some((spell_id, target)),
+                ClientCommand::CastSpell {
+                    spell_id, target, ..
+                } => Some((spell_id, target)),
                 _ => None,
             })
             .collect()
@@ -335,7 +1613,10 @@ mod tests {
     /// `MOB` at 3 yd, alive, with `fields` over its health.
     fn spawn_mob(f: &mut Frame, fields: &[(u16, u32)]) {
         let world = f.app.world_mut();
-        let mut pairs = vec![(HEALTH, 100), (28, 100)];
+        let mut pairs = vec![
+            (HEALTH, 100),
+            (benilla_protocol::field::FIELD_UNIT_MAXHEALTH, 100),
+        ];
         pairs.extend_from_slice(fields);
         let mob = world
             .spawn((
@@ -382,13 +1663,17 @@ mod tests {
         world
             .entity_mut(me)
             .insert(ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[
-                (2, 0x19),
+                (benilla_protocol::field::FIELD_OBJECT_TYPE, 0x19),
                 (HEALTH, 100),
-                (28, 100),
+                (benilla_protocol::field::FIELD_UNIT_MAXHEALTH, 100),
                 (FLAGS, 0x8),
                 (TEMPLATE, OURS),
             ])));
-        let mut pairs = vec![(HEALTH, 100), (28, 100), (TEMPLATE, old)];
+        let mut pairs = vec![
+            (HEALTH, 100),
+            (benilla_protocol::field::FIELD_UNIT_MAXHEALTH, 100),
+            (TEMPLATE, old),
+        ];
         pairs.extend_from_slice(fields);
         world
             .entity_mut(old_unit)
@@ -415,14 +1700,12 @@ mod tests {
     }
 
     /// The keys of the error lines raised.
-    fn errors(f: &Frame) -> Vec<&'static str> {
+    /// The keys of the lines shown, taken.
+    fn errors(f: &mut Frame) -> Vec<&'static str> {
         f.app
-            .world()
-            .resource::<crate::ui_action::UiErrorKeys>()
-            .0
-            .iter()
-            .map(|e| e.key)
-            .collect()
+            .world_mut()
+            .non_send_resource_mut::<benilla_ui::script::UiScript>()
+            .take_shown_keys()
     }
 
     /// `CastSpellByName(name, unit)` (`0x540310`) casts at the unit its token names and
@@ -468,22 +1751,20 @@ mod tests {
             catalog: benilla_formats::SpellCatalog::from_displays([(FORTITUDE, display)].into()),
             ..crate::ui_action::Spells::empty_for_tests()
         });
-        world
-            .non_send_resource_mut::<UiScript>()
-            .set_spellbook(SpellBookState {
-                tabs: vec![SpellTabView {
-                    name: "Priest".into(),
-                    texture: None,
-                    offset: 0,
-                    num_spells: 1,
-                }],
-                slots: vec![SpellSlotView {
-                    spell_id: FORTITUDE,
-                    name: "Fortitude".into(),
-                    ..Default::default()
-                }],
+        world.insert_resource(crate::ui_spellbook::SpellBook::of(SpellBookState {
+            tabs: vec![SpellTabView {
+                name: "Priest".into(),
+                texture: None,
+                offset: 0,
+                num_spells: 1,
+            }],
+            slots: vec![SpellSlotView {
+                spell_id: FORTITUDE,
+                name: "Fortitude".into(),
                 ..Default::default()
-            });
+            }],
+            ..Default::default()
+        }));
     }
 
     /// The bind runs the ordinary relation chain over the player: with a unit we cannot assist
@@ -558,11 +1839,15 @@ mod tests {
             (r#"CastSpell(1, "pet", "0")"#, OLD),
         ] {
             let mut f = frame(true);
-            f.app
-                .world_mut()
-                .resource_mut::<crate::ui_pet::PetBar>()
-                .spells
-                .pet_guid = PET;
+            {
+                let world = f.app.world_mut();
+                let mut bar = world.resource_mut::<crate::ui_pet::PetBar>();
+                bar.spells.pet_guid = PET;
+                // The book's one word, the array the verbs read at the call.
+                bar.spells.spells = vec![benilla_protocol::messages::PetActionEntry::from(
+                    GROWL | (u32::from(benilla_protocol::messages::PET_ACT_ENABLED) << 24),
+                )];
+            }
             // Our own pet, `SUMMONEDBY` us, so the usability gate passes (`0x5d4285`).
             let pet = f
                 .app
@@ -570,8 +1855,8 @@ mod tests {
                 .spawn((
                     Guid(PET),
                     ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[
-                        (12, ME as u32),
-                        (13, 0),
+                        (benilla_protocol::field::FIELD_UNIT_SUMMONEDBY, ME as u32),
+                        (benilla_protocol::field::FIELD_UNIT_SUMMONEDBY + 1, 0),
                     ])),
                 ))
                 .id();
@@ -587,17 +1872,6 @@ mod tests {
                 ),
                 ..crate::ui_action::Spells::empty_for_tests()
             });
-            f.app
-                .world_mut()
-                .non_send_resource_mut::<UiScript>()
-                .set_pet_book(PetBookState {
-                    token: Some("PET".into()),
-                    slots: vec![SpellSlotView {
-                        spell_id: GROWL,
-                        name: "Growl".into(),
-                        ..Default::default()
-                    }],
-                });
             run(&mut f, lua);
             assert_eq!(
                 pet_actions(&f),
@@ -648,6 +1922,34 @@ mod tests {
         }
     }
 
+    /// A load that holds its VM out of the `World` (the world-entry addon walk and `/reload` lend
+    /// the `World` around a VM they own) still selects inside the call, as 12340's one Lua state
+    /// does: `TargetUnit` from an `ADDON_LOADED` handler commits and sends before it returns.
+    #[test]
+    fn a_selection_verb_acts_inside_a_load_that_holds_its_vm() {
+        let mut f = frame(false);
+        let world = f.app.world_mut();
+        let mut vm = world
+            .remove_non_send_resource::<UiScript>()
+            .expect("the frame's VM");
+        crate::ui_script::live::lend_world(world, &mut vm, |s| {
+            s.run(r#"TargetUnit("player")"#).expect("the script runs")
+        });
+        assert!(
+            !world.contains_non_send::<UiScript>(),
+            "the loan ends with the call"
+        );
+        assert_eq!(world.resource::<Selection>().guid, Some(ME));
+        let sends: Vec<u64> =
+            f.rx.try_iter()
+                .filter_map(|c| match c {
+                    ClientCommand::SetSelection { guid } => Some(guid),
+                    _ => None,
+                })
+                .collect();
+        assert_eq!(sends, vec![ME]);
+    }
+
     /// `TargetNearestEnemy` commits through the selection setter before it returns, so the cast
     /// after it in the same script goes to the unit the TAB cycle picked.
     #[test]
@@ -684,12 +1986,14 @@ mod tests {
         assert_eq!(selected(&f), Some(ME), "and back again");
     }
 
-    /// `AttackTarget` swings at the selection as the calls before it left it.
+    /// `AttackTarget` swings at the selection as the calls before it left it; a select after it
+    /// finds the swing sent (`0x524efc`), stops it in its clear and swings at the new unit, which
+    /// this fixture's missing faction data leaves attackable (`0x524f98`).
     #[test]
     fn attack_target_swings_at_the_selection_in_call_order() {
         let mut f = frame(true);
         run(&mut f, r#"AttackTarget() TargetUnit("party1")"#);
-        assert_eq!(swings(&f), (vec![OLD], false));
+        assert_eq!(swings(&f), (vec![OLD, NEW], true));
         let mut f = frame(true);
         run(&mut f, r#"TargetUnit("party1") AttackTarget()"#);
         assert_eq!(swings(&f), (vec![NEW], false));
@@ -717,9 +2021,9 @@ mod tests {
             world
                 .entity_mut(me)
                 .insert(ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[
-                    (2, 0x19),
+                    (benilla_protocol::field::FIELD_OBJECT_TYPE, 0x19),
                     (HEALTH, 100),
-                    (28, 100),
+                    (benilla_protocol::field::FIELD_UNIT_MAXHEALTH, 100),
                     (FLAGS, 0x8),
                     (TEMPLATE, OURS),
                     (FIELD_UNIT_MOUNTDISPLAYID, 1147),
@@ -735,10 +2039,10 @@ mod tests {
                     })
                     .collect();
             if x > 5.0 {
-                assert_eq!(errors(&f), vec!["ERR_OUT_OF_RANGE"]);
+                assert_eq!(errors(&mut f), vec!["ERR_OUT_OF_RANGE"]);
                 assert!(sent.is_empty());
             } else {
-                assert!(errors(&f).is_empty());
+                assert!(errors(&mut f).is_empty());
                 assert!(matches!(
                     sent.as_slice(),
                     [
@@ -761,7 +2065,7 @@ mod tests {
             spawn_mob(&mut f, &[(TEMPLATE, FOE)]);
             f.app
                 .world_mut()
-                .resource_mut::<crate::ui_action::PlayerActions>()
+                .resource_mut::<crate::ui_action::ActionSlots>()
                 .buttons
                 .insert(
                     0,
@@ -774,7 +2078,7 @@ mod tests {
             run(&mut f, lua);
             assert_eq!(selected(&f), Some(MOB), "{lua}");
             assert_eq!(swings(&f), (vec![MOB], false), "{lua}");
-            assert_eq!(errors(&f), Vec::<&str>::new(), "{lua}");
+            assert_eq!(errors(&mut f), Vec::<&str>::new(), "{lua}");
         }
     }
 
@@ -804,14 +2108,14 @@ mod tests {
         with_factions(&mut f, FRIEND, &[]);
         run(&mut f, "AttackTarget()");
         assert_eq!(selected(&f), Some(OLD));
-        assert_eq!(errors(&f), vec!["ERR_INVALID_ATTACK_TARGET"]);
+        assert_eq!(errors(&mut f), vec!["ERR_INVALID_ATTACK_TARGET"]);
         assert_eq!(swings(&f), (vec![], false));
 
         let mut f = frame(false);
         with_factions(&mut f, FRIEND, &[]);
         run(&mut f, "AttackTarget()");
         assert_eq!(selected(&f), None);
-        assert_eq!(errors(&f), vec!["ERR_NO_ATTACK_TARGET"]);
+        assert_eq!(errors(&mut f), vec!["ERR_NO_ATTACK_TARGET"]);
         assert_eq!(swings(&f), (vec![], false));
     }
 
@@ -825,7 +2129,7 @@ mod tests {
         spawn_mob(&mut f, &[(TEMPLATE, FOE)]);
         run(&mut f, "AttackTarget()");
         assert_eq!(selected(&f), Some(OLD));
-        assert_eq!(errors(&f), vec!["ERR_INVALID_ATTACK_TARGET"]);
+        assert_eq!(errors(&mut f), vec!["ERR_INVALID_ATTACK_TARGET"]);
         assert_eq!(swings(&f), (vec![], false));
     }
 
@@ -847,7 +2151,7 @@ mod tests {
             run(&mut f, "AttackTarget()");
             assert_eq!(swings(&f), (vec![], stopped), "health {health}");
             assert_eq!(
-                errors(&f),
+                errors(&mut f),
                 refused.into_iter().collect::<Vec<_>>(),
                 "health {health}"
             );
@@ -875,7 +2179,7 @@ mod tests {
                 .expect("the macro is made");
             let index: u32 = script.eval("return MACRO_INDEX").expect("an index");
             world
-                .resource_mut::<crate::ui_action::PlayerActions>()
+                .resource_mut::<crate::ui_action::ActionSlots>()
                 .buttons
                 .insert(
                     0,
@@ -910,7 +2214,7 @@ mod tests {
             ..crate::ui_action::Spells::empty_for_tests()
         });
         world
-            .resource_mut::<crate::ui_action::PlayerActions>()
+            .resource_mut::<crate::ui_action::ActionSlots>()
             .buttons
             .insert(
                 0,
@@ -930,6 +2234,7 @@ mod tests {
                 ClientCommand::CastSpell {
                     spell_id: SINISTER_STRIKE,
                     target: Some(guid),
+                    ..
                 } => Some(("cast", guid)),
                 ClientCommand::AttackSwing { guid } => Some(("swing", guid)),
                 _ => None,
@@ -939,7 +2244,8 @@ mod tests {
 
     /// The cast attempt's attack pick: a strike pressed with no target selects the nearest enemy
     /// before its bind, so the selection goes out ahead of the cast and its swing, and the call
-    /// after it reads the selection only once the cast is done.
+    /// after it reads the selection only once the cast is done, its rest moving the sent swing
+    /// (`0x524f98`).
     #[test]
     fn a_strike_with_no_target_selects_the_nearest_enemy_and_casts_at_it() {
         let mut f = frame(false);
@@ -952,9 +2258,73 @@ mod tests {
                 ("select", MOB),
                 ("cast", MOB),
                 ("swing", MOB),
-                ("select", NEW)
+                ("select", NEW),
+                ("swing", NEW)
             ]
         );
+    }
+
+    /// A typed `/script` line runs with the `World` lent, so its `TargetUnit` is applied inside
+    /// the line and the line's next statement reads the new target (`0x524bf0`).
+    #[test]
+    fn a_script_lines_target_applies_inside_the_line() {
+        let mut f = frame(false);
+        // The stock `/script` row (`ChatFrame.lua`), which runs the rest of the line.
+        f.app
+            .world()
+            .non_send_resource::<UiScript>()
+            .run(
+                r#"SlashCmdList = { SCRIPT = function(msg) loadstring(msg)() end }
+                   SLASH_SCRIPT1 = "/script""#,
+            )
+            .expect("the row is declared");
+        f.app
+            .world_mut()
+            .insert_resource(crate::ui_chat::commands::SlashCommands::default());
+        f.app
+            .world_mut()
+            .non_send_resource_mut::<UiScript>()
+            .run(r#"Seen = nil"#)
+            .expect("the chunk runs");
+        crate::ui_chat::input::run_chat_line(
+            f.app.world_mut(),
+            r#"/script TargetUnit("party1") Seen = UnitExists("target") and 1 or 0"#,
+        );
+        let seen = f
+            .app
+            .world()
+            .non_send_resource::<UiScript>()
+            .eval::<i64>("return Seen")
+            .unwrap();
+        assert_eq!((seen, selected(&f)), (1, Some(NEW)));
+    }
+
+    /// The pick's selection is told before the cast it makes: `PLAYER_TARGET_CHANGED` fires inside
+    /// the setter (`0x524f54`) the pick calls (`0x80d661`), ahead of the send's `UNIT_SPELLCAST_SENT`
+    /// (`0x80b556`), and the send's listener reads the new target.
+    #[test]
+    fn a_strikes_pick_tells_the_new_target_before_the_send() {
+        let mut f = frame(false);
+        spawn_mob(&mut f, &[]);
+        with_strike(&mut f);
+        run(
+            &mut f,
+            r#"Seen = {}
+               local l = CreateFrame("Frame")
+               l:RegisterEvent("PLAYER_TARGET_CHANGED")
+               l:RegisterEvent("UNIT_SPELLCAST_SENT")
+               l:SetScript("OnEvent", function(_, e)
+                   table.insert(Seen, e .. ":" .. tostring(UnitExists("target") and 1 or 0))
+               end)
+               UseAction(1)"#,
+        );
+        let seen = f
+            .app
+            .world()
+            .non_send_resource::<UiScript>()
+            .eval::<String>("return table.concat(Seen, ',')")
+            .unwrap();
+        assert_eq!(seen, "PLAYER_TARGET_CHANGED:1,UNIT_SPELLCAST_SENT:1");
     }
 
     /// A self-cast press passes the caster to the pick, and the reaction to oneself is 4, so the
@@ -995,14 +2365,167 @@ mod tests {
         run(&mut f, "UseAction(1)");
         assert_eq!(casts(&f), vec![]);
         assert_eq!(selected(&f), None);
-        let world = f.app.world();
-        assert_eq!(
-            world.resource::<crate::ui_action::UiErrorKeys>().0,
-            vec![crate::ui_action::UiError::key("ERR_NO_ATTACK_TARGET")]
+        assert_eq!(errors(&mut f), vec!["ERR_NO_ATTACK_TARGET"]);
+        assert!(crate::ui_action::take_refusals(f.app.world_mut()).is_empty());
+    }
+
+    /// The pick's target setter fires inside the attempt before the rungs below it (`0x80d661` -> `0x72bdb0` -> `0x524bf0`, then `0x80d6ad`): a `PLAYER_TARGET_CHANGED` listener reads the strike not current and its select goes out first.
+    #[test]
+    fn a_strikes_pick_listener_runs_before_the_rest_of_the_attempt() {
+        let mut f = frame(false);
+        spawn_mob(&mut f, &[]);
+        with_strike(&mut f);
+        run(
+            &mut f,
+            r#"local l = CreateFrame("Frame")
+               l:RegisterEvent("PLAYER_TARGET_CHANGED")
+               l:SetScript("OnEvent", function()
+                   if AT_PICK then return end
+                   AT_PICK = IsCurrentAction(1) and 1 or 0
+                   TargetUnit("party1")
+               end)
+               UseAction(1)"#,
         );
-        assert!(world
-            .resource::<crate::ui_action::CastErrors>()
-            .0
-            .is_empty());
+        let at_pick = f
+            .app
+            .world()
+            .non_send_resource::<UiScript>()
+            .eval::<i64>("return AT_PICK")
+            .unwrap();
+        assert_eq!(at_pick, 0, "the strike is not current at its pick's signal");
+        // The attempt's guid argument stays the unit the pick bound (`0x80d65e`).
+        assert_eq!(
+            strike_wire(&f),
+            vec![
+                ("select", MOB),
+                ("select", NEW),
+                ("cast", MOB),
+                ("swing", MOB)
+            ]
+        );
+    }
+
+    /// A strike held at its pick takes one `castCount`, at its attempt's top (`0x80cda8` -> `0x8050dc`); its rest below the pick keeps it.
+    #[test]
+    fn a_picked_strike_takes_one_count() {
+        let mut f = frame(false);
+        spawn_mob(&mut f, &[]);
+        with_strike(&mut f);
+        let next = f
+            .app
+            .world()
+            .resource::<crate::spell::PendingCast>()
+            .next_count();
+        run(&mut f, "UseAction(1)");
+        let counts: Vec<u8> =
+            f.rx.try_iter()
+                .filter_map(|c| match c {
+                    ClientCommand::CastSpell {
+                        spell_id: SINISTER_STRIKE,
+                        count,
+                        ..
+                    } => Some(count),
+                    _ => None,
+                })
+                .collect();
+        assert_eq!(counts, [next]);
+        assert_eq!(
+            f.app
+                .world()
+                .resource::<crate::spell::PendingCast>()
+                .next_count(),
+            next.wrapping_add(1).max(1),
+            "one count taken"
+        );
+    }
+
+    /// `0x6b22a0`'s lines past the machine block: the version alone without an account, the realm
+    /// and account without a player, then the character's lines in 12340's order and formats.
+    #[test]
+    fn the_bug_report_text_prints_12340_lines() {
+        let version = "Version:\tWoW [Release] Build 12340 (Jun 24 2010 23:54:57)\n";
+        let mut ui = benilla_ui::script::BugReportUi {
+            realm: "AzerothCore".into(),
+            ..Default::default()
+        };
+        assert_eq!(bug_report_text("", &ui, None, None, None), version);
+        assert_eq!(
+            bug_report_text("", &ui, Some("PROBE"), Some((0, None)), None),
+            format!("{version}Realm:\tAzerothCore\nAccount:\tPROBE\n")
+        );
+        ui.character = Some("Macclaude (level 80 Undead Male Warrior)".into());
+        ui.zone = "Durotar".into();
+        ui.subzone = "Razor Hill".into();
+        ui.target = Some("Training Dummy".into());
+        ui.auras = vec![(Some("Battle Shout".into()), 47436), (None, 99999)];
+        assert_eq!(
+            bug_report_text(
+                "",
+                &ui,
+                Some("PROBE"),
+                Some((1, Some("Kalimdor".into()))),
+                Some(([1.5, -2.25, 3.0], 0.5)),
+            ),
+            format!(
+                "{version}Realm:\tAzerothCore\nAccount:\tPROBE\n\
+                 Character:\tMacclaude (level 80 Undead Male Warrior)\n\
+                 Map:\t\t1 (Kalimdor)\n\
+                 Zone:\t\tDurotar - Razor Hill\n\
+                 Position:\t1.500000 -2.250000 3.000000, 0.500000\n\
+                 Target:\tTraining Dummy\n\
+                 Auras:\n\tBattle Shout(47436)\n\tUNKNOWN(99999)\n"
+            )
+        );
+        // No zone text leaves the line out; an unknown map prints its id alone.
+        ui.zone.clear();
+        ui.target = None;
+        ui.auras.clear();
+        let text = bug_report_text("", &ui, Some("PROBE"), Some((9999, None)), None);
+        assert!(
+            text.ends_with(
+                "Map:\t\t9999\nPosition:\t0.000000 0.000000 0.000000, 0.000000\nAuras:\n"
+            ),
+            "{text}"
+        );
+    }
+
+    /// The machine lines' formats (`0x6b22a0`): the vendor table, the clock's MHz/GHz split at 990
+    /// million, the memory in MB.
+    #[test]
+    fn the_bug_report_machine_lines_print_12340_formats() {
+        let m = BugReportMachine {
+            user: Some("me".into()),
+            computer: Some("box".into()),
+            processors: 8,
+            vendor: Some("GenuineIntel".into()),
+            clocks: 3_204_000_000,
+            memory_bytes: 16 << 30,
+        };
+        let os = if cfg!(target_os = "macos") {
+            "MacOSX"
+        } else if cfg!(target_os = "linux") {
+            "Linux"
+        } else if cfg!(windows) {
+            "WinNT_Other"
+        } else {
+            "Unknown"
+        };
+        assert_eq!(
+            m.lines(),
+            format!(
+                "Username:\tme\nComputer:\tbox\nProcessors:\t8\nProcessor vendor:\tintel\n\
+                 Processor speed:\t  3.20GHz\nMemory:\t16384MB\nOS:\t\t{os}\n"
+            )
+        );
+        let slow = BugReportMachine {
+            user: None,
+            computer: None,
+            vendor: Some("Apple".into()),
+            clocks: 800_000_000,
+            ..m
+        };
+        assert!(slow.lines().starts_with(
+            "Processors:\t8\nProcessor vendor:\tUnknown\nProcessor speed:\t800.00MHz\n"
+        ));
     }
 }

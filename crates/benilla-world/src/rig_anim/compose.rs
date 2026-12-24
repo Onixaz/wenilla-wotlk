@@ -46,7 +46,7 @@ fn compose_rig_models(
     // it; the anchors, other entities, take their seats after.
     let anchors_ro = anchors.as_readonly();
     rigs.par_iter_mut().for_each(|mut rig| {
-        if !rig.pose_dirty {
+        if !rig.pose_dirty || rig.unlinked {
             return;
         }
         rig.compose();
@@ -100,7 +100,7 @@ fn compose_rig_models(
 }
 
 /// Translate a composed rig-relative frame back into world space.
-fn shift(g: GlobalTransform, origin: Vec3) -> GlobalTransform {
+pub(super) fn shift(g: GlobalTransform, origin: Vec3) -> GlobalTransform {
     let mut a = g.affine();
     a.translation += bevy::math::Vec3A::from(origin);
     GlobalTransform::from(a)
@@ -188,11 +188,11 @@ const FINALIZE_CHUNK: usize = 64;
 
 /// One rig's world chain, the bones it replaced and its palette rows, built off the shared state:
 /// ranges into its [`ComposedChunk`]'s buffers.
-struct RigWorlds {
-    origin: Vec3,
-    bones: std::ops::Range<usize>,
+pub(super) struct RigWorlds {
+    pub(super) origin: Vec3,
+    pub(super) bones: std::ops::Range<usize>,
     /// `None` without a slot or before its inverse bind poses load.
-    rows: Option<std::ops::Range<usize>>,
+    pub(super) rows: Option<std::ops::Range<usize>>,
 }
 
 /// One parallel task's composed rigs over flat buffers, kept across frames so the steady state
@@ -200,13 +200,13 @@ struct RigWorlds {
 #[derive(Default)]
 pub struct ComposedChunk {
     rigs: Vec<(Entity, RigWorlds)>,
-    worlds: Vec<GlobalTransform>,
-    touched: Vec<bool>,
-    rows: Vec<[[f32; 4]; 3]>,
+    pub(super) worlds: Vec<GlobalTransform>,
+    pub(super) touched: Vec<bool>,
+    pub(super) rows: Vec<[[f32; 4]; 3]>,
 }
 
 impl ComposedChunk {
-    fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         self.rigs.clear();
         self.worlds.clear();
         self.touched.clear();
@@ -219,7 +219,7 @@ impl ComposedChunk {
 fn compose_worlds(
     rig: &RigPose,
     skin: Option<&RigSkin>,
-    globals: &Query<(&Transform, &mut GlobalTransform), Without<WorldCamera>>,
+    globals: &Query<(&Transform, &mut GlobalTransform), crate::view::SceneObject>,
     ibps: &Assets<SkinnedMeshInverseBindposes>,
     cam_basis: Option<(Vec3, Vec3, Vec3)>,
     root_moved: bool,
@@ -229,12 +229,37 @@ fn compose_worlds(
         return None;
     }
     let root_g = *globals.get(rig.joints_root).ok()?.1;
+    Some(compose_worlds_from(rig, skin, root_g, ibps, cam_basis, out))
+}
+
+/// [`compose_worlds`] from the root's propagated frame `root_g`.
+pub(super) fn compose_worlds_from(
+    rig: &RigPose,
+    skin: Option<&RigSkin>,
+    root_g: GlobalTransform,
+    ibps: &Assets<SkinnedMeshInverseBindposes>,
+    cam_basis: Option<(Vec3, Vec3, Vec3)>,
+    out: &mut ComposedChunk,
+) -> RigWorlds {
     // Rig-relative, which translation-equivariant steps allow: at ~9.5 k yards an f32 ULP (~1 mm)
     // per matmul, fresh each frame, shimmers. `WOW_NO_RIG_REBASE=1` turns it off.
     let origin = crate::rig_palette::rebase_origin(root_g.translation());
     let root_rel = crate::rig_palette::rebase_global(root_g, origin);
     let start = out.worlds.len();
-    rig_worlds_into(rig, root_rel, cam_basis, &mut out.worlds, &mut out.touched);
+    // Plain rigs (no parent-arm or camera billboard) already composed `rig.model` in
+    // `compose_rig_models`: shift into rig-relative world space directly without recomputing
+    // `Transform::compute_affine()` per bone.
+    if !rig.has_special && rig.model.len() == rig.locals.len() {
+        let root_a = root_rel.affine();
+        out.worlds.reserve(rig.model.len());
+        out.touched
+            .resize(out.touched.len() + rig.model.len(), false);
+        for &m in &rig.model {
+            out.worlds.push(GlobalTransform::from(root_a * m));
+        }
+    } else {
+        rig_worlds_into(rig, root_rel, cam_basis, &mut out.worlds, &mut out.touched);
+    }
     let bones = start..out.worlds.len();
     let rows = skin.and_then(|s| {
         let ibp = ibps.get(&s.ibp)?;
@@ -242,11 +267,11 @@ fn compose_worlds(
         rig_rows_into(s, &out.worlds[bones.clone()], ibp, &mut out.rows);
         Some(at..out.rows.len())
     });
-    Some(RigWorlds {
+    RigWorlds {
         origin,
         bones,
         rows,
-    })
+    }
 }
 
 /// The world pass: palette rows, anchor re-seats and the seat-frame cascade.
@@ -265,7 +290,7 @@ pub fn finalize_rig_worlds(
     // The `Changed` filter conflicts with the mutable query; the refresh set is collected first.
     mut worlds_params: ParamSet<(
         Query<(), Changed<GlobalTransform>>,
-        Query<(&Transform, &mut GlobalTransform), Without<WorldCamera>>,
+        Query<(&Transform, &mut GlobalTransform), crate::view::SceneObject>,
     )>,
     children: Query<&Children>,
     hosts: Query<&BillboardJointRig>,
@@ -274,25 +299,32 @@ pub fn finalize_rig_worlds(
     mut palettes: ResMut<RigPalettes>,
     mut chunks: Local<Vec<ComposedChunk>>,
     mut cascade_buf: Local<ComposedChunk>,
+    mut refresh: Local<Vec<Entity>>,
+    mut last_cam_basis: Local<Option<(Vec3, Vec3, Vec3)>>,
 ) {
     let cam_basis = cam
         .single()
         .ok()
         .map(|t| (*t.forward(), *t.right(), *t.up()));
-    // Refresh a rig that is pose-dirty, whose model frame moved or that billboards, never a parked
-    // one: its rows go stale on purpose, and the wake re-raises `pose_dirty` before this runs.
-    let refresh: Vec<Entity> = {
+    let cam_turned = *last_cam_basis != cam_basis;
+    *last_cam_basis = cam_basis;
+    // Refresh a rig that is pose-dirty, whose model frame moved, or that billboards when the
+    // camera turned — never a parked or unlinked one: its rows go stale on purpose, and the wake
+    // re-raises `pose_dirty` before this runs.
+    refresh.clear();
+    {
         let roots_changed = worlds_params.p0();
-        rigs.iter()
-            .filter(|(_, rig, _, parked, _)| {
-                !parked
-                    && (rig.pose_dirty
-                        || roots_changed.contains(rig.joints_root)
-                        || rig.has_billboard)
-            })
-            .map(|(holder, ..)| holder)
-            .collect()
-    };
+        for (holder, rig, _, parked, _) in &rigs {
+            if !parked
+                && !rig.unlinked
+                && (rig.pose_dirty
+                    || roots_changed.contains(rig.joints_root)
+                    || (rig.has_billboard && cam_turned))
+            {
+                refresh.push(holder);
+            }
+        }
+    }
     if refresh.is_empty() {
         return;
     }
@@ -338,7 +370,7 @@ pub fn finalize_rig_worlds(
          skin: Option<&RigSkin>,
          w: &RigWorlds,
          buf: &ComposedChunk,
-         globals: &mut Query<(&Transform, &mut GlobalTransform), Without<WorldCamera>>,
+         globals: &mut Query<(&Transform, &mut GlobalTransform), crate::view::SceneObject>,
          cascade: &mut Vec<Entity>,
          root_moved: bool| {
             if let (Some(skin), Some(rows)) = (skin, &w.rows) {
@@ -449,12 +481,16 @@ pub fn plugin(app: &mut App) {
     app.configure_sets(
         PostUpdate,
         PosePost
+            // The scene render's animate (`0x821a20` at `0x79ac13`): each model's bones posed
+            // (`0x82f0f0` at `0x821b4e`).
+            .in_set(crate::schedule::WorldWork::Scene)
             .after(bevy::app::AnimationSystems)
             .before(bevy::transform::TransformSystems::Propagate),
     )
     .add_systems(
         PostUpdate,
         compose_rig_models
+            .in_set(crate::schedule::WorldWork::Scene)
             .after(PosePost)
             .before(bevy::transform::TransformSystems::Propagate),
     );
@@ -472,6 +508,7 @@ mod tests {
             joints,
             spine_bone: None,
             head_bone: None,
+            wheel_bones: [None; 8],
         }
     }
 

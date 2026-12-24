@@ -318,6 +318,221 @@ impl CombatLogEntry {
     fn spell_name(&self) -> Option<&str> {
         self.spell.as_ref()?.name.as_deref()
     }
+
+    /// The combat-log file's line for the entry (`0x74e880`): the values `0x74e290` pushes, past
+    /// the timestamp, comma-joined; names quoted, the units' flags and the spell's school in hex.
+    pub fn pack(&self, unknown: &str) -> Vec<u8> {
+        let mut p = Packer::new(self.event.name());
+        for unit in [&self.source, &self.dest] {
+            p.guid(unit.guid);
+            match &unit.name {
+                _ if unit.guid == 0 => p.word("nil"),
+                Some(name) => p.quoted(name),
+                None => p.quoted(unknown),
+            }
+            p.hex(unit.flags);
+        }
+        if let Some(s) = &self.spell {
+            p.int(s.id as i32);
+            match &s.name {
+                Some(name) => {
+                    p.quoted(name);
+                    p.hex(s.school);
+                }
+                None => {
+                    p.word("nil");
+                    p.hex(0);
+                }
+            }
+        }
+        let i = &self.info;
+        if let Some(n) = i.amount {
+            p.int(n);
+        }
+        if let Some(reason) = &i.fail_reason {
+            p.quoted(reason);
+        }
+        if let Some(m) = i.miss {
+            p.word(m.kind.word());
+        }
+        if let Some(ty) = i.environmental {
+            p.word(environmental_word(ty));
+        }
+        if let Some(d) = i.damage {
+            for n in [
+                d.amount,
+                d.overkill,
+                d.school as i32,
+                d.resisted,
+                d.blocked,
+                d.absorbed,
+            ] {
+                p.int(n);
+            }
+            for b in [d.critical, d.glancing, d.crushing] {
+                p.one(b);
+            }
+        }
+        if let Some(Miss {
+            amount: Some(n), ..
+        }) = i.miss
+        {
+            p.int(n);
+        }
+        if let Some(h) = i.heal {
+            for n in [h.amount, h.overheal, h.absorbed] {
+                p.int(n);
+            }
+            p.one(h.critical);
+        }
+        if let Some((amount, power)) = i.energize {
+            p.int(amount);
+            p.int(power);
+        }
+        if let Some(d) = i.drain {
+            for n in [d.amount, d.power, d.extra] {
+                p.int(n);
+            }
+        }
+        if let Some(s) = &i.extra_spell {
+            p.int(s.id as i32);
+            match &s.name {
+                Some(name) => {
+                    p.quoted(name);
+                    p.int(s.school as i32);
+                }
+                None => {
+                    p.word("nil");
+                    p.int(0);
+                }
+            }
+        }
+        if let Some(name) = &i.enchant {
+            p.quoted(name);
+        }
+        if let Some(item) = &i.item {
+            p.int(item.id as i32);
+            p.quoted(item.name.as_deref().unwrap_or(unknown));
+        }
+        if let Some(harmful) = i.harmful {
+            p.word(if harmful { "DEBUFF" } else { "BUFF" });
+        }
+        if let Some(n) = i.dose {
+            p.int(n);
+        }
+        p.out
+    }
+}
+
+/// The packer's line buffer, 4096 bytes on the writer's stack (`0x74f9e9`).
+const PACK_BUFFER: u32 = 0x1000;
+
+/// The entry packer's cursor and byte budget (`0x74e880`): each field writes only what the budget
+/// left by the fields before it allows, so an overlong line ends truncated mid-field.
+struct Packer {
+    out: Vec<u8>,
+    remaining: u32,
+}
+
+impl Packer {
+    /// The event name copied in, after which the budget grows by the copied length (`0x74e8a6`).
+    fn new(event: &str) -> Self {
+        let name = &event.as_bytes()[..event.len().min(PACK_BUFFER as usize - 1)];
+        Self {
+            out: name.to_vec(),
+            remaining: PACK_BUFFER + name.len() as u32,
+        }
+    }
+
+    fn push(&mut self, b: u8) {
+        self.out.push(b);
+        self.remaining -= 1;
+    }
+
+    /// Each field's leading comma, written while more than one byte is left (`0x74d280`).
+    fn comma(&mut self) {
+        if self.remaining > 1 {
+            self.push(b',');
+        }
+    }
+
+    /// `0x` and sixteen digits, only with more than 18 bytes left (`0x74e8c4`).
+    fn guid(&mut self, guid: u64) {
+        self.comma();
+        if self.remaining > 18 {
+            self.out.extend_from_slice(guid_text(guid).as_bytes());
+            self.remaining -= 18;
+        }
+    }
+
+    /// `%d` printed into what is left, keeping the digits that fit (`0x74ea23`).
+    fn int(&mut self, n: i32) {
+        self.comma();
+        let text = n.to_string();
+        let len = text.len().min(self.remaining.saturating_sub(1) as usize);
+        self.out.extend_from_slice(&text.as_bytes()[..len]);
+        self.remaining -= len as u32;
+    }
+
+    /// A 1 for a set flag, else `nil`.
+    fn one(&mut self, b: bool) {
+        if b {
+            self.int(1);
+        } else {
+            self.word("nil");
+        }
+    }
+
+    /// Lower-case hex after `0x`, written whole or not at all with fewer than 10 bytes left
+    /// (`0x74d280`).
+    fn hex(&mut self, v: u32) {
+        self.comma();
+        if self.remaining < 10 {
+            return;
+        }
+        let text = format!("0x{v:x}");
+        self.out.extend_from_slice(text.as_bytes());
+        self.remaining -= text.len() as u32;
+    }
+
+    /// The bare text, byte by byte while any budget is left (`0x74d310`).
+    fn word(&mut self, s: &str) {
+        self.comma();
+        for &b in s.as_bytes() {
+            if self.remaining == 0 {
+                break;
+            }
+            self.push(b);
+        }
+    }
+
+    /// The text in quotes, a quote or backslash escaped while two bytes are left (`0x74d350`).
+    fn quoted(&mut self, s: &str) {
+        if self.remaining > 1 {
+            self.push(b',');
+            if self.remaining > 1 {
+                self.push(b'"');
+            }
+        }
+        for &b in s.as_bytes() {
+            if self.remaining == 0 {
+                break;
+            }
+            if matches!(b, b'"' | b'\\') && self.remaining > 1 {
+                self.push(b'\\');
+            }
+            self.push(b);
+        }
+        if self.remaining > 1 {
+            self.push(b'"');
+        }
+    }
+}
+
+/// The environmental type's word (`0xad671c`), 0 fatigue to 5 fire.
+fn environmental_word(ty: u8) -> &'static str {
+    const TYPES: [&str; 6] = ["FATIGUE", "DROWNING", "FALLING", "LAVA", "SLIME", "FIRE"];
+    TYPES.get(usize::from(ty)).copied().unwrap_or("")
 }
 
 /// One `CombatLogAddFilter` row (`0x74e050`).
@@ -363,53 +578,196 @@ impl Filter {
     }
 }
 
-/// The entries oldest first, the Lua cursor and the filters; each VM starts empty (`0x7538a0`).
+/// The client's combat log (`0xadb974`): the entries oldest first, each with the names it still
+/// waits on, the Lua cursor, the send cursor and the filters. The app holds it for the session and
+/// the verbs reach it through the live view at the call; a login clears it (`0x7538a0`).
 #[derive(Debug, Default)]
 pub struct CombatLogStore {
     entries: VecDeque<CombatLogEntry>,
+    /// Each entry's names still asked (`[entry+0x10]`): `1` the source, `2` the dest, `4` the item.
+    waiting: VecDeque<u8>,
     /// The id of `entries[0]`; ids grow by one per entry and never repeat.
     first_id: u64,
     /// The entry `CombatLogGetCurrentEntry` reads (`[0xca1390]`).
     current: Option<u64>,
+    /// The oldest entry not yet sent (`[0xca1394]`), which every later one waits behind.
+    pending: Option<u64>,
+    /// Entries a clear put on the free list (`0x751120` -> `0x750390`), taken before a recycle
+    /// (`0x750400`).
+    free: usize,
     filters: Vec<Filter>,
+    /// The unit `COMBAT_TEXT_UPDATE` reports on (`[0xca1380]`), 0 until `CombatTextSetActiveUnit`
+    /// names one; only a login clears it (`0x753963`), so it outlives a reload.
+    text_unit: u64,
 }
 
 impl CombatLogStore {
     /// The reference's entry match (`0x74f6c0`): no filter passes everything.
-    fn passes(&self, e: &CombatLogEntry) -> bool {
+    pub fn passes(&self, e: &CombatLogEntry) -> bool {
         self.filters.is_empty() || self.filters.iter().any(|f| f.matches(e))
     }
 
-    fn get(&self, id: u64) -> Option<&CombatLogEntry> {
-        let at = usize::try_from(id.checked_sub(self.first_id)?).ok()?;
-        self.entries.get(at)
+    fn at(&self, id: u64) -> Option<usize> {
+        usize::try_from(id.checked_sub(self.first_id)?).ok()
     }
 
-    fn last_id(&self) -> Option<u64> {
-        (!self.entries.is_empty()).then(|| self.first_id + self.entries.len() as u64 - 1)
+    /// The entry `id`, while it is held.
+    pub fn get(&self, id: u64) -> Option<&CombatLogEntry> {
+        self.entries.get(self.at(id)?)
     }
 
-    /// `0x750390` on the oldest entry: a cursor on it moves to the next one.
-    fn pop_oldest(&mut self) {
-        if self.entries.pop_front().is_none() {
-            return;
-        }
+    /// The entry `id`, for a name landing in it.
+    pub fn get_mut(&mut self, id: u64) -> Option<&mut CombatLogEntry> {
+        let at = self.at(id)?;
+        self.entries.get_mut(at)
+    }
+
+    /// The names `id` still waits on (`[entry+0x10]`), 0 for none or an entry gone.
+    pub fn waiting(&self, id: u64) -> u8 {
+        self.at(id)
+            .and_then(|at| self.waiting.get(at))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Clear `mask` from what `id` waits on (`0x74fee6`); whether the entry is held and now waits
+    /// on nothing.
+    pub fn name_landed(&mut self, id: u64, mask: u8) -> bool {
+        let Some(w) = self.at(id).and_then(|at| self.waiting.get_mut(at)) else {
+            return false;
+        };
+        *w &= !mask;
+        *w == 0
+    }
+
+    /// The oldest entry not yet sent (`[0xca1394]`).
+    pub fn pending(&self) -> Option<u64> {
+        self.pending
+    }
+
+    /// The entry after `id`, if held.
+    fn next(&self, id: u64) -> Option<u64> {
+        let next = id + 1;
+        self.get(next).map(|_| next)
+    }
+
+    /// The send loop's step past the entry just sent (`0x74fa09`-`0x74fa40`): the next entry
+    /// becomes the pending one; whether it waits on nothing, so the loop sends it too.
+    pub fn advance_pending(&mut self) -> bool {
+        let next = self.pending.and_then(|id| self.next(id));
+        self.pending = next;
+        next.is_some_and(|id| self.waiting(id) == 0)
+    }
+
+    /// `0x750390` on the oldest entry: the send and Lua cursors on it move to the next one, and
+    /// its id comes back so its name callbacks are cancelled (`0x750270`).
+    fn recycle_oldest(&mut self) -> Option<u64> {
+        self.entries.pop_front()?;
+        self.waiting.pop_front();
         let gone = self.first_id;
         self.first_id += 1;
-        if self.current == Some(gone) {
-            self.current = (!self.entries.is_empty()).then_some(self.first_id);
+        let next = (!self.entries.is_empty()).then_some(self.first_id);
+        if self.pending == Some(gone) {
+            self.pending = next;
         }
+        if self.current == Some(gone) {
+            self.current = next;
+        }
+        Some(gone)
+    }
+
+    /// The allocation (`0x750400`): a free entry first; else the oldest is recycled once
+    /// `retention_ms` has passed since its time at `now_ms`. The recycled id, if any.
+    pub fn allocate(&mut self, now_ms: u64, retention_ms: i64) -> Option<u64> {
+        if self.free > 0 {
+            self.free -= 1;
+            return None;
+        }
+        let expired = self.entries.front().is_some_and(|oldest| {
+            (now_ms as i64)
+                .saturating_sub(retention_ms)
+                .saturating_sub(oldest.time_ms as i64)
+                >= 0
+        });
+        if expired {
+            self.recycle_oldest()
+        } else {
+            None
+        }
+    }
+
+    /// `0x74ff20`'s link at the tail, waiting on the names in `waiting`: its id, and whether it is
+    /// now the pending entry, none being before it (`0x74ff39`-`0x74ff46`).
+    pub fn link(&mut self, entry: CombatLogEntry, waiting: u8) -> (u64, bool) {
+        let id = self.first_id + self.entries.len() as u64;
+        self.entries.push_back(entry);
+        self.waiting.push_back(waiting);
+        let head = self.pending.is_none();
+        if head {
+            self.pending = Some(id);
+        }
+        (id, head)
+    }
+
+    /// `CombatLogClearEntries` (`0x751120`): every entry recycled oldest first onto the free list;
+    /// the recycled ids, for their callbacks' cancel.
+    pub fn clear_entries(&mut self) -> Vec<u64> {
+        let mut gone = Vec::new();
+        while let Some(id) = self.recycle_oldest() {
+            gone.push(id);
+            self.free += 1;
+        }
+        gone
+    }
+
+    /// The guid `CombatTextSetActiveUnit` last named (`[0xca1380]`), whose hits raise
+    /// `COMBAT_TEXT_UPDATE` (`0x74d430`).
+    pub fn text_unit(&self) -> u64 {
+        self.text_unit
+    }
+
+    /// `CombatTextSetActiveUnit`'s write (`0x74d580`).
+    pub fn set_text_unit(&mut self, guid: u64) {
+        self.text_unit = guid;
+    }
+
+    /// Every entry held, oldest first.
+    pub fn entries(&self) -> impl Iterator<Item = &CombatLogEntry> {
+        self.entries.iter()
     }
 
     fn counted(&self, id: u64, all: bool) -> bool {
         all || self.get(id).is_some_and(|e| self.passes(e))
     }
 
-    /// `CombatLogSetCurrentEntry` (`0x74fae0`): 1 the oldest passing entry, 0 the newest.
+    /// The newest entry a walk reads: the one before the pending entry, else the newest held
+    /// (`0x74fb50`, `0x74fb83`).
+    fn last_sent(&self) -> Option<u64> {
+        match self.pending {
+            Some(p) => p.checked_sub(1).filter(|&id| id >= self.first_id),
+            None => {
+                (!self.entries.is_empty()).then(|| self.first_id + self.entries.len() as u64 - 1)
+            }
+        }
+    }
+
+    /// `CombatLogGetNumEntries` (`0x74fa70`): the entries up to the first that waits on a name (`0x74faa9`).
+    fn count(&self, all: bool) -> i64 {
+        self.entries
+            .iter()
+            .zip(&self.waiting)
+            .take_while(|(_, &w)| w == 0)
+            .filter(|(e, _)| all || self.passes(e))
+            .count() as i64
+    }
+
+    /// `CombatLogSetCurrentEntry` (`0x74fae0`): 1 the oldest passing entry, 0 the newest, each
+    /// walk short of the pending entry.
     fn seek(&self, index: i64, all: bool) -> Option<u64> {
+        let last = self.last_sent()?;
         if index >= 1 {
             let mut left = index;
-            (self.first_id..=self.last_id()?)
+            (self.first_id..=last)
                 .filter(|&id| self.counted(id, all))
                 .find(|_| {
                     left -= 1;
@@ -417,7 +775,7 @@ impl CombatLogStore {
                 })
         } else {
             let mut left = index;
-            (self.first_id..=self.last_id()?)
+            (self.first_id..=last)
                 .rev()
                 .filter(|&id| self.counted(id, all))
                 .find(|_| {
@@ -428,12 +786,13 @@ impl CombatLogStore {
         }
     }
 
-    /// `CombatLogAdvanceEntry` (`0x74fc20`): the current entry spends one step when it passes.
+    /// `CombatLogAdvanceEntry` (`0x74fc20`): the current entry spends one step when it passes;
+    /// forward stops at the pending entry (`0x74fc82`), back at the oldest.
     fn advance(&self, count: i64, all: bool) -> Option<u64> {
         let from = self.current?;
-        let last = self.last_id()?;
         let mut left = count;
         if count > 0 {
+            let last = self.last_sent()?;
             (from..=last).filter(|&id| self.counted(id, all)).find(|_| {
                 let hit = left == 0;
                 left -= 1;
@@ -507,14 +866,7 @@ fn args(e: &CombatLogEntry, unknown: &str) -> Vec<ScriptValue> {
         out.push(ScriptValue::Str(m.kind.word().to_string()));
     }
     if let Some(ty) = i.environmental {
-        const TYPES: [&str; 6] = ["FATIGUE", "DROWNING", "FALLING", "LAVA", "SLIME", "FIRE"];
-        out.push(ScriptValue::Str(
-            TYPES
-                .get(usize::from(ty))
-                .copied()
-                .unwrap_or("")
-                .to_string(),
-        ));
+        out.push(ScriptValue::Str(environmental_word(ty).to_string()));
     }
     if let Some(d) = i.damage {
         out.extend([
@@ -624,38 +976,23 @@ fn retention_secs(model: &Model) -> i64 {
         .map_or(0, |slot| i64::from(super::cvars::sstr_to_int(&slot.value)))
 }
 
+impl CombatLogEntry {
+    /// The values `0x74e290` pushes for the entry, as `COMBAT_LOG_EVENT` carries them and
+    /// `CombatLogGetCurrentEntry` returns them; `unknown` is the `UNKNOWNOBJECT` text.
+    pub fn event_args(&self, unknown: &str) -> Vec<ScriptValue> {
+        args(self, unknown)
+    }
+}
+
 impl super::UiScript {
-    /// Take the store out of this VM, for a `ReloadUI`, which the reference's store outlives.
-    pub fn take_combat_log(&mut self) -> CombatLogStore {
-        std::mem::take(&mut self.model_mut().combat_log)
+    /// The `UNKNOWNOBJECT` text an unresolved name reads as (`0x74f720`).
+    pub fn unknown_object_text(&self) -> String {
+        unknown_text(self.lua())
     }
 
-    /// Put a store taken from the previous VM back.
-    pub fn restore_combat_log(&mut self, store: CombatLogStore) {
-        self.model_mut().combat_log = store;
-    }
-
-    /// Store and fire an entry (`0x750400`, `0x74f910`), first dropping one expired oldest entry.
-    pub fn push_combat_log(&mut self, entry: CombatLogEntry) {
-        let unknown = unknown_text(self.lua());
-        let (args, passes) = {
-            let mut model = self.model_mut();
-            let retention_ms = retention_secs(&model) * 1000;
-            let log = &mut model.combat_log;
-            let expired = log.entries.front().is_some_and(|oldest| {
-                entry.time_ms as i64 - retention_ms - oldest.time_ms as i64 >= 0
-            });
-            if expired {
-                log.pop_oldest();
-            }
-            let out = (args(&entry, &unknown), log.passes(&entry));
-            log.entries.push_back(entry);
-            out
-        };
-        if passes {
-            self.fire_event("COMBAT_LOG_EVENT", args.clone());
-        }
-        self.fire_event("COMBAT_LOG_EVENT_UNFILTERED", args);
+    /// `combatLogRetentionTime` in seconds, which the allocation's recycle reads (`0x750400`).
+    pub fn combat_log_retention_secs(&self) -> i64 {
+        retention_secs(&self.model_mut())
     }
 }
 
@@ -699,16 +1036,35 @@ fn count_arg(lua: &Lua, args: &MultiValue, usage: &'static str) -> mlua::Result<
         .ok_or_else(|| mlua::Error::RuntimeError(usage.into()))
 }
 
+/// `f` over the client's combat log lent to the call, `None` where no view lends one.
+fn read_log<R>(f: impl FnOnce(&CombatLogStore) -> R) -> Option<R> {
+    super::live::read_live(|l| l.combat_log().map(f)).flatten()
+}
+
+/// `f` over the client's combat log lent to the call, for a verb that writes it.
+fn write_log<R>(f: impl FnOnce(&mut CombatLogStore) -> R) -> Option<R> {
+    super::live::write_live(|l| l.combat_log_mut().map(f)).flatten()
+}
+
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     let g = lua.globals();
 
-    // `CombatTextSetActiveUnit(unit)` (`0x74d580`) keys `COMBAT_TEXT_UPDATE` to the unit's guid
-    // `[0xca1380]` and returns nothing; benilla's feed reports the player, the stock default.
+    // `CombatTextSetActiveUnit(unit)` (`0x74d580`): the unit's guid now (`0x60abf0`), 0 for none,
+    // keys `COMBAT_TEXT_UPDATE`; it returns nothing.
     g.set(
         "CombatTextSetActiveUnit",
-        lua.create_function(|_, _: mlua::MultiValue| Ok(()))?,
+        lua.create_function(|lua, unit: Value| {
+            let token = super::binding_abi::optional_string(lua, &unit);
+            let guid = {
+                let model = super::model_mut_of(lua);
+                token.map_or(0, |t| model.token_guid(&t).unwrap_or(0))
+            };
+            write_log(|log| log.set_text_unit(guid));
+            Ok(())
+        })?,
     )?;
 
+    // `CombatLogAddFilter` (`0x74ff70`).
     g.set(
         "CombatLogAddFilter",
         lua.create_function(|lua, args: MultiValue| {
@@ -734,34 +1090,35 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                     .filter_map(|t| EVENTS.iter().position(|e| e.eq_ignore_ascii_case(t)))
                     .fold(0, |bits, i| bits | 1 << i),
             };
-            super::model_mut_of(lua).combat_log.filters.push(Filter {
-                events,
-                src_guid,
-                src_mask,
-                dst_guid,
-                dst_mask,
-                spell_id,
-                spell_name,
+            write_log(|log| {
+                log.filters.push(Filter {
+                    events,
+                    src_guid,
+                    src_mask,
+                    dst_guid,
+                    dst_mask,
+                    spell_id,
+                    spell_name,
+                })
             });
             Ok(())
         })?,
     )?;
 
+    // `CombatLogResetFilter` (`0x74fa60`).
     g.set(
         "CombatLogResetFilter",
-        lua.create_function(|lua, ()| {
-            super::model_mut_of(lua).combat_log.filters.clear();
+        lua.create_function(|_, ()| {
+            write_log(|log| log.filters.clear());
             Ok(())
         })?,
     )?;
 
     g.set(
         "CombatLogGetNumEntries",
-        lua.create_function(|lua, all: Option<Value>| {
+        lua.create_function(|_, all: Option<Value>| {
             let all = bool_or_default(all.as_ref(), false);
-            let model = super::model_mut_of(lua);
-            let log = &model.combat_log;
-            Ok(log.entries.iter().filter(|e| all || log.passes(e)).count() as i64)
+            Ok(read_log(|log| log.count(all)).unwrap_or(0))
         })?,
     )?;
 
@@ -774,10 +1131,11 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 "Usage: CombatLogSetCurrentEntry(index [,ignoreFilter])",
             )?;
             let all = bool_or_default(args.get(1), false);
-            let mut model = super::model_mut_of(lua);
-            let log = &mut model.combat_log;
-            log.current = log.seek(index, all);
-            Ok(one_or_nil(log.current.is_some()))
+            let set = write_log(|log| {
+                log.current = log.seek(index, all);
+                log.current.is_some()
+            });
+            Ok(one_or_nil(set == Some(true)))
         })?,
     )?;
 
@@ -790,27 +1148,28 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 "Usage: CombatLogAdvanceEntry(count [,ignoreFilter])",
             )?;
             let all = bool_or_default(args.get(1), false);
-            let mut model = super::model_mut_of(lua);
-            let log = &mut model.combat_log;
-            if count != 0 {
-                log.current = log.advance(count, all);
-            }
-            Ok(one_or_nil(log.current.is_some()))
+            let set = write_log(|log| {
+                if count != 0 {
+                    log.current = log.advance(count, all);
+                }
+                log.current.is_some()
+            });
+            Ok(one_or_nil(set == Some(true)))
         })?,
     )?;
 
+    // `CombatLogGetCurrentEntry` (`0x74f2b0`): nothing with no current entry, else its values.
     g.set(
         "CombatLogGetCurrentEntry",
         lua.create_function(|lua, ()| {
             let unknown = unknown_text(lua);
-            let args = {
-                let model = super::model_mut_of(lua);
-                let log = &model.combat_log;
+            let args = read_log(|log| {
                 log.current
                     .and_then(|id| log.get(id))
                     .map(|e| args(e, &unknown))
-                    .unwrap_or_default()
-            };
+            })
+            .flatten()
+            .unwrap_or_default();
             args.into_iter()
                 .map(|v| v.into_lua(lua))
                 .collect::<mlua::Result<MultiValue>>()
@@ -819,12 +1178,13 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 
     g.set(
         "CombatLogClearEntries",
-        lua.create_function(|lua, ()| {
-            let mut model = super::model_mut_of(lua);
-            let log = &mut model.combat_log;
-            while !log.entries.is_empty() {
-                log.pop_oldest();
-            }
+        lua.create_function(|_, ()| {
+            // `0x751120`: each entry recycled (`0x750390`), its callbacks cancelled (`0x750270`).
+            super::live::write_live(|l| {
+                let gone = l.combat_log_mut()?.clear_entries();
+                l.cancel_combat_log_waits(&gone);
+                Some(())
+            });
             Ok(())
         })?,
     )?;
@@ -858,6 +1218,64 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl CombatLogEntry {
+        /// The packed line as text, for lines that end on a character boundary.
+        fn pack_text(&self, unknown: &str) -> String {
+            String::from_utf8(self.pack(unknown)).unwrap()
+        }
+    }
+
+    /// The budget starts at the 4096-byte buffer plus the event name's length (`0x74e8a6`), and a
+    /// name that runs past it ends the line mid-quote with nothing after.
+    #[test]
+    fn an_overlong_line_stops_at_the_reference_budget() {
+        let long = "a".repeat(5000);
+        let line = CombatLogEntry {
+            source: unit(ME_GUID, &long, ME),
+            ..hit(0, 5)
+        }
+        .pack("Unknown");
+        let name = CombatLogEvent::SwingDamage.name();
+        let head = format!("{name},0x00000000000003EE,\"");
+        assert_eq!(line.len(), 4096 + 2 * name.len());
+        assert!(line.starts_with(head.as_bytes()));
+        assert!(line[head.len()..].iter().all(|&b| b == b'a'));
+    }
+
+    /// Each field writes what the budget left: digits cut, hex whole or not at all, a word byte
+    /// by byte, a quote's escape and closing quote only with two bytes left (`0x74d280`-`0x74d3b8`).
+    #[test]
+    fn each_field_truncates_as_the_reference_writes_it() {
+        let packer = |remaining: u32| Packer {
+            out: Vec::new(),
+            remaining,
+        };
+        let mut p = packer(4);
+        p.int(12345);
+        p.hex(1);
+        p.word("nil");
+        assert_eq!((p.out.as_slice(), p.remaining), (&b",12n"[..], 0));
+
+        let mut p = packer(12);
+        p.hex(0xabc);
+        assert_eq!((p.out.as_slice(), p.remaining), (&b",0xabc"[..], 6));
+        p.hex(1);
+        assert_eq!(p.out.as_slice(), b",0xabc,");
+
+        let mut p = packer(5);
+        p.quoted("a\"b");
+        assert_eq!((p.out.as_slice(), p.remaining), (&b",\"a\\\""[..], 0));
+        let mut p = packer(20);
+        p.guid(1);
+        assert_eq!(
+            (p.out.as_slice(), p.remaining),
+            (&b",0x0000000000000001"[..], 1)
+        );
+        p.guid(1);
+        p.int(7);
+        assert_eq!(p.out.as_slice(), b",0x0000000000000001");
+    }
     use crate::script::UiScript;
 
     /// Mine, friendly, player-controlled player.
@@ -921,7 +1339,7 @@ mod tests {
     }
 
     /// Every value an entry pushes, as `tostring` prints it.
-    fn pushed(s: &mut UiScript, entry: CombatLogEntry) -> String {
+    fn pushed(s: &mut Rig, entry: CombatLogEntry) -> String {
         s.push_combat_log(entry);
         s.eval(
             "CombatLogSetCurrentEntry(0)
@@ -933,10 +1351,55 @@ mod tests {
         .unwrap()
     }
 
-    fn script() -> UiScript {
+    /// A VM with a combat log lent to every call, as the app lends the client's.
+    struct Rig {
+        s: UiScript,
+        view: crate::script::live::TestView,
+    }
+
+    impl Rig {
+        fn run(&mut self, chunk: &str) -> mlua::Result<()> {
+            self.s.with_live(&mut self.view, |s| s.run(chunk))
+        }
+
+        fn eval<T: mlua::FromLuaMulti>(&mut self, chunk: &str) -> mlua::Result<T> {
+            self.s.with_live(&mut self.view, |s| s.eval(chunk))
+        }
+
+        /// The app's allocation, queue and send for an entry with its names in (`0x750400`,
+        /// `0x74ff20`, `0x74f910`); the file line while `LoggingCombat` is on.
+        fn push_combat_log(&mut self, entry: CombatLogEntry) -> Option<Vec<u8>> {
+            let retention_ms = self.s.combat_log_retention_secs() * 1000;
+            let log = &mut self.view.combat_log;
+            log.allocate(entry.time_ms, retention_ms);
+            let (id, head) = log.link(entry, 0);
+            assert!(head, "nothing waits ahead of a named entry here");
+            let unknown = self.s.unknown_object_text();
+            let e = log.get(id).unwrap();
+            let (args, passes) = (e.event_args(&unknown), log.passes(e));
+            let line = self.s.logging_flags().1.then(|| e.pack(&unknown));
+            self.s.with_live(&mut self.view, |s| {
+                if passes {
+                    s.fire_event("COMBAT_LOG_EVENT", args.clone());
+                }
+                s.fire_event("COMBAT_LOG_EVENT_UNFILTERED", args);
+            });
+            self.view.combat_log.advance_pending();
+            line
+        }
+
+        fn combat_text_unit(&self) -> u64 {
+            self.view.combat_log.text_unit()
+        }
+    }
+
+    fn script() -> Rig {
         let s = UiScript::new().unwrap();
         s.register_cvars([(RETENTION_CVAR, "300")]);
-        s
+        Rig {
+            s,
+            view: crate::script::live::TestView::default(),
+        }
     }
 
     /// The values `0x74e290` pushes for a landed swing, nil where a count is zero.
@@ -1222,7 +1685,7 @@ mod tests {
 
     #[test]
     fn an_incomplete_mask_raises() {
-        let s = script();
+        let mut s = script();
         let err = s.run("CombatLogAddFilter(nil, 0x11, nil)").unwrap_err();
         assert!(err.to_string().contains("incomplete filter for srcMask"));
         let err = s.run("CombatLogAddFilter(nil, nil, 0x700)").unwrap_err();
@@ -1233,8 +1696,8 @@ mod tests {
 
     #[test]
     fn object_is_a_tests_every_group_or_a_special_bit() {
-        let s = script();
-        let is_a = |flags: u32, mask: u32| {
+        let mut s = script();
+        let mut is_a = |flags: u32, mask: u32| {
             s.eval::<Option<f64>>(&format!("return CombatLog_Object_IsA({flags}, {mask})"))
                 .unwrap()
         };
@@ -1290,7 +1753,7 @@ mod tests {
         let mut s = script();
         s.run("CombatLogSetRetentionTime(10)").unwrap();
         assert_eq!(
-            s.take_cvar_changes(),
+            s.s.take_cvar_changes(),
             [(RETENTION_CVAR.to_string(), "10".to_string())]
         );
         assert_eq!(
@@ -1316,7 +1779,8 @@ mod tests {
         );
     }
 
-    /// A `ReloadUI` carries the entries, cursor and filters into the new VM.
+    /// The store is the client's, outside the VM: a new VM over it, as a `ReloadUI` builds, reads
+    /// the same entries, cursor and filters.
     #[test]
     fn the_store_survives_a_reload() {
         let mut s = script();
@@ -1324,7 +1788,6 @@ mod tests {
         s.push_combat_log(dodge(6_100));
         s.run("CombatLogAddFilter('SWING_DAMAGE', nil, nil) CombatLogSetCurrentEntry(0)")
             .unwrap();
-        let carried = s.take_combat_log();
         let mut fresh = script();
         assert_eq!(
             fresh
@@ -1332,11 +1795,357 @@ mod tests {
                 .unwrap(),
             0
         );
-        fresh.restore_combat_log(carried);
+        fresh.view.combat_log = std::mem::take(&mut s.view.combat_log);
         let (n, all, amount): (i64, i64, i64) = fresh
             .eval("return CombatLogGetNumEntries(), CombatLogGetNumEntries(1), select(9, CombatLogGetCurrentEntry())")
             .unwrap();
         assert_eq!((n, all, amount), (1, 2, 10));
+    }
+
+    /// Each info shape packs in `0x74e880`'s order, past the units: unquoted words, ints where
+    /// the push has nil for a zero count, 1 or nil for a flag.
+    #[test]
+    fn every_suffix_shape_packs_as_the_reference_writes_it() {
+        const SRC: &str = "0x00000000000003EE,\"Claude\",0x511";
+        const DST: &str = "0xF1300000060C281E,\"Kobold Vermin\",0xa48";
+        let with = |event: CombatLogEvent, spell: Option<CombatLogSpell>, info: CombatLogInfo| {
+            CombatLogEntry {
+                event,
+                spell,
+                info,
+                ..hit(0, 0)
+            }
+            .pack_text("UNKNOWNOBJECT")
+        };
+        let info = CombatLogInfo::default;
+        let cases: Vec<(String, String)> = vec![
+            (
+                with(
+                    CombatLogEvent::SwingDamage,
+                    None,
+                    CombatLogInfo {
+                        damage: Some(Damage {
+                            amount: 17,
+                            overkill: 3,
+                            school: 1,
+                            critical: true,
+                            ..Damage::default()
+                        }),
+                        ..info()
+                    },
+                ),
+                format!("SWING_DAMAGE,{SRC},{DST},17,3,1,0,0,0,1,nil,nil"),
+            ),
+            (
+                with(
+                    CombatLogEvent::SwingMissed,
+                    None,
+                    CombatLogInfo {
+                        miss: Some(Miss {
+                            kind: MissType::Absorb,
+                            amount: Some(40),
+                        }),
+                        ..info()
+                    },
+                ),
+                format!("SWING_MISSED,{SRC},{DST},ABSORB,40"),
+            ),
+            (
+                with(
+                    CombatLogEvent::SpellDamage,
+                    Some(fireball()),
+                    CombatLogInfo {
+                        damage: Some(Damage {
+                            amount: 300,
+                            school: 20,
+                            resisted: 20,
+                            blocked: 5,
+                            absorbed: 7,
+                            glancing: true,
+                            crushing: true,
+                            ..Damage::default()
+                        }),
+                        ..info()
+                    },
+                ),
+                format!(
+                    "SPELL_DAMAGE,{SRC},{DST},133,\"Fireball\",0x4,300,0,20,20,5,7,nil,1,1"
+                ),
+            ),
+            (
+                with(
+                    CombatLogEvent::SpellHeal,
+                    Some(CombatLogSpell {
+                        id: 9999,
+                        name: None,
+                        school: 0,
+                    }),
+                    CombatLogInfo {
+                        heal: Some(Heal {
+                            amount: 50,
+                            overheal: 10,
+                            absorbed: 0,
+                            critical: true,
+                        }),
+                        ..info()
+                    },
+                ),
+                format!("SPELL_HEAL,{SRC},{DST},9999,nil,0x0,50,10,0,1"),
+            ),
+            (
+                with(
+                    CombatLogEvent::SpellEnergize,
+                    Some(fireball()),
+                    CombatLogInfo {
+                        energize: Some((25, 0)),
+                        ..info()
+                    },
+                ),
+                format!("SPELL_ENERGIZE,{SRC},{DST},133,\"Fireball\",0x4,25,0"),
+            ),
+            (
+                with(
+                    CombatLogEvent::SpellDrain,
+                    Some(fireball()),
+                    CombatLogInfo {
+                        drain: Some(Drain {
+                            amount: 30,
+                            power: 0,
+                            extra: 0,
+                        }),
+                        ..info()
+                    },
+                ),
+                format!("SPELL_DRAIN,{SRC},{DST},133,\"Fireball\",0x4,30,0,0"),
+            ),
+            (
+                with(
+                    CombatLogEvent::SpellInterrupt,
+                    Some(fireball()),
+                    CombatLogInfo {
+                        extra_spell: Some(CombatLogSpell {
+                            id: 116,
+                            name: Some("Frostbolt".into()),
+                            school: 16,
+                        }),
+                        ..info()
+                    },
+                ),
+                format!("SPELL_INTERRUPT,{SRC},{DST},133,\"Fireball\",0x4,116,\"Frostbolt\",16"),
+            ),
+            (
+                with(
+                    CombatLogEvent::SpellDispel,
+                    Some(fireball()),
+                    CombatLogInfo {
+                        extra_spell: Some(CombatLogSpell {
+                            id: 1,
+                            name: None,
+                            school: 0,
+                        }),
+                        harmful: Some(true),
+                        ..info()
+                    },
+                ),
+                format!("SPELL_DISPEL,{SRC},{DST},133,\"Fireball\",0x4,1,nil,0,DEBUFF"),
+            ),
+            (
+                with(
+                    CombatLogEvent::SpellAuraAppliedDose,
+                    Some(fireball()),
+                    CombatLogInfo {
+                        harmful: Some(false),
+                        dose: Some(3),
+                        ..info()
+                    },
+                ),
+                format!("SPELL_AURA_APPLIED_DOSE,{SRC},{DST},133,\"Fireball\",0x4,BUFF,3"),
+            ),
+            (
+                with(
+                    CombatLogEvent::SpellCastFailed,
+                    Some(fireball()),
+                    CombatLogInfo {
+                        fail_reason: Some(r#"Say "no" \ now"#.into()),
+                        ..info()
+                    },
+                ),
+                format!(
+                    r#"SPELL_CAST_FAILED,{SRC},{DST},133,"Fireball",0x4,"Say \"no\" \\ now""#
+                ),
+            ),
+            (
+                with(
+                    CombatLogEvent::SpellExtraAttacks,
+                    Some(fireball()),
+                    CombatLogInfo {
+                        amount: Some(2),
+                        ..info()
+                    },
+                ),
+                format!("SPELL_EXTRA_ATTACKS,{SRC},{DST},133,\"Fireball\",0x4,2"),
+            ),
+            (
+                with(
+                    CombatLogEvent::EnvironmentalDamage,
+                    None,
+                    CombatLogInfo {
+                        environmental: Some(2),
+                        damage: Some(Damage {
+                            amount: 90,
+                            school: 1,
+                            ..Damage::default()
+                        }),
+                        ..info()
+                    },
+                ),
+                format!("ENVIRONMENTAL_DAMAGE,{SRC},{DST},FALLING,90,0,1,0,0,0,nil,nil,nil"),
+            ),
+            (
+                with(
+                    CombatLogEvent::EnchantApplied,
+                    Some(fireball()),
+                    CombatLogInfo {
+                        enchant: Some("Sharpened".into()),
+                        item: Some(CombatLogItem { id: 25, name: None }),
+                        ..info()
+                    },
+                ),
+                format!(
+                    "ENCHANT_APPLIED,{SRC},{DST},133,\"Fireball\",0x4,\"Sharpened\",25,\"UNKNOWNOBJECT\""
+                ),
+            ),
+        ];
+        for (got, want) in cases {
+            assert_eq!(got, want);
+        }
+    }
+
+    /// No unit packs a bare nil name; an unresolved one the unknown text; an empty one quotes.
+    #[test]
+    fn the_units_pack_their_guid_name_and_hex_flags() {
+        let line = CombatLogEntry {
+            event: CombatLogEvent::UnitDied,
+            source: CombatLogUnit::none(),
+            dest: CombatLogUnit {
+                guid: MOB_GUID,
+                name: None,
+                flags: 0,
+            },
+            info: CombatLogInfo::default(),
+            ..hit(0, 0)
+        }
+        .pack_text("Unknown");
+        assert_eq!(
+            line,
+            "UNIT_DIED,0x0000000000000000,nil,0x80000000,0xF1300000060C281E,\"Unknown\",0x0"
+        );
+        let empty = CombatLogEntry {
+            info: CombatLogInfo::default(),
+            dest: unit(MOB_GUID, "", MOB),
+            event: CombatLogEvent::PartyKill,
+            ..hit(0, 0)
+        }
+        .pack_text("Unknown");
+        assert!(empty.ends_with(",0xF1300000060C281E,\"\",0xa48"), "{empty}");
+    }
+
+    /// The file line comes back only while `LoggingCombat` is on, for every entry, filtered or not
+    /// (`0x74f910`).
+    #[test]
+    fn a_pushed_entry_packs_while_combat_logging_is_on() {
+        let mut s = script();
+        assert_eq!(s.push_combat_log(hit(1_000, 5)), None);
+        s.run("LoggingCombat(1) CombatLogAddFilter('SPELL_DAMAGE', nil, nil)")
+            .unwrap();
+        assert_eq!(
+            s.push_combat_log(hit(2_000, 6))
+                .map(|b| String::from_utf8(b).unwrap())
+                .as_deref(),
+            Some(
+                "SWING_DAMAGE,0x00000000000003EE,\"Claude\",0x511,0xF1300000060C281E,\
+                 \"Kobold Vermin\",0xa48,6,0,1,0,0,0,nil,nil,nil"
+            )
+        );
+        s.run("LoggingCombat(0)").unwrap();
+        assert_eq!(s.push_combat_log(hit(3_000, 7)), None);
+    }
+
+    /// `CombatTextSetActiveUnit` stores the token's guid now, 0 before any call and for a token
+    /// naming nobody; the store outlives the VM, and a new load's call overwrites it.
+    #[test]
+    fn the_combat_text_unit_is_the_named_tokens_guid() {
+        let mut s = script();
+        assert_eq!(s.combat_text_unit(), 0, "0 until the addon names one");
+        let guids = crate::script::UnitGuids {
+            player: ME_GUID,
+            vehicle: MOB_GUID,
+            ..Default::default()
+        };
+        s.s.set_unit_guids(&guids);
+        s.run("CombatTextSetActiveUnit('player')").unwrap();
+        assert_eq!(s.combat_text_unit(), ME_GUID);
+        s.run("CombatTextSetActiveUnit('vehicle')").unwrap();
+        assert_eq!(s.combat_text_unit(), MOB_GUID);
+        let mut reloaded = script();
+        reloaded.view.combat_log = std::mem::take(&mut s.view.combat_log);
+        assert_eq!(reloaded.combat_text_unit(), MOB_GUID, "a reload keeps it");
+        reloaded.s.set_unit_guids(&guids);
+        reloaded.run("CombatTextSetActiveUnit('player')").unwrap();
+        assert_eq!(
+            reloaded.combat_text_unit(),
+            ME_GUID,
+            "the new load's call stands"
+        );
+        reloaded.run("CombatTextSetActiveUnit('party1')").unwrap();
+        assert_eq!(reloaded.combat_text_unit(), 0);
+        reloaded
+            .run("CombatTextSetActiveUnit('player') CombatTextSetActiveUnit()")
+            .unwrap();
+        assert_eq!(reloaded.combat_text_unit(), 0);
+    }
+
+    /// An entry waiting on a name holds the walks: the count stops at it (`0x74faa9`), the seeks
+    /// stop short of the pending entry (`0x74fb50`, `0x74fb83`, `0x74fc82`); a clear's entries go
+    /// to the free list, which the next allocations take before any recycle (`0x751120`,
+    /// `0x750400`).
+    #[test]
+    fn a_waiting_entry_holds_the_walks_and_a_clear_frees_its_entries() {
+        let mut s = script();
+        s.push_combat_log(hit(6_000, 10));
+        let log = &mut s.view.combat_log;
+        let (held, head) = log.link(hit(6_100, 11), 2);
+        assert!(head, "nothing pending ahead");
+        log.link(hit(6_200, 12), 0);
+        let amount = "return select(9, CombatLogGetCurrentEntry())";
+        assert_eq!(
+            s.eval::<i64>("return CombatLogGetNumEntries(1)").unwrap(),
+            1
+        );
+        s.run("CombatLogSetCurrentEntry(0, 1)").unwrap();
+        assert_eq!(s.eval::<i64>(amount).unwrap(), 10, "the newest sent");
+        assert_eq!(
+            s.eval::<Option<f64>>("return CombatLogAdvanceEntry(1, 1)")
+                .unwrap(),
+            None,
+            "forward stops at the pending entry"
+        );
+        let log = &mut s.view.combat_log;
+        assert!(log.name_landed(held, 2));
+        assert!(log.advance_pending(), "the next one is ready");
+        assert!(!log.advance_pending(), "past the last");
+        assert_eq!(
+            s.eval::<i64>("return CombatLogGetNumEntries(1)").unwrap(),
+            3
+        );
+        s.run("CombatLogClearEntries()").unwrap();
+        let log = &mut s.view.combat_log;
+        for t in [100_000, 100_100, 100_200] {
+            assert_eq!(log.allocate(t, 0), None, "a free entry, no recycle");
+            log.link(hit(t, 1), 0);
+            log.advance_pending();
+        }
+        assert!(log.allocate(100_300, 0).is_some(), "then the oldest");
     }
 
     #[test]

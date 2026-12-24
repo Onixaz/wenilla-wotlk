@@ -3,7 +3,7 @@
 //!
 //! Each addon is surveyed in a fresh [`UiScript`] seated with the whole in-game interface (the
 //! stock FrameXML off the player's chain plus the files still ours), so one addon's failure cannot
-//! be charged to another. The 1.12 client loads every addon into one Lua state, so a library
+//! be charged to another. 12340 loads every addon into its one Lua state (`0x81acc9`), so a library
 //! embedded in any addon is global to those after it; here it is not, and an addon relying on a
 //! sibling's copy fails. Every count is therefore a floor
 //! ([`dependency_tests::a_sibling_addons_embedded_library_is_invisible`]).
@@ -1050,8 +1050,25 @@ fn seat_a_session(script: &mut UiScript) {
     );
     // What this run's device offers, as the app seeds it at each VM's load.
     script.set_video_caps(crate::video::video_caps());
+    // `GetTime()` reads the OS clock live, as the app's VM does: QuestHelper's timesliced
+    // coroutines yield only when it passes their slice's deadline (`timeslice.lua:48`), so on a
+    // clock held between ticks its routing loop never returns.
+    script.set_live_clock(true);
     script.set_realm_name("Harness");
-    // The bind point: the server sends `SMSG_BINDPOINTUPDATE` at login, before any addon runs.
+    // `GetSpellInfo(id)` answers off the spell DBC from the UI load on, as the live client seeds it
+    // ([`crate::ui_spell_info::seed_spell_info_for_vm`]): Bartender4's stance table and
+    // QuestHelper's gather table index by it at file scope.
+    if let Some(spells) = installed_spells() {
+        script.set_spell_info_source(crate::ui_spell_info::installed_spell_source(spells));
+    }
+    // The world map catalog, from load as the live client seeds it
+    // ([`crate::ui_world_map::seed_world_map_catalog`]): Astrolabe sizes every zone off
+    // `GetMapContinents`/`GetMapZones` and QuestHelper asserts on the answer.
+    if let Some(catalog) = installed_world_map_catalog() {
+        script.set_world_map_catalog(catalog);
+    }
+    // The bind point: the server sends `SMSG_BINDPOINTUPDATE` at login, before any addon runs; outside the tests, no area row reads the `HOME_INN` text.
+    #[cfg(test)]
     script.set_bind_location("Stormwind City");
     script.set_unit(
         "player",
@@ -1088,19 +1105,25 @@ fn seat_a_session(script: &mut UiScript) {
     // there is content (a buff bar, a target frame, cooldown text) is separated from one that
     // failed.
     // The player's guid, which a token resolves to before its aura list is read.
-    script.set_unit_guids(&benilla_ui::script::UnitGuids {
-        player: 1,
-        ..Default::default()
-    });
-    script.set_player_auras(vec![benilla_ui::script::AuraState {
-        spell_id: 1243,
-        name: Some("Power Word: Fortitude".into()),
-        icon: Some("Interface\\Icons\\Spell_Holy_WordFortitude".into()),
-        count: 1,
-        helpful: true,
-        cancelable: true,
-        ..Default::default()
-    }]);
+    crate::dev::set_fixture_units(
+        script,
+        benilla_ui::script::UnitGuids {
+            player: 1,
+            ..Default::default()
+        },
+    );
+    crate::dev::set_fixture_player_auras(
+        script,
+        vec![benilla_ui::script::AuraState {
+            spell_id: 1243,
+            name: Some("Power Word: Fortitude".into()),
+            icon: Some("Interface\\Icons\\Spell_Holy_WordFortitude".into()),
+            count: 1,
+            helpful: true,
+            cancelable: true,
+            ..Default::default()
+        }],
+    );
     script.set_unit(
         "target",
         Some(benilla_ui::script::UnitState {
@@ -1117,7 +1140,8 @@ fn seat_a_session(script: &mut UiScript) {
             ..Default::default()
         }),
     );
-    script.set_action(
+    crate::dev::set_fixture_action(
+        script,
         1,
         Some(benilla_ui::script::ActionSlot {
             texture: Some("Interface\\Icons\\Ability_SteelMelee".into()),
@@ -1129,7 +1153,8 @@ fn seat_a_session(script: &mut UiScript) {
             pet_spell: None,
         }),
     );
-    script.set_action_state(
+    crate::dev::set_fixture_action_state(
+        script,
         1,
         Some(benilla_ui::script::ActionState {
             usable: true,
@@ -1141,9 +1166,8 @@ fn seat_a_session(script: &mut UiScript) {
     );
     // A spellbook (seated below) and a quest log. An empty book fails `TheoryCraftEngine.lua:306`
     // (`for i=1, numSpells` off `GetSpellTabInfo(1)`); two tabs, four spells, `Attack` in slot 1.
-    // The quest log is a zone header row (`isHeader`), an in-progress quest with one objective done
-    // and one not, and a complete one (`complete = 1`); failed (-1) and timed quests are not
-    // seated.
+    // The quest log is a zone header row (`isHeader`), an in-progress quest and a complete one
+    // (`complete = 1`); failed (-1) and timed quests are not seated.
     {
         use benilla_ui::script::{QuestLogEntryView, QuestLogObjectiveView, QuestLogState};
         let objective = |text: &str, cur: u32, req: u32| QuestLogObjectiveView {
@@ -1160,26 +1184,33 @@ fn seat_a_session(script: &mut UiScript) {
             is_header: true,
             ..Default::default()
         };
+        // Quest ids are the real quests' (an addon looks each up in a database of its own):
+        // Kobold Camp Cleanup (7) names one kill count, Kobold Candles (60) one item count.
         let in_progress = QuestLogEntryView {
-            quest_id: 62,
-            title: "The Fargodeep Mine".into(),
-            level: 10,
-            objectives: vec![
-                objective("Kobold Miner slain: 8/12", 8, 12),
-                objective("Kobold Vermin slain: 6/6", 6, 6),
-            ],
+            quest_id: 7,
+            title: "Kobold Camp Cleanup".into(),
+            level: 2,
+            objectives: vec![objective("Kobold Vermin slain: 6/10", 6, 10)],
             ..Default::default()
         };
+        // Complete: its item count stays on the log, met (`finished`).
         let done = QuestLogEntryView {
-            quest_id: 176,
+            quest_id: 60,
             title: "Kobold Candles".into(),
-            level: 8,
+            level: 6,
             complete: 1,
+            objectives: vec![QuestLogObjectiveView {
+                text: "Large Candle: 8/8".into(),
+                kind: "item".into(),
+                finished: true,
+                intermediate: false,
+                cur: 8,
+                req: 8,
+            }],
             ..Default::default()
         };
-        script.set_quest_log(QuestLogState {
+        script.seed_quest_log(QuestLogState {
             entries: vec![header, in_progress, done],
-            num_quests: 2,
             daily_completed: 0,
         });
     }
@@ -1213,29 +1244,32 @@ fn seat_a_session(script: &mut UiScript) {
             }),
         );
     }
-    script.set_spellbook(benilla_ui::script::SpellBookState {
-        tabs: vec![
-            benilla_ui::script::SpellTabView {
-                name: "General".into(),
-                texture: Some("Interface\\Icons\\INV_Misc_QuestionMark".into()),
-                offset: 0,
-                num_spells: 2,
-            },
-            benilla_ui::script::SpellTabView {
-                name: "Arms".into(),
-                texture: Some("Interface\\Icons\\Ability_Rogue_Eviscerate".into()),
-                offset: 2,
-                num_spells: 2,
-            },
-        ],
-        slots: vec![
-            spell_slot(6603, "Attack", None),
-            spell_slot(78, "Heroic Strike", Some("Rank 1")),
-            spell_slot(100, "Charge", Some("Rank 1")),
-            spell_slot(772, "Rend", Some("Rank 1")),
-        ],
-        ..Default::default()
-    });
+    crate::dev::set_fixture_spellbook(
+        script,
+        benilla_ui::script::SpellBookState {
+            tabs: vec![
+                benilla_ui::script::SpellTabView {
+                    name: "General".into(),
+                    texture: Some("Interface\\Icons\\INV_Misc_QuestionMark".into()),
+                    offset: 0,
+                    num_spells: 2,
+                },
+                benilla_ui::script::SpellTabView {
+                    name: "Arms".into(),
+                    texture: Some("Interface\\Icons\\Ability_Rogue_Eviscerate".into()),
+                    offset: 2,
+                    num_spells: 2,
+                },
+            ],
+            slots: vec![
+                spell_slot(6603, "Attack", None),
+                spell_slot(78, "Heroic Strike", Some("Rank 1")),
+                spell_slot(100, "Charge", Some("Rank 1")),
+                spell_slot(772, "Rend", Some("Rank 1")),
+            ],
+            ..Default::default()
+        },
+    );
 
     // ── The login-scoped catalogues ──
     //
@@ -1246,18 +1280,45 @@ fn seat_a_session(script: &mut UiScript) {
     // browse menu's order) is read at file scope, as by `Auctioneer`'s `AucCore.lua:105`.
     script.note_addon_info_reply(&[]);
     script.set_auction_item_classes(auction_item_classes());
+    // No talent state: the talent tabs build at the world entry (`0x528235`), after the addons
+    // load, so a file-scope talent read answers the placeholder (`0x5c7c49`).
+}
 
-    // The talent tree (`Talent.dbc` x `TalentTab.dbc`), read by position at file scope
-    // (`KTM_Data.lua:376`). Zero ranks and the full pool, a fresh 60 (51 points, `level - 9`), so a
-    // rank is a number rather than nil.
-    if let Some(state) = talent_snapshot() {
-        script.set_talents(state);
-    }
+/// The spell tables, read once off the player's chain by the loader the live client uses; `None`
+/// with no install.
+pub(crate) fn installed_spells() -> Option<crate::ui_action::Spells> {
+    use std::sync::OnceLock;
+    static SPELLS: OnceLock<Option<crate::ui_action::Spells>> = OnceLock::new();
+    SPELLS
+        .get_or_init(|| {
+            let data = benilla_formats::wow_data()?;
+            let mut chain = benilla_formats::open_chain(&data).ok()?;
+            crate::ui_action::Spells::load(&mut chain).ok()
+        })
+        .clone()
+}
+
+/// The world map catalog, built once off the player's chain by the builder the live client uses;
+/// `None` with no install.
+pub(crate) fn installed_world_map_catalog() -> Option<benilla_ui::script::WorldMapCatalog> {
+    use std::sync::OnceLock;
+    static CATALOG: OnceLock<Option<benilla_ui::script::WorldMapCatalog>> = OnceLock::new();
+    CATALOG
+        .get_or_init(|| {
+            let data = benilla_formats::wow_data()?;
+            let mut chain = benilla_formats::open_chain(&data).ok()?;
+            let areas = benilla_formats::load_area_table_catalog(&mut chain).ok()?;
+            let maps =
+                benilla_assets::MapCatalogRes(benilla_formats::load_map_catalog(&mut chain).ok()?);
+            let pois = benilla_formats::load_area_poi_catalog(&mut chain).ok();
+            crate::ui_world_map::build_catalog(&mut chain, &areas, &maps, pois.as_ref())
+        })
+        .clone()
 }
 
 /// The auction browse tree, read once off the player's chain by the builder the live client
 /// uses (`ui_auction::categories`); empty with no install.
-fn auction_item_classes() -> Vec<benilla_ui::script::AuctionCategory> {
+pub(crate) fn auction_item_classes() -> Vec<benilla_ui::script::AuctionCategory> {
     use std::sync::OnceLock;
     static TREE: OnceLock<Vec<benilla_ui::script::AuctionCategory>> = OnceLock::new();
     TREE.get_or_init(|| {
@@ -1278,39 +1339,6 @@ fn auction_item_classes() -> Vec<benilla_ui::script::AuctionCategory> {
     .clone()
 }
 
-/// The seated character's talent pages, built by the live client's `build_pages`. The DBCs are read
-/// once per process. `None` with no install.
-fn talent_snapshot() -> Option<benilla_ui::script::TalentUiState> {
-    use std::sync::OnceLock;
-    #[allow(clippy::type_complexity)]
-    static DBCS: OnceLock<
-        Option<(
-            benilla_formats::TalentCatalog,
-            benilla_formats::SpellCatalog,
-        )>,
-    > = OnceLock::new();
-    let (talents, spells) = DBCS
-        .get_or_init(|| {
-            let data = benilla_formats::wow_data()?;
-            let mut chain = benilla_formats::open_chain(&data).ok()?;
-            let talents = benilla_formats::load_talent_catalog(&mut chain).ok()?;
-            let spells = benilla_formats::load_spell_catalog(&mut chain).ok()?;
-            Some((talents, spells))
-        })
-        .as_ref()?;
-    // Human (`ChrRaces.dbc` 1) warrior (`ChrClasses.dbc` 1), the character `seat_a_session` seats,
-    // in one group with nothing learned.
-    Some(crate::ui_talent::build_pages(
-        talents,
-        &BTreeSet::new(),
-        spells,
-        1,
-        1,
-        (51, 0),
-        &crate::ui_talent::PlayerTalentGroups::fresh(51),
-    ))
-}
-
 /// One seated equipment slot, at full durability.
 fn equip_slot(item_id: u32, name: &str) -> benilla_ui::script::InvSlotView {
     benilla_ui::script::InvSlotView {
@@ -1321,7 +1349,9 @@ fn equip_slot(item_id: u32, name: &str) -> benilla_ui::script::InvSlotView {
         name: Some(name.to_string()),
         // Full durability: a worn item would light DurabilityFrame.
         durability: Some((100, 100)),
-        link: Some(format!("|cff1eff00|Hitem:{item_id}:0:0:0|h[{name}]|h|r")),
+        link: Some(format!(
+            "|cff1eff00|Hitem:{item_id}:0:0:0:0:0:0:0:0|h[{name}]|h|r"
+        )),
         ..Default::default()
     }
 }
@@ -1333,7 +1363,9 @@ fn bag_slot(item_id: u32, name: &str, count: u32) -> benilla_ui::script::Contain
         count,
         quality: Some(1),
         item_id,
-        link: Some(format!("|cffffffff|Hitem:{item_id}:0:0:0|h[{name}]|h|r")),
+        link: Some(format!(
+            "|cffffffff|Hitem:{item_id}:0:0:0:0:0:0:0:0|h[{name}]|h|r"
+        )),
         ..Default::default()
     }
 }
@@ -1391,6 +1423,7 @@ struct FileLoad {
 fn load_addon_files(script: &UiScript, root: &Path, name: &str, toc: &Toc) -> FileLoad {
     let provider = |req: &str| -> Option<Vec<u8>> { read_under(root, req) };
     let base = addon_base(name);
+    let addon_table = script.lua().create_table().expect("addon private table");
     let mut errors = Vec::new();
     let mut absent = AbsentFiles::default();
     let mut raised = false;
@@ -1412,11 +1445,15 @@ fn load_addon_files(script: &UiScript, root: &Path, name: &str, toc: &Toc) -> Fi
             continue;
         };
         if is_lua(file) {
-            // Named as the 1.12 client names it (`@Interface\AddOns\<Folder>\<File>`, from the
+            // Named as the reference names it (`@Interface\AddOns\<Folder>\<File>`, from the
             // resolved path, as the loader names `<Script file=>`): the FuBar family parses
             // tracebacks for its own folder.
-            if let Err(e) = script.run_chunk_named(&bytes, &format!("@{}", path.replace('/', "\\")))
-            {
+            if let Err(e) = script.run_chunk_named_with_addon(
+                &bytes,
+                &format!("@{}", path.replace('/', "\\")),
+                name,
+                &addon_table,
+            ) {
                 errors.push(format!("{file}: {e}"));
                 raised = true;
             }
@@ -1424,7 +1461,14 @@ fn load_addon_files(script: &UiScript, root: &Path, name: &str, toc: &Toc) -> Fi
         }
         match benilla_ui::framexml::parse(&benilla_ui::source::decode(&bytes)) {
             Ok(doc) => {
-                let report = benilla_ui::loader::load_in(script, &doc, &path, &provider);
+                let report = benilla_ui::loader::load_in_addon(
+                    script,
+                    &doc,
+                    &path,
+                    &provider,
+                    name,
+                    &addon_table,
+                );
                 // Retained with the file prefix, so the `warnings` column sees them.
                 for w in report.warnings {
                     script.report_warning(&format!("{file}: {w}"));
@@ -3152,7 +3196,7 @@ mod dependency_tests {
 
     /// A library another addon embeds is invisible here, the price of one VM per addon: an addon
     /// leaning on a sibling's copy (`FuBar_CustomMenuFu` calls `AceLibrary("Tablet-2.0")`) fails
-    /// here and works on the 1.12 client, which shares one Lua state.
+    /// here and works on 12340, which shares one Lua state (`0x81acc9`).
     #[test]
     fn a_sibling_addons_embedded_library_is_invisible() {
         let tmp =
@@ -3371,11 +3415,11 @@ mod dependency_tests {
     ///
     /// | the call | what must happen |
     /// |---|---|
-    /// | `smf:SetInsertMode()`, a ScrollingMessageFrame local | a row: this kind lacks it |
-    /// | `mf:SetInsertMode()`, a MessageFrame local | no row: the control |
+    /// | `bar:SetValueStep()`, a StatusBar local | a row: this kind lacks it |
+    /// | `sl:SetValueStep()`, a Slider local | no row: the control |
     /// | `UIParent:AddMessage()` | a row via the published name: a plain Frame |
     /// | `UIErrorsFrame:AddMessage()` | no row: ours is a `<MessageFrame>` |
-    /// | `self:SetInsertMode()` | an ambiguous row: `self` is untyped |
+    /// | `self:SetValueStep()` | an ambiguous row: `self` is untyped |
     ///
     /// `ghost` is typed only inside a `--` comment and `faker` only inside a string, both as
     /// `Button`, so a leaking stripper would mint an otherwise impossible `Button:AddMessage` row.
@@ -3392,16 +3436,16 @@ mod dependency_tests {
         // Never executed: the scan is static, and an unrun body keeps `loaded` clean.
         std::fs::write(
             dir.join("a.lua"),
-            "local smf = CreateFrame(\"ScrollingMessageFrame\")\n\
-             local mf = CreateFrame(\"MessageFrame\")\n\
+            "local bar = CreateFrame(\"StatusBar\")\n\
+             local sl = CreateFrame(\"Slider\")\n\
              -- local ghost = CreateFrame(\"Button\")\n\
              local faker = \"CreateFrame('Button')\"\n\
              function PerKind_Never(self)\n\
-             smf:SetInsertMode(\"TOP\")\n\
-             mf:SetInsertMode(\"TOP\")\n\
+             bar:SetValueStep(1)\n\
+             sl:SetValueStep(1)\n\
              UIParent:AddMessage(\"x\")\n\
              UIErrorsFrame:AddMessage(\"x\")\n\
-             self:SetInsertMode(\"TOP\")\n\
+             self:SetValueStep(1)\n\
              ghost:AddMessage(\"x\")\n\
              faker:AddMessage(\"x\")\n\
              end\n",
@@ -3421,7 +3465,7 @@ mod dependency_tests {
             r.kind_missing_methods,
             vec![
                 "Frame:AddMessage (on MessageFrame, ScrollingMessageFrame)".to_string(),
-                "ScrollingMessageFrame:SetInsertMode (on MessageFrame)".to_string(),
+                "StatusBar:SetValueStep (on Slider)".to_string(),
             ],
             "the typed call sites, and only the ones whose kind cannot answer — no Button row, so \
              neither the comment nor the string literal was read as code"
@@ -3431,7 +3475,7 @@ mod dependency_tests {
             r.ambiguous_methods,
             vec![
                 "AddMessage (only on MessageFrame, ScrollingMessageFrame)".to_string(),
-                "SetInsertMode (only on MessageFrame)".to_string(),
+                "SetValueStep (only on Slider)".to_string(),
             ],
             "an untypable receiver is a stated unknown, never a silent pass"
         );
@@ -3443,10 +3487,7 @@ mod dependency_tests {
                     "Frame:AddMessage (on MessageFrame, ScrollingMessageFrame)".to_string(),
                     1
                 ),
-                (
-                    "ScrollingMessageFrame:SetInsertMode (on MessageFrame)".to_string(),
-                    1
-                ),
+                ("StatusBar:SetValueStep (on Slider)".to_string(), 1),
             ]
         );
 
@@ -3593,15 +3634,17 @@ mod dependency_tests {
                 .unwrap(),
             1
         );
-        // A leaderboard walk sees one finished objective and one not.
+        // A leaderboard walk sees the in-progress quest's count outstanding and the complete
+        // quest's met.
         s.run("SelectQuestLogEntry(2)").unwrap();
         assert_eq!(
             s.eval::<i64>("return GetNumQuestLeaderBoards()").unwrap(),
-            2
+            1
         );
         assert_eq!(
             s.eval::<(bool, bool)>(
-                "local _,_,f1 = GetQuestLogLeaderBoard(1)                  local _,_,f2 = GetQuestLogLeaderBoard(2) return f1, f2"
+                "local _,_,f1 = GetQuestLogLeaderBoard(1) \
+                 local _,_,f2 = GetQuestLogLeaderBoard(1, 3) return f1, f2"
             )
             .unwrap(),
             (false, true),
@@ -3703,17 +3746,17 @@ mod dependency_tests {
         let wants = Wants {
             missing_globals: Vec::new(),
             missing_tables: Vec::new(),
-            wanted_methods: wanted(&["SetWidth", "SetInsertMode"]),
+            wanted_methods: wanted(&["SetWidth", "SetValueStep"]),
             tested_methods: BTreeSet::new(),
             kind_calls: [("Frame".to_string(), "SetWidth".to_string())]
                 .into_iter()
                 .collect(),
             global_calls: BTreeSet::new(),
-            loose_methods: wanted(&["SetInsertMode"]),
+            loose_methods: wanted(&["SetValueStep"]),
         };
         let (missing, ambiguous) = per_kind_rows(
             &script,
-            &widget_method_kinds(&script, &wanted(&["SetWidth", "SetInsertMode"])),
+            &widget_method_kinds(&script, &wanted(&["SetWidth", "SetValueStep"])),
             &wants,
         );
         assert!(
@@ -3722,7 +3765,7 @@ mod dependency_tests {
         );
         assert_eq!(
             ambiguous,
-            vec!["SetInsertMode (only on MessageFrame)".to_string()],
+            vec!["SetValueStep (only on Slider)".to_string()],
             "...and the untypable one is reported as conditional, with the kind named"
         );
 
@@ -3740,12 +3783,12 @@ mod dependency_tests {
     }
 
     /// A method on a sibling kind is invisible to the any-kind table and found per kind:
-    /// `SetInsertMode` is a MessageFrame binding only, so a ScrollingMessageFrame call to it is a
-    /// row, and the same call on a MessageFrame is none.
+    /// `SetValueStep` is a Slider binding only, so a StatusBar call to it is a row, and the same
+    /// call on a Slider is none.
     #[test]
     fn a_method_on_a_sibling_kind_is_invisible_to_any_and_found_per_kind() {
         let script = seated_vm();
-        let want = wanted(&["SetInsertMode"]);
+        let want = wanted(&["SetValueStep"]);
         let oracle = widget_method_kinds(&script, &want);
         assert!(
             unresolved_from(&oracle, &want).is_empty(),
@@ -3762,7 +3805,7 @@ mod dependency_tests {
                     missing_tables: Vec::new(),
                     wanted_methods: want.clone(),
                     tested_methods: BTreeSet::new(),
-                    kind_calls: [(kind.to_string(), "SetInsertMode".to_string())]
+                    kind_calls: [(kind.to_string(), "SetValueStep".to_string())]
                         .into_iter()
                         .collect(),
                     global_calls: BTreeSet::new(),
@@ -3772,13 +3815,13 @@ mod dependency_tests {
             .0
         };
         assert_eq!(
-            called_on("ScrollingMessageFrame"),
-            vec!["ScrollingMessageFrame:SetInsertMode (on MessageFrame)".to_string()],
+            called_on("StatusBar"),
+            vec!["StatusBar:SetValueStep (on Slider)".to_string()],
             "a missing verb's row names the sibling that DOES answer it, because \
              `wire the kind` and `write the verb` are different jobs"
         );
         assert!(
-            called_on("MessageFrame").is_empty(),
+            called_on("Slider").is_empty(),
             "...and the kind that answers it produces nothing — the pass is not just over-reporting"
         );
     }
@@ -3807,8 +3850,9 @@ mod dependency_tests {
 
     /// The seated session answers the login-scoped catalogues at file scope: `Auctioneer`
     /// subscripts `classes[10]` (`AucCore.lua:106`) and `KLHThreatMeter` negates a talent rank
-    /// (`KTM_My.lua:721`). The contents come off the player's DBCs, so the reads are asserted, not
-    /// the data.
+    /// (`KTM_My.lua:721`), which before the world entry builds the tabs (`0x528235`) is the
+    /// placeholder's 0 (`0x5c7c49`). The contents come off the player's DBCs, so the reads are
+    /// asserted, not the data.
     #[test]
     fn the_seated_session_answers_the_login_scoped_catalogues() {
         if benilla_formats::wow_data().is_none() {
@@ -3839,11 +3883,10 @@ mod dependency_tests {
             Some(0),
             "a talent read by POSITION answers a number — nil is what the corpus was getting"
         );
-        assert!(
-            script
-                .eval::<bool>("return GetNumTalentTabs() == 3 and GetNumTalents(1) > 0")
-                .unwrap_or(false),
-            "the seated warrior has his three pages"
+        assert_eq!(
+            script.eval::<i64>("return GetNumTalentTabs()").ok(),
+            Some(0),
+            "no tabs before the world entry"
         );
     }
 

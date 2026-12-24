@@ -113,7 +113,7 @@ fn delete_item_confirm_shows_the_real_strings_and_yes_deletes() {
         "Yes hides the popup"
     );
     assert!(s.cursor_item().is_none(), "DeleteCursorItem cleared it");
-    assert_eq!(s.take_container_destroys(), vec![(0, 1, 0)]);
+    assert_eq!(s.waiting_destroys(), vec![(0, 1, 0)]);
     assert!(s.errors().is_empty(), "script errors: {:?}", s.errors());
 }
 
@@ -141,7 +141,7 @@ fn delete_item_confirm_no_clears_without_destroying() {
         "No hides the popup"
     );
     assert!(s.cursor_item().is_none(), "ClearCursor cleared it");
-    assert!(s.take_container_destroys().is_empty(), "No never destroys");
+    assert!(s.waiting_destroys().is_empty(), "No never destroys");
     // `ITEM_LOCK_CHANGED(0, 1)` fires from the pending queue at the next tick, and the backpack's
     // `ContainerFrame_UpdateLockedItem` repaints the one slot.
     s.tick(0.01);
@@ -305,7 +305,7 @@ fn typing_the_confirm_word_enables_okay_and_untyping_it_disables_again() {
         "OKAY hides the popup"
     );
     assert!(s.cursor_item().is_none(), "DeleteCursorItem cleared it");
-    assert_eq!(s.take_container_destroys(), vec![(0, 1, 0)]);
+    assert_eq!(s.waiting_destroys(), vec![(0, 1, 0)]);
     assert!(s.errors().is_empty(), "script errors: {:?}", s.errors());
 }
 
@@ -323,7 +323,7 @@ fn enter_in_the_box_destroys_only_once_okay_is_enabled() {
         "Enter with OKAY disabled is inert — the dialog stays up"
     );
     assert!(s.cursor_item().is_some(), "and the item is still held");
-    assert!(s.take_container_destroys().is_empty());
+    assert!(s.waiting_destroys().is_empty());
 
     s.run(r#"StaticPopup1EditBox:SetText("DELETE")"#).unwrap();
     s.tick(0.0); // the write only marks the box; the drain enables OKAY
@@ -333,7 +333,7 @@ fn enter_in_the_box_destroys_only_once_okay_is_enabled() {
         "Enter with OKAY enabled destroys and hides"
     );
     assert!(s.cursor_item().is_none());
-    assert_eq!(s.take_container_destroys(), vec![(0, 1, 0)]);
+    assert_eq!(s.waiting_destroys(), vec![(0, 1, 0)]);
     assert!(s.errors().is_empty(), "script errors: {:?}", s.errors());
 }
 
@@ -348,7 +348,7 @@ fn no_on_the_typed_confirm_clears_and_leaves_the_box_empty_for_next_time() {
     s.run("StaticPopup_OnClick(StaticPopup1, 2)").unwrap();
     assert!(!s.eval::<bool>("return StaticPopup1:IsVisible()").unwrap());
     assert!(s.cursor_item().is_none(), "ClearCursor cleared it");
-    assert!(s.take_container_destroys().is_empty(), "No never destroys");
+    assert!(s.waiting_destroys().is_empty(), "No never destroys");
     assert_eq!(
         s.eval::<String>("return StaticPopup1EditBox:GetText()")
             .unwrap(),
@@ -391,7 +391,7 @@ fn escape_in_the_typed_confirms_box_closes_it_and_clears_the_cursor() {
         "the dialog hides"
     );
     assert!(s.cursor_item().is_none(), "and the cursor is cleared");
-    assert!(s.take_container_destroys().is_empty(), "ESC never destroys");
+    assert!(s.waiting_destroys().is_empty(), "ESC never destroys");
     assert!(s.errors().is_empty(), "script errors: {:?}", s.errors());
 }
 
@@ -484,7 +484,7 @@ fn prompts(world: &mut World) -> i64 {
     s.eval::<i64>("return heard").unwrap()
 }
 
-/// How a press's click settles at the release, by `feed_ui_input`'s claim and the click test.
+/// How a press's click settles at the release, by the input pass's UI claim and the click test.
 #[derive(Clone, Copy)]
 enum Settled {
     /// The press was not claimed: the select's click.
@@ -546,11 +546,6 @@ fn the_press_pick_decides_the_prompt_on_every_leg() {
         distance: 10.0,
         ..Hovered::default()
     };
-    let refused = Hovered {
-        refused: true,
-        distance: 10.0,
-        ..Hovered::default()
-    };
     let at = |hovered: Hovered, object: HoveredObject, occlusion: PickOcclusion| PressPick {
         hovered,
         object,
@@ -561,7 +556,6 @@ fn the_press_pick_decides_the_prompt_on_every_leg() {
     for (name, press, settled, expected) in [
         ("a unit", at(hover, none.1, terrain()), Click, 0),
         ("a corpse", at(corpse, none.1, terrain()), Click, 0),
-        ("a refused unit", at(refused, none.1, terrain()), Click, 0),
         (
             "a unit before a GameObject",
             at(hover, far_object, terrain()),
@@ -633,4 +627,39 @@ fn a_press_over_a_unit_and_a_release_over_nothing_raises_no_prompt() {
         .resource_mut::<Messages<WorldClick>>()
         .write(WorldClick);
     assert_eq!(prompts(&mut world), 0);
+}
+
+/// A terrain click goes to a pending location cast first (`0x52737a` -> `0x80c340`): the held item's prompt runs only with none waiting or one that wants an object (`0x80c3cd`, `0x52738e`).
+#[test]
+fn a_pending_location_cast_takes_the_terrain_click_before_the_held_item() {
+    const BLIZZARD: u32 = 10;
+    const OPENING: u32 = 3365;
+    let ground = PressPick {
+        occlusion: PickOcclusion {
+            distance: 20.0,
+            point: Some(Vec3::new(1.0, 2.0, 3.0)),
+            ..PickOcclusion::default()
+        },
+        ..PressPick::default()
+    };
+    for (name, word, expected) in [
+        ("a location cast waits", Some((BLIZZARD, 0x40)), 0),
+        ("no cast waits", None, 1),
+        (
+            "the waiting cast wants an object",
+            Some((OPENING, 0x4800)),
+            1,
+        ),
+    ] {
+        let mut world = clicking_world(ground);
+        let mut targeting = crate::spell::SpellTargeting::default();
+        if let Some((spell, word)) = word {
+            targeting.enter(spell, crate::spell::CastCommit::Spell, word);
+        }
+        world.insert_resource(targeting);
+        world
+            .resource_mut::<Messages<WorldDropClick>>()
+            .write(WorldDropClick);
+        assert_eq!(prompts(&mut world), expected, "{name}");
+    }
 }

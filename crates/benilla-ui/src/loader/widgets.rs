@@ -2,16 +2,22 @@ use mlua::{ObjectLike, Table};
 
 use crate::framexml::{self, Element};
 
-use super::{abs_dim, abs_value, children_named, color_of, tex_coords_of, Loader};
+use super::{abs_dim, abs_value, children_named, color_of, Loader};
 
 impl Loader<'_> {
     /// `<StatusBar>`: `minValue` with `maxValue` run the bound and the setter (`0x961800`), which
-    /// clamps a reversed pair; `drawLayer` is the bar texture's layer, ARTWORK by default.
+    /// clamps a reversed pair, and gate `defaultValue`; `drawLayer` is the bar texture's layer,
+    /// ARTWORK by default.
     pub(super) fn apply_statusbar(&mut self, el: &Element, wrapper: &Table, dbg: &str) {
         if !el.tag.eq_ignore_ascii_case("StatusBar") {
             return;
         }
         let parse = |attr: &str| el.attr(attr).and_then(|v| v.trim().parse::<f32>().ok());
+        // `defaultValue` is read only past a present, non-empty `minValue` and `maxValue`
+        // (`0x961f13`-`0x961f42` jump over it to `0x96203a`), a rejected range included.
+        let ranged = ["minValue", "maxValue"]
+            .iter()
+            .all(|a| el.attr(a).is_some_and(|v| !v.is_empty()));
         if let (Some(min), Some(max)) = (parse("minValue"), parse("maxValue")) {
             match crate::script::statusbar::range_error(f64::from(min), f64::from(max)) {
                 Some(message) => self.warn_once(dbg, format!("Frame {dbg}: {message}")),
@@ -29,31 +35,34 @@ impl Loader<'_> {
             self.call(wrapper, "SetOrientation", o.to_string(), dbg);
         }
         let layer = el.attr("drawLayer").map(str::to_string);
-        for bar in children_named(el, "BarTexture") {
-            let color = children_named(bar, "Color").next().map(color_of);
-            if let Some(file) = bar.attr("file") {
-                self.call(
-                    wrapper,
-                    "SetStatusBarTexture",
-                    (file.to_string(), layer.clone()),
-                    dbg,
-                );
-                // A `<Color>` beside `file=` is discarded, as on any texture; `<BarColor>` is the
-                // bar's tint.
-            } else if let Some(c) = color {
-                self.call(
-                    wrapper,
-                    "SetStatusBarTexture",
-                    (c[0], c[1], c[2], c[3]),
-                    dbg,
-                );
+        for raw in children_named(el, "BarTexture") {
+            let expanded = self.expand_region(raw);
+            let bar = &expanded;
+            // The bar texture goes through `0x815f40` → `0x485f40`: `nil` creates the slot
+            // unpainted on the bar's layer, then the shared texture visual load handles `file=`
+            // (with green fallback on failure), `<Color>`, `<TexCoords>`, tint and `alpha=`; a
+            // `<BarColor>`, read later, replaces the tint.
+            self.call(
+                wrapper,
+                "SetStatusBarTexture",
+                (mlua::Value::Nil, layer.clone()),
+                dbg,
+            );
+            if let Ok(Some(region)) =
+                wrapper.call_method::<Option<Table>>("GetStatusBarTexture", ())
+            {
+                self.bind_parent_key(bar, wrapper, &region);
+                if let Ok(rh) = crate::script::region::region_handle_of(self.lua(), &region) {
+                    self.apply_xml_texture_visuals(bar, rh, bar.name());
+                }
             }
         }
         for bc in children_named(el, "BarColor") {
             let c = color_of(bc);
             self.call(wrapper, "SetStatusBarColor", (c[0], c[1], c[2], c[3]), dbg);
         }
-        if let Some(v) = parse("defaultValue") {
+        // An empty `defaultValue` is skipped too (`0x962018`, `0x96201d`).
+        if let Some(v) = parse("defaultValue").filter(|_| ranged) {
             self.call(wrapper, "SetValue", v, dbg);
         }
     }
@@ -78,15 +87,12 @@ impl Loader<'_> {
                 // form (`UIPanelButtonUpTexture`); it expands like a `<Layers>` region.
                 let expanded = this.expand_region(raw);
                 let t = &expanded;
-                // The reference sends all four state textures through the `<Layers>` texture adder,
-                // so a `<Color>` is the region's own colour fill; the Lua setter has no colour
-                // form. `""` creates the slot unpainted.
-                let color = children_named(t, "Color").next().map(color_of);
+                // Each element is a fresh texture (`0x815f40` → `0x485f40`), and the set deletes
+                // the one an inherited level made, name and all (`0x96f920`): the pet buttons'
+                // `$parentNormalTexture2` leaves no `PetActionButton1NormalTexture`. `""` creates
+                // the fresh slot unpainted so the shared XML texture load runs `file=`, `<Color>`,
+                // `<TexCoords>`, `alphaMode`, `alpha=` and the missing-file green fallback.
                 let getter = method.replacen("Set", "Get", 1);
-                // Each element is a fresh texture (`LoadXML_Texture`, `0x815f40`), and the set
-                // deletes the one an inherited level made, name and all (`0x96f920`): the pet
-                // buttons' `$parentNormalTexture2` leaves no `PetActionButton1NormalTexture`. The
-                // path setter below builds the fresh slot region.
                 let old_name = match wrapper.call_method::<Option<Table>>(getter.as_str(), ()) {
                     Ok(Some(old)) => {
                         let name = old
@@ -98,18 +104,10 @@ impl Loader<'_> {
                     }
                     _ => None,
                 };
-                match t.attr("file") {
-                    Some(file) => this.call(wrapper, method, file.to_string(), dbg),
-                    None => this.call(wrapper, method, String::new(), dbg),
-                }
+                this.call(wrapper, method, String::new(), dbg);
                 if let Ok(region) = wrapper.call_method::<Table>(getter.as_str(), ()) {
+                    let rname = t.name().map(|raw| framexml::resolve_name(raw, self_name));
                     this.bind_parent_key(t, wrapper, &region);
-                    if let (None, Some(c)) = (t.attr("file"), color) {
-                        this.call_region(&region, "SetTexture", (c[0], c[1], c[2], c[3]), dbg);
-                    }
-                    if let Some(mode) = t.attr("alphaMode") {
-                        this.call_region(&region, "SetBlendMode", mode.to_string(), dbg);
-                    }
                     // The setter gave the region the runtime path's implicit anchors, but the XML
                     // path places the authored ones first and the implicit step after: clear, lay
                     // out, then re-run it, or a leftover implicit corner would pin it.
@@ -120,13 +118,12 @@ impl Loader<'_> {
                             .errors
                             .push(format!("{dbg}: implicit anchor: {e}"));
                     }
-                    if let Some(tc) = tex_coords_of(t) {
-                        this.call_region(&region, "SetTexCoord", tc, dbg);
+                    if let Ok(rh) = crate::script::region::region_handle_of(this.lua(), &region) {
+                        this.apply_xml_texture_visuals(t, rh, rname.as_deref());
                     }
                     // A named state texture is published both ways: the region registry for its
                     // `GetName()`, `_G` for `getglobal` and a sibling's `relativeTo`.
-                    if let Some(rname) = t.name().map(|raw| framexml::resolve_name(raw, self_name))
-                    {
+                    if let Some(rname) = rname {
                         crate::script::region::publish_region_name(this.lua(), &rname, &region);
                         // The reference makes the new texture before it deletes the old, so a
                         // level reusing the name ends with no global.
@@ -141,16 +138,18 @@ impl Loader<'_> {
                 }
             }
         };
-        // `<ButtonText>` is the one label element, an ordinary FontString (`0x815fa0`); 3.3.5a has
-        // no `<NormalText>` spelling (`0x96ffe1`).
-        for bt in children_named(el, "ButtonText") {
+        // `<ButtonText>` is the one label element, an ordinary FontString (`0x815fa0` →
+        // `0x4873e0`); 3.3.5a has no `<NormalText>` spelling (`0x96ffe1`).
+        for raw in children_named(el, "ButtonText") {
+            let expanded = self.expand_region(raw);
+            let bt = &expanded;
             // `SetText` creates the label even with no text, so its layout lands on a real region;
             // `text=` is a global-string key.
             let label = match bt.attr("text") {
                 Some(raw) => self.resolve_text(raw, dbg),
                 None => String::new(),
             };
-            // Each element is a fresh label (`LoadXML_String`), named or not, and `SetFontString`
+            // Each element is a fresh label (`0x815fa0`), named or not, and `SetFontString`
             // deletes the one an inherited level made, name and all: `TradeFrameTradeButton`'s
             // unnamed `<ButtonText>` leaves no `TradeFrameTradeButtonText`.
             let bt_name = bt.name().map(|raw| framexml::resolve_name(raw, self_name));
@@ -175,9 +174,14 @@ impl Loader<'_> {
             }
             self.call(wrapper, "SetText", label, dbg);
             if let Ok(region) = wrapper.call_method::<Table>("GetFontString", ()) {
-                // Its font, as a `<FontString>`'s: the title picker's label is
-                // `inherits="GameFontHighlightSmallLeft"` (PaperDollFrame.xml:112).
+                // Its font, flags, `alpha=` and `<Color>`, as a `<FontString>`'s (`0x4873e0`): the
+                // title picker's label is `inherits="GameFontHighlightSmallLeft"`
+                // (PaperDollFrame.xml:112).
                 self.apply_fontstring_font(bt, &region, dbg);
+                if let Ok(rh) = crate::script::region::region_handle_of(self.lua(), &region) {
+                    self.apply_fontstring_flags_handle(bt, rh);
+                    self.apply_fontstring_color_and_alpha(bt, Some(raw), rh);
+                }
                 // `parentKey` binds the label like any region: stock 3.3.5a reads a quest row's
                 // `.normalText` (`QuestLogFrame.xml:86`, `QuestLogFrame.lua:187`).
                 self.bind_parent_key(bt, wrapper, &region);
@@ -288,7 +292,7 @@ impl Loader<'_> {
 
     /// `<EditBox>`. An absent flag keeps the ctor's, where `autoFocus` is on and the rest off, so
     /// flags are read presence-aware: `autoFocus="false"` clears. The reference also skips an empty
-    /// `autoFocus`, which clears here. `blinkSpeed` is the caret half-period (`E+0x370`).
+    /// `autoFocus`, which clears here. `blinkSpeed` is the caret half-period (`E+0x2f8`).
     pub(super) fn apply_editbox(&mut self, el: &Element, wrapper: &Table, dbg: &str) {
         if !el.tag.eq_ignore_ascii_case("EditBox") {
             return;
@@ -323,12 +327,26 @@ impl Loader<'_> {
         }
         for (attr, method) in [
             ("autoFocus", "SetAutoFocus"),
+            ("countInvisibleLetters", "SetCountInvisibleLetters"),
             ("numeric", "SetNumeric"),
             ("password", "SetPassword"),
             ("multiLine", "SetMultiLine"),
             // One flag behind both spellings (bit 0x10).
             ("ignoreArrows", "SetAltArrowKeyMode"),
         ] {
+            if let Some(on) = el.attr_bool_opt(attr) {
+                self.call(wrapper, method, on, dbg);
+            }
+        }
+    }
+
+    /// `<Cooldown>` (`0x5eb0c0`, after the frame's XML load): `reverse` and `drawEdge`, each set
+    /// only when non-empty. Stock `TargetFrame.xml` turns both on for every aura sweep.
+    pub(super) fn apply_cooldown(&mut self, el: &Element, wrapper: &Table, dbg: &str) {
+        if !el.tag.eq_ignore_ascii_case("Cooldown") {
+            return;
+        }
+        for (attr, method) in [("reverse", "SetReverse"), ("drawEdge", "SetDrawEdge")] {
             if let Some(on) = el.attr_bool_opt(attr) {
                 self.call(wrapper, method, on, dbg);
             }
@@ -358,8 +376,8 @@ impl Loader<'_> {
     }
 
     /// `<ScrollingMessageFrame>` and `<MessageFrame>`, two loaders: both take `displayDuration` and
-    /// `fadeDuration` (only when > 0) and `fade`; only the scrolling one has `maxLines` (> 0), only
-    /// the plain one `insertMode`. The line font and its `justifyH` come from the direct-child
+    /// `fadeDuration` (only when > 0), `fade` and `insertMode`; only the scrolling one has `maxLines`
+    /// (> 0). The line font and its `justifyH` come from the direct-child
     /// `<FontString>`.
     pub(super) fn apply_messageframe(&mut self, el: &Element, wrapper: &Table, dbg: &str) {
         let scrolling = el.tag.eq_ignore_ascii_case("ScrollingMessageFrame");
@@ -377,10 +395,15 @@ impl Loader<'_> {
                 }
             }
         }
-        if plain {
-            if let Some(mode) = el.attr("insertMode") {
-                self.call(wrapper, "SetInsertMode", mode.trim().to_string(), dbg);
-            }
+        if let Some(mode) = el.attr("insertMode").filter(|m| !m.is_empty()) {
+            // The scrolling loader (`0x96ac50`) takes "TOP" as TOP and any other value as BOTTOM,
+            // where its Lua setter raises on one; the plain setter reads it as it is.
+            let mode = if scrolling && !mode.eq_ignore_ascii_case("TOP") {
+                "BOTTOM".to_string()
+            } else {
+                mode.trim().to_string()
+            };
+            self.call(wrapper, "SetInsertMode", mode, dbg);
         }
         if let Some(s) = el
             .attr("displayDuration")
@@ -441,28 +464,22 @@ impl Loader<'_> {
             // published (`ScrollFrame_OnScrollRangeChanged` reads it by name).
             let expanded = self.expand_region(raw);
             let tt = &expanded;
-            if let Some(file) = tt.attr("file") {
-                self.call(
-                    wrapper,
-                    "SetThumbTexture",
-                    (file.to_string(), layer.clone()),
-                    dbg,
-                );
-            } else if let Some(c) = children_named(tt, "Color").next().map(color_of) {
-                self.call(wrapper, "SetThumbTexture", (c[0], c[1], c[2], c[3]), dbg);
-            }
+            self.call(
+                wrapper,
+                "SetThumbTexture",
+                (mlua::Value::Nil, layer.clone()),
+                dbg,
+            );
             if let Ok(region) = wrapper.call_method::<Table>("GetThumbTexture", ()) {
+                let rname = tt.name().map(|raw| framexml::resolve_name(raw, self_name));
                 // `parentKey` binds it like any region: `HybridScrollFrame_Update` reads the bar's
                 // `.thumbTexture` (`HybridScrollFrame.xml:128`).
                 self.bind_parent_key(tt, wrapper, &region);
-                if let Some(mode) = tt.attr("alphaMode") {
-                    self.call_region(&region, "SetBlendMode", mode.to_string(), dbg);
-                }
                 self.apply_region_layout(tt, &region, self_name, dbg);
-                if let Some(tc) = tex_coords_of(tt) {
-                    self.call_region(&region, "SetTexCoord", tc, dbg);
+                if let Ok(rh) = crate::script::region::region_handle_of(self.lua(), &region) {
+                    self.apply_xml_texture_visuals(tt, rh, rname.as_deref());
                 }
-                if let Some(rname) = tt.name().map(|raw| framexml::resolve_name(raw, self_name)) {
+                if let Some(rname) = rname {
                     crate::script::region::publish_region_name(self.lua(), &rname, &region);
                     if let Err(e) = self.lua().globals().set(rname.clone(), region) {
                         self.report
@@ -513,23 +530,14 @@ impl Loader<'_> {
             for raw in children_named(el, tag) {
                 let expanded = self.expand_region(raw);
                 let tt = &expanded;
-                if let Some(file) = tt.attr("file") {
-                    self.call(wrapper, setter, (file.to_string(), layer.clone()), dbg);
-                } else if let Some(c) = children_named(tt, "Color").next().map(color_of) {
-                    self.call(wrapper, setter, (c[0], c[1], c[2], c[3]), dbg);
-                } else {
-                    self.call(wrapper, setter, (), dbg);
-                }
+                self.call(wrapper, setter, (mlua::Value::Nil, layer.clone()), dbg);
                 if let Ok(region) = wrapper.call_method::<Table>(getter, ()) {
-                    if let Some(mode) = tt.attr("alphaMode") {
-                        self.call_region(&region, "SetBlendMode", mode.to_string(), dbg);
-                    }
+                    let rname = tt.name().map(|raw| framexml::resolve_name(raw, self_name));
                     self.apply_region_layout(tt, &region, self_name, dbg);
-                    if let Some(tc) = tex_coords_of(tt) {
-                        self.call_region(&region, "SetTexCoord", tc, dbg);
+                    if let Ok(rh) = crate::script::region::region_handle_of(self.lua(), &region) {
+                        self.apply_xml_texture_visuals(tt, rh, rname.as_deref());
                     }
-                    if let Some(rname) = tt.name().map(|raw| framexml::resolve_name(raw, self_name))
-                    {
+                    if let Some(rname) = rname {
                         // Published both ways: the stock `<ColorValueTexture>` anchors to
                         // `ColorPickerWheel` by name.
                         crate::script::region::publish_region_name(self.lua(), &rname, &region);
@@ -574,6 +582,11 @@ impl Loader<'_> {
             };
             let child = &self.expand_region(child);
             self.apply_element_font(child, wrapper, elem, dbg);
+            // The element font's `indented` (`0x497070`), by the element's name.
+            if let Some(on) = super::regions::xml_flag(child, "indented") {
+                let name = ["P", "H1", "H2", "H3"][elem];
+                self.call(wrapper, "SetIndentedWordWrap", (name, on), dbg);
+            }
         }
         if let Some(raw) = el.attr("file") {
             if let Some(bytes) = (self.files)(raw) {

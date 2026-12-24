@@ -1,25 +1,30 @@
-//! The app side of the loot window: the net handlers fill [`LootState`], [`feed_loot`] pushes the
-//! resolved rows to the VM and fires `LOOT_OPENED`, `LOOT_SLOT_CLEARED`, `UPDATE_MASTER_LOOT_LIST`
-//! and `LOOT_CLOSED`, and [`drain_loot`] sends what the Lua asked for.
+//! The app side of the loot window. [`LootState`] is the client's loot info: the wire's rows and the
+//! window's copy of them (`0xbfa690`), its coins (`[0xbfa8d0]`) and object (`[0xbfa8d8]`). The packet
+//! handlers move it and raise its events at their step (`0x5896b0`, `0x589920`, `0x589100`,
+//! `0x589a30`), a record that lands late raises from its callback (`0x589460`), the verbs read it at
+//! the call through [`LootLive`], and the acting verbs run inside their call ([`run_verb`]).
 
 use benilla_protocol::messages::{slot_type, ItemPushResult, LootItem, BAG_PLAYER_INVENTORY};
 use bevy::prelude::*;
 
-use benilla_ui::script::{LootRow, LootState as LootSnapshot, ScriptValue, UiScript};
+use benilla_ui::script::{LootRow, LootState as LootWindow, LootVerb, ScriptValue, UiScript};
 
 use crate::entities::ItemDisplays;
-use crate::items::{Items, RollCatalogs};
+use crate::items::{Items, RecordWait, RecordWaits, RollCatalogs};
 use crate::names::NameCache;
 use crate::net::{ClientCommand, NetCommands};
-use crate::ui_action::{UiError, UiErrorKeys};
+use crate::ui_action::signals::SignalSink;
+use crate::ui_action::UiError;
 use crate::ui_items::KEYRING_CONTAINER;
 use crate::ui_party::{GroupState, GROUPTYPE_RAID, GROUP_MEMBER_SUBGROUP};
-use crate::ui_script::{UiFeed, UiInput};
 
 mod looters;
 mod net;
+mod push;
 
 pub(crate) use looters::{apply_looters, LootLists};
+pub(crate) use net::{candidate_name_callback, leave_world};
+pub(crate) use push::{live_unit_name, push_callback};
 
 /// `ItemBondingType::BIND_WHEN_PICKED_UP`, the first conjunct of the `LOOT_BIND` confirm: the take
 /// dispatcher `0x589140` compares the item record's `+0x178` against 1.
@@ -35,32 +40,9 @@ const ITEM_FLAG_MULTI_DROP: u32 = 0x800;
 /// The coin row's quality, 0, so its text is grey: the reference's coin guard returns 0, and
 /// `LootFrame_Update` has no coin case (`LootFrame.lua:81-85`).
 const COIN_QUALITY: u32 = 0;
-/// 1.12's `GOLD`, `SILVER` and `COPPER` (`GlobalStrings.lua:2025`, `:3465`, `:865`).
-const GOLD_WORD: &str = "Gold";
-const SILVER_WORD: &str = "Silver";
-const COPPER_WORD: &str = "Copper";
-/// Frames a push waits for its item template before it is dropped, about 2 s at 60 fps.
-const RECEIVE_MAX_TRIES: u16 = 120;
 /// The slots the item-push result handler treats as the keyring: `slot - 0x56 <= 0x1f`
 /// (`0x523a36`).
 const PUSH_KEYRING_SLOTS: std::ops::RangeInclusive<u32> = 86..=117;
-
-/// A push waiting on its item template. The item-push handler defers both of its outputs the same
-/// way: on a cache miss it re-enters from the cache callback.
-struct PendingReceive {
-    /// Crafted or conjured: "You create: …".
-    created: bool,
-    entry: u32,
-    count: u32,
-    from_npc: bool,
-    random_property_id: u32,
-    suffix_factor: u32,
-    /// `showInChat` gates the line only: `ITEM_PUSH` fires before the chat test, so a silent push
-    /// still animates.
-    in_chat: bool,
-    container: i64,
-    tries: u16,
-}
 
 /// `ITEM_PUSH`'s `arg1`, the reference's selector: a wire bag other than 255 gives `bag + 1`
 /// (20..=23 for an equipped bag, the ids its bar buttons carry), a keyring slot gives
@@ -75,57 +57,95 @@ fn push_container(bag: u8, slot: u32) -> i64 {
     0
 }
 
-/// The open loot as the wire delivered it, plus the push queue, which outlives the window. The
-/// layout is fixed at open: a looted row is a gap, as `LOOT_SLOT_CLEARED` hides its button in
-/// place and `numLootItems` is read once at `OnShow` (`LootFrame.lua:22-37`, `:132`).
+/// A table row's record wait (`[row+0]`): none, the open's (1), or a slot change's (`0xfb`), which
+/// signals its row when the record lands (`0x589460`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RowWait {
+    #[default]
+    None,
+    Open,
+    Changed,
+}
+
+/// The open loot as the wire delivered it, the window's record waits, plus the push queue, which
+/// outlives the window. The layout is fixed at open: a looted row is a gap, as `LOOT_SLOT_CLEARED`
+/// hides its button in place (`LootFrame.lua:22-37`).
 #[derive(Resource, Default)]
 pub(crate) struct LootState {
-    /// The looted object; `None` when no loot is open.
+    /// The looted object (`[0xbfa8d8]`); `None` when no loot is open.
     source: Option<u64>,
     /// The coin pile in copper, 0 once taken.
     gold: u32,
     /// Whether layout position 1 is the coin pile: fixed at open, kept after the coin is taken.
     coin_slot: bool,
-    /// The item rows in wire order; never shrinks while open, a taken row lands in `taken`.
+    /// The table rows in wire order; never shrinks while open. A looted row is zeroed in place
+    /// (`0x589980`-`0x5899aa`), item 0 its gap.
     items: Vec<LootItem>,
-    /// Wire slots taken by anyone (`SMSG_LOOT_REMOVED`), left as gaps.
-    taken: Vec<u8>,
-    receives: Vec<PendingReceive>,
-    /// A removal just emptied the window, so the client releases it, as the reference does on the
-    /// last slot; vmangos does not. Never set at open: an empty window stays up
-    /// (`LOOTWINDOWOPENEMPTY`).
-    auto_release: bool,
-    /// Wire `loot_type` 3, for `IsFishingLoot()`: `LootFrame_OnShow`'s reel-in sound and icon.
-    fishing: bool,
-    /// The open window's master-loot candidates (`SMSG_LOOT_MASTER_LIST`), in wire order.
-    master_candidates: Vec<u64>,
+    /// Each row's record wait, beside `items`.
+    waits: Vec<RowWait>,
+    /// The records the window still waits on (`[0xbfa688]`); it opens at 0.
+    pending: u32,
+    /// The pushes waiting on their item record, each to run again from its callback (`0x512b60`).
+    receives: Vec<ItemPushResult>,
+    /// The open's wire `loot_type` (`[0xbfa68c]`), which `IsFishingLoot` and the close's sweep
+    /// read; a close leaves it.
+    loot_type: u8,
+    /// The master-loot candidates (`0xca0550`), placed at `SMSG_LOOT_MASTER_LIST` receipt
+    /// (`0x6fa690`); only the next list rewrites them, and no window's open or close touches them.
+    master_candidates: Vec<Option<u64>>,
     /// The display row a `LOOT_BIND_CONFIRM` is open for: set by `LootSlot`, cleared by the
     /// confirmed send and with each window. The reference keeps the item index at `[0xacee24]`
     /// (`0x589140`), and `ConfirmLootSlot` turns its slot into the item index the same way
     /// (`0x589300`), so the two compare alike; the event carries the display row.
     pending_bind_confirm: Option<u32>,
-    /// The list staged for the next open: vmangos sends it from inside `Player::SendLoot`
-    /// (`Player.cpp:8080`), just ahead of its response. Staging keeps it out of later windows.
-    pending_master_candidates: Vec<u64>,
-    /// The wire `loot_type` (`0x588530`), which the close's sweep reads.
-    loot_type: u8,
     /// The player's auto-loot flag (`[player+0x18e8]`), armed at the interact, spent by the sweep.
     auto_loot: bool,
-    /// The open's `LOOT_OPENED` (or sweep) has run: every template landed (`0x5896b0`).
-    shown: bool,
-    /// Wire slots whose take raises `LOOT_BIND_CONFIRM`, judged when the window is shown.
+    /// Wire slots whose take raises `LOOT_BIND_CONFIRM`, judged as their records land.
     binds: Vec<u8>,
-    /// A sweep on the shown window owes `LOOT_BIND_CONFIRM` (its row, if any) and `LOOT_OPENED 1`.
-    reswept: Option<Option<u32>>,
     /// Sweep takes' pickup sounds (`0x58907f`), by display id, for the next system that can play.
     pickups: Vec<u32>,
-    /// Item sources a close unlocked (`0x5236fc`), for the next system holding the locks.
-    unlocks: Vec<u64>,
-    /// Steps at every open, so the feed sees one window replace another (`0x5896b0`).
+    /// Steps at every open and close: a record callback left by another window finds it moved, as
+    /// the set cancels each row's callback (`0x58975a`).
     generation: u64,
-    /// Rows `SMSG_LOOT_SLOT_CHANGED` redrew, as indices into `items`, each owing its
-    /// `LOOT_SLOT_CHANGED` once its template is cached (`0x589a30`, `0x589460`).
-    changed_rows: Vec<usize>,
+}
+
+/// What a step of the window reads and raises through: the item cache and its callbacks, the
+/// wire, the latch and the caller's sink.
+pub(crate) struct LootStep<'a> {
+    pub(crate) items: &'a Items,
+    /// The carried-count check at the call (`0x754dd0`), over the bags as they stand.
+    pub(crate) carry: &'a CarryCheck<'a>,
+    pub(crate) waits: &'a mut RecordWaits,
+    pub(crate) net: &'a NetCommands,
+    pub(crate) latch: &'a mut LootLatch,
+    /// Whether the looted object is still held in the object manager (`0x588eb0`, `0x6d58d0`).
+    pub(crate) held: bool,
+    pub(crate) sink: &'a mut dyn SignalSink,
+}
+
+/// The carried-count check a take runs on `(item_id, record, count)`.
+pub(crate) type CarryCheck<'a> =
+    dyn Fn(u32, &benilla_protocol::ItemInfo, u32) -> Option<benilla_ui::script::CarryRefusal> + 'a;
+
+/// A check that refuses nothing, for a step with no bags.
+#[cfg(test)]
+pub(crate) fn no_carry_limit(
+    _: u32,
+    _: &benilla_protocol::ItemInfo,
+    _: u32,
+) -> Option<benilla_ui::script::CarryRefusal> {
+    None
+}
+
+/// `CloseLoot`'s flags (`0x523640`): send the release, keep an item's loot open, show
+/// `ERR_LOOT_NO_UI`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CloseFlags {
+    pub(crate) release: bool,
+    pub(crate) keep_item: bool,
+    pub(crate) no_ui: bool,
+    /// The looted object is no longer held in the object manager (`0x588eb0`).
+    pub(crate) source_missing: bool,
 }
 
 /// The loot window's rows (`0x589a30` scans 18).
@@ -143,35 +163,142 @@ enum LootAction {
         wire_slot: u8,
         display_id: u32,
         item_id: u32,
+        /// The row's stack, the carried-count check's `count` (`0x58927c`).
+        count: u32,
         /// `MASTER` opens the master-loot dropdown instead of a take.
         slot_type: u8,
     },
 }
 
+/// What a take leaves for after its signal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Took {
+    Nothing,
+    /// The coins' clear emptied the window: `CloseLoot(1, 0, 0)` (`0x5891b8`).
+    CloseOwed,
+    /// The bind confirm signalled: the row is stashed after it (`0x5892d1`).
+    BindConfirm,
+}
+
 impl LootState {
-    /// Opens or replaces the window; quest items ride the same rows at `slot = items.len() + i`.
-    pub(crate) fn open(&mut self, source: u64, loot_type: u8, gold: u32, items: Vec<LootItem>) {
-        // Setting a new object over an open window unlocks the outgoing item (`0x589736`).
-        if let Some(old) = self.source.filter(|&o| o != source) {
-            if benilla_protocol::guid::is_item(old) {
-                self.unlocks.push(old);
-            }
+    /// The set's first half (`0x5896b0`-`0x5897bb`): a window open on another object lets it go,
+    /// an item unlocking (`0x589736`), and signals `LOOT_CLOSED`.
+    pub(crate) fn let_go(&mut self, sink: &mut dyn SignalSink) {
+        let Some(old) = self.source else {
+            return;
+        };
+        // The outgoing item unlocks whatever the new object is, itself included.
+        if benilla_protocol::guid::is_item(old) {
+            sink.unlock_item(old);
         }
+        self.close_table(sink);
+    }
+
+    /// The window's set (`0x5264f0` -> `0x5896b0`): the window let go first ([`Self::let_go`]); then
+    /// the rows are copied and each record is read with the window's callback, and with none pending
+    /// the window opens (`0x5898bf`). Quest items ride the same rows at `slot = items.len() + i`.
+    /// Returns the object a sweep's close let go.
+    pub(crate) fn open(
+        &mut self,
+        source: u64,
+        loot_type: u8,
+        gold: u32,
+        items: Vec<LootItem>,
+        step: &mut LootStep,
+    ) -> Option<u64> {
+        self.let_go(step.sink);
         self.generation += 1;
-        self.shown = false;
         self.binds.clear();
-        self.reswept = None;
         self.source = Some(source);
         self.gold = gold;
         self.coin_slot = gold > 0; // fixed for the window's lifetime
-        self.items = items;
-        self.taken.clear();
-        self.auto_release = false; // an empty window at open stays open
-        self.pending_bind_confirm = None; //: the copier resets the stash
+                                   // Index incoming rows by wire slot (`0x6d53b0` -> `0x5896b0`), skipping item 0.
+        let mut by_slot: [Option<LootItem>; LOOT_WINDOW_ROWS] = std::array::from_fn(|_| None);
+        for it in items {
+            let idx = usize::from(it.slot);
+            if idx < LOOT_WINDOW_ROWS && it.item_id != 0 {
+                by_slot[idx] = Some(it);
+            }
+        }
+        self.items = by_slot.into_iter().flatten().collect();
+        self.pending_bind_confirm = None; // the set resets the stash (`0x589805`)
         self.loot_type = loot_type;
-        self.fishing = loot_type == benilla_protocol::messages::loot_type::FISHING;
-        self.master_candidates = std::mem::take(&mut self.pending_master_candidates);
-        self.changed_rows.clear();
+        self.pending = 0;
+        self.waits = vec![RowWait::None; self.items.len()];
+        for row in 0..self.items.len() {
+            if !self.read_record(row, step) {
+                self.waits[row] = RowWait::Open;
+            }
+        }
+        if self.pending == 0 {
+            return self.opened(step);
+        }
+        None
+    }
+
+    /// One row's record read with the window's callback (`0x589899`, `0x589af3`): a miss asks,
+    /// leaves the callback and counts one more pending. Whether the record was there.
+    fn read_record(&mut self, row: usize, step: &mut LootStep) -> bool {
+        let entry = self.items[row].item_id;
+        if step.items.ask_template(entry, 0, step.net).is_some() {
+            return true;
+        }
+        step.waits
+            .wait(entry, RecordWait::Loot(self.generation), false);
+        self.pending += 1;
+        false
+    }
+
+    /// The window's last record is in (`0x5898f2`, `0x58990b`; `0x5894fb`, `0x589511`): armed, the auto-loot sweep runs;
+    /// otherwise `LOOT_OPENED 0`.
+    fn opened(&mut self, step: &mut LootStep) -> Option<u64> {
+        self.judge_binds(step.items);
+        if self.auto_loot {
+            return self.auto_loot_sweep(
+                true,
+                step.held,
+                Some(step.items),
+                step.latch,
+                step.net,
+                step.sink,
+            );
+        }
+        step.sink.fire("LOOT_OPENED", vec![ScriptValue::Int(0)]);
+        None
+    }
+
+    /// The window's record callback (`0x589460`): every row waiting on `entry` stops, a changed one
+    /// signalling `LOOT_SLOT_CHANGED` with its slot, and the window opens once none is pending. A
+    /// callback another window left finds the generation moved, as that window's set cancelled it.
+    /// Deviation: a denied record counts as landed, where the reference returns on it and the window
+    /// never opens, because an entry the server cannot describe would otherwise keep the loot shut.
+    pub(crate) fn record_landed(
+        &mut self,
+        entry: u32,
+        generation: u64,
+        step: &mut LootStep,
+    ) -> Option<u64> {
+        if self.source.is_none() || generation != self.generation {
+            return None;
+        }
+        let coin = u32::from(self.coin_slot);
+        for row in 0..self.items.len() {
+            if self.waits[row] == RowWait::None || self.items[row].item_id != entry {
+                continue;
+            }
+            if self.waits[row] == RowWait::Changed {
+                step.sink.fire(
+                    "LOOT_SLOT_CHANGED",
+                    vec![ScriptValue::Int(i64::from(coin + 1 + row as u32))],
+                );
+            }
+            self.waits[row] = RowWait::None;
+        }
+        self.pending = self.pending.saturating_sub(1);
+        if self.pending == 0 {
+            return self.opened(step);
+        }
+        None
     }
 
     /// `0x6dc770`: a roll that ended makes its slot lootable, only in an open window on that
@@ -189,21 +316,27 @@ impl LootState {
 
     /// `SMSG_LOOT_SLOT_CHANGED` (`0x6d58d0` -> `0x589a30`), only for the open object: the row
     /// holding the wire slot, else the first looted row, else a new row while fewer than 18. The
-    /// slot type is the wire slot's own, kept from the response.
-    pub(crate) fn slot_changed(&mut self, p: &benilla_protocol::messages::LootSlotChanged) {
-        if self.source != Some(p.looted_target) {
+    /// slot type is the wire slot's own, kept from the response. Its record is read with the
+    /// window's callback; with none pending the row signals `LOOT_SLOT_CHANGED` at once
+    /// (`0x589b3a`), else the callback signals it (`0x5894ac`).
+    pub(crate) fn slot_changed(
+        &mut self,
+        p: &benilla_protocol::messages::LootSlotChanged,
+        step: &mut LootStep,
+    ) {
+        if step.latch.0 != Some(p.looted_target) || !step.held {
             return;
         }
-        let live = |it: &LootItem, taken: &[u8]| !taken.contains(&it.slot);
         let row = self
             .items
             .iter()
-            .position(|it| it.slot == p.slot && live(it, &self.taken))
-            .or_else(|| self.items.iter().position(|it| !live(it, &self.taken)));
+            .position(|it| live(it) && it.slot == p.slot)
+            .or_else(|| self.items.iter().position(|it| !live(it)));
+        // The wire slot's own type; a removal zeroed it (`0x6d58ba`).
         let kind = self
             .items
             .iter()
-            .find(|it| it.slot == p.slot)
+            .find(|it| live(it) && it.slot == p.slot)
             .map_or(slot_type::ALLOW_LOOT, |it| it.slot_type);
         let entry = LootItem {
             slot: p.slot,
@@ -221,118 +354,221 @@ impl LootState {
             }
             None if self.items.len() < LOOT_WINDOW_ROWS => {
                 self.items.push(entry);
+                self.waits.push(RowWait::None);
                 self.items.len() - 1
             }
             None => return,
         };
-        self.taken.retain(|&s| s != p.slot);
-        if !self.changed_rows.contains(&row) {
-            self.changed_rows.push(row);
+        self.waits[row] = if self.read_record(row, step) {
+            RowWait::None
+        } else {
+            RowWait::Changed
+        };
+        if self.pending == 0 {
+            self.judge_binds(step.items);
+            let slot = u32::from(self.coin_slot) + 1 + row as u32;
+            step.sink
+                .fire("LOOT_SLOT_CHANGED", vec![ScriptValue::Int(i64::from(slot))]);
         }
     }
 
-    /// Stages a list for the next open; an open window takes it at once, as a refresh.
-    pub(crate) fn set_master_candidates(&mut self, candidates: Vec<u64>) {
-        if self.source.is_some() {
-            self.master_candidates.clone_from(&candidates);
+    /// `SMSG_LOOT_MASTER_LIST` (`0x6fa690`): the list replaced and placed at receipt, window or
+    /// none. In a raid, each guid is placed in its subgroup's 5-slot block and unknown non-roster
+    /// guids are skipped.
+    pub(crate) fn set_master_candidates(
+        &mut self,
+        candidates: Vec<u64>,
+        group: &GroupState,
+        self_guid: Option<u64>,
+    ) {
+        if group.group_type != GROUPTYPE_RAID {
+            self.master_candidates = candidates
+                .into_iter()
+                .take(MASTER_LOOT_CANDIDATE_SLOTS)
+                .map(Some)
+                .collect();
+            return;
         }
-        self.pending_master_candidates = candidates;
+        let mut slots: Vec<Option<u64>> = vec![None; MASTER_LOOT_CANDIDATE_SLOTS];
+        for guid in candidates {
+            let flags = if self_guid == Some(guid) {
+                group.own_flags
+            } else if let Some(m) = group.members.iter().find(|m| m.guid == guid) {
+                m.flags
+            } else {
+                continue;
+            };
+            let base = usize::from(flags & GROUP_MEMBER_SUBGROUP) * MEMBERS_PER_RAID_GROUP;
+            let end = (base + MEMBERS_PER_RAID_GROUP).min(MASTER_LOOT_CANDIDATE_SLOTS);
+            if let Some(free) = (base..end).find(|&i| slots[i].is_none()) {
+                slots[free] = Some(guid);
+            }
+        }
+        while slots.last().is_some_and(Option::is_none) {
+            slots.pop();
+        }
+        self.master_candidates = slots;
     }
 
-    /// `SMSG_LOOT_REMOVED`: the row becomes a gap; an emptied window arms the auto-close.
-    pub(crate) fn remove_slot(&mut self, wire_slot: u8) {
-        if self.items.iter().any(|it| it.slot == wire_slot) && !self.taken.contains(&wire_slot) {
-            self.taken.push(wire_slot);
-        }
-        self.arm_auto_release();
+    /// Record `index` as the pending bind-confirm slot after `LOOT_BIND_CONFIRM` runs (`0x588f90`).
+    pub(crate) fn stash_bind_confirm(&mut self, index: u32) {
+        self.pending_bind_confirm = Some(index);
     }
 
-    /// `SMSG_LOOT_CLEAR_MONEY`: the coin row becomes a gap; an emptied window arms the auto-close.
-    pub(crate) fn clear_money(&mut self) {
+    /// `SMSG_LOOT_REMOVED` (`0x589920`): the row holding the wire slot is zeroed (`0x589980`-`0x5899aa`), its
+    /// record callback cancelled, and signals `LOOT_SLOT_CLEARED` with its slot. Whether the window
+    /// owes `CloseLoot(1, 0, 0)` after the signal (`0x589a19`): it has nothing left, or its object
+    /// is not `held` (`0x5899e3`).
+    pub(crate) fn remove_slot(
+        &mut self,
+        wire_slot: u8,
+        held: bool,
+        waits: &mut RecordWaits,
+        sink: &mut dyn SignalSink,
+    ) -> bool {
+        let Some(row) = self
+            .items
+            .iter()
+            .position(|it| live(it) && it.slot == wire_slot)
+        else {
+            return false;
+        };
+        if self.waits[row] != RowWait::None {
+            // Every callback of the window's on that record goes (`0x589973`); the count stays.
+            let (entry, generation) = (self.items[row].item_id, self.generation);
+            waits.cancel_on(entry, |w| w == RecordWait::Loot(generation));
+            self.waits[row] = RowWait::None;
+        }
+        self.items[row] = LootItem {
+            slot: 0,
+            item_id: 0,
+            count: 0,
+            display_info_id: 0,
+            random_property_id: 0,
+            random_suffix: 0,
+            slot_type: 0,
+        };
+        let slot = u32::from(self.coin_slot) + 1 + row as u32;
+        sink.fire("LOOT_SLOT_CLEARED", vec![ScriptValue::Int(i64::from(slot))]);
+        !self.has_loot(held)
+    }
+
+    /// The coins go (`SMSG_LOOT_CLEAR_MONEY`, `0x589100`; the coin take, `0x589184`): slot 1 signals
+    /// `LOOT_SLOT_CLEARED`. Whether the window owes `CloseLoot(1, 0, 0)` after the signal
+    /// (`0x589134`, `0x5891b8`): it has nothing left, or its object is not `held` (`0x588eb0`).
+    pub(crate) fn clear_money(&mut self, held: bool, sink: &mut dyn SignalSink) -> bool {
+        if self.source.is_none() || !self.has_coin() {
+            return false;
+        }
         self.gold = 0;
-        self.arm_auto_release();
+        sink.fire("LOOT_SLOT_CLEARED", vec![ScriptValue::Int(1)]);
+        !self.has_loot(held)
     }
 
-    fn arm_auto_release(&mut self) {
-        if self.source.is_some() && self.is_empty() {
-            self.auto_release = true;
+    /// The window still has loot (`0x588eb0`): its object `held`, with coins or a row left.
+    fn has_loot(&self, held: bool) -> bool {
+        held && !self.is_empty()
+    }
+
+    /// The table cleared by the set with no object (`0x5897b0`-`0x5897bb`): an outgoing game
+    /// object set ready (`0x58971c`), then `LOOT_CLOSED`.
+    fn close_table(&mut self, sink: &mut dyn SignalSink) {
+        if let Some(old) = self
+            .source
+            .take()
+            .filter(|&g| benilla_protocol::guid::is_gameobject(g))
+        {
+            sink.ready_game_object(old);
         }
-    }
-
-    fn take_auto_release(&mut self) -> bool {
-        std::mem::take(&mut self.auto_release)
-    }
-
-    /// Queues a push the net handler has already checked is ours.
-    pub(crate) fn push_receive(&mut self, p: &ItemPushResult) {
-        self.receives.push(PendingReceive {
-            created: p.created,
-            entry: p.item_entry,
-            count: p.count,
-            from_npc: p.from_npc,
-            random_property_id: p.random_property_id,
-            suffix_factor: p.suffix_factor,
-            in_chat: p.show_in_chat,
-            container: push_container(p.bag_slot, p.item_slot),
-            tries: 0,
-        });
-    }
-
-    /// Closes the window; queued pushes, the auto-loot flag, sounds and unlocks outlive it.
-    pub(crate) fn clear(&mut self) {
-        self.source = None;
         self.gold = 0;
         self.coin_slot = false;
         self.items.clear();
-        self.taken.clear();
-        self.auto_release = false;
-        self.fishing = false;
-        self.loot_type = 0;
+        self.waits.clear();
+        self.pending = 0;
         self.pending_bind_confirm = None;
-        self.master_candidates.clear();
-        self.pending_master_candidates.clear();
-        self.shown = false;
         self.binds.clear();
-        self.reswept = None;
-        self.changed_rows.clear();
+        self.generation += 1;
+        sink.signal("LOOT_CLOSED");
     }
 
-    /// Session end: drops the window, the queued pushes and the flag.
+    /// Session end: drops the window, the queued pushes and the flag, raising nothing.
     pub(crate) fn clear_session(&mut self) {
-        self.clear();
+        self.close_table(&mut Vec::new());
+        self.loot_type = 0;
+        self.master_candidates.clear();
         self.receives.clear();
         self.auto_loot = false;
         self.pickups.clear();
-        self.unlocks.clear();
     }
 
-    /// The auto-loot flag's setter (`0x6cde50`): arming it over a shown window sweeps that window
-    /// at once.
-    pub(crate) fn set_auto_loot(&mut self, on: bool, latch: &LootLatch, commands: &NetCommands) {
+    /// The auto-loot flag's setter (`0x6cde50`): arming it with a loot target latched sweeps at
+    /// once (`0x6cde75`), which with no window spends the flag and closes nothing. Returns the
+    /// object the sweep's close let go.
+    pub(crate) fn set_auto_loot(
+        &mut self,
+        on: bool,
+        latch: &mut LootLatch,
+        net: &NetCommands,
+        sink: &mut dyn SignalSink,
+    ) -> Option<u64> {
         self.auto_loot = on;
-        if on && self.shown && latch.0.is_some() {
-            let empty = self.is_empty();
-            let confirm = self.sweep(latch, commands);
-            if empty {
-                self.auto_release = true; // `HasLoot` false: `CloseLoot(1, 0, 0)` (`0x5890e6`)
-            } else {
-                self.reswept = Some(confirm);
-            }
+        if on && latch.0.is_some() {
+            return self.auto_loot_sweep(true, true, None, latch, net, sink);
         }
+        None
     }
 
-    /// The auto-loot sweep's takes (`0x588f90`); returns the bind-on-pickup row it held back for a
-    /// confirm.
-    fn sweep(&mut self, latch: &LootLatch, commands: &NetCommands) -> Option<u32> {
-        if self.has_coin() && latch.0.is_some() {
-            let _ = commands.0.send(ClientCommand::LootMoney);
+    /// The auto-loot sweep (`0x588f90`), with no record pending: the coins and every lootable row
+    /// taken, the first bind-on-pickup row held back with `LOOT_BIND_CONFIRM`, the flag spent; then
+    /// a window left with nothing closes (`0x5890e6`), else `LOOT_OPENED 1` when `signal`
+    /// (`0x5890d3`). Returns the object that close let go.
+    fn auto_loot_sweep(
+        &mut self,
+        signal: bool,
+        held: bool,
+        items: Option<&Items>,
+        latch: &mut LootLatch,
+        net: &NetCommands,
+        sink: &mut dyn SignalSink,
+    ) -> Option<u64> {
+        if self.pending != 0 {
+            return None;
         }
-        let mut confirm = None;
+        self.sweep(items, latch, net, sink);
+        if !self.has_loot(held) {
+            let flags = CloseFlags {
+                release: true,
+                source_missing: !held,
+                ..default()
+            };
+            return close(self, latch, net, flags, sink);
+        }
+        if signal {
+            sink.fire("LOOT_OPENED", vec![ScriptValue::Int(1)]);
+        }
+        None
+    }
+
+    /// The sweep's takes (`0x588fd5`-`0x5890a7`): its sends do not move the window, whose rows go
+    /// as the server's removals land.
+    fn sweep(
+        &mut self,
+        items: Option<&Items>,
+        latch: &LootLatch,
+        net: &NetCommands,
+        sink: &mut dyn SignalSink,
+    ) {
+        // Any nonzero coins, taken (-1) included (`0x588fcb`).
+        if self.coin_slot && latch.0.is_some() {
+            let _ = net.0.send(ClientCommand::LootMoney);
+        }
+        let mut confirmed = false;
         let rows = self.items.len() as u32 + u32::from(self.coin_slot);
         for index in 1..=rows {
             let Some(LootAction::Item {
                 wire_slot,
                 display_id,
+                item_id,
                 slot_type,
                 ..
             }) = self.action_at(index)
@@ -343,42 +579,170 @@ impl LootState {
                 continue;
             }
             if slot_type == slot_type::ALLOW_LOOT && self.binds.contains(&wire_slot) {
-                if confirm.is_none() {
-                    confirm = Some(index);
-                    self.pending_bind_confirm = Some(index);
+                if !confirmed {
+                    confirmed = true;
+                    // Stash after `LOOT_BIND_CONFIRM` returns (`0x588f90`), as `LootSlot` does.
+                    sink.fire(
+                        "LOOT_BIND_CONFIRM",
+                        vec![ScriptValue::Int(i64::from(index))],
+                    );
+                    if !sink.post_bind_confirm(index) {
+                        self.pending_bind_confirm = Some(index);
+                    }
                 }
                 continue;
             }
-            let _ = commands
+            let _ = net
                 .0
                 .send(ClientCommand::AutostoreLootItem { slot: wire_slot });
-            self.pickups.push(display_id);
+            let sound_display = items
+                .and_then(|i| i.template_cached(item_id))
+                .map_or(display_id, |r| r.display_info_id);
+            self.pickups.push(sound_display);
         }
         self.auto_loot = false;
-        confirm
     }
 
-    /// `SMSG_INVENTORY_CHANGE_FAILURE`'s loot tail (`0x6e321c`-`0x6e32a9`).
+    /// `SMSG_INVENTORY_CHANGE_FAILURE`'s loot tail (`0x6e321c`-`0x6e32a9`): a failure on the
+    /// latched item closes its loot, and an open window with the flag armed signals
+    /// `LOOT_OPENED 1`. Returns the object the close let go.
     pub(crate) fn inventory_failed(
         &mut self,
         item_guid: u64,
         latch: &mut LootLatch,
-        commands: &NetCommands,
-    ) {
+        net: &NetCommands,
+        sink: &mut dyn SignalSink,
+    ) -> Option<u64> {
+        let mut closed = None;
         if item_guid != 0 && latch.0 == Some(item_guid) {
-            close_interaction(self, latch, commands, true);
+            closed = close_interaction(self, latch, net, true, sink);
         }
         if self.source.is_some() && self.auto_loot {
-            self.reswept = Some(None);
+            sink.fire("LOOT_OPENED", vec![ScriptValue::Int(1)]);
         }
+        closed
     }
 
-    /// Judges every row's bind confirm once its template has landed.
-    fn judge_binds(&mut self, items: &Items, commands: &NetCommands) {
+    /// The take dispatcher (`0x589140`) on display row `index`: the coins send and clear with their
+    /// signal (`0x589184`-`0x58919f`); an item row branches on its slot type, a roll in progress and
+    /// a locked row refusing with their line (`0x589200`, `0x589217`) and a master-loot row opening
+    /// the candidate list (`0x589230`); else its record, read with no callback, is needed
+    /// (`0x589259`), and a bind-on-pickup row runs the carried-count check, refusing with its line
+    /// (`0x589298`), then signals `LOOT_BIND_CONFIRM` (`0x5892c4`), where any other plays its pickup
+    /// sound and sends (`0x5892df`, `0x5892f1`).
+    fn take(&mut self, index: u32, held: bool, step: &mut LootStep) -> Took {
+        match self.action_at(index) {
+            Some(LootAction::Money) => {
+                debug!("ui_loot: loot coin (row {index})");
+                if step.latch.0.is_some() {
+                    let _ = step.net.0.send(ClientCommand::LootMoney);
+                }
+                if self.clear_money(held, step.sink) {
+                    return Took::CloseOwed;
+                }
+            }
+            Some(LootAction::Item { slot_type, .. }) if slot_type == slot_type::ROLL_ONGOING => {
+                step.sink.line(UiError::key("ERR_LOOT_ROLL_PENDING"));
+            }
+            Some(LootAction::Item { slot_type, .. }) if slot_type == slot_type::LOCKED => {
+                step.sink.line(UiError::key("ERR_LOOT_CANT_LOOT_THAT"));
+            }
+            Some(LootAction::Item { slot_type, .. }) if slot_type == slot_type::MASTER => {
+                step.sink.fire("OPEN_MASTER_LOOT_LIST", Vec::new());
+            }
+            Some(LootAction::Item {
+                wire_slot,
+                item_id,
+                count,
+                slot_type,
+                ..
+            }) => {
+                let Some(record) = step.items.template_cached(item_id) else {
+                    debug!("ui_loot: row {index} has no cached record, no take");
+                    return Took::Nothing;
+                };
+                if bind_confirm_required(record, slot_type) {
+                    if let Some(refusal) = (step.carry)(item_id, record, count) {
+                        debug!("ui_loot: row {index} refused by the carried count");
+                        step.sink.line(carry_line(refusal));
+                        return Took::Nothing;
+                    }
+                    step.sink.fire(
+                        "LOOT_BIND_CONFIRM",
+                        vec![ScriptValue::Int(i64::from(index))],
+                    );
+                    return Took::BindConfirm;
+                }
+                debug!("ui_loot: autostore row {index} (wire slot {wire_slot})");
+                self.pickups.push(record.display_info_id);
+                let _ = step
+                    .net
+                    .0
+                    .send(ClientCommand::AutostoreLootItem { slot: wire_slot });
+            }
+            None => debug!("ui_loot: LootSlot({index}) names no row, ignored"),
+        }
+        Took::Nothing
+    }
+
+    /// `ConfirmLootSlot` (`0x589300`): only the stashed row takes, its pickup sound then its send,
+    /// and the stash clears on the send (`0x589383`), so a doubled accept cannot loot twice; a row
+    /// gone under the dialog sends nothing and keeps the stash (`0x58934e`).
+    fn confirm(&mut self, index: u32, items: &Items, net: &NetCommands) {
+        if self.pending_bind_confirm != Some(index) {
+            return;
+        }
+        let Some(LootAction::Item {
+            wire_slot, item_id, ..
+        }) = self.action_at(index)
+        else {
+            return;
+        };
+        debug!("ui_loot: bind-confirmed row {index} (wire slot {wire_slot})");
+        if let Some(record) = items.template_cached(item_id) {
+            self.pickups.push(record.display_info_id);
+        }
+        let _ = net
+            .0
+            .send(ClientCommand::AutostoreLootItem { slot: wire_slot });
+        self.pending_bind_confirm = None;
+    }
+
+    /// `GiveMasterLoot` (`0x5893a0`) of display row `index` to `target`: a window open, the row an
+    /// item, its slot type master (`0x5893ee`), then `CMSG_LOOT_MASTER_GIVE` (`0x589448`).
+    fn give_master_loot(&self, index: u32, target: u64, net: &NetCommands) {
+        let Some(guid) = self.source else {
+            return;
+        };
+        let Some(LootAction::Item {
+            wire_slot,
+            slot_type,
+            ..
+        }) = self.action_at(index)
+        else {
+            return;
+        };
+        if slot_type != slot_type::MASTER {
+            return;
+        }
+        debug!("ui_loot: master-give row {index} (wire slot {wire_slot}) to {target:#x}");
+        let _ = net.0.send(ClientCommand::LootMasterGive {
+            guid,
+            slot: wire_slot,
+            target,
+        });
+    }
+
+    /// Judges every row's bind confirm off its cached record.
+    fn judge_binds(&mut self, items: &Items) {
         self.binds = self
             .items
             .iter()
-            .filter(|it| bind_confirm_required(items, commands, it.item_id, it.slot_type))
+            .filter(|it| {
+                items
+                    .template_cached(it.item_id)
+                    .is_some_and(|t| bind_confirm_required(t, it.slot_type))
+            })
             .map(|it| it.slot)
             .collect();
     }
@@ -387,15 +751,50 @@ impl LootState {
         std::mem::take(&mut self.pickups)
     }
 
+    /// A test's window set on `source` with no record cached and nothing listening.
+    #[cfg(test)]
+    pub(crate) fn open_for_test(
+        &mut self,
+        source: u64,
+        loot_type: u8,
+        gold: u32,
+        rows: Vec<LootItem>,
+    ) {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut step = LootStep {
+            items: &Items::default(),
+            carry: &no_carry_limit,
+            waits: &mut RecordWaits::default(),
+            net: &NetCommands(tx),
+            latch: &mut LootLatch::default(),
+            held: true,
+            sink: &mut Vec::new(),
+        };
+        self.open(source, loot_type, gold, rows, &mut step);
+    }
+
+    /// A test's row: `entry` at wire slot `slot` on the open window, its record taken as cached.
+    #[cfg(test)]
+    pub(crate) fn slot_changed_for_test(&mut self, source: u64, slot: u8, entry: u32) {
+        if self.source != Some(source) {
+            return;
+        }
+        self.items.push(LootItem {
+            slot,
+            item_id: entry,
+            count: 1,
+            display_info_id: 0,
+            random_property_id: 0,
+            random_suffix: 0,
+            slot_type: slot_type::ALLOW_LOOT,
+        });
+        self.waits.push(RowWait::None);
+    }
+
     /// The auto-loot flag, for the interact tests.
     #[cfg(test)]
     pub(crate) fn auto_loot_armed(&self) -> bool {
         self.auto_loot
-    }
-
-    /// The item sources closes unlocked, for a system that holds the lock store.
-    pub(crate) fn take_unlocks(&mut self) -> Vec<u64> {
-        std::mem::take(&mut self.unlocks)
     }
 
     /// Queued pushes, for the net handler's self-gate test.
@@ -404,6 +803,7 @@ impl LootState {
         self.receives.len()
     }
 
+    /// Whether the window has coins left to take (`[0xbfa8d0]` above 0).
     fn has_coin(&self) -> bool {
         self.gold > 0
     }
@@ -413,9 +813,14 @@ impl LootState {
         self.source
     }
 
-    /// Nothing lootable left: the reference's empty check.
+    /// Whether the last window's loot type (`[0xbfa68c]`) is fishing (wire `loot_type` 3).
+    fn fishing(&self) -> bool {
+        self.loot_type == benilla_protocol::messages::loot_type::FISHING
+    }
+
+    /// Nothing lootable left: no coins and no row with an item.
     fn is_empty(&self) -> bool {
-        !self.has_coin() && self.items.iter().all(|it| self.taken.contains(&it.slot))
+        !self.has_coin() && !self.items.iter().any(live)
     }
 
     /// A 1-based display row of the fixed layout; a gap answers `None`, like the hidden button.
@@ -428,46 +833,19 @@ impl LootState {
             index -= 1;
         }
         let it = self.items.get(index)?;
-        (!self.taken.contains(&it.slot)).then_some(LootAction::Item {
+        live(it).then_some(LootAction::Item {
             wire_slot: it.slot,
             display_id: it.display_info_id,
             item_id: it.item_id,
+            count: it.count,
             slot_type: it.slot_type,
         })
     }
 
-    /// The candidate slots as the reference lays them out: wire order in a party; in a raid, each
-    /// guid in the first free slot of its subgroup's block of five, holes kept for
-    /// `GroupLootDropDown_Initialize`'s "Group N" submenus (`LootFrame.lua:197-213`). The feed and
-    /// the drain share it, so an index means one candidate.
-    fn placed_candidates(&self, group: &GroupState) -> Vec<Option<u64>> {
-        if group.group_type != GROUPTYPE_RAID {
-            return self.master_candidates.iter().copied().map(Some).collect();
-        }
-        let mut slots: Vec<Option<u64>> = vec![None; MASTER_LOOT_CANDIDATE_SLOTS];
-        for &guid in &self.master_candidates {
-            // A guid missing from the roster is ours: `SMSG_GROUP_LIST` lists only the others,
-            // and `Group::MasterLoot` includes us.
-            let flags = group
-                .members
-                .iter()
-                .find(|m| m.guid == guid)
-                .map_or(group.own_flags, |m| m.flags);
-            let base = usize::from(flags & GROUP_MEMBER_SUBGROUP) * MEMBERS_PER_RAID_GROUP;
-            let end = (base + MEMBERS_PER_RAID_GROUP).min(MASTER_LOOT_CANDIDATE_SLOTS);
-            if let Some(free) = (base..end).find(|&i| slots[i].is_none()) {
-                slots[free] = Some(guid);
-            }
-        }
-        while slots.last().is_some_and(Option::is_none) {
-            slots.pop(); // trailing empties read as nil either way
-        }
-        slots
-    }
-
-    /// The candidate at a 1-based menu index, through [`LootState::placed_candidates`].
-    fn master_candidate(&self, index_1based: u32, group: &GroupState) -> Option<u64> {
-        self.placed_candidates(group)
+    /// The candidate at a 1-based menu index, placed at `SMSG_LOOT_MASTER_LIST` receipt
+    /// (`0x6fa770`).
+    fn master_candidate(&self, index_1based: u32) -> Option<u64> {
+        self.master_candidates
             .get(index_1based.checked_sub(1)? as usize)
             .copied()
             .flatten()
@@ -492,22 +870,25 @@ const ARMS_FROM_DEFAULT: [u32; 3] = [71, 95, 116];
 /// (`0x80f796`-`0x80f7ae`).
 const ARMS_WHILE_AUTO_LOOTING: [u32; 3] = [99, 127, 158];
 
-/// Our own `SMSG_SPELL_GO`'s auto-loot arm (`0x80f780`-`0x80f7da`), unless already armed.
+/// Our own `SMSG_SPELL_GO`'s auto-loot arm (`0x80f780`-`0x80f7da`), unless already armed; returns
+/// the object the sweep's close let go.
 pub(crate) fn arm_on_spell_go(
     effects: &[u32; 3],
     loot: &mut LootState,
     cfg: &LootConfig,
     script: Option<&UiScript>,
-    latch: &LootLatch,
+    latch: &mut LootLatch,
     commands: &NetCommands,
-) {
+    sink: &mut dyn SignalSink,
+) -> Option<u64> {
     let arms = effects.iter().any(|e| {
         ARMS_FROM_DEFAULT.contains(e)
             || (ARMS_WHILE_AUTO_LOOTING.contains(e) && is_auto_looting(cfg, script))
     });
     if arms && !loot.auto_loot {
-        loot.set_auto_loot(cfg.auto_loot, latch, commands);
+        return loot.set_auto_loot(cfg.auto_loot, latch, commands, sink);
     }
+    None
 }
 
 impl Default for LootConfig {
@@ -575,13 +956,6 @@ impl LootLatch {
     }
 }
 
-/// A movement start that closes the loot: the reference's guard, called by every movement-start
-/// emitter, turning included, but not by mouse-look facing. No loot target reaches the range gate,
-/// so there is no distance leash. vmangos also releases on movement (`MovementHandler.cpp:1104`),
-/// but the close is the client's. A loot response that lands while we move sets it too.
-#[derive(Resource, Default)]
-pub(crate) struct LootMoveStart(pub(crate) bool);
-
 pub(crate) struct UiLootPlugin;
 
 /// Applies a loot CVar change.
@@ -602,42 +976,20 @@ impl Plugin for UiLootPlugin {
             .init_resource::<LootConfig>()
             .init_resource::<LootLatch>()
             .init_resource::<LootKneel>()
-            .init_resource::<LootMoveStart>()
             .add_systems(
                 Update,
                 (
-                    // Feed before the input pass and drain after it: an open shows, and a click
-                    // sends, the same frame. The drain's deselect lands before the selection
-                    // writers read it, and their teardown's close finds this frame's window.
-                    feed_loot.in_set(UiFeed),
+                    // The pickup sounds of the sweeps made outside a window step.
                     drain_loot
-                        .after(UiInput)
+                        .in_set(crate::game_loop::LayerDrain::Idle)
                         .before(crate::target::TargetUpdate),
                     // After the net drain and the selection writers, which arm and drop the
                     // latch; the anim driver orders after this.
-                    resolve_loot_kneel
-                        .after(benilla_world::schedule::WorldStage::Net)
-                        .after(crate::target::TargetUpdate),
+                    // The objects' display (`0x4d4b30` at `0x4faa74`): the looter's kneel.
+                    resolve_loot_kneel.in_set(crate::game_loop::WorldStep::Objects),
                 ),
             );
     }
-}
-
-/// The coin row's name: each nonzero denomination as "<n> <Word>", joined by spaces. The
-/// reference's composer emits the same "%d %s" parts but separates them with a newline.
-fn format_money(copper: u32) -> String {
-    let (g, s, c) = (copper / 10000, (copper % 10000) / 100, copper % 100);
-    let mut parts: Vec<String> = Vec::new();
-    if g > 0 {
-        parts.push(format!("{g} {GOLD_WORD}"));
-    }
-    if s > 0 {
-        parts.push(format!("{s} {SILVER_WORD}"));
-    }
-    if c > 0 || parts.is_empty() {
-        parts.push(format!("{c} {COPPER_WORD}"));
-    }
-    parts.join(" ")
 }
 
 /// The coin row's icon: the reference's six-step ladder, shared with `GetCoinIcon` and the money
@@ -652,10 +1004,9 @@ fn resolve_item(
     item: &LootItem,
     items: &Items,
     icons: Option<&ItemDisplays>,
-    commands: &NetCommands,
     rolls: RollCatalogs,
 ) -> LootRow {
-    let (name, quality, link) = match items.template(item.item_id, 0, commands) {
+    let (name, quality, link) = match items.template_cached(item.item_id) {
         Some(t) => {
             // The rolled name: the reference composes every display of it.
             let name = rolls.name(&t.name, item.random_property_id);
@@ -675,15 +1026,14 @@ fn resolve_item(
         }
         None => (None, None, None),
     };
-    let texture = icons
-        .and_then(|i| i.catalog.get(item.display_info_id))
-        .and_then(|d| d.icon.clone());
+    let texture = crate::ui_items::item_icon(icons, item.display_info_id);
     LootRow {
         name,
         texture,
         quantity: item.count,
         quality,
         is_coin: false,
+        coins: 0,
         item_id: item.item_id,
         link,
         // The raw id, as the client's loot record keeps it; the tooltip resolves it.
@@ -693,38 +1043,27 @@ fn resolve_item(
     }
 }
 
-/// Whether a row still waits on its item template: the reference's pending-query counter.
-/// Deviation: a negative answer releases the row, where the reference's callback returns on a
-/// failed query and the window never opens, because an entry the server cannot describe would
-/// otherwise keep the loot shut for good.
-fn templates_outstanding(items: &Items, snap: &LootSnapshot) -> bool {
-    snap.rows.iter().flatten().any(|r| {
-        !r.is_coin
-            && r.item_id != 0
-            && r.name.is_none()
-            && !items.template_answered_unknown(r.item_id)
-    })
-}
-
-/// The Lua snapshot: one entry per slot of the fixed layout, coin first, a looted slot `None`.
-fn snapshot(
+/// The open loot's display slots as the verbs read them at the call: the coin row when the window
+/// has a coin slot (the coins, or a gap once taken), then the 18 table rows, an empty one a gap.
+/// Each record is read with no callback, so a miss asks nothing (`0x588310`, `0x588430`,
+/// `0x5884a0`).
+fn window_rows(
     loot: &LootState,
     items: &Items,
     icons: Option<&ItemDisplays>,
-    commands: &NetCommands,
     rolls: RollCatalogs,
-    who: Candidates,
-) -> Option<LootSnapshot> {
-    loot.source?;
-    let mut rows = Vec::with_capacity(loot.items.len() + 1);
+) -> Vec<Option<LootRow>> {
+    let mut rows = Vec::with_capacity(LOOT_WINDOW_ROWS + 1);
     if loot.coin_slot {
         rows.push(loot.has_coin().then(|| LootRow {
-            name: Some(format_money(loot.gold)),
+            // Its text is composed at the call from the global strings (`0x588430`).
+            name: None,
             texture: Some(coin_icon(loot.gold).into()),
             // 0: the reference's coin guard returns before the record read.
             quantity: 0,
             quality: Some(COIN_QUALITY),
             is_coin: true,
+            coins: loot.gold,
             item_id: 0,
             // No item behind it: a modified click finds nil.
             link: None,
@@ -733,133 +1072,241 @@ fn snapshot(
         }));
     }
     for it in &loot.items {
-        rows.push(
-            (!loot.taken.contains(&it.slot))
-                .then(|| resolve_item(it, items, icons, commands, rolls)),
-        );
+        rows.push(live(it).then(|| resolve_item(it, items, icons, rolls)));
     }
-    Some(LootSnapshot {
-        rows,
-        fishing: loot.fishing,
-        master_candidates: who.names_for(loot),
-        // The feed's, which holds the object manager.
-        source_unit: false,
-        source_level: 0,
-    })
+    rows.resize(LOOT_WINDOW_ROWS + usize::from(loot.coin_slot), None);
+    rows
 }
 
-/// A candidate's name sources: the roster for everyone else, the name cache for our own guid,
-/// which vmangos lists as a candidate (`Group.cpp:928-937`) but never sends as a member.
-#[derive(Clone, Copy)]
-struct Candidates<'a> {
-    group: &'a GroupState,
-    names: &'a NameCache,
+/// What the loot verbs read at the call: the window, the item cache, the names and the source.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct LootLive<'w, 's> {
+    loot: ResMut<'w, LootState>,
+    items: Res<'w, Items>,
+    icons: Option<Res<'w, ItemDisplays>>,
+    props: Option<Res<'w, crate::items::RandomProperties>>,
+    enchants: Option<Res<'w, crate::items::Enchants>>,
+    names: Res<'w, NameCache>,
+    commands: Res<'w, NetCommands>,
+    objects: LootSourceObjects<'w, 's>,
 }
 
-impl Candidates<'_> {
-    /// The candidate slots as names, an empty slot and an unresolved name both `None`: the binding
-    /// pushes nil on a name-cache miss, and the cache callback fires `UPDATE_MASTER_LOOT_LIST` when
-    /// the name lands.
-    fn names_for(&self, loot: &LootState) -> Vec<Option<String>> {
-        loot.placed_candidates(self.group)
-            .into_iter()
-            .map(|slot| slot.and_then(|guid| self.name(guid)))
-            .collect()
+impl LootLive<'_, '_> {
+    /// The open loot resolved at the call; `None` with none open.
+    pub(crate) fn window(&self) -> Option<LootWindow> {
+        let source = self.loot.source?;
+        let rolls = RollCatalogs {
+            props: self.props.as_deref(),
+            enchants: self.enchants.as_deref(),
+        };
+        let level = self.objects.unit_level(source);
+        Some(LootWindow {
+            rows: window_rows(&self.loot, &self.items, self.icons.as_deref(), rolls),
+            coin_slot: self.loot.coin_slot,
+            fishing: self.loot.fishing(),
+            master_candidates: Vec::new(),
+            source_unit: level.is_some(),
+            source_level: level.unwrap_or(0),
+        })
     }
 
-    fn name(&self, guid: u64) -> Option<String> {
-        self.group
-            .members
-            .iter()
-            .find(|m| m.guid == guid)
-            .map(|m| m.name.clone())
-            .or_else(|| self.names.peek(guid).map(str::to_string))
-            .filter(|n| !n.is_empty())
+    /// The looted object, 0 with none.
+    pub(crate) fn source(&self) -> u64 {
+        self.loot.source.unwrap_or(0)
+    }
+
+    /// Whether the last window's loot type is fishing (`0x5888e0`).
+    pub(crate) fn fishing(&self) -> bool {
+        self.loot.fishing()
+    }
+
+    /// The candidate at 0-based `index` named off the name cache; a miss asks the name and leaves
+    /// the list's callback (`0x58899d`).
+    pub(crate) fn master_candidate(
+        &mut self,
+        index: u32,
+        name_waits: Option<&mut crate::names::NameWaits>,
+    ) -> Option<String> {
+        let guid = self.loot.master_candidate(index + 1)?;
+        if let Some(name) = self.names.peek(guid).filter(|n| !n.is_empty()) {
+            return Some(name.to_string());
+        }
+        let _ = self.names.resolve(guid, &self.commands);
+        // The list's callback on the record, one per miss (`0x588981`).
+        if let Some(waits) = name_waits {
+            waits.wait(
+                crate::names::NameKey::Player(guid),
+                crate::names::NameWait::MasterLoot,
+            );
+        }
+        None
     }
 }
 
-/// The item-push handler's self line: its `%s` is an item link, so a count after it takes the
-/// line's own colour. The strings are `GlobalStrings.lua:2599-2605`, with no space before `x%d`;
-/// created wins over received.
-fn receive_line(r: &PendingReceive, name: &str, quality: u32) -> String {
-    let verb = if r.created {
-        "You create"
-    } else if r.from_npc {
-        "You receive item"
-    } else {
-        "You receive loot"
-    };
-    let link = crate::ui_items::item_link_full(
-        r.entry,
-        &benilla_ui::script::ItemLinkFields::roll(
-            r.random_property_id as i32,
-            r.suffix_factor as i32,
-        ),
-        name,
-        quality,
-    );
-    if r.count > 1 {
-        format!("{verb}: {link}x{}.", r.count)
-    } else {
-        format!("{verb}: {link}.")
-    }
-}
-
-/// Emits each push whose template has landed, in `OnItemPush`'s order: `ITEM_PUSH` first, then the
-/// chat line if the wire asked for it. Deviation: a push is dropped after [`RECEIVE_MAX_TRIES`]
-/// frames, where the reference waits on the item-cache callback with no timeout, because an entry
-/// the server never describes would otherwise stay queued.
-fn drain_receives(
-    loot: &mut LootState,
-    items: &Items,
-    icons: Option<&ItemDisplays>,
-    commands: &NetCommands,
-    chat: &mut crate::ui_chat::ChatLog,
-    script: &mut UiScript,
-    rolls: RollCatalogs,
+/// `f` over the window with its step lent from `world`, raising into the event queue; the object a
+/// close let go deselects in turn when dead. Nothing runs where the loot is not set up.
+pub(super) fn with_window(
+    world: &mut World,
+    f: impl FnOnce(&mut LootState, &mut LootStep) -> Option<u64>,
 ) {
-    let pending = std::mem::take(&mut loot.receives);
-    let mut still = Vec::new();
-    for mut r in pending {
-        let resolved = items
-            .template(r.entry, 0, commands)
-            .map(|t| (t.name.clone(), t.quality, t.display_info_id));
-        match resolved {
-            Some((name, quality, display_id)) => {
-                // Ungated by `in_chat`. `arg2` is the icon path the reference builds from the
-                // display record.
-                let icon = icons
-                    .and_then(|i| i.catalog.get(display_id))
-                    .and_then(|d| d.icon.clone());
-                if let Some(icon) = icon {
-                    debug!(
-                        "ui_loot: ITEM_PUSH container {} icon {icon} (item {})",
-                        r.container, r.entry
-                    );
-                    script.fire_event(
-                        "ITEM_PUSH",
-                        vec![ScriptValue::Int(r.container), ScriptValue::Str(icon)],
-                    );
-                }
-                if r.in_chat {
-                    chat.push_event(crate::ui_chat::ChatEvent::text_only(
-                        crate::ui_chat::ChatEventKind::Loot,
-                        receive_line(&r, &rolls.name(&name, r.random_property_id), quality),
-                    ));
-                }
-            }
-            None => {
-                r.tries += 1;
-                if r.tries < RECEIVE_MAX_TRIES {
-                    still.push(r);
-                }
+    use crate::ui_script::live::UiEvents;
+    if !world.contains_resource::<Items>() || !world.contains_resource::<NetCommands>() {
+        return;
+    }
+    let held = source_held(world);
+    let Some(mut loot) = world.remove_resource::<LootState>() else {
+        return;
+    };
+    let mut latch = world.remove_resource::<LootLatch>().unwrap_or_default();
+    let mut ui = world.remove_resource::<UiEvents>().unwrap_or_default();
+    let mut waits = world
+        .remove_non_send_resource::<RecordWaits>()
+        .unwrap_or_default();
+    let carry = |item_id: u32, record: &benilla_protocol::ItemInfo, count: u32| {
+        crate::ui_items::carry_refusal_in(world, item_id, record, count)
+    };
+    let closed = f(
+        &mut loot,
+        &mut LootStep {
+            items: world.resource::<Items>(),
+            carry: &carry,
+            waits: &mut waits,
+            net: world.resource::<NetCommands>(),
+            latch: &mut latch,
+            held,
+            sink: &mut ui,
+        },
+    );
+    deselect_dead_in_turn(&mut ui, closed);
+    let pickups = loot.take_pickups();
+    world.insert_resource(loot);
+    world.insert_resource(latch);
+    world.insert_resource(ui);
+    world.insert_non_send_resource(waits);
+    play_pickups(world, pickups);
+}
+
+/// The takes' pickup sounds (`0x5892df`, `0x58936c`, `0x58907f`), to the sound player.
+fn play_pickups(world: &mut World, display_ids: Vec<u32>) {
+    use bevy::ecs::message::Messages;
+    let Some(mut sounds) = world.get_resource_mut::<Messages<crate::sound::LootPickupSound>>()
+    else {
+        return;
+    };
+    for display_id in display_ids {
+        sounds.write(crate::sound::LootPickupSound { display_id });
+    }
+}
+
+/// Whether the open window's object is held, as the window's loot test reads it (`0x588eb0`).
+fn source_held(world: &World) -> bool {
+    let source = world
+        .get_resource::<LootState>()
+        .and_then(LootState::source);
+    world
+        .get_resource::<crate::net::GuidIndex>()
+        .zip(source)
+        .is_some_and(|(index, guid)| index.0.contains_key(&guid))
+}
+
+/// A loot verb inside its call, with the `World` lent: it acts on the window at its step and
+/// raises there, so the code after it in the same call reads what it did.
+pub(crate) fn run_verb(world: &mut World, verb: LootVerb) {
+    use crate::ui_script::live::in_turn;
+    match verb {
+        LootVerb::Slot(index) => {
+            let held = source_held(world);
+            let mut took = Took::Nothing;
+            with_window(world, |loot, step| {
+                took = loot.take(index, held, step);
+                None
+            });
+            match took {
+                // The emptied window closes after the clear's signal (`0x58919f`, `0x5891b8`).
+                Took::CloseOwed => in_turn(world, close_emptied),
+                // The row is stashed after its signal (`0x5892c4`, `0x5892d1`): a listener's own
+                // `ConfirmLootSlot` meets the stash as it stood.
+                Took::BindConfirm => in_turn(world, move |w| {
+                    if let Some(mut loot) = w.get_resource_mut::<LootState>() {
+                        loot.pending_bind_confirm = Some(index);
+                    }
+                }),
+                Took::Nothing => {}
             }
         }
+        LootVerb::Confirm(index) => with_window(world, |loot, step| {
+            loot.confirm(index, step.items, step.net);
+            None
+        }),
+        LootVerb::MasterGive { slot, candidate } => {
+            // The binding resolves the candidate first; none sends nothing (`0x589676`, `0x589680`).
+            let target = world
+                .get_resource::<LootState>()
+                .and_then(|loot| loot.master_candidate(candidate));
+            let (Some(target), Some(loot), Some(net)) = (
+                target,
+                world.get_resource::<LootState>(),
+                world.get_resource::<NetCommands>(),
+            ) else {
+                return;
+            };
+            loot.give_master_loot(slot, target, net);
+        }
+        LootVerb::Roll { roll_id, roll_type } => {
+            crate::ui_loot_roll::vote_in_call(world, roll_id, roll_type);
+        }
+        // `CloseLoot(1, 0, noUI)` (`0x5888c0`): the close chain up to `LOOT_CLOSED` (`0x523784`).
+        LootVerb::Close { no_ui } => with_window(world, |loot, step| {
+            let flags = CloseFlags {
+                release: true,
+                keep_item: false,
+                no_ui,
+                source_missing: !step.held,
+            };
+            close(loot, step.latch, step.net, flags, step.sink)
+        }),
     }
-    loot.receives = still;
 }
 
-/// Emits the queued pushes, then pushes the loot snapshot and fires the loot events on a change.
+/// The window's record callback (`0x589460`) in its turn, with the `World` lent.
+pub(crate) fn record_callback(world: &mut World, entry: u32, generation: u64) {
+    with_window(world, |loot, step| {
+        loot.record_landed(entry, generation, step)
+    });
+}
+
+/// The response's set of the window (`0x6d5798` -> `0x5264f0`), in the handler's turn after the
+/// outgoing window's `LOOT_CLOSED`; a window opened while we move closes after the open's own
+/// signals (`0x6d57b5`).
+pub(crate) fn set_window(
+    world: &mut World,
+    source: u64,
+    loot_type: u8,
+    gold: u32,
+    rows: Vec<LootItem>,
+    moving: bool,
+) {
+    with_window(world, |loot, step| {
+        loot.open(source, loot_type, gold, rows, step)
+    });
+    if moving {
+        crate::ui_script::live::in_turn(world, |world| {
+            with_window(world, |loot, step| {
+                close_on_move_start(loot, step.latch, step.net, step.sink)
+            });
+        });
+    }
+}
+
+/// `CloseLoot(1, 0, 0)` owed by a window its clear left with nothing (`0x589a19`, `0x589134`), in
+/// turn after the clear's signal.
+pub(crate) fn close_emptied(world: &mut World) {
+    with_window(world, |loot, step| {
+        loot.source?;
+        close_interaction(loot, step.latch, step.net, true, step.sink)
+    });
+}
+
 /// The object manager as `SetLootPortrait` asks it (typemask 8): whether the loot source is a unit
 /// object we hold.
 #[derive(bevy::ecs::system::SystemParam)]
@@ -880,192 +1327,32 @@ impl LootSourceObjects<'_, '_> {
     }
 }
 
-fn feed_loot(
-    script: Option<NonSendMut<UiScript>>,
-    mut loot: ResMut<LootState>,
-    items: Res<Items>,
-    icons: Option<Res<ItemDisplays>>,
-    commands: Res<NetCommands>,
-    mut chat: ResMut<crate::ui_chat::ChatLog>,
-    mut last: Local<crate::ui_script::VmMemo<Option<LootSnapshot>>>,
-    mut seen_generation: Local<crate::ui_script::VmMemo<u64>>,
-    mut pickup: MessageWriter<crate::sound::LootPickupSound>,
-    // The random-suffix catalogs: a loot slot has no item object to carry the roll.
-    props: Option<Res<crate::items::RandomProperties>>,
-    enchants: Option<Res<crate::items::Enchants>>,
-    group: Res<GroupState>,
-    names: Res<NameCache>,
-    objects: LootSourceObjects,
-    mut moving: OpenWhileMoving,
-) {
-    let Some(mut script) = script else {
-        return;
-    };
-    let last = last.get(&script);
-    let seen_generation = seen_generation.get(&script);
-    let rolls = RollCatalogs {
-        props: props.as_deref(),
-        enchants: enchants.as_deref(),
-    };
-    drain_receives(
-        &mut loot,
-        &items,
-        icons.as_deref(),
-        &commands,
-        &mut chat,
-        &mut script,
-        rolls,
-    );
-
-    let who = Candidates {
-        group: &group,
-        names: &names,
-    };
-    // The looted object (`[0xbfa8d8]`), which the purchase verbs refuse while it is open.
-    script.set_loot_source(loot.source().unwrap_or(0));
-    let fresh = snapshot(&loot, &items, icons.as_deref(), &commands, rolls, who).map(|mut snap| {
-        let level = loot.source().and_then(|g| objects.unit_level(g));
-        snap.source_unit = level.is_some();
-        snap.source_level = level.unwrap_or(0);
-        snap
-    });
-    // A sweep on the shown window (the flag armed at an interact) fires its confirm and reopens.
-    if let Some(confirm) = loot.reswept.take() {
-        fire_sweep_events(&mut script, confirm, true);
-    }
-    for display_id in loot.take_pickups() {
-        pickup.write(crate::sound::LootPickupSound { display_id });
-    }
-    // A window that replaced the shown one: the new object's set closes the old before it opens the
-    // new.
-    if std::mem::replace(seen_generation, loot.generation) != loot.generation && last.is_some() {
-        script.set_loot(None);
-        script.fire_event("LOOT_CLOSED", vec![]);
-        *last = None;
-    }
-    if fresh == *last {
-        fire_changed_rows(&mut loot, &mut script, &items, &commands);
-        return;
-    }
-    script.set_loot(fresh.clone());
-    match (&*last, &fresh) {
-        (None, Some(snap)) => {
-            // No open while a template is pending (`0x5896b0`); `last` stays, so this retries.
-            if templates_outstanding(&items, snap) {
-                return;
-            }
-            loot.shown = true;
-            loot.judge_binds(&items, &commands);
-            // Armed, the auto-loot sweep runs and an empty window closes (`0x5890e6`).
-            if loot.auto_loot {
-                let empty = loot.is_empty();
-                let confirm = loot.sweep(&moving.latch, &commands);
-                for display_id in loot.take_pickups() {
-                    pickup.write(crate::sound::LootPickupSound { display_id });
-                }
-                if empty {
-                    let closed = close_interaction(&mut loot, &mut moving.latch, &commands, true);
-                    moving.dead.after_close(closed);
-                    script.set_loot(None);
-                    script.fire_event("LOOT_CLOSED", vec![]);
-                    *last = None;
-                    return;
-                }
-                fire_sweep_events(&mut script, confirm, true);
-            } else {
-                fire_sweep_events(&mut script, None, false);
-            }
-            // The response's moving close (`0x6d57b5`), in this pass, so the window never paints.
-            if std::mem::take(&mut moving.move_start.0) {
-                let closed = close_on_move_start(&mut loot, &mut moving.latch, &commands);
-                if closed.is_some() {
-                    moving.dead.after_close(closed);
-                    script.set_loot(None);
-                    script.fire_event("LOOT_CLOSED", vec![]);
-                    *last = None;
-                    return;
-                }
-            }
+/// The carried-count check's message (`0x754e2a`, `0x754ea7`): the category's quantity, then its
+/// name.
+pub(crate) fn carry_line(refusal: benilla_ui::script::CarryRefusal) -> crate::ui_action::UiError {
+    use crate::ui_action::{FillArg, UiError};
+    let key = refusal.key();
+    match refusal {
+        benilla_ui::script::CarryRefusal::MaxCount => UiError::key(key),
+        benilla_ui::script::CarryRefusal::Category { quantity, name } => {
+            UiError::args(key, vec![FillArg::D(i64::from(quantity)), FillArg::S(name)])
         }
-        // One `LOOT_SLOT_CLEARED` per row that went, with its 1-based row: the stock handler hides
-        // that button and pages down when the page empties (`LootFrame.lua:22-50`).
-        (Some(before), Some(after)) => {
-            for (i, was) in before.rows.iter().enumerate() {
-                let gone = was.is_some() && after.rows.get(i).is_none_or(Option::is_none);
-                if gone {
-                    script.fire_event("LOOT_SLOT_CLEARED", vec![ScriptValue::Int(i as i64 + 1)]);
-                }
-            }
-            // Refreshes an open dropdown in place (`LootFrame.lua:62-64`).
-            if before.master_candidates != after.master_candidates {
-                script.fire_event("UPDATE_MASTER_LOOT_LIST", vec![]);
-            }
-        }
-        (Some(_), None) => script.fire_event("LOOT_CLOSED", vec![]),
-        (None, None) => {}
-    }
-    *last = fresh;
-    fire_changed_rows(&mut loot, &mut script, &items, &commands);
-}
-
-/// `LOOT_SLOT_CHANGED` with each redrawn row's 1-based display row, the coin row counted, once its
-/// template is cached (`0x589a30`, the cache callback `0x589460`); the stock `LootFrame` redraws
-/// that button. A window not shown yet paints every row at `LOOT_OPENED` instead. Not applied: the
-/// callback's `LOOT_OPENED` once no template is pending, which reopens a shown window.
-fn fire_changed_rows(
-    loot: &mut LootState,
-    script: &mut UiScript,
-    items: &Items,
-    commands: &NetCommands,
-) {
-    if loot.changed_rows.is_empty() {
-        return;
-    }
-    if !loot.shown {
-        loot.changed_rows.clear();
-        return;
-    }
-    let coin = u32::from(loot.coin_slot);
-    let rows = std::mem::take(&mut loot.changed_rows);
-    for row in rows {
-        let Some(it) = loot.items.get(row) else {
-            continue;
-        };
-        if items.template(it.item_id, 0, commands).is_none()
-            && !items.template_answered_unknown(it.item_id)
-        {
-            loot.changed_rows.push(row);
-            continue;
-        }
-        script.fire_event(
-            "LOOT_SLOT_CHANGED",
-            vec![ScriptValue::Int(i64::from(row as u32 + 1 + coin))],
-        );
     }
 }
 
 /// Whether a take must raise `LOOT_BIND_CONFIRM` first (`0x589140`): bind on pickup, uncommon or
-/// better, not multi-drop, and not an `OWNER` slot. An unresolved template answers false, as the
-/// reference's cache peek. Not ported: the hold-count check `0x754dd0` the reference runs before
-/// the dialog, which refuses an item past its `MaxCount` or limit category with a red error.
-fn bind_confirm_required(items: &Items, commands: &NetCommands, item_id: u32, kind: u8) -> bool {
+/// better, not multi-drop, and not an `OWNER` slot; the take then runs the carried-count check
+/// before the dialog (`0x589298`).
+fn bind_confirm_required(t: &benilla_protocol::ItemInfo, kind: u8) -> bool {
     kind != slot_type::OWNER
-        && items.template(item_id, 0, commands).is_some_and(|t| {
-            t.bonding == BIND_WHEN_PICKED_UP
-                && t.quality >= BIND_CONFIRM_MIN_QUALITY
-                && t.flags & ITEM_FLAG_MULTI_DROP == 0
-        })
+        && t.bonding == BIND_WHEN_PICKED_UP
+        && t.quality >= BIND_CONFIRM_MIN_QUALITY
+        && t.flags & ITEM_FLAG_MULTI_DROP == 0
 }
 
-/// A sweep's `LOOT_BIND_CONFIRM`, then `LOOT_OPENED` with its `"%d"` (`0x5890d3`, `0x58990b`).
-fn fire_sweep_events(script: &mut UiScript, confirm: Option<u32>, auto_loot: bool) {
-    if let Some(index) = confirm {
-        script.fire_event(
-            "LOOT_BIND_CONFIRM",
-            vec![ScriptValue::Int(i64::from(index))],
-        );
-    }
-    script.fire_event("LOOT_OPENED", vec![ScriptValue::Int(i64::from(auto_loot))]);
+/// A row in the table: one with an item; a looted row is item 0.
+fn live(it: &LootItem) -> bool {
+    it.item_id != 0
 }
 
 /// Disenchanting, prospecting and milling: a close takes their rows left (`0x523681`-`0x5236ab`).
@@ -1074,36 +1361,55 @@ const SWEPT_ON_CLOSE: [u8; 3] = {
     [t::DISENCHANTING, t::PROSPECTING, t::MILLING]
 };
 
-/// `CloseLoot 0x523640` with `keepItem` 0; returns the closed source for [`DeadUnitDeselect`].
+/// `CloseLoot(release, 0, 0)` (`0x523640`); returns the closed source for [`DeadUnitDeselect`].
 pub(crate) fn close_interaction(
     loot: &mut LootState,
     latch: &mut LootLatch,
     commands: &NetCommands,
     release: bool,
+    sink: &mut dyn SignalSink,
 ) -> Option<u64> {
-    loot.source?;
-    if SWEPT_ON_CLOSE.contains(&loot.loot_type) && !loot.is_empty() {
-        loot.sweep(latch, commands);
-    }
-    close_window(loot, latch, commands, release)
+    let flags = CloseFlags {
+        release,
+        ..default()
+    };
+    close(loot, latch, commands, flags, sink)
 }
 
-/// The close past `CloseLoot`'s sweep: unlock, latch, release, the object cleared.
-fn close_window(
+/// `CloseLoot` (`0x523640`): a disenchant, prospect or mill window takes what is left
+/// (`0x523681`-`0x5236ab`), `ERR_LOOT_NO_UI` shows (`0x5236be`), an item's loot unlocks it or,
+/// kept, stays open (`0x5236d5`-`0x5236fc`); then the latch (`0x52370b`), the release (`0x523754`)
+/// and the set with no object, which signals `LOOT_CLOSED` (`0x523784`).
+pub(crate) fn close(
     loot: &mut LootState,
     latch: &mut LootLatch,
     commands: &NetCommands,
-    release: bool,
+    flags: CloseFlags,
+    sink: &mut dyn SignalSink,
 ) -> Option<u64> {
     let source = loot.source?;
+    // The sweep returns at once while a record is pending (`0x588f99`).
+    if SWEPT_ON_CLOSE.contains(&loot.loot_type)
+        && loot.has_loot(!flags.source_missing)
+        && !flags.keep_item
+        && loot.pending == 0
+    {
+        loot.sweep(None, latch, commands, sink);
+    }
+    if flags.no_ui {
+        sink.line(UiError::key("ERR_LOOT_NO_UI"));
+    }
     if benilla_protocol::guid::is_item(source) {
-        loot.unlocks.push(source);
+        if flags.keep_item {
+            return None;
+        }
+        sink.unlock_item(source);
     }
     latch.clear_for(source);
-    if release {
+    if flags.release {
         let _ = commands.0.send(ClientCommand::LootRelease { guid: source });
     }
-    loot.clear();
+    loot.close_table(sink);
     Some(source)
 }
 
@@ -1116,256 +1422,141 @@ pub(crate) fn dead_unit_source(objects: &crate::net::Objects, guid: u64) -> bool
     })
 }
 
-/// The interaction close's last step: a closed source that is a unit, a player included, with
-/// `UNIT_FIELD_HEALTH` at or below 0 is deselected if it is still the selection (`(guid, 1)`). It
-/// reads the health, never the loot type, so a skinned corpse loses the selection and a live
-/// pickpocket target keeps it; an unstreamed source is left alone.
-#[derive(bevy::ecs::system::SystemParam)]
-pub(crate) struct DeadUnitDeselect<'w, 's> {
-    index: Res<'w, crate::net::GuidIndex>,
-    objects: Query<
-        'w,
-        's,
-        (
-            &'static crate::net::NetEntity,
-            &'static crate::net::ObjectStore,
-        ),
-    >,
-    asks: MessageWriter<'w, crate::target::DeselectGuid>,
+/// The close's dead-unit deselect (`0x52378c`) in `ui`'s turn: a closed source that is a unit, a
+/// player included, with `UNIT_FIELD_HEALTH` at or below 0 is deselected if it is still the
+/// selection (`(guid, 1)`).
+pub(crate) fn deselect_dead_in_turn(
+    ui: &mut crate::ui_script::live::UiEvents,
+    closed: Option<u64>,
+) {
+    let Some(source) = closed else {
+        return;
+    };
+    ui.world(move |world| {
+        let dead = world
+            .get_resource::<crate::net::GuidIndex>()
+            .and_then(|index| index.0.get(&source).copied())
+            .and_then(|e| {
+                let kind = world.get::<crate::net::NetEntity>(e)?.kind;
+                let store = world.get::<crate::net::ObjectStore>(e)?;
+                Some(
+                    matches!(
+                        kind,
+                        benilla_protocol::EntityKind::Unit | benilla_protocol::EntityKind::Player
+                    ) && (store.0.unit_health().unwrap_or(0) as i32) <= 0,
+                )
+            })
+            .unwrap_or(false);
+        // Inside the close, after its `LOOT_CLOSED` (`0x5237ae`): the code after the close reads
+        // the selection dropped.
+        if dead && !crate::target::deselect_guid_now(world, source) {
+            world.write_message(crate::target::DeselectGuid(source));
+        }
+    });
 }
 
-impl DeadUnitDeselect<'_, '_> {
-    pub(crate) fn after_close(&mut self, closed: Option<u64>) {
-        let Some(source) = closed else {
-            return;
-        };
-        let dead_unit = self
-            .index
-            .0
-            .get(&source)
-            .and_then(|&e| self.objects.get(e).ok())
-            .is_some_and(|(net_entity, store)| {
-                matches!(
-                    net_entity.kind,
-                    benilla_protocol::EntityKind::Unit | benilla_protocol::EntityKind::Player
-                ) && (store.0.unit_health().unwrap_or(0) as i32) <= 0 // signed, `jg`
-            });
-        if dead_unit {
-            self.asks.write(crate::target::DeselectGuid(source));
+/// The held item `guid` unlocked (`0x513770`): a lock the open's send made clears and signals at
+/// the item's place (`0x707020`), then the bar's usable update runs (`0x51379b`).
+pub(crate) fn unlock_item_now(world: &mut World, guid: u64) {
+    if let Some(args) = unlock_item_args(world, guid) {
+        if let Some(mut ui) = world.get_resource_mut::<crate::ui_script::live::UiEvents>() {
+            crate::ui_items::watch::fire_lock_edge(&mut ui, false, args);
         }
     }
+    crate::ui_script::live::in_turn(
+        world,
+        crate::ui_action::usable_cache::step(crate::ui_action::usable_cache::Pass::Bar),
+    );
+}
+
+/// The held item `guid` locked (`0x513740`): the edge's signals at the item's place when its lock
+/// moved (`0x706fe0`), then the bar's usable update (`0x51376b`).
+pub(crate) fn lock_item_now(world: &mut World, guid: u64) {
+    let args = world
+        .run_system_cached_with(
+            |In(guid): In<u64>, objects: crate::net::Objects| {
+                crate::ui_items::watch::lock_args(&objects, guid)
+            },
+            guid,
+        )
+        .ok()
+        .flatten();
+    crate::ui_items::watch::lock_now(
+        world,
+        crate::ui_items::watch::LockStep {
+            guid,
+            locked: true,
+            args,
+        },
+    );
+}
+
+/// The held item `guid`'s lock cleared; the unlock edge's arguments when a lock moved (`0x707020`).
+pub(crate) fn unlock_item_args(world: &mut World, guid: u64) -> Option<Vec<ScriptValue>> {
+    let unlocked = world
+        .get_resource_mut::<crate::pending_item_ops::PendingItemOps>()
+        .is_some_and(|mut p| p.unlock(guid));
+    if !unlocked {
+        return None;
+    }
+    world
+        .run_system_cached_with(
+            |In(guid): In<u64>, objects: crate::net::Objects| {
+                crate::ui_items::watch::lock_args(&objects, guid)
+            },
+            guid,
+        )
+        .ok()
+        .flatten()
 }
 
 /// `CloseLoot(1, 1, 0)` on a movement start (`0x72e653`): no sweep, and an item's loot survives.
-fn close_on_move_start(
+pub(crate) fn close_on_move_start(
     loot: &mut LootState,
     latch: &mut LootLatch,
     commands: &NetCommands,
+    sink: &mut dyn SignalSink,
 ) -> Option<u64> {
     let source = loot.source()?;
-    if benilla_protocol::guid::is_item(source) {
-        return None;
-    }
     debug!("ui_loot: movement started with {source:#x} open — release");
-    close_window(loot, latch, commands, true)
+    let flags = CloseFlags {
+        release: true,
+        keep_item: true,
+        no_ui: false,
+        ..default()
+    };
+    close(loot, latch, commands, flags, sink)
 }
 
-/// What [`feed_loot`] needs to take the move-start close on a window it has just opened.
-#[derive(bevy::ecs::system::SystemParam)]
-struct OpenWhileMoving<'w, 's> {
-    move_start: ResMut<'w, LootMoveStart>,
-    latch: ResMut<'w, LootLatch>,
-    dead: DeadUnitDeselect<'w, 's>,
+/// [`close_on_move_start`] inside its caller's call, with the `World` lent: a movement start's
+/// close (`0x72e653`, `0x72e703`, `0x72e7b3`, `0x72e8c5`, `0x72eb53`, `0x72ebd2`, `0x72d236`,
+/// `0x72af4f`), its takes' pickup sounds played there (`0x58907f`); its `LOOT_CLOSED` fires as
+/// the caller's step returns.
+pub(crate) fn close_on_move_start_now(world: &mut World) {
+    if world
+        .get_resource::<LootState>()
+        .is_none_or(|l| l.source().is_none())
+    {
+        return;
+    }
+    with_window(world, |loot, step| {
+        close_on_move_start(loot, step.latch, step.net, step.sink)
+    });
+    let pickups = world
+        .get_resource_mut::<LootState>()
+        .map(|mut l| l.take_pickups())
+        .unwrap_or_default();
+    play_pickups(world, pickups);
 }
 
-/// The locks a loot close released, handed to the item lock store.
-#[derive(bevy::ecs::system::SystemParam)]
-struct LootUnlocks<'w> {
-    pending: ResMut<'w, crate::pending_item_ops::PendingItemOps>,
-    lock_cleared: ResMut<'w, crate::pending_item_ops::LockTransitions>,
-}
-
-impl LootUnlocks<'_> {
-    fn flush(&mut self, loot: &mut LootState) {
-        for guid in loot.take_unlocks() {
-            self.lock_cleared.0.extend(self.pending.clear_by_guid(guid));
-        }
-    }
-}
-
-/// Sends the Lua asks: `LootSlot` takes (`0x589140`), `ConfirmLootSlot` confirms (`0x589300`).
-fn drain_loot(
-    script: Option<NonSendMut<UiScript>>,
-    mut loot: ResMut<LootState>,
-    mut latch: ResMut<LootLatch>,
-    commands: Res<NetCommands>,
-    mut pickup: MessageWriter<crate::sound::LootPickupSound>,
-    group: Res<GroupState>,
-    items: Res<Items>,
-    // The move-start close runs before the VM check: it needs no Lua.
-    mut move_start: ResMut<LootMoveStart>,
-    mut dead: DeadUnitDeselect,
-    mut errors: ResMut<UiErrorKeys>,
-    mut unlocks: LootUnlocks,
-) {
-    if std::mem::take(&mut move_start.0) {
-        dead.after_close(close_on_move_start(&mut loot, &mut latch, &commands));
-    }
-    if let Some(mut script) = script {
-        drain_loot_script(
-            &mut script,
-            &mut loot,
-            &mut latch,
-            &commands,
-            &group,
-            &items,
-            &mut dead,
-            &mut errors,
-        );
-    }
-    for display_id in loot.take_pickups() {
-        pickup.write(crate::sound::LootPickupSound { display_id });
-    }
-    unlocks.flush(&mut loot);
-}
-
-/// [`drain_loot`]'s Lua intents; the takes' pickup sounds queue on [`LootState`].
-#[allow(clippy::too_many_arguments)]
-fn drain_loot_script(
-    script: &mut UiScript,
-    loot: &mut LootState,
-    latch: &mut LootLatch,
-    commands: &NetCommands,
-    group: &GroupState,
-    items: &Items,
-    dead: &mut DeadUnitDeselect,
-    errors: &mut UiErrorKeys,
-) {
-    for index in script.take_loot_picks() {
-        match loot.action_at(index) {
-            // The coin row clears at the click (`0x589184`-`0x5891b8`); the purse watcher plays.
-            Some(LootAction::Money) => {
-                debug!("ui_loot: loot coin (row {index})");
-                let _ = commands.0.send(ClientCommand::LootMoney);
-                loot.clear_money();
-            }
-            // The take dispatcher `0x589140` branches on the slot type first: a roll in progress
-            // and a locked row refuse with a red error, and a master-loot row opens the candidate
-            // dropdown, whose anchor the stock `LootButton_OnClick` has already stashed.
-            Some(LootAction::Item { slot_type, .. }) if slot_type == slot_type::ROLL_ONGOING => {
-                errors.0.push(UiError::key("ERR_LOOT_ROLL_PENDING"));
-            }
-            Some(LootAction::Item { slot_type, .. }) if slot_type == slot_type::LOCKED => {
-                errors.0.push(UiError::key("ERR_LOOT_CANT_LOOT_THAT"));
-            }
-            Some(LootAction::Item { slot_type, .. }) if slot_type == slot_type::MASTER => {
-                debug!("ui_loot: row {index} is master-loot — opening the candidate list");
-                script.fire_event("OPEN_MASTER_LOOT_LIST", vec![]);
-            }
-            Some(LootAction::Item {
-                wire_slot,
-                display_id,
-                item_id,
-                slot_type,
-            }) => {
-                // The bind-on-pickup deferral: stash the row, fire the event with it, send
-                // nothing, not even the pickup sound.
-                if bind_confirm_required(items, commands, item_id, slot_type) {
-                    debug!("ui_loot: row {index} (wire {wire_slot}) binds on pickup — confirming");
-                    loot.pending_bind_confirm = Some(index);
-                    script.fire_event(
-                        "LOOT_BIND_CONFIRM",
-                        vec![ScriptValue::Int(i64::from(index))],
-                    );
-                    continue;
-                }
-                debug!("ui_loot: autostore row {index} (wire slot {wire_slot})");
-                let _ = commands
-                    .0
-                    .send(ClientCommand::AutostoreLootItem { slot: wire_slot });
-                // Before any answer (`0x4d0090`, ahead of the send `0x6d2c20`): the item's
-                // ItemGroupSounds kit 0.
-                loot.pickups.push(display_id);
-            }
-            None => debug!("ui_loot: LootSlot({index}) is out of range — ignored"),
-        }
-    }
-
-    // `ConfirmLootSlot` (`0x589300`): it sends only for the pending row and clears the stash on
-    // the send, so a doubled OnAccept cannot loot twice.
-    for index in script.take_loot_confirms() {
-        if loot.pending_bind_confirm != Some(index) {
-            debug!("ui_loot: ConfirmLootSlot({index}) is not the pending bind confirm — ignored");
-            continue;
-        }
-        let Some(LootAction::Item {
-            wire_slot,
-            display_id,
-            ..
-        }) = loot.action_at(index)
-        else {
-            // The row went under the dialog: bail without clearing the stash, as `0x589300` does.
-            debug!("ui_loot: bind confirm for row {index} — the row is gone, nothing sent");
-            continue;
-        };
-        loot.pending_bind_confirm = None;
-        debug!("ui_loot: bind-confirmed row {index} (wire slot {wire_slot})");
-        let _ = commands
-            .0
-            .send(ClientCommand::AutostoreLootItem { slot: wire_slot });
-        loot.pickups.push(display_id);
-    }
-    // `GiveMasterLoot(slot, candidateIndex)`, both 1-based; one that does not resolve is dropped.
-    for (index, candidate) in script.take_loot_master_gives() {
-        let Some(guid) = loot.source else {
-            continue;
-        };
-        let (
-            Some(LootAction::Item {
-                wire_slot,
-                slot_type,
-                ..
-            }),
-            Some(target),
-        ) = (
-            loot.action_at(index),
-            loot.master_candidate(candidate, group),
-        )
-        else {
-            debug!("ui_loot: GiveMasterLoot({index}, {candidate}) unresolvable — ignored");
-            continue;
-        };
-        // Only a master row: the sender re-reads the slot type and bails unless it is 2.
-        if slot_type != slot_type::MASTER {
-            debug!("ui_loot: GiveMasterLoot({index}) is not a master row — ignored");
-            continue;
-        }
-        debug!("ui_loot: master-give row {index} (wire slot {wire_slot}) to {target:#x}");
-        let _ = commands.0.send(ClientCommand::LootMasterGive {
-            guid,
-            slot: wire_slot,
-            target,
-        });
-    }
-    // `CloseLoot(noUI)` (`0x5888b0`); `noUI` shows `ERR_LOOT_NO_UI` over a window (`0x5236be`).
-    if let Some(no_ui) = script.take_loot_close() {
-        if no_ui && loot.source.is_some() {
-            errors.0.push(UiError::key("ERR_LOOT_NO_UI"));
-        }
-        let closed = close_interaction(loot, latch, commands, true);
-        if let Some(guid) = closed {
-            debug!("ui_loot: release loot {guid:#x}");
-        }
-        dead.after_close(closed);
-    }
-    // The last-row auto-close (the slot clear, `0x589920` → `CloseLoot(1, 0, 0)`).
-    if loot.take_auto_release() {
-        let closed = close_interaction(loot, latch, commands, true);
-        if let Some(guid) = closed {
-            debug!("ui_loot: loot emptied — auto-release {guid:#x}");
-        }
-        dead.after_close(closed);
-    }
+/// The pickup sounds of the sweeps made outside a window step (`0x58907f`).
+pub(crate) fn drain_loot(world: &mut World) {
+    let pickups = world
+        .get_resource_mut::<LootState>()
+        .map(|mut l| l.take_pickups())
+        .unwrap_or_default();
+    play_pickups(world, pickups);
+    crate::ui_script::live::fire_handler_events(world);
 }
 
 #[cfg(test)]
@@ -1376,15 +1567,138 @@ mod tests {
     use benilla_protocol::messages::ItemInfo;
     use benilla_protocol::messages::ObjectFields;
     use benilla_protocol::EntityKind;
-    use bevy::ecs::system::RunSystemOnce;
 
-    fn nobody() -> (GroupState, NameCache) {
-        (GroupState::default(), NameCache::default())
+    /// A raise as a test reads it: the event and its arguments, or a line's key.
+    #[derive(Default)]
+    struct Fired(Vec<String>);
+
+    impl SignalSink for Fired {
+        fn signal(&mut self, event: &'static str) {
+            self.0.push(event.into());
+        }
+
+        fn fire(&mut self, event: &'static str, args: Vec<ScriptValue>) {
+            let mut line = event.to_string();
+            for arg in args {
+                match arg {
+                    ScriptValue::Int(i) => line.push_str(&format!(" {i}")),
+                    other => line.push_str(&format!(" {other:?}")),
+                }
+            }
+            self.0.push(line);
+        }
+
+        fn line(&mut self, line: UiError) {
+            self.0.push(line.key.into());
+        }
+
+        fn unlock_item(&mut self, guid: u64) {
+            self.0.push(format!("<unlock {guid:#x}>"));
+        }
+
+        fn ready_game_object(&mut self, guid: u64) {
+            self.0.push(format!("<ready {guid:#x}>"));
+        }
+    }
+
+    /// What a window step reads outside an app, its raises recorded.
+    struct Bench {
+        items: Items,
+        waits: RecordWaits,
+        net: NetCommands,
+        rx: crossbeam_channel::Receiver<ClientCommand>,
+        latch: LootLatch,
+        fired: Fired,
+    }
+
+    impl Bench {
+        fn new() -> Self {
+            let (tx, rx) = crossbeam_channel::unbounded();
+            Self {
+                items: Items::default(),
+                waits: RecordWaits::default(),
+                net: NetCommands(tx),
+                rx,
+                latch: LootLatch::default(),
+                fired: Fired::default(),
+            }
+        }
+
+        fn step(&mut self) -> LootStep<'_> {
+            LootStep {
+                items: &self.items,
+                carry: &no_carry_limit,
+                waits: &mut self.waits,
+                net: &self.net,
+                latch: &mut self.latch,
+                held: true,
+                sink: &mut self.fired,
+            }
+        }
+
+        /// `entry`'s record answered: the window's callbacks waiting on it run, in ask order.
+        fn answer(&mut self, loot: &mut LootState, entry: u32, info: Option<ItemInfo>) {
+            self.items.insert_template(entry, info);
+            for wait in self.waits.take(entry) {
+                if let RecordWait::Loot(generation) = wait {
+                    loot.record_landed(entry, generation, &mut self.step());
+                }
+            }
+        }
+
+        /// The raises since the last take.
+        fn fired(&mut self) -> Vec<String> {
+            std::mem::take(&mut self.fired.0)
+        }
+
+        fn sent(&self) -> Vec<ClientCommand> {
+            self.rx.try_iter().collect()
+        }
+
+        /// A record answered, as the cache holds it.
+        fn template(&mut self, entry: u32, name: &str) {
+            self.items
+                .insert_template(entry, Some(crate::items::test_template(name)));
+        }
+    }
+
+    /// `loot` set on `source` through a fresh bench, its raises dropped.
+    fn open_bare(loot: &mut LootState, source: u64, kind: u8, gold: u32, rows: Vec<LootItem>) {
+        loot.open(source, kind, gold, rows, &mut Bench::new().step());
+    }
+
+    /// `f` over the app's window with its step lent, then what it raised fired.
+    fn window_step(
+        world: &mut World,
+        f: impl FnOnce(&mut LootState, &mut LootStep) -> Option<u64>,
+    ) {
+        if !world.contains_resource::<crate::ui_script::live::UiEvents>() {
+            world.init_resource::<crate::ui_script::live::UiEvents>();
+        }
+        super::with_window(world, f);
+        crate::ui_script::live::fire_handler_events(world);
+    }
+
+    /// `src` run with the `World` lent, as every call into Lua runs: the loot verbs act inside it.
+    fn run_lua(world: &mut World, src: &str) {
+        if !world.contains_resource::<crate::ui_script::live::UiEvents>() {
+            world.init_resource::<crate::ui_script::live::UiEvents>();
+        }
+        crate::ui_script::safe_world::lend(world, |s| s.run(src))
+            .expect("a VM")
+            .expect("the chunk runs");
+    }
+
+    /// The app's window set on `source`, as the response's set runs it.
+    fn open_window(world: &mut World, source: u64, kind: u8, gold: u32, rows: Vec<LootItem>) {
+        window_step(world, |loot, step| {
+            loot.open(source, kind, gold, rows, step)
+        });
     }
 
     /// Descriptor field indices the predicate-B table reads.
-    const F_GO_TYPE_ID: u16 = 21;
-    const F_UNIT_HEALTH: u16 = 22;
+    const F_GO_TYPE_ID: u16 = benilla_protocol::field::FIELD_GAMEOBJECT_BYTES_1;
+    const F_UNIT_HEALTH: u16 = benilla_protocol::field::FIELD_UNIT_HEALTH;
 
     /// Predicate B's answer for one latched object; `None` latches a guid that does not resolve.
     fn kneels_at(object: Option<(EntityKind, &[(u16, u32)])>) -> bool {
@@ -1421,16 +1735,16 @@ mod tests {
         // A GameObject other than the bobber: a chest (3), a fishing hole (25).
         assert!(kneels_at(Some((
             EntityKind::GameObject,
-            &[(F_GO_TYPE_ID, 3)]
+            &[(F_GO_TYPE_ID, 3 << 8)]
         ))));
         assert!(kneels_at(Some((
             EntityKind::GameObject,
-            &[(F_GO_TYPE_ID, 25)]
+            &[(F_GO_TYPE_ID, 25 << 8)]
         ))));
         // Type 17, `FISHINGNODE`.
         assert!(!kneels_at(Some((
             EntityKind::GameObject,
-            &[(F_GO_TYPE_ID, 17)]
+            &[(F_GO_TYPE_ID, 17 << 8)]
         ))));
         // A corpse kneels, a live (pickpocketed) target does not.
         assert!(kneels_at(Some((EntityKind::Unit, &[(F_UNIT_HEALTH, 0)]))));
@@ -1478,13 +1792,11 @@ mod tests {
             .add_message::<crate::target::DeselectGuid>()
             .init_resource::<LootState>()
             .init_resource::<LootLatch>()
-            .init_resource::<LootMoveStart>()
             .init_resource::<GroupState>()
             .init_resource::<Items>()
             .init_resource::<crate::net::GuidIndex>()
-            .init_resource::<UiErrorKeys>()
+            .init_resource::<crate::ui_script::live::UiEvents>()
             .init_resource::<crate::pending_item_ops::PendingItemOps>()
-            .init_resource::<crate::pending_item_ops::LockTransitions>()
             .insert_resource(NetCommands(tx));
 
         let mut items = app.world_mut().resource_mut::<Items>();
@@ -1512,9 +1824,14 @@ mod tests {
             }),
         );
 
+        // The window's object is held, as the window's loot test reads it (`0x588eb0`).
+        let held = app.world_mut().spawn_empty().id();
         app.world_mut()
-            .resource_mut::<LootState>()
-            .open(0x42, loot_type::CORPSE, gold, rows);
+            .resource_mut::<crate::net::GuidIndex>()
+            .0
+            .insert(0x42, held);
+        app.world_mut().resource_mut::<LootLatch>().0 = Some(0x42);
+        open_window(app.world_mut(), 0x42, loot_type::CORPSE, gold, rows);
 
         let script = UiScript::new().unwrap();
         script
@@ -1525,75 +1842,62 @@ mod tests {
                  f:SetScript(\"OnEvent\", function(self, event, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9) tinsert(BIND_CONFIRMS, arg1) end)",
             )
             .unwrap();
-        for &row in clicks {
-            script.run(&format!("LootSlot({row})")).unwrap();
-        }
-        script.run(lua).unwrap();
         app.insert_non_send_resource(script);
-        app.world_mut().run_system_once(drain_loot).unwrap();
+        for &row in clicks {
+            run_lua(app.world_mut(), &format!("LootSlot({row})"));
+        }
+        if !lua.is_empty() {
+            run_lua(app.world_mut(), lua);
+        }
         (app, rx)
     }
 
     /// `SetLootPortrait` answers 1 only while the loot source is a unit object we hold: a
-    /// creature's corpse, never a chest or a source out of view.
+    /// creature's corpse, never a chest or a source out of view, read at the call.
     #[test]
     fn the_loot_portrait_follows_a_unit_source_only() {
         use benilla_protocol::ObjectFields;
         for (unit, expected) in [(true, true), (false, false)] {
             let (tx, _rx) = crossbeam_channel::unbounded();
             let mut app = App::new();
-            app.add_message::<crate::sound::LootPickupSound>()
-                // What the feed's move-start close reads (`OpenWhileMoving`).
-                .add_message::<crate::target::DeselectGuid>()
-                .init_resource::<LootMoveStart>()
+            app.init_resource::<LootState>()
                 .init_resource::<LootLatch>()
-                .init_resource::<crate::net::GuidIndex>()
-                .init_resource::<LootState>()
-                .init_resource::<crate::ui_chat::ChatLog>()
                 .init_resource::<GroupState>()
                 .init_resource::<NameCache>()
                 .init_resource::<Items>()
-                .init_resource::<ButtonInput<KeyCode>>()
-                .init_resource::<LootConfig>()
                 .init_resource::<crate::net::GuidIndex>()
-                .insert_resource(NetCommands(tx))
-                .add_systems(bevy::prelude::Update, feed_loot);
+                .insert_resource(NetCommands(tx));
             // OBJECT_FIELD_TYPE (2): TYPEMASK_OBJECT | TYPEMASK_UNIT for a creature, | 0x20 for a
             // game object.
             let kind = if unit { 0x9 } else { 0x21 };
             let e = app
                 .world_mut()
                 .spawn(crate::net::ObjectStore(ObjectFields::from_pairs(&[(
-                    2, kind,
+                    benilla_protocol::field::FIELD_OBJECT_TYPE,
+                    kind,
                 )])))
                 .id();
             app.world_mut()
                 .resource_mut::<crate::net::GuidIndex>()
                 .0
                 .insert(0x42, e);
-            app.world_mut().resource_mut::<LootState>().open(
-                0x42,
-                loot_type::CORPSE,
-                5,
-                Vec::new(),
-            );
+            open_window(app.world_mut(), 0x42, loot_type::CORPSE, 5, Vec::new());
             let script = UiScript::new().unwrap();
             script
                 .run(r#"CreateFrame("Frame", "LootHost"):CreateTexture("LootTex")"#)
                 .unwrap();
             app.insert_non_send_resource(script);
-            app.update();
-            let answered = app
-                .world_mut()
-                .non_send_resource_mut::<UiScript>()
-                .eval::<bool>("return SetLootPortrait(LootTex) == 1")
-                .unwrap();
+            let answered = crate::ui_script::live::with_live_world(app.world_mut(), |s| {
+                s.eval::<bool>("return SetLootPortrait(LootTex) == 1")
+            })
+            .expect("a VM")
+            .unwrap();
             assert_eq!(answered, expected, "unit source: {unit}");
         }
     }
 
-    /// The reference fires `LOOT_OPENED` once, at the last answer; here a negative one opens it
-    /// too.
+    /// The window opens at its last record's callback (`0x589460`), once; here a denied record
+    /// opens it too.
     #[test]
     fn the_window_waits_for_every_item_template() {
         for answer in [
@@ -1603,125 +1907,49 @@ mod tests {
             }),
             None,
         ] {
-            let (tx, rx) = crossbeam_channel::unbounded();
-            let mut app = App::new();
-            app.add_message::<crate::sound::LootPickupSound>()
-                // What the feed's move-start close reads (`OpenWhileMoving`).
-                .add_message::<crate::target::DeselectGuid>()
-                .init_resource::<LootMoveStart>()
-                .init_resource::<LootLatch>()
-                .init_resource::<crate::net::GuidIndex>()
-                .init_resource::<LootState>()
-                .init_resource::<crate::ui_chat::ChatLog>()
-                .init_resource::<GroupState>()
-                .init_resource::<NameCache>()
-                .init_resource::<Items>()
-                .init_resource::<ButtonInput<KeyCode>>()
-                .init_resource::<LootConfig>()
-                .insert_resource(NetCommands(tx))
-                // Scheduled, not `run_system_once`: the `Local` memo must persist across frames.
-                .add_systems(bevy::prelude::Update, feed_loot);
-            app.world_mut().resource_mut::<LootState>().open(
+            let mut b = Bench::new();
+            let mut loot = LootState::default();
+            loot.open(
                 0x42,
                 loot_type::CORPSE,
                 0,
                 vec![item(3, TOUGH_JERKY, 1)],
-            );
-
-            let script = UiScript::new().unwrap();
-            script
-                .run(
-                    "OPENS = 0\n\
-                     local f = CreateFrame(\"Frame\")\n\
-                     f:RegisterEvent(\"LOOT_OPENED\")\n\
-                     f:SetScript(\"OnEvent\", function() OPENS = OPENS + 1 end)",
-                )
-                .unwrap();
-            app.insert_non_send_resource(script);
-
-            let opens = |app: &mut App| {
-                app.world_mut()
-                    .non_send_resource_mut::<UiScript>()
-                    .eval::<i64>("return OPENS")
-                    .unwrap()
-            };
-
-            app.update();
-            assert_eq!(
-                opens(&mut app),
-                0,
-                "no LOOT_OPENED while a template is pending"
+                &mut b.step(),
             );
             assert!(
-                sent(&rx).iter().any(
+                b.fired().is_empty(),
+                "no LOOT_OPENED while a record is pending"
+            );
+            assert!(
+                b.sent().iter().any(
                     |c| matches!(c, ClientCommand::ItemQuery { entry, .. } if *entry == TOUGH_JERKY)
                 ),
-                "and the template was asked for"
+                "and the record was asked for"
             );
-
-            // A second pass changes nothing: the deferral is not a one-shot.
-            app.update();
-            assert_eq!(opens(&mut app), 0);
-
-            app.world_mut()
-                .resource_mut::<Items>()
-                .insert_template(TOUGH_JERKY, answer.clone());
-            app.update();
-            assert_eq!(opens(&mut app), 1, "opened when the last template answered");
-            app.update();
-            assert_eq!(opens(&mut app), 1, "and only once");
+            b.answer(&mut loot, TOUGH_JERKY, answer.clone());
+            assert_eq!(b.fired(), ["LOOT_OPENED 0"], "opened at the last answer");
+            b.answer(&mut loot, TOUGH_JERKY, answer.clone());
+            assert!(b.fired().is_empty(), "and only once");
         }
     }
 
-    /// `0x589a30`/`0x589460`: a cached row redraws at once, an uncached one when its template
-    /// lands; the row number counts the coin row; another object's message is dropped.
+    /// `0x589a30`/`0x589460`: a cached row redraws at once, an uncached one when its record lands,
+    /// whose callback opens the window again (`0x589511`); the row number counts the coin row;
+    /// another object's message is dropped.
     #[test]
     fn a_changed_slot_fires_once_its_template_is_cached() {
         const CLEAVER: u32 = 4949;
-        let (tx, _rx) = crossbeam_channel::unbounded();
-        let mut app = App::new();
-        app.add_message::<crate::sound::LootPickupSound>()
-            .add_message::<crate::target::DeselectGuid>()
-            .init_resource::<LootMoveStart>()
-            .init_resource::<LootLatch>()
-            .init_resource::<crate::net::GuidIndex>()
-            .init_resource::<LootState>()
-            .init_resource::<crate::ui_chat::ChatLog>()
-            .init_resource::<GroupState>()
-            .init_resource::<NameCache>()
-            .init_resource::<Items>()
-            .init_resource::<ButtonInput<KeyCode>>()
-            .init_resource::<LootConfig>()
-            .insert_resource(NetCommands(tx))
-            .add_systems(bevy::prelude::Update, feed_loot);
-        app.world_mut().resource_mut::<Items>().insert_template(
-            TOUGH_JERKY,
-            Some(crate::items::test_template("Tough Jerky")),
-        );
-        app.world_mut().resource_mut::<LootState>().open(
+        let mut b = Bench::new();
+        b.template(TOUGH_JERKY, "Tough Jerky");
+        let mut loot = LootState::default();
+        loot.open(
             0x42,
             loot_type::CORPSE,
             5,
             vec![item(0, TOUGH_JERKY, 1), item(1, TOUGH_JERKY, 2)],
+            &mut b.step(),
         );
-        let script = UiScript::new().unwrap();
-        script
-            .run(
-                "CHANGED = {}
-                 local f = CreateFrame(\"Frame\")
-                 f:RegisterEvent(\"LOOT_SLOT_CHANGED\")
-                 f:SetScript(\"OnEvent\", function(_, _, row) tinsert(CHANGED, row) end)",
-            )
-            .unwrap();
-        app.insert_non_send_resource(script);
-        app.update();
-        let changed = |app: &mut App| {
-            let script = app.world_mut().non_send_resource_mut::<UiScript>();
-            let n = script.eval::<i64>("return getn(CHANGED)").unwrap();
-            (1..=n)
-                .map(|i| script.eval::<i64>(&format!("return CHANGED[{i}]")).unwrap())
-                .collect::<Vec<_>>()
-        };
+        assert_eq!(b.fired(), ["LOOT_OPENED 0"]);
         let msg = |guid: u64, slot: u8, item_id: u32, count: u32| {
             benilla_protocol::messages::LootSlotChanged {
                 looted_target: guid,
@@ -1734,32 +1962,31 @@ mod tests {
             }
         };
 
-        app.world_mut()
-            .resource_mut::<LootState>()
-            .slot_changed(&msg(0x99, 1, TOUGH_JERKY, 5));
-        app.world_mut()
-            .resource_mut::<LootState>()
-            .slot_changed(&msg(0x42, 1, TOUGH_JERKY, 5));
-        app.update();
+        b.latch.0 = Some(0x42);
+        loot.slot_changed(&msg(0x99, 1, TOUGH_JERKY, 5), &mut b.step());
+        assert!(b.fired().is_empty(), "another object's change is dropped");
+        loot.slot_changed(&msg(0x42, 1, TOUGH_JERKY, 5), &mut b.step());
         assert_eq!(
-            changed(&mut app),
-            vec![3],
+            b.fired(),
+            ["LOOT_SLOT_CHANGED 3"],
             "wire slot 1 is row 2, after the coin row"
         );
-        assert_eq!(app.world().resource::<LootState>().items[1].count, 5);
+        assert_eq!(loot.items[1].count, 5);
 
-        app.world_mut()
-            .resource_mut::<LootState>()
-            .slot_changed(&msg(0x42, 0, CLEAVER, 1));
-        app.update();
-        assert_eq!(changed(&mut app), vec![3], "the uncached row waits");
-        app.world_mut()
-            .resource_mut::<Items>()
-            .insert_template(CLEAVER, Some(crate::items::test_template("Orcish Cleaver")));
-        app.update();
-        assert_eq!(changed(&mut app), vec![3, 2]);
-        app.update();
-        assert_eq!(changed(&mut app), vec![3, 2], "once");
+        loot.slot_changed(&msg(0x42, 0, CLEAVER, 1), &mut b.step());
+        assert!(b.fired().is_empty(), "the uncached row waits");
+        b.answer(
+            &mut loot,
+            CLEAVER,
+            Some(crate::items::test_template("Orcish Cleaver")),
+        );
+        assert_eq!(b.fired(), ["LOOT_SLOT_CHANGED 2", "LOOT_OPENED 0"]);
+        b.answer(
+            &mut loot,
+            CLEAVER,
+            Some(crate::items::test_template("Orcish Cleaver")),
+        );
+        assert!(b.fired().is_empty(), "once");
     }
 
     /// `0x6dc770`: a finished roll makes its slot lootable in the window on that object only.
@@ -1768,7 +1995,7 @@ mod tests {
         let mut loot = LootState::default();
         let mut rolling = item(2, TOUGH_JERKY, 1);
         rolling.slot_type = slot_type::ROLL_ONGOING;
-        loot.open(0x42, loot_type::CORPSE, 0, vec![rolling]);
+        open_bare(&mut loot, 0x42, loot_type::CORPSE, 0, vec![rolling]);
         loot.clear_slot_type(0x99, 2);
         assert_eq!(loot.items[0].slot_type, slot_type::ROLL_ONGOING);
         loot.clear_slot_type(0x42, 2);
@@ -1810,6 +2037,110 @@ mod tests {
         );
     }
 
+    /// `0x589298`: a bind-on-pickup row runs the carried-count check before the dialog; at the
+    /// limit it shows the line and neither confirms nor sends, below it the dialog opens.
+    #[test]
+    fn a_bop_row_past_the_carried_count_is_refused_before_the_dialog() {
+        use benilla_protocol::field::*;
+        use benilla_protocol::ObjectFields;
+        const ME: u64 = 0x77;
+        let (mut app, rx) = drain_with(0, vec![item(0, FELSTRIKER, 1)], &[], "");
+        let world = app.world_mut();
+        world.resource_mut::<Items>().insert_template(
+            FELSTRIKER,
+            Some(ItemInfo {
+                quality: 4,
+                bonding: 1,
+                max_count: 1,
+                ..crate::items::test_template("Felstriker")
+            }),
+        );
+        let me = world
+            .spawn(crate::net::ObjectStore(ObjectFields::from_pairs(&[])))
+            .id();
+        world
+            .resource_mut::<crate::net::GuidIndex>()
+            .0
+            .insert(ME, me);
+        world.insert_resource(crate::net::SelfGuid(Some(ME)));
+        let _ = crate::ui_action::take_lines_in_turn();
+        run_lua(world, "LootSlot(1)");
+        assert_eq!(confirms(&mut app), vec![1], "none held: below the count");
+        assert_eq!(pending_confirm(&app), Some(1));
+
+        // One held in the backpack: the next is past the count.
+        let world = app.world_mut();
+        crate::items::test_spawn_item(
+            world,
+            0xF1,
+            ObjectFields::from_pairs(&[
+                (FIELD_OBJECT_ENTRY, FELSTRIKER),
+                (FIELD_ITEM_STACK_COUNT, 1),
+            ]),
+            false,
+        );
+        let mut store = world.get_mut::<crate::net::ObjectStore>(me).unwrap();
+        store.0 = ObjectFields::from_pairs(&[
+            (FIELD_PLAYER_PACK_SLOT_1, 0xF1),
+            (FIELD_PLAYER_PACK_SLOT_1 + 1, 0),
+        ]);
+        run_lua(world, "LootSlot(1)");
+        assert_eq!(confirms(&mut app), vec![1], "no second dialog");
+        assert!(sent(&rx).is_empty(), "nothing goes out");
+        let lines: Vec<_> = crate::ui_action::take_lines_in_turn()
+            .into_iter()
+            .map(|l| l.key)
+            .collect();
+        assert_eq!(lines, ["ERR_ITEM_MAX_COUNT"], "shown in the take's call");
+    }
+
+    /// Auto-loot sweep (`0x588f90`) writes the bind-confirm stash after `LOOT_BIND_CONFIRM`
+    /// returns (`0x589062`, `0x58906a`), so a listener's `ConfirmLootSlot` sends nothing while a
+    /// later `ConfirmLootSlot` takes the row.
+    #[test]
+    fn auto_loot_sweep_stashes_bind_confirm_after_signal() {
+        let (mut app, rx) = drain_with(0, Vec::new(), &[], "");
+        {
+            let script = app.world_mut().non_send_resource_mut::<UiScript>();
+            script
+                .run(
+                    "local f = CreateFrame(\"Frame\")\n\
+                     f:RegisterEvent(\"LOOT_BIND_CONFIRM\")\n\
+                     f:SetScript(\"OnEvent\", function(self, event, slot) ConfirmLootSlot(slot) end)",
+                )
+                .unwrap();
+        }
+        {
+            let world = app.world_mut();
+            world.resource_mut::<LootState>().auto_loot = true;
+            open_window(
+                world,
+                0x42,
+                loot_type::CORPSE,
+                0,
+                vec![item(5, FELSTRIKER, 1)],
+            );
+            crate::ui_script::live::fire_handler_events(world);
+        }
+        assert!(
+            sent(&rx).is_empty(),
+            "ConfirmLootSlot inside LOOT_BIND_CONFIRM meets an empty stash"
+        );
+        assert_eq!(
+            pending_confirm(&app),
+            Some(1),
+            "stash written after LOOT_BIND_CONFIRM returns"
+        );
+        run_lua(app.world_mut(), "ConfirmLootSlot(1)");
+        assert!(
+            matches!(
+                sent(&rx)[..],
+                [ClientCommand::AutostoreLootItem { slot: 5 }]
+            ),
+            "a later ConfirmLootSlot takes the stashed row"
+        );
+    }
+
     /// `ConfirmLootSlot` (`0x589300`).
     #[test]
     fn confirm_loot_slot_completes_the_pending_confirm_exactly_once() {
@@ -1824,11 +2155,7 @@ mod tests {
         assert_eq!(pending_confirm(&app), None, "and the stash clears");
 
         // A second accept over the same dialog: nothing left to complete.
-        app.world_mut()
-            .non_send_resource_mut::<UiScript>()
-            .run("ConfirmLootSlot(1)")
-            .unwrap();
-        app.world_mut().run_system_once(drain_loot).unwrap();
+        run_lua(app.world_mut(), "ConfirmLootSlot(1)");
         assert!(sent(&rx).is_empty(), "a second accept sends nothing");
     }
 
@@ -1884,16 +2211,18 @@ mod tests {
                 slot_type: kind,
                 ..item(3, TOUGH_JERKY, 1)
             };
-            let (app, rx) = drain_with(0, vec![row], &[1], "");
+            let _ = crate::ui_action::take_lines_in_turn();
+            let (_app, rx) = drain_with(0, vec![row], &[1], "");
             assert!(sent(&rx).is_empty(), "slot type {kind} sends nothing");
-            let errors: Vec<_> = app
-                .world()
-                .resource::<UiErrorKeys>()
-                .0
-                .iter()
-                .map(|e| e.key)
+            let errors: Vec<_> = crate::ui_action::take_lines_in_turn()
+                .into_iter()
+                .map(|l| l.key)
                 .collect();
-            assert_eq!(errors, vec![key], "slot type {kind}");
+            assert_eq!(
+                errors,
+                vec![key],
+                "slot type {kind}: shown in the take's call"
+            );
         }
     }
 
@@ -1948,11 +2277,7 @@ mod tests {
         assert!(sent(&rx).is_empty());
 
         // The accept, with the same number, reaches the right wire slot.
-        app.world_mut()
-            .non_send_resource_mut::<UiScript>()
-            .run("ConfirmLootSlot(2)")
-            .unwrap();
-        app.world_mut().run_system_once(drain_loot).unwrap();
+        run_lua(app.world_mut(), "ConfirmLootSlot(2)");
         assert!(matches!(
             sent(&rx)[..],
             [ClientCommand::AutostoreLootItem { slot: 4 }]
@@ -1965,10 +2290,11 @@ mod tests {
         let (mut app, rx) = drain_with(0, vec![item(2, FELSTRIKER, 1)], &[1], "");
         assert_eq!(pending_confirm(&app), Some(1));
 
-        app.world_mut().resource_mut::<LootState>().remove_slot(2);
-        let script = app.world_mut().non_send_resource_mut::<UiScript>();
-        script.run("ConfirmLootSlot(1)").unwrap();
-        app.world_mut().run_system_once(drain_loot).unwrap();
+        window_step(app.world_mut(), |loot, step| {
+            loot.remove_slot(2, true, step.waits, step.sink);
+            None
+        });
+        run_lua(app.world_mut(), "ConfirmLootSlot(1)");
 
         assert!(
             sent(&rx)
@@ -1984,10 +2310,13 @@ mod tests {
         let (mut app, _rx) = drain_with(0, vec![item(0, FELSTRIKER, 1)], &[1], "");
         assert_eq!(pending_confirm(&app), Some(1));
 
-        app.world_mut().resource_mut::<LootState>().clear();
+        window_step(app.world_mut(), |loot, step| {
+            close_interaction(loot, step.latch, step.net, false, step.sink)
+        });
         assert_eq!(pending_confirm(&app), None, "the close drops it");
 
-        app.world_mut().resource_mut::<LootState>().open(
+        open_window(
+            app.world_mut(),
             0x43,
             loot_type::CORPSE,
             0,
@@ -2000,32 +2329,17 @@ mod tests {
         );
     }
 
-    /// The sweep's one-shot confirm (`0x589062`), over two BoP epics and a white.
+    /// The sweep's one-shot confirm (`0x589062`), over two BoP epics and a white, then the
+    /// sweep's `LOOT_OPENED 1` (`0x5890d3`).
     #[test]
     fn the_auto_loot_sweep_raises_exactly_one_bind_confirm() {
-        let (tx, rx) = crossbeam_channel::unbounded();
-        let mut app = App::new();
-        app.add_message::<crate::sound::LootPickupSound>()
-            // What the feed's move-start close reads (`OpenWhileMoving`).
-            .add_message::<crate::target::DeselectGuid>()
-            .init_resource::<LootMoveStart>()
-            .init_resource::<LootLatch>()
-            .init_resource::<crate::net::GuidIndex>()
-            .init_resource::<LootState>()
-            .init_resource::<crate::ui_chat::ChatLog>()
-            .init_resource::<GroupState>()
-            .init_resource::<NameCache>()
-            .init_resource::<Items>()
-            .insert_resource(NetCommands(tx));
-        app.world_mut().resource_mut::<LootState>().auto_loot = true; // armed at the interact
-
-        let mut items = app.world_mut().resource_mut::<Items>();
+        let mut b = Bench::new();
         for (entry, name, quality, bonding) in [
             (FELSTRIKER, "Felstriker", 4, 1),
             (SECOND_BOP, "Brutality Blade", 4, 1),
             (TOUGH_JERKY, "Tough Jerky", 1, 0),
         ] {
-            items.insert_template(
+            b.items.insert_template(
                 entry,
                 Some(ItemInfo {
                     quality,
@@ -2034,9 +2348,12 @@ mod tests {
                 }),
             );
         }
-
+        let mut loot = LootState {
+            auto_loot: true, // armed at the interact
+            ..LootState::default()
+        };
         // Wire slots 5/6/7 in display order: BoP epic, BoP epic, white.
-        app.world_mut().resource_mut::<LootState>().open(
+        loot.open(
             0x42,
             loot_type::CORPSE,
             0,
@@ -2045,30 +2362,16 @@ mod tests {
                 item(6, SECOND_BOP, 1),
                 item(7, TOUGH_JERKY, 1),
             ],
+            &mut b.step(),
         );
-        let script = UiScript::new().unwrap();
-        script
-            .run(
-                "BIND_CONFIRMS = {}\n\
-                 local f = CreateFrame(\"Frame\")\n\
-                 f:RegisterEvent(\"LOOT_BIND_CONFIRM\")\n\
-                 f:SetScript(\"OnEvent\", function(self, event, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9) tinsert(BIND_CONFIRMS, arg1) end)",
-            )
-            .unwrap();
-        app.insert_non_send_resource(script);
-        app.world_mut().run_system_once(feed_loot).unwrap();
-
         assert_eq!(
-            confirms(&mut app),
-            vec![1],
+            b.fired(),
+            ["LOOT_BIND_CONFIRM 1", "LOOT_OPENED 1"],
             "one dialog, for the FIRST bind-on-pickup row only"
         );
-        assert_eq!(pending_confirm(&app), Some(1));
+        assert_eq!(loot.pending_bind_confirm, Some(1));
         assert!(
-            matches!(
-                sent(&rx)[..],
-                [ClientCommand::AutostoreLootItem { slot: 7 }]
-            ),
+            matches!(b.sent()[..], [ClientCommand::AutostoreLootItem { slot: 7 }]),
             "the white is swept; neither blue is sent"
         );
     }
@@ -2093,44 +2396,48 @@ mod tests {
         }
     }
 
+    /// The list is the client's global (`0xca0550`): `SMSG_LOOT_MASTER_LIST` replaces it whole
+    /// (`0x6fa690`) and the getter reads it with or without a window (`0x6fa770`); no open or close
+    /// touches it.
     #[test]
-    fn the_candidate_list_arrives_before_its_window_and_does_not_outlive_it() {
+    fn the_candidate_list_is_the_last_one_sent_window_or_none() {
         let mut loot = LootState::default();
         // A default GroupState is a party (`group_type` 0): the flat placement path.
         let party = GroupState::default();
 
-        loot.set_master_candidates(vec![0xA, 0xB, 0xC]);
-        assert_eq!(
-            loot.master_candidate(1, &party),
-            None,
-            "no window, no candidates"
-        );
+        loot.set_master_candidates(vec![0xA, 0xB, 0xC], &party, Some(0xA));
+        assert_eq!(loot.master_candidate(1), Some(0xA), "no window needed");
 
-        loot.open(0x42, loot_type::CORPSE, 0, vec![master_item(0, 117, 1)]);
-        assert_eq!(loot.master_candidate(1, &party), Some(0xA));
-        assert_eq!(loot.master_candidate(3, &party), Some(0xC));
-        assert_eq!(loot.master_candidate(4, &party), None, "past the end");
-        assert_eq!(
-            loot.master_candidate(0, &party),
-            None,
-            "0 is not a Lua index"
+        open_bare(
+            &mut loot,
+            0x42,
+            loot_type::CORPSE,
+            0,
+            vec![master_item(0, 117, 1)],
         );
+        assert_eq!(loot.master_candidate(1), Some(0xA), "the set keeps it");
+        assert_eq!(loot.master_candidate(3), Some(0xC));
+        assert_eq!(loot.master_candidate(4), None, "past the end");
+        assert_eq!(loot.master_candidate(0), None, "0 is not a Lua index");
 
-        // A refresh while the window is up applies in place.
-        loot.set_master_candidates(vec![0xA, 0xB]);
-        assert_eq!(loot.master_candidate(2, &party), Some(0xB));
-        assert_eq!(loot.master_candidate(3, &party), None, "the list shrank");
+        // A new list replaces it in place.
+        loot.set_master_candidates(vec![0xA, 0xB], &party, Some(0xA));
+        assert_eq!(loot.master_candidate(2), Some(0xB));
+        assert_eq!(loot.master_candidate(3), None, "the list shrank");
 
-        loot.clear();
-        loot.open(0x43, loot_type::CORPSE, 0, vec![item(0, 117, 1)]);
+        loot.close_table(&mut Fired::default());
+        open_bare(&mut loot, 0x43, loot_type::CORPSE, 0, vec![item(0, 117, 1)]);
         assert_eq!(
-            loot.master_candidate(1, &party),
-            None,
-            "a fresh window starts empty"
+            loot.master_candidate(2),
+            Some(0xB),
+            "a close and a new window leave it"
         );
+        loot.clear_session();
+        assert_eq!(loot.master_candidate(1), None, "a disconnect drops it");
     }
 
-    /// The reference's raid placement: each guid in the first free slot of its subgroup's block.
+    /// The reference's raid placement: each guid in the first free slot of its subgroup's block,
+    /// placed at receipt, skipping non-roster guids (`0x6fa690`).
     #[test]
     fn raid_candidates_file_into_their_own_subgroup_block() {
         let member = |guid: u64, name: &str, subgroup: u8| GroupMemberEntry {
@@ -2150,49 +2457,50 @@ mod tests {
             member(0xC, "Vol", 2),
             member(0xD, "Sylvanas", 2),
         ];
+        raid.reseat_party();
 
         let mut loot = LootState::default();
-        // The wire order interleaves the subgroups; placement ignores it.
-        loot.set_master_candidates(vec![0xC, 0xA, 0xD, 0xB]);
-        loot.open(0x42, loot_type::CORPSE, 0, vec![master_item(0, 117, 1)]);
+        // The wire order interleaves the subgroups; unknown 0xFF is skipped in a raid.
+        loot.set_master_candidates(vec![0xC, 0xFF, 0xA, 0xD, 0xB], &raid, Some(0xA));
+        open_bare(
+            &mut loot,
+            0x42,
+            loot_type::CORPSE,
+            0,
+            vec![master_item(0, 117, 1)],
+        );
 
         // Subgroup 0 fills slots 1-2 (us at 0xA, then Cairne); subgroup 2 fills 11-12, in the
         // order the wire listed them.
-        assert_eq!(loot.master_candidate(1, &raid), Some(0xA), "us, group 1");
-        assert_eq!(
-            loot.master_candidate(2, &raid),
-            Some(0xB),
-            "Cairne, group 1"
-        );
+        assert_eq!(loot.master_candidate(1), Some(0xA), "us, group 1");
+        assert_eq!(loot.master_candidate(2), Some(0xB), "Cairne, group 1");
         for empty in [3, 4, 5, 6, 7, 8, 9, 10] {
             assert_eq!(
-                loot.master_candidate(empty, &raid),
+                loot.master_candidate(empty),
                 None,
                 "slot {empty} belongs to an empty group"
             );
         }
-        assert_eq!(loot.master_candidate(11, &raid), Some(0xC), "Vol, group 3");
-        assert_eq!(
-            loot.master_candidate(12, &raid),
-            Some(0xD),
-            "Sylvanas, group 3"
-        );
-        assert_eq!(loot.master_candidate(13, &raid), None);
+        assert_eq!(loot.master_candidate(11), Some(0xC), "Vol, group 3");
+        assert_eq!(loot.master_candidate(12), Some(0xD), "Sylvanas, group 3");
+        assert_eq!(loot.master_candidate(13), None);
 
         // In a party the same list is flat, in wire order.
         let party = GroupState {
             members: raid.members.clone(),
             ..GroupState::default()
         };
-        assert_eq!(loot.master_candidate(1, &party), Some(0xC));
-        assert_eq!(loot.master_candidate(4, &party), Some(0xB));
-        assert_eq!(loot.master_candidate(5, &party), None);
+        loot.set_master_candidates(vec![0xC, 0xA, 0xD, 0xB], &party, Some(0xA));
+        assert_eq!(loot.master_candidate(1), Some(0xC));
+        assert_eq!(loot.master_candidate(4), Some(0xB));
+        assert_eq!(loot.master_candidate(5), None);
     }
 
     #[test]
     fn a_master_row_reports_its_slot_type() {
         let mut loot = LootState::default();
-        loot.open(
+        open_bare(
+            &mut loot,
             0x42,
             loot_type::CORPSE,
             0,
@@ -2233,17 +2541,12 @@ mod tests {
         }
     }
 
-    fn pending(entry: u32, count: u32, from_npc: bool, created: bool) -> PendingReceive {
-        let mut loot = LootState::default();
-        loot.push_receive(&push(entry, count, from_npc, created));
-        loot.receives.pop().expect("queued")
-    }
-
     #[test]
     fn action_maps_coin_first_then_items_by_wire_slot() {
         let mut loot = LootState::default();
         assert!(loot.source.is_none());
-        loot.open(
+        open_bare(
+            &mut loot,
             0x42,
             loot_type::CORPSE,
             1234,
@@ -2275,7 +2578,8 @@ mod tests {
     #[test]
     fn action_maps_items_directly_when_no_coin() {
         let mut loot = LootState::default();
-        loot.open(
+        open_bare(
+            &mut loot,
             0x42,
             loot_type::CORPSE,
             0,
@@ -2292,16 +2596,21 @@ mod tests {
         assert!(loot.action_at(3).is_none());
     }
 
+    /// `0x589920`: the row becomes a gap at its fixed place and signals with its display slot.
     #[test]
     fn remove_slot_leaves_a_gap_at_the_fixed_position() {
+        let mut b = Bench::new();
         let mut loot = LootState::default();
         loot.open(
             0x42,
             loot_type::CORPSE,
             0,
             vec![item(0, 117, 1), item(1, 2589, 5), item(2, 4306, 2)],
+            &mut b.step(),
         );
-        loot.remove_slot(1);
+        b.fired();
+        assert!(!loot.remove_slot(1, true, &mut b.waits, &mut b.fired));
+        assert_eq!(b.fired(), ["LOOT_SLOT_CLEARED 2"]);
         assert!(matches!(
             loot.action_at(1),
             Some(LootAction::Item { wire_slot: 0, .. })
@@ -2311,65 +2620,74 @@ mod tests {
             loot.action_at(3),
             Some(LootAction::Item { wire_slot: 2, .. })
         ));
+        assert!(!loot.remove_slot(1, true, &mut b.waits, &mut b.fired));
+        assert!(b.fired().is_empty(), "a slot no row holds clears nothing");
     }
 
+    /// `0x589100`: the coin slot becomes a gap and signals slot 1.
     #[test]
     fn clear_money_leaves_the_coin_slot_as_a_gap() {
+        let mut b = Bench::new();
         let mut loot = LootState::default();
-        loot.open(0x42, loot_type::CORPSE, 500, vec![item(0, 117, 1)]);
+        loot.open(
+            0x42,
+            loot_type::CORPSE,
+            500,
+            vec![item(0, 117, 1)],
+            &mut b.step(),
+        );
+        b.fired();
         assert!(loot.has_coin());
         assert!(matches!(loot.action_at(1), Some(LootAction::Money)));
-        loot.clear_money();
+        assert!(!loot.clear_money(true, &mut b.fired));
+        assert_eq!(b.fired(), ["LOOT_SLOT_CLEARED 1"]);
         assert!(!loot.has_coin());
         assert!(loot.action_at(1).is_none(), "the looted coin slot is a gap");
         assert!(matches!(
             loot.action_at(2),
             Some(LootAction::Item { wire_slot: 0, .. })
         ));
+        assert!(!loot.clear_money(true, &mut b.fired));
+        assert!(b.fired().is_empty(), "taken coins clear once");
     }
 
+    /// The clear that leaves nothing owes `CloseLoot(1, 0, 0)` (`0x589a19`, `0x589134`), the
+    /// last row or the coins alike; an empty window at open stays up (`LOOTWINDOWOPENEMPTY`).
     #[test]
-    fn auto_release_arms_only_on_the_transition_to_empty() {
+    fn the_clear_that_empties_the_window_owes_its_close() {
+        let mut b = Bench::new();
         let mut loot = LootState::default();
         loot.open(
             0x42,
             loot_type::CORPSE,
             500,
             vec![item(0, 117, 1), item(1, 2589, 5)],
+            &mut b.step(),
         );
-        loot.remove_slot(0);
-        assert!(!loot.take_auto_release(), "items + coin remain");
-        loot.clear_money();
-        assert!(!loot.take_auto_release(), "an item remains");
-        loot.remove_slot(1);
-        assert!(loot.take_auto_release(), "last row gone — auto-close due");
-        assert!(!loot.take_auto_release(), "the edge drains once");
-    }
-
-    #[test]
-    fn auto_release_arms_when_the_coin_line_is_the_last_row() {
-        let mut loot = LootState::default();
-        loot.open(0x42, loot_type::CORPSE, 500, vec![]);
-        loot.clear_money();
         assert!(
-            loot.take_auto_release(),
-            "coin-only loot empties → auto-close"
+            !loot.remove_slot(0, true, &mut b.waits, &mut b.fired),
+            "items + coin remain"
         );
-    }
-
-    #[test]
-    fn empty_at_open_does_not_auto_release() {
-        let mut loot = LootState::default();
-        // An empty window at open stays up (`LOOTWINDOWOPENEMPTY`).
-        loot.open(0x42, loot_type::CORPSE, 0, vec![]);
-        assert!(!loot.take_auto_release());
-        loot.open(0x43, loot_type::CORPSE, 500, vec![]);
-        loot.clear_money();
-        loot.open(0x44, loot_type::CORPSE, 0, vec![item(0, 117, 1)]);
+        assert!(!loot.clear_money(true, &mut b.fired), "an item remains");
         assert!(
-            !loot.take_auto_release(),
-            "open() disarms the previous window's edge"
+            loot.remove_slot(1, true, &mut b.waits, &mut b.fired),
+            "the last row"
         );
+
+        loot.open(0x43, loot_type::CORPSE, 500, vec![], &mut b.step());
+        assert!(
+            loot.clear_money(true, &mut b.fired),
+            "coin-only loot empties"
+        );
+
+        b.fired();
+        loot.open(0x44, loot_type::CORPSE, 0, vec![], &mut b.step());
+        assert_eq!(
+            b.fired(),
+            ["LOOT_CLOSED", "LOOT_OPENED 0"],
+            "an empty window opens"
+        );
+        assert_eq!(loot.source(), Some(0x44));
     }
 
     #[test]
@@ -2382,71 +2700,183 @@ mod tests {
         assert_eq!(latch.0, None, "the matching release drops it");
     }
 
+    /// A slot redrawn after removals fills the first zeroed row and nothing else: a looted row
+    /// that carried the same wire slot stays a gap (`0x589980`-`0x5899aa`), and the refill takes
+    /// the slot's zeroed type (`0x6d58ba`), not a looted row's.
     #[test]
-    fn fishing_loot_type_sets_and_clears_the_flag() {
+    fn a_redrawn_slot_fills_one_gap_and_restores_no_looted_row() {
+        let mut b = Bench::new();
+        b.template(117, "Tough Jerky");
+        b.template(118, "Linen Cloth");
         let mut loot = LootState::default();
-        loot.open(0x42, loot_type::FISHING, 0, vec![item(0, 117, 1)]);
-        assert!(loot.fishing);
-        loot.clear();
-        assert!(!loot.fishing);
-        loot.open(0x42, loot_type::CORPSE, 0, vec![item(0, 117, 1)]);
-        assert!(!loot.fishing);
-        // A fishing open replaced by another, with no clear between, drops it too.
-        loot.open(0x42, loot_type::FISHING, 0, vec![]);
-        loot.open(0x43, loot_type::CORPSE, 0, vec![]);
-        assert!(!loot.fishing);
+        let rolling = LootItem {
+            slot_type: slot_type::ROLL_ONGOING,
+            ..item(1, 118, 1)
+        };
+        loot.open(
+            0x42,
+            loot_type::CORPSE,
+            0,
+            vec![item(0, 117, 1), rolling],
+            &mut b.step(),
+        );
+        assert!(!loot.remove_slot(0, true, &mut b.waits, &mut b.fired));
+        assert!(loot.remove_slot(1, true, &mut b.waits, &mut b.fired));
+        b.fired();
+        let msg = benilla_protocol::messages::LootSlotChanged {
+            looted_target: 0x42,
+            slot: 1,
+            item_id: 117,
+            display_info_id: 7,
+            random_suffix: 0,
+            random_property_id: 0,
+            count: 3,
+        };
+        b.latch.0 = Some(0x42);
+        loot.slot_changed(&msg, &mut b.step());
+        assert_eq!(b.fired(), ["LOOT_SLOT_CHANGED 1"], "the first gap, row 1");
+        assert!(matches!(
+            loot.action_at(1),
+            Some(LootAction::Item {
+                wire_slot: 1,
+                slot_type: slot_type::ALLOW_LOOT,
+                ..
+            })
+        ));
+        assert!(loot.action_at(2).is_none(), "the looted row stays a gap");
     }
 
+    /// A removal leaves a window whose object is not held with no loot (`0x5899e3`, `0x588eb0`),
+    /// so it owes the close with rows left; the table holds at most 18 rows (`0x589a30`).
     #[test]
-    fn clear_closes_but_keeps_receives() {
+    fn an_unheld_window_owes_its_close_and_the_table_holds_eighteen_rows() {
+        let mut b = Bench::new();
         let mut loot = LootState::default();
-        loot.open(0x42, loot_type::CORPSE, 0, vec![item(0, 117, 1)]);
-        loot.push_receive(&push(117, 1, false, false));
-        loot.clear();
+        let rows: Vec<LootItem> = (0..20).map(|s| item(s, 117, 1)).collect();
+        loot.open(0x42, loot_type::CORPSE, 0, rows, &mut b.step());
+        assert_eq!(loot.items.len(), LOOT_WINDOW_ROWS);
+        assert!(loot.remove_slot(0, false, &mut b.waits, &mut b.fired));
+        assert!(!loot.remove_slot(1, true, &mut b.waits, &mut b.fired));
+    }
+
+    /// The same item's window set again unlocks it on the way (`0x589736`), whatever the new
+    /// object is, before `LOOT_CLOSED`.
+    #[test]
+    fn a_window_set_again_on_its_item_unlocks_it() {
+        const LOCKBOX: u64 = 0x4000_0000_0000_0007;
+        let mut b = Bench::new();
+        let mut loot = LootState::default();
+        loot.open(LOCKBOX, loot_type::CORPSE, 0, vec![], &mut b.step());
+        b.fired();
+        loot.open(LOCKBOX, loot_type::CORPSE, 0, vec![], &mut b.step());
+        assert_eq!(
+            b.fired(),
+            [
+                "<unlock 0x4000000000000007>",
+                "LOOT_CLOSED",
+                "LOOT_OPENED 0"
+            ]
+        );
+    }
+
+    /// The setter sweeps whenever a loot target is latched (`0x6cde75`): with no window the sweep
+    /// spends the flag, sends nothing and closes nothing (`0x5890a7`, `0x5890e6`).
+    #[test]
+    fn arming_auto_loot_with_no_window_spends_the_flag() {
+        let mut b = Bench::new();
+        b.latch.0 = Some(CORPSE);
+        let mut loot = LootState::default();
+        assert_eq!(
+            loot.set_auto_loot(true, &mut b.latch, &b.net, &mut b.fired),
+            None
+        );
+        assert!(!loot.auto_loot, "spent");
+        assert!(b.fired().is_empty());
+        assert!(b.sent().is_empty());
+        b.latch.0 = None;
+        loot.set_auto_loot(true, &mut b.latch, &b.net, &mut b.fired);
+        assert!(loot.auto_loot, "no latch: the flag waits");
+    }
+
+    /// `CloseLoot`'s sweep of a disenchant window returns while a record is pending (`0x588f99`):
+    /// nothing is taken and the flag stays.
+    #[test]
+    fn a_close_with_a_record_pending_sweeps_nothing() {
+        let mut b = Bench::new();
+        b.latch.0 = Some(0x42);
+        let mut loot = LootState {
+            auto_loot: true,
+            ..LootState::default()
+        };
+        loot.open(
+            0x42,
+            loot_type::DISENCHANTING,
+            0,
+            vec![item(0, 117, 1)],
+            &mut b.step(),
+        );
+        b.sent();
+        close_interaction(&mut loot, &mut b.latch, &b.net, true, &mut b.fired);
+        assert!(
+            matches!(b.sent()[..], [ClientCommand::LootRelease { guid: 0x42 }]),
+            "the release alone"
+        );
+        assert!(loot.auto_loot, "the flag stays");
+    }
+
+    /// `LootSlot` reads the row's record with no callback (`0x589252`): with none cached it takes
+    /// nothing and asks nothing (`0x589259`).
+    #[test]
+    fn a_take_with_no_record_cached_does_nothing() {
+        let (_app, rx) = drain_with(0, vec![item(0, 4242, 1)], &[1], "");
+        assert!(
+            matches!(
+                sent(&rx)[..],
+                [ClientCommand::ItemQuery { entry: 4242, .. }]
+            ),
+            "the set's own ask (`0x589899`) alone: no take, and the take asks nothing"
+        );
+    }
+
+    /// `IsFishingLoot` reads the last window's loot type (`0x5888e0`, `[0xbfa68c]`), which the set
+    /// with no object leaves (`0x5897b0`).
+    #[test]
+    fn the_loot_type_outlives_its_window() {
+        let mut b = Bench::new();
+        let mut loot = LootState::default();
+        loot.open(
+            0x42,
+            loot_type::FISHING,
+            0,
+            vec![item(0, 117, 1)],
+            &mut b.step(),
+        );
+        assert!(loot.fishing());
+        loot.close_table(&mut b.fired);
+        assert!(loot.fishing(), "the close leaves the type");
+        loot.open(
+            0x42,
+            loot_type::CORPSE,
+            0,
+            vec![item(0, 117, 1)],
+            &mut b.step(),
+        );
+        assert!(!loot.fishing());
+        loot.clear_session();
+        assert!(!loot.fishing(), "a disconnect forgets it");
+    }
+
+    /// A push waiting on its record outlives the window; a disconnect drops it.
+    #[test]
+    fn a_waiting_push_outlives_the_window() {
+        let mut loot = LootState::default();
+        open_bare(&mut loot, 0x42, loot_type::CORPSE, 0, vec![item(0, 117, 1)]);
+        loot.receives.push(push(117, 1, false, false));
+        loot.close_table(&mut Fired::default());
         assert!(loot.source.is_none());
         assert_eq!(loot.receives.len(), 1, "a receive line outlives the window");
         loot.clear_session();
         assert!(loot.receives.is_empty(), "disconnect drops receive lines");
-    }
-
-    /// The count after the link's `|r` takes the line's own colour.
-    #[test]
-    fn receive_line_carries_a_quality_colored_item_link() {
-        // Common, single: `LOOT_ITEM_SELF`.
-        assert_eq!(
-            receive_line(&pending(2589, 1, false, false), "Linen Cloth", 1),
-            "You receive loot: |cffffffff|Hitem:2589:0:0:0:0:0:0:0:0|h[Linen Cloth]|h|r."
-        );
-        // Poor, stacked: `LOOT_ITEM_SELF_MULTIPLE`, with no space before `x2`.
-        assert_eq!(
-            receive_line(&pending(7092, 2, false, false), "Chipped Claw", 0),
-            "You receive loot: |cff9d9d9d|Hitem:7092:0:0:0:0:0:0:0:0|h[Chipped Claw]|h|rx2."
-        );
-        // The (created, received) pair picks the verb, created winning over received.
-        assert_eq!(
-            receive_line(&pending(4306, 1, true, false), "Silk Cloth", 2),
-            "You receive item: |cff1eff00|Hitem:4306:0:0:0:0:0:0:0:0|h[Silk Cloth]|h|r."
-        );
-        assert_eq!(
-            receive_line(&pending(2320, 4, true, true), "Coarse Thread", 1),
-            "You create: |cffffffff|Hitem:2320:0:0:0:0:0:0:0:0|h[Coarse Thread]|h|rx4."
-        );
-    }
-
-    /// `|Hitem:id:0:randomPropertyId:suffixFactor|h`, the reference's argument order.
-    #[test]
-    fn receive_line_carries_the_wire_random_property_fields() {
-        let mut loot = LootState::default();
-        loot.push_receive(&ItemPushResult {
-            random_property_id: 862,
-            suffix_factor: 1234,
-            ..push(15268, 1, false, false)
-        });
-        let r = loot.receives.pop().expect("queued");
-        assert_eq!(
-            receive_line(&r, "Bloodrazor", 3),
-            "You receive loot: |cff0070dd|Hitem:15268:0:0:0:0:0:862:1234:0|h[Bloodrazor]|h|r."
-        );
     }
 
     /// The reference joins the suffix by `ITEM_SUFFIX_TEMPLATE`, for the row and tooltip.
@@ -2496,15 +2926,6 @@ mod tests {
         assert!(rolls.lines(0).is_empty(), "no roll, no lines");
     }
 
-    /// The reference clamps a quality outside the table to 1, white.
-    #[test]
-    fn receive_line_clamps_an_out_of_range_quality_to_white() {
-        assert_eq!(
-            receive_line(&pending(1, 1, false, false), "Odd Thing", 9),
-            "You receive loot: |cffffffff|Hitem:1:0:0:0:0:0:0:0:0|h[Odd Thing]|h|r."
-        );
-    }
-
     /// [`push_container`] against the selector, arm by arm.
     #[test]
     fn push_container_maps_the_wire_destination_onto_a_bag_bar_button() {
@@ -2523,16 +2944,6 @@ mod tests {
         assert_eq!(push_container(BAG_PLAYER_INVENTORY, u32::MAX), 0);
         // A bank bag (wire 67..73) lands on an id no bag-bar button carries.
         assert!(!(20..=23).contains(&push_container(67, 0)));
-    }
-
-    #[test]
-    fn money_formats_with_real_words_dropping_zero_denominations() {
-        assert_eq!(format_money(0), "0 Copper");
-        assert_eq!(format_money(4), "4 Copper");
-        assert_eq!(format_money(25), "25 Copper");
-        assert_eq!(format_money(10025), "1 Gold 25 Copper");
-        assert_eq!(format_money(12_345), "1 Gold 23 Silver 45 Copper");
-        assert_eq!(format_money(10_000), "1 Gold");
     }
 
     /// The reference's six-step ladder, both sides of every boundary.
@@ -2554,109 +2965,63 @@ mod tests {
     }
 
     #[test]
-    fn coin_row_uses_real_words_and_the_ladders_icon() {
+    fn coin_row_carries_its_coins_and_the_ladders_icon() {
         let items = Items::default();
-        let (tx, _rx) = crossbeam_channel::unbounded();
-        let commands = NetCommands(tx);
-        let (grp, nm) = nobody();
         let mut loot = LootState::default();
-        // A pure-copper drop: name reads "4 Copper", icon is the copper coin pile (_05).
-        loot.open(0x42, loot_type::CORPSE, 4, vec![]);
-        let snap = snapshot(
-            &loot,
-            &items,
-            None,
-            &commands,
-            RollCatalogs::NONE,
-            Candidates {
-                group: &grp,
-                names: &nm,
-            },
-        )
-        .expect("open");
-        assert_eq!(snap.rows.len(), 1, "coin row only");
-        let coin = snap.rows[0].as_ref().expect("coin row present");
+        // A pure-copper drop: its coins for the call's text, icon the copper coin pile (_05).
+        open_bare(&mut loot, 0x42, loot_type::CORPSE, 4, vec![]);
+        let rows = window_rows(&loot, &items, None, RollCatalogs::NONE);
+        assert_eq!(
+            rows.len(),
+            1 + LOOT_WINDOW_ROWS,
+            "the coin slot, then the table"
+        );
+        let coin = rows[0].as_ref().expect("coin row present");
         assert!(coin.is_coin);
-        assert_eq!(coin.name.as_deref(), Some("4 Copper"));
+        assert_eq!((coin.name.as_deref(), coin.coins), (None, 4));
         assert_eq!(coin.texture.as_deref(), Some(coin_icon(4)));
+        assert!(rows[1..].iter().all(Option::is_none), "an empty table");
     }
 
+    /// The rows a verb reads at the call: the coin slot first, an item's record read with no
+    /// callback, and a looted slot a gap in place.
     #[test]
-    fn snapshot_prepends_coin_and_resolves_items() {
+    fn the_rows_read_at_the_call_keep_their_places() {
         let items = Items::default();
-        let (tx, _rx) = crossbeam_channel::unbounded();
-        let commands = NetCommands(tx);
-        let (grp, nm) = nobody();
+        let mut b = Bench::new();
         let mut loot = LootState::default();
-        assert!(snapshot(
-            &loot,
-            &items,
-            None,
-            &commands,
-            RollCatalogs::NONE,
-            Candidates {
-                group: &grp,
-                names: &nm,
-            },
-        )
-        .is_none());
-        loot.open(0x42, loot_type::CORPSE, 12_345, vec![item(0, 117, 3)]);
-        let snap = snapshot(
-            &loot,
-            &items,
-            None,
-            &commands,
-            RollCatalogs::NONE,
-            Candidates {
-                group: &grp,
-                names: &nm,
-            },
-        )
-        .expect("open");
-        assert_eq!(snap.rows.len(), 2, "coin + one item");
-        let coin = snap.rows[0].as_ref().expect("coin row present");
+        loot.open(
+            0x42,
+            loot_type::CORPSE,
+            12_345,
+            vec![item(0, 117, 3)],
+            &mut b.step(),
+        );
+        b.sent();
+        let rows = window_rows(&loot, &items, None, RollCatalogs::NONE);
+        let coin = rows[0].as_ref().expect("coin row present");
         assert!(coin.is_coin);
-        assert_eq!(coin.name.as_deref(), Some("1 Gold 23 Silver 45 Copper"));
+        assert_eq!((coin.name.as_deref(), coin.coins), (None, 12_345));
         assert_eq!(coin.texture.as_deref(), Some(coin_icon(12_345)));
-        // The item's name is nil while its template is in flight; its quantity is present.
-        let row = snap.rows[1].as_ref().expect("item row present");
+        // The item's name is nil while its record is in flight; its quantity is present.
+        let row = rows[1].as_ref().expect("item row present");
         assert!(!row.is_coin);
         assert!(row.name.is_none());
         assert_eq!(row.quantity, 3);
+        assert!(b.sent().is_empty(), "the read asks nothing");
 
         // Looting the coin turns row 1 into a gap; the item keeps its position.
-        loot.clear_money();
-        let snap = snapshot(
-            &loot,
-            &items,
-            None,
-            &commands,
-            RollCatalogs::NONE,
-            Candidates {
-                group: &grp,
-                names: &nm,
-            },
-        )
-        .expect("still open");
-        assert_eq!(snap.rows.len(), 2, "the layout keeps both slots");
-        assert!(snap.rows[0].is_none(), "the looted coin slot is a gap");
-        assert!(snap.rows[1].is_some(), "the item stays at position 2");
+        loot.clear_money(true, &mut b.fired);
+        let rows = window_rows(&loot, &items, None, RollCatalogs::NONE);
+        assert!(rows[0].is_none(), "the looted coin slot is a gap");
+        assert!(rows[1].is_some(), "the item stays at position 2");
 
-        loot.remove_slot(0);
-        let snap = snapshot(
-            &loot,
-            &items,
-            None,
-            &commands,
-            RollCatalogs::NONE,
-            Candidates {
-                group: &grp,
-                names: &nm,
-            },
-        )
-        .expect("still open");
-        assert_eq!(snap.rows, vec![None, None]);
-        assert!(loot.take_auto_release(), "nothing lootable left");
+        assert!(
+            loot.remove_slot(0, true, &mut b.waits, &mut b.fired),
+            "nothing lootable left"
+        );
+        let rows = window_rows(&loot, &items, None, RollCatalogs::NONE);
+        assert!(rows.iter().all(Option::is_none));
     }
 
     #[test]
@@ -2689,15 +3054,19 @@ mod tests {
             .add_message::<crate::target::DeselectGuid>()
             .init_resource::<LootState>()
             .init_resource::<LootLatch>()
-            .init_resource::<LootMoveStart>()
             .init_resource::<GroupState>()
             .init_resource::<Items>()
             .init_resource::<crate::net::GuidIndex>()
-            .init_resource::<UiErrorKeys>()
+            .init_resource::<crate::ui_script::live::UiEvents>()
             .init_resource::<crate::pending_item_ops::PendingItemOps>()
-            .init_resource::<crate::pending_item_ops::LockTransitions>()
             .insert_resource(NetCommands(tx))
             .add_systems(Update, drain_loot);
+        // The rows' records are in, so a set asks nothing.
+        for (entry, name) in [(117, "Tough Jerky"), (118, "Linen Cloth")] {
+            app.world_mut()
+                .resource_mut::<Items>()
+                .insert_template(entry, Some(crate::items::test_template(name)));
+        }
         for (guid, health) in [(CORPSE, 0), (LIVE, 100)] {
             let e = app
                 .world_mut()
@@ -2727,12 +3096,34 @@ mod tests {
             .collect()
     }
 
-    /// Opens a window as an admitted response does: the rows and the latch.
+    /// Opens a window as an admitted response does: the rows, held object, and the latch.
     fn open_loot(app: &mut App, guid: u64, kind: u8, gold: u32, rows: Vec<LootItem>) {
-        app.world_mut()
-            .resource_mut::<LootState>()
-            .open(guid, kind, gold, rows);
+        if !app
+            .world()
+            .resource::<crate::net::GuidIndex>()
+            .0
+            .contains_key(&guid)
+        {
+            let e = app.world_mut().spawn_empty().id();
+            app.world_mut()
+                .resource_mut::<crate::net::GuidIndex>()
+                .0
+                .insert(guid, e);
+        }
+        open_window(app.world_mut(), guid, kind, gold, rows);
         app.world_mut().resource_mut::<LootLatch>().0 = Some(guid);
+    }
+
+    /// The server's removal of wire slot `slot`, as its handler runs it: the clear, then the
+    /// emptied window's close in turn.
+    fn remove(app: &mut App, slot: u8) {
+        window_step(app.world_mut(), |loot, step| {
+            if loot.remove_slot(slot, true, step.waits, step.sink) {
+                close_interaction(loot, step.latch, step.net, true, step.sink)
+            } else {
+                None
+            }
+        });
     }
 
     /// Every close reaches `CloseLoot`'s dead-unit deselect (`0x52378c`-`0x5237ae`): `CloseLoot()`
@@ -2751,10 +3142,7 @@ mod tests {
         };
         app.insert_non_send_resource(UiScript::new().unwrap());
         let close_loot = |app: &mut App| {
-            app.world_mut()
-                .non_send_resource_mut::<UiScript>()
-                .run("CloseLoot()")
-                .unwrap();
+            run_lua(app.world_mut(), "CloseLoot()");
             app.update();
         };
 
@@ -2783,7 +3171,7 @@ mod tests {
             0,
             vec![item(0, 117, 1)],
         );
-        app.world_mut().resource_mut::<LootState>().remove_slot(0);
+        remove(&mut app, 0);
         app.update();
         assert_eq!(released(&rx), [CORPSE]);
         assert_eq!(
@@ -2794,7 +3182,13 @@ mod tests {
 
         // The coin taken from a coin-only window.
         open_loot(&mut app, CORPSE, loot_type::CORPSE, 250, vec![]);
-        app.world_mut().resource_mut::<LootState>().clear_money();
+        window_step(app.world_mut(), |loot, step| {
+            if loot.clear_money(true, step.sink) {
+                close_interaction(loot, step.latch, step.net, true, step.sink)
+            } else {
+                None
+            }
+        });
         app.update();
         assert_eq!(released(&rx), [CORPSE]);
         assert_eq!(deselects(&mut app), [CORPSE], "the coin's close deselects");
@@ -2832,7 +3226,7 @@ mod tests {
             open_loot(app, guid, kind, 0, rows);
         };
         let step = |app: &mut App| {
-            app.world_mut().resource_mut::<LootMoveStart>().0 = true;
+            close_on_move_start_now(app.world_mut());
             app.update();
         };
 
@@ -2886,7 +3280,10 @@ mod tests {
         step(&mut app);
         assert_eq!(app.world().resource::<LootState>().source(), Some(LOCKBOX));
         assert!(rx.try_recv().is_err());
-        app.world_mut().resource_mut::<LootState>().clear();
+        window_step(app.world_mut(), |loot, step| {
+            loot.close_table(step.sink);
+            None
+        });
 
         // A disenchant is an item's loot and survives; `keepItem` also skips the close's sweep
         // (`0x5236a3`), so one on anything else closes with its rows untaken.
@@ -2899,7 +3296,10 @@ mod tests {
         step(&mut app);
         assert_eq!(app.world().resource::<LootState>().source(), Some(LOCKBOX));
         assert!(rx.try_recv().is_err());
-        app.world_mut().resource_mut::<LootState>().clear();
+        window_step(app.world_mut(), |loot, step| {
+            loot.close_table(step.sink);
+            None
+        });
         open(
             &mut app,
             CORPSE,
@@ -2936,11 +3336,8 @@ mod tests {
                 0,
                 vec![item(0, 117, 1), item(1, 118, 2)],
             );
-            app.world_mut().resource_mut::<LootState>().remove_slot(0);
-            app.world_mut()
-                .non_send_resource_mut::<UiScript>()
-                .run("CloseLoot()")
-                .unwrap();
+            remove(&mut app, 0);
+            run_lua(app.world_mut(), "CloseLoot()");
             app.update();
             let sent: Vec<_> = rx.try_iter().collect();
             if swept {
@@ -2958,11 +3355,10 @@ mod tests {
                     "type {kind}: {sent:?}"
                 );
             }
-            assert_eq!(
+            assert!(
                 app.world()
-                    .resource::<crate::pending_item_ops::LockTransitions>()
-                    .0,
-                Vec::<(i64, u32)>::new(),
+                    .resource::<crate::pending_item_ops::PendingItemOps>()
+                    .is_empty(),
                 "nothing was locked"
             );
         }
@@ -2975,21 +3371,22 @@ mod tests {
         let (mut app, rx) = close_app();
         app.insert_non_send_resource(UiScript::new().unwrap());
         let close = |app: &mut App, chunk: &str| {
-            app.world_mut()
-                .non_send_resource_mut::<UiScript>()
-                .run(chunk)
-                .unwrap();
+            let _ = crate::ui_action::take_lines_in_turn();
+            run_lua(app.world_mut(), chunk);
             app.update();
-            std::mem::take(&mut app.world_mut().resource_mut::<UiErrorKeys>().0)
+            crate::ui_action::take_lines_in_turn()
+                .into_iter()
+                .map(|l| l.key)
+                .collect::<Vec<_>>()
         };
         open_loot(&mut app, LIVE, loot_type::CORPSE, 0, vec![item(0, 117, 1)]);
-        assert_eq!(close(&mut app, "CloseLoot(false)"), []);
+        assert!(close(&mut app, "CloseLoot(false)").is_empty());
         open_loot(&mut app, LIVE, loot_type::CORPSE, 0, vec![item(0, 117, 1)]);
-        assert_eq!(
-            close(&mut app, "CloseLoot(true)"),
-            [UiError::key("ERR_LOOT_NO_UI")]
+        assert_eq!(close(&mut app, "CloseLoot(true)"), ["ERR_LOOT_NO_UI"]);
+        assert!(
+            close(&mut app, "CloseLoot(true)").is_empty(),
+            "nothing open"
         );
-        assert_eq!(close(&mut app, "CloseLoot(true)"), [], "nothing open");
         assert_eq!(rx.try_iter().count(), 2, "one release per open window");
     }
 
@@ -3001,10 +3398,7 @@ mod tests {
             let (mut app, rx) = close_app();
             app.insert_non_send_resource(UiScript::new().unwrap());
             open_loot(&mut app, LIVE, loot_type::CORPSE, 250, rows);
-            app.world_mut()
-                .non_send_resource_mut::<UiScript>()
-                .run("LootSlot(1)")
-                .unwrap();
+            run_lua(app.world_mut(), "LootSlot(1)");
             app.update();
             let loot = app.world().resource::<LootState>();
             assert!(!loot.has_coin(), "the coin row is gone at once");
@@ -3023,29 +3417,50 @@ mod tests {
         }
     }
 
-    /// Arming the auto-loot flag (`0x6cde50`) over a shown window sweeps it at once and spends the
-    /// flag; the feed then owes `LOOT_OPENED 1`.
+    /// Arming the auto-loot flag (`0x6cde50`) over an open window sweeps it at once and spends the
+    /// flag, `LOOT_OPENED 1` after; a window still waiting on a record sweeps when it opens
+    /// (`0x588f99`, `0x5894fb`).
     #[test]
-    fn arming_auto_loot_over_a_shown_window_sweeps_it() {
-        let (tx, rx) = crossbeam_channel::unbounded();
-        let net = NetCommands(tx);
-        let latch = LootLatch(Some(CORPSE));
+    fn arming_auto_loot_over_an_open_window_sweeps_it() {
+        let mut b = Bench::new();
+        b.latch.0 = Some(CORPSE);
         let mut loot = LootState::default();
-        loot.open(CORPSE, loot_type::CORPSE, 0, vec![item(4, 117, 1)]);
-        loot.set_auto_loot(true, &latch, &net);
+        loot.open(
+            CORPSE,
+            loot_type::CORPSE,
+            0,
+            vec![item(4, 117, 1)],
+            &mut b.step(),
+        );
+        b.sent();
+        loot.set_auto_loot(true, &mut b.latch, &b.net, &mut b.fired);
         assert!(
             loot.auto_loot,
-            "not shown yet: the open's sweep will spend it"
+            "a record pending: the open's sweep will spend it"
         );
-        assert!(rx.try_recv().is_err());
-
-        loot.shown = true;
-        loot.set_auto_loot(true, &latch, &net);
+        assert!(b.sent().is_empty());
+        b.answer(&mut loot, 117, Some(crate::items::test_template("Linen")));
+        assert_eq!(b.fired(), ["LOOT_OPENED 1"]);
         assert!(!loot.auto_loot);
-        assert_eq!(loot.reswept, Some(None));
         assert!(matches!(
-            rx.try_iter().collect::<Vec<_>>()[..],
+            b.sent()[..],
             [ClientCommand::AutostoreLootItem { slot: 4 }]
+        ));
+
+        loot.open(
+            CORPSE,
+            loot_type::CORPSE,
+            0,
+            vec![item(5, 117, 1)],
+            &mut b.step(),
+        );
+        assert_eq!(b.fired(), ["LOOT_CLOSED", "LOOT_OPENED 0"]);
+        loot.set_auto_loot(true, &mut b.latch, &b.net, &mut b.fired);
+        assert!(!loot.auto_loot);
+        assert_eq!(b.fired(), ["LOOT_OPENED 1"]);
+        assert!(matches!(
+            b.sent()[..],
+            [ClientCommand::AutostoreLootItem { slot: 5 }]
         ));
     }
 
@@ -3056,8 +3471,8 @@ mod tests {
     fn our_own_cast_arms_auto_loot_by_its_effects() {
         let (tx, _rx) = crossbeam_channel::unbounded();
         let net = NetCommands(tx);
-        let latch = LootLatch::default();
         let arm = |effects: [u32; 3], default: bool, armed: bool| {
+            let mut latch = LootLatch::default();
             let cfg = LootConfig {
                 auto_loot: default,
                 ..LootConfig::default()
@@ -3066,7 +3481,15 @@ mod tests {
                 auto_loot: armed,
                 ..LootState::default()
             };
-            arm_on_spell_go(&effects, &mut loot, &cfg, None, &latch, &net);
+            arm_on_spell_go(
+                &effects,
+                &mut loot,
+                &cfg,
+                None,
+                &mut latch,
+                &net,
+                &mut Fired::default(),
+            );
             loot.auto_loot
         };
         for skin in [71, 95, 116] {
@@ -3084,120 +3507,128 @@ mod tests {
         assert!(arm([95, 0, 0], false, true), "already armed: left set");
     }
 
-    /// A feed app over a bare VM whose stock-style handler records each loot event with its
-    /// first argument, as `LootFrame_OnEvent` reads `local autoLoot = ...` (`LootFrame.lua:16`).
-    fn event_app() -> (App, crossbeam_channel::Receiver<ClientCommand>) {
-        let (tx, rx) = crossbeam_channel::unbounded();
-        let mut app = App::new();
-        app.add_message::<crate::sound::LootPickupSound>()
-            .add_message::<crate::target::DeselectGuid>()
-            .init_resource::<LootMoveStart>()
-            .init_resource::<LootLatch>()
-            .init_resource::<crate::net::GuidIndex>()
-            .init_resource::<LootState>()
-            .init_resource::<crate::ui_chat::ChatLog>()
-            .init_resource::<GroupState>()
-            .init_resource::<NameCache>()
-            .init_resource::<Items>()
-            .insert_resource(NetCommands(tx))
-            .add_systems(bevy::prelude::Update, feed_loot);
-        app.world_mut().resource_mut::<Items>().insert_template(
-            TOUGH_JERKY,
-            Some(crate::items::test_template("Tough Jerky")),
-        );
-        let script = UiScript::new().unwrap();
-        script
-            .run(
-                "LOOT_EVENTS = {}\n\
-                 local f = CreateFrame(\"Frame\")\n\
-                 f:RegisterEvent(\"LOOT_OPENED\")\n\
-                 f:RegisterEvent(\"LOOT_CLOSED\")\n\
-                 f:SetScript(\"OnEvent\", function(self, event, ...)\n\
-                     local autoLoot = ...\n\
-                     tinsert(LOOT_EVENTS, event .. \"=\" .. tostring(autoLoot))\n\
-                 end)",
-            )
-            .unwrap();
-        app.insert_non_send_resource(script);
-        (app, rx)
-    }
-
-    /// The events recorded since the last call.
-    fn loot_events(app: &mut App) -> String {
-        app.world_mut()
-            .non_send_resource_mut::<UiScript>()
-            .eval::<String>("local s = table.concat(LOOT_EVENTS, ',') LOOT_EVENTS = {} return s")
-            .unwrap()
-    }
-
     /// `LOOT_OPENED`'s argument is 1 only from the auto-loot sweep (`0x5890d3`), and 0 for a
     /// plain open (`0x58990b`); an armed window with nothing in it closes with no open at all
     /// (`0x5890e6`).
     #[test]
     fn loot_opened_carries_the_auto_loot_argument() {
-        let (mut app, rx) = event_app();
-        app.world_mut().resource_mut::<LootLatch>().0 = Some(0x42);
-        app.world_mut().resource_mut::<LootState>().open(
+        let mut b = Bench::new();
+        b.template(TOUGH_JERKY, "Tough Jerky");
+        b.latch.0 = Some(0x42);
+        let mut loot = LootState::default();
+        loot.open(
             0x42,
             loot_type::CORPSE,
             0,
             vec![item(3, TOUGH_JERKY, 1)],
+            &mut b.step(),
         );
-        app.update();
-        assert_eq!(loot_events(&mut app), "LOOT_OPENED=0");
-        assert!(rx.try_recv().is_err(), "a plain open takes nothing");
-        app.world_mut().resource_mut::<LootState>().clear();
-        app.update();
-        assert_eq!(loot_events(&mut app), "LOOT_CLOSED=nil");
+        assert_eq!(b.fired(), ["LOOT_OPENED 0"]);
+        assert!(b.sent().is_empty(), "a plain open takes nothing");
+        loot.close_table(&mut b.fired);
+        assert_eq!(b.fired(), ["LOOT_CLOSED"]);
 
-        let mut loot = app.world_mut().resource_mut::<LootState>();
         loot.auto_loot = true;
-        loot.open(0x42, loot_type::CORPSE, 0, vec![item(3, TOUGH_JERKY, 1)]);
-        app.update();
-        assert_eq!(loot_events(&mut app), "LOOT_OPENED=1");
+        loot.open(
+            0x42,
+            loot_type::CORPSE,
+            0,
+            vec![item(3, TOUGH_JERKY, 1)],
+            &mut b.step(),
+        );
+        assert_eq!(b.fired(), ["LOOT_OPENED 1"]);
         assert!(matches!(
-            rx.try_iter().collect::<Vec<_>>()[..],
+            b.sent()[..],
             [ClientCommand::AutostoreLootItem { slot: 3 }]
         ));
-        assert!(
-            !app.world().resource::<LootState>().auto_loot,
-            "the sweep spent it"
-        );
-        app.world_mut().resource_mut::<LootState>().clear();
-        app.update();
-        loot_events(&mut app);
+        assert!(!loot.auto_loot, "the sweep spent it");
+        loot.close_table(&mut b.fired);
+        b.fired();
 
-        let mut loot = app.world_mut().resource_mut::<LootState>();
         loot.auto_loot = true;
-        loot.open(0x42, loot_type::CORPSE, 0, vec![]);
-        app.update();
-        assert_eq!(loot_events(&mut app), "LOOT_CLOSED=nil");
+        loot.open(0x42, loot_type::CORPSE, 0, vec![], &mut b.step());
+        assert_eq!(b.fired(), ["LOOT_CLOSED"]);
         assert!(matches!(
-            rx.try_iter().collect::<Vec<_>>()[..],
+            b.sent()[..],
             [ClientCommand::LootRelease { guid: 0x42 }]
         ));
-        assert_eq!(app.world().resource::<LootState>().source(), None);
+        assert_eq!(loot.source(), None);
     }
 
-    /// A new object over a shown window fires `LOOT_CLOSED` for it before the new open.
+    /// A new object over an open window lets it go with `LOOT_CLOSED` before the new open.
     #[test]
-    fn a_window_replacing_the_shown_one_closes_it_first() {
-        let (mut app, _rx) = event_app();
-        app.world_mut().resource_mut::<LootState>().open(
+    fn a_window_replacing_the_open_one_closes_it_first() {
+        let mut b = Bench::new();
+        b.template(TOUGH_JERKY, "Tough Jerky");
+        let mut loot = LootState::default();
+        loot.open(
             0x42,
             loot_type::CORPSE,
             0,
             vec![item(3, TOUGH_JERKY, 1)],
+            &mut b.step(),
         );
-        app.update();
-        assert_eq!(loot_events(&mut app), "LOOT_OPENED=0");
-        app.world_mut().resource_mut::<LootState>().open(
+        assert_eq!(b.fired(), ["LOOT_OPENED 0"]);
+        loot.open(
             0x43,
             loot_type::SKINNING,
             0,
             vec![item(0, TOUGH_JERKY, 1)],
+            &mut b.step(),
         );
-        app.update();
-        assert_eq!(loot_events(&mut app), "LOOT_CLOSED=nil,LOOT_OPENED=0");
+        assert_eq!(b.fired(), ["LOOT_CLOSED", "LOOT_OPENED 0"]);
+    }
+
+    /// A listener reads the window as of its raise (`0x81b530` runs it in the caller): the
+    /// response lets the old window go, and the new one is set in turn after the close's
+    /// listeners, so the close's listener reads no loot.
+    #[test]
+    fn a_replaced_windows_close_listener_does_not_see_the_new_window() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut app = App::new();
+        app.init_resource::<LootLatch>()
+            .init_resource::<LootState>()
+            .init_resource::<GroupState>()
+            .init_resource::<NameCache>()
+            .init_resource::<Items>()
+            .init_resource::<crate::net::GuidIndex>()
+            .init_resource::<crate::ui_script::live::UiEvents>()
+            .insert_resource(NetCommands(tx));
+        let script = UiScript::new().unwrap();
+        script
+            .run(
+                "SEEN = {} local f = CreateFrame('Frame') f:RegisterEvent('LOOT_CLOSED')
+                 f:SetScript('OnEvent', function() SEEN[#SEEN + 1] = GetNumLootItems() end)",
+            )
+            .unwrap();
+        app.insert_non_send_resource(script);
+        open_window(app.world_mut(), 0x42, loot_type::CORPSE, 5, Vec::new());
+        let shown = |app: &mut App| -> i64 {
+            crate::ui_script::live::with_live_world(app.world_mut(), |s| {
+                s.eval("return GetNumLootItems()")
+            })
+            .expect("a VM")
+            .unwrap()
+        };
+        assert!(shown(&mut app) > 0, "fixture: the first window is open");
+        // The response handler's legs: the let-go in its turn, then the set.
+        let world = app.world_mut();
+        world.resource_scope(|w, mut loot: Mut<LootState>| {
+            loot.let_go(&mut *w.resource_mut::<crate::ui_script::live::UiEvents>());
+        });
+        world
+            .resource_mut::<crate::ui_script::live::UiEvents>()
+            .world(|w| set_window(w, 0x43, loot_type::CORPSE, 9, Vec::new(), false));
+        crate::ui_script::live::fire_handler_events(world);
+        let seen: String = app
+            .world()
+            .non_send_resource::<UiScript>()
+            .eval("return table.concat(SEEN, ',')")
+            .unwrap();
+        assert_eq!(seen, "0", "the close's listener reads no window");
+        assert!(
+            shown(&mut app) > 0,
+            "the new window is set after the listener"
+        );
     }
 }

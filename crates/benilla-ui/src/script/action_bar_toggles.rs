@@ -18,20 +18,28 @@ const ACTION_BAR_TOGGLE_BITS: u32 = 4;
 
 impl super::UiScript {
     /// Push the server's `PLAYER_FIELD_BYTES` byte 2, the only way this value moves.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn set_action_bar_toggles(&mut self, toggles: u8) {
         set_field!(self, action_bar_toggles, Some(toggles));
     }
 
     /// The last pushed byte. Lua reads `None` as a zero byte, four `nil`s, as the reference does
     /// with no local player.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn action_bar_toggles(&self) -> Option<u8> {
         self.model_ref().action_bar_toggles
     }
 
-    /// Drain the queued `CMSG_SET_ACTIONBAR_TOGGLES` payloads, one per `SetActionBarToggles` call:
-    /// the binding has no did-it-change test and no connection check, so two calls are two packets.
+    /// A test's `CMSG_SET_ACTIONBAR_TOGGLES` payloads, made where no view has a wire, taken: one
+    /// per call, as the binding has no did-it-change test, so two calls are two packets.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn take_action_bar_toggle_sends(&mut self) -> Vec<u8> {
-        drain_field!(self, action_bar_toggle_sends)
+        self.take_calls_where(|c| match c {
+            crate::script::ScriptCall::Send(crate::script::VerbSend::ActionBarToggles(b)) => {
+                Some(*b)
+            }
+            _ => None,
+        })
     }
 }
 
@@ -44,11 +52,22 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "GetActionBarToggles",
         lua.create_function(|lua, ()| {
-            let byte = {
-                let model = lua
-                    .app_data_ref::<crate::script::ModelCell>()
-                    .expect("model app_data");
-                model.action_bar_toggles.unwrap_or(0)
+            // The live descriptor byte at the call (`0x5a8790`), zero with no player object;
+            // where no view holds units, a fixture's push.
+            let byte = match crate::script::read_live(|l| l.action_bar_toggles()).flatten() {
+                Some(byte) => byte.unwrap_or(0),
+                #[cfg(any(test, feature = "fixtures"))]
+                None => {
+                    let model = lua
+                        .app_data_ref::<crate::script::ModelCell>()
+                        .expect("model app_data");
+                    model.action_bar_toggles.unwrap_or(0)
+                }
+                #[cfg(not(any(test, feature = "fixtures")))]
+                None => {
+                    let _ = lua;
+                    0
+                }
             };
             let bit = |i: u32| {
                 if byte & (1 << i) != 0 {
@@ -74,8 +93,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                     packed |= 1 << i;
                 }
             }
-            let mut model = crate::script::model_mut_of(lua);
-            model.action_bar_toggle_sends.push(packed);
+            // The packet goes out inside the call (`0x5a82cf`).
+            super::live::send_in_call(lua, crate::script::VerbSend::ActionBarToggles(packed));
             Ok(())
         })?,
     )?;

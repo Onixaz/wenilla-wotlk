@@ -84,7 +84,7 @@ fn footstep_sounds(
     // The foley's material table and creature catalog, one tuple for the 16-param ceiling.
     foley: (Option<Res<super::Materials>>, Option<Res<Creatures>>),
     objects: crate::net::Objects,
-    mut items: Option<ResMut<Items>>,
+    items: Option<Res<Items>>,
     net_commands: Res<NetCommands>,
     voices: Option<Res<CreatureVoices>>,
     world: benilla_world::world_point::WorldPoint,
@@ -119,7 +119,7 @@ fn footstep_sounds(
         let Ok((store, movement)) = root_state.get(root) else {
             continue;
         };
-        if movement.is_some_and(|m| m.flags & move_flags::HOVER != 0) {
+        if movement.is_some_and(|m| m.flags.intersects(move_flags::HOVER)) {
             continue;
         }
         if store.is_some_and(|s| s.0.unit_is_stealthed() || s.0.player_is_ghost()) {
@@ -127,7 +127,7 @@ fn footstep_sounds(
         }
         // The armor foley, ahead of the gates below, on the stepping entity: a mount's body rustles
         // under the rider.
-        if let (Some(materials), Some(it)) = (materials.as_deref(), items.as_mut()) {
+        if let (Some(materials), Some(it)) = (materials.as_deref(), items.as_deref()) {
             let material = match net.kind {
                 // The reference reads the chest through the private inv-slot array: self only.
                 EntityKind::Player => {
@@ -218,5 +218,10 @@ fn footstep_sounds(
 /// Registration hook for [`super::SoundPlugin`].
 pub(super) fn plugin(app: &mut App) {
     app.add_systems(Startup, load_footsteps.after(AssetSet::Open))
-        .add_systems(Update, footstep_sounds.in_set(WorldStage::Present));
+        .add_systems(
+            PostUpdate,
+            footstep_sounds
+                .in_set(super::SoundPlays)
+                .in_set(WorldStage::Present),
+        );
 }

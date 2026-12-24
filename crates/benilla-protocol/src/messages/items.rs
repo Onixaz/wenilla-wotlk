@@ -101,6 +101,8 @@ pub struct ItemInfo {
     pub sheath: u32,
     /// `ItemRandomProperties.dbc` id for an "of the Whale" suffix, rolled per instance.
     pub random_property: u32,
+    /// `ItemRandomSuffix.dbc` group id (`[template+0x1a0]`), rolled per instance.
+    pub random_suffix: u32,
     /// A shield's block value.
     pub block: u32,
     /// `ItemSet.dbc` id; 0 for none.
@@ -136,6 +138,8 @@ pub struct ItemInfo {
     pub scaling_stat_value: u32,
     /// `ArmorDamageModifier` (`ItemRec+0x1e4`), a float; above 0 the armor line reads green.
     pub armor_damage_modifier: f32,
+    /// `Duration` in seconds (`ItemRec+0x1e8`), signed; 0 for an item that does not expire.
+    pub duration: i32,
 }
 
 impl ItemInfo {
@@ -403,7 +407,7 @@ pub(super) fn read_item_query_response_wotlk(r: &mut &[u8]) -> io::Result<(u32, 
     let material = read_u32_le(r)?;
     let sheath = read_u32_le(r)?;
     let random_property = read_u32_le(r)?;
-    let _random_suffix = read_u32_le(r)?;
+    let random_suffix = read_u32_le(r)?;
     let block = read_u32_le(r)?;
     let item_set = read_u32_le(r)?;
     let max_durability = read_u32_le(r)?;
@@ -421,7 +425,7 @@ pub(super) fn read_item_query_response_wotlk(r: &mut &[u8]) -> io::Result<(u32, 
     let gem_properties = read_u32_le(r)?;
     let required_disenchant_skill = read_i32_le(r)?;
     let armor_damage_modifier = read_f32_le(r)?;
-    let _duration = read_u32_le(r)?;
+    let duration = read_i32_le(r)?;
     let item_limit_category = read_u32_le(r)?;
     let _holiday = read_u32_le(r)?;
 
@@ -474,6 +478,7 @@ pub(super) fn read_item_query_response_wotlk(r: &mut &[u8]) -> io::Result<(u32, 
             material,
             sheath,
             random_property,
+            random_suffix,
             block,
             item_set,
             max_durability,
@@ -490,6 +495,7 @@ pub(super) fn read_item_query_response_wotlk(r: &mut &[u8]) -> io::Result<(u32, 
             scaling_stat_distribution,
             scaling_stat_value,
             armor_damage_modifier,
+            duration,
         }),
     ))
 }
@@ -663,10 +669,12 @@ pub fn split_item(src_bag: u8, src_slot: u8, dst_bag: u8, dst_slot: u8, count: u
     body
 }
 
-/// Body of `CMSG_DESTROYITEM` (opcode 273, `Packets/Item.cpp:59-68`): bag, slot, count (0 for the
-/// whole stack), then three bytes the reference sends and the server discards.
-pub fn destroy_item(bag: u8, slot: u8, count: u8) -> Vec<u8> {
-    vec![bag, slot, count, 0, 0, 0]
+/// Body of `CMSG_DESTROYITEM` (opcode 273): bag, slot, then the count as a `u32` (`0x522414`), 0
+/// for the whole stack.
+pub fn destroy_item(bag: u8, slot: u8, count: u32) -> Vec<u8> {
+    let mut body = vec![bag, slot];
+    body.extend_from_slice(&count.to_le_bytes());
+    body
 }
 
 /// Body of `CMSG_SET_AMMO` (opcode `0x268`): the ammo's item entry, not a bag and slot; the
@@ -903,8 +911,9 @@ mod tests {
 
     #[test]
     fn destroy_item_body() {
-        // 273: bag, slot, count, then three ignored trailing bytes (Item.cpp:59-68).
+        // 273: bag, slot, a u32 count; a split past 255 keeps its high byte.
         assert_eq!(destroy_item(255, 23, 0), vec![255, 23, 0, 0, 0, 0]);
+        assert_eq!(destroy_item(255, 23, 300), vec![255, 23, 44, 1, 0, 0]);
     }
 
     fn failure_head(reason: u8) -> Vec<u8> {

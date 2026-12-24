@@ -2,16 +2,15 @@
 //! run; a queued `PickupAction`/`PlaceAction` becomes one `CMSG_SET_ACTION_BUTTON`, which gets no
 //! reply, so a drag-swap is two independent sends.
 
+use crate::creature_anim::move_flags::MoveFlags;
 use bevy::prelude::*;
 
 use benilla_protocol::messages::{ACTION_KIND_ITEM, ACTION_KIND_MACRO, ACTION_KIND_SPELL};
 use benilla_ui::script::UiScript;
 
-use crate::net::NetCommands;
-
 use crate::spell::{cast_target, CastLadder};
 
-use super::{attack_actor_refusal, PlayerActions, UiErrorKeys, SPELL_ATTACK};
+use super::{attack_actor_refusal, ActionSlots, SPELL_ATTACK};
 
 /// What clicking an item action does, and to which copy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,15 +52,39 @@ pub(super) fn item_action_route(
     }
 }
 
+/// Run `0x72c2b0(target, 0)` in a world step (`0x805580`, `0x80d935`, `0x80d97e`).
+pub(crate) fn attack_icon_in_world(world: &mut World, target: Option<u64>) {
+    crate::target::setter_step(world, |world| {
+        crate::script_calls::step_ran(world.run_system_cached_with(
+            |In(target): In<Option<u64>>,
+             mut press: AttackPress,
+             mut signals: crate::ui_action::signals::QueuedSignals| {
+                press.attack_at(target, &mut signals);
+                signals.flush(&mut press.seam.ecs);
+                true
+            },
+            target,
+        ))
+    });
+}
+
 /// The melee probe's press with nothing selected, the player's Attack
 /// ([`AttackPress::attack_target`]), as the ATTACKTARGET binding's `AttackTarget()` is.
-pub(crate) fn attack_nearest_probe(
+pub(crate) fn attack_nearest_probe(world: &mut World) {
+    crate::target::setter_system(world, attack_probe_step);
+}
+
+/// [`attack_nearest_probe`]'s press, a setter step.
+fn attack_probe_step(
     mut probe: MessageReader<crate::target::AttackNearestRequest>,
     mut press: AttackPress,
-) {
+    mut signals: crate::ui_action::signals::QueuedSignals,
+) -> bool {
     if probe.read().last().is_some() && press.selection.guid.is_none() {
-        press.attack_target();
+        press.attack_target(&mut signals);
+        signals.flush(&mut press.seam.ecs);
     }
+    true
 }
 
 /// What the player's Attack reads and writes: `AttackTarget`, the ATTACKTARGET binding and
@@ -71,7 +94,6 @@ pub(crate) struct AttackPress<'w, 's> {
     pick: crate::target::AttackPick<'w, 's>,
     selection: ResMut<'w, crate::target::Selection>,
     seam: crate::creature_anim::AttackSeam<'w, 's>,
-    ui_errors: ResMut<'w, UiErrorKeys>,
     player: Option<Res<'w, crate::player::Player>>,
     auto_dismount: Option<Res<'w, crate::spell::cast_target::AutoDismount>>,
 }
@@ -81,8 +103,19 @@ impl AttackPress<'_, '_> {
     /// selection; a refusal ends the press. Then the toggle: attacking stops, else it starts at the
     /// validator's target. Only the start cancels auto-repeat, so stopping melee leaves Auto Shot
     /// running.
-    pub(crate) fn attack_target(&mut self) {
-        let Some(guid) = self.validate(None, true) else {
+    pub(crate) fn attack_target(&mut self, sink: &mut dyn crate::ui_action::signals::SignalSink) {
+        self.attack_at(None, sink);
+    }
+
+    /// `0x72c2b0(target, 0)`: the attack icon at `target` (or the selection when `None`).
+    pub(crate) fn attack_at(
+        &mut self,
+        target: Option<u64>,
+        sink: &mut dyn crate::ui_action::signals::SignalSink,
+    ) {
+        // The locked target ahead of the pick (`0x72c2bb`), which the enter's flag compares.
+        let before = self.selection.guid;
+        let Some(guid) = self.validate(target, true, sink) else {
             return;
         };
         let Self { pick, seam, .. } = self;
@@ -90,194 +123,212 @@ impl AttackPress<'_, '_> {
             return;
         };
         let engaged = pick.engaged();
-        if let (false, Some(own)) = (engaged, pick.player().0) {
-            crate::creature_anim::dismount_first(own, &seam.net);
+        let read = seam.melee_read(engaged);
+        let in_mode = seam.in_melee(engaged);
+        if let (false, Some(own)) = (in_mode, pick.player().0) {
+            if crate::creature_anim::dismount_first(own, &seam.net) {
+                crate::entities::queue_drop_own_mount(&mut seam.ecs);
+            }
         }
         debug!(
             "attack {} at {guid:#x}",
-            if engaged { "toggled off" } else { "swing" }
+            if in_mode { "toggled off" } else { "swing" }
         );
+        let modal = seam.modal.get();
         crate::creature_anim::toggle_attack_local(
             e,
             guid,
-            engaged,
-            &mut seam.queued_melee,
-            &mut seam.auto_repeat,
+            read,
+            in_mode,
+            seam.swing.as_deref_mut(),
+            modal,
+            before != Some(guid),
+            seam.queued_melee.as_mut(),
+            seam.auto_repeat.as_mut(),
             &mut seam.sheath,
             &mut seam.ecs,
             &seam.net,
+            sink,
         );
+    }
+
+    /// The melee test (`0x5140e0`): the auto-ranged mode's bit, or attacking.
+    fn in_melee(&self) -> bool {
+        self.seam.in_melee(self.pick.engaged())
     }
 
     /// Whether the actor checks pass and we are not already attacking, `StartAttack`'s named leg
     /// running before its selection moves.
-    pub(crate) fn may_start(&mut self) -> bool {
-        if self.pick.engaged() {
+    pub(crate) fn may_start(
+        &mut self,
+        sink: &mut dyn crate::ui_action::signals::SignalSink,
+    ) -> bool {
+        if self.in_melee() {
             return false;
         }
         let mounted = self.mounted_gate();
         let (me, my_guid) = self.pick.player();
-        !attack_actor_refusal(me, my_guid, mounted, &mut self.ui_errors)
+        !attack_actor_refusal(me, my_guid, mounted, sink)
     }
 
     fn mounted_gate(&self) -> crate::spell::validator::MountedGate {
         crate::spell::validator::MountedGate::player(
-            self.player.as_deref().map_or(0, |p| p.move_flags()),
+            self.player
+                .as_deref()
+                .map_or(MoveFlags::empty(), |p| p.move_flags()),
             self.auto_dismount.as_deref(),
         )
     }
 
     /// `StartAttack` named nobody: the refusal, with the selection left alone (`0x72c2b0`).
-    pub(crate) fn no_attack_target(&mut self) {
-        self.ui_errors
-            .0
-            .push(crate::ui_action::UiError::key("ERR_NO_ATTACK_TARGET"));
+    pub(crate) fn no_attack_target(sink: &mut dyn crate::ui_action::signals::SignalSink) {
+        sink.line(crate::ui_action::UiError::key("ERR_NO_ATTACK_TARGET"));
     }
 
     /// `StartAttack`'s swing at the selection a named unit left, past the nearest-enemy pick
     /// (`0x72c2b0`).
-    pub(crate) fn swing_at_selection(&mut self) {
+    pub(crate) fn swing_at_selection(
+        &mut self,
+        sink: &mut dyn crate::ui_action::signals::SignalSink,
+    ) {
         let Self {
             pick,
             selection,
             seam,
-            ui_errors,
             ..
         } = self;
-        let Some(guid) = pick.gated(selection, ui_errors, true) else {
+        let gated = pick.gated(selection.as_ref(), true, sink);
+        let Some(guid) = gated else {
             return;
         };
         let Ok(e) = seam.me.single() else {
             return;
         };
-        if let Some(own) = pick.player().0 {
-            crate::creature_anim::dismount_first(own, &seam.net);
+        if pick
+            .player()
+            .0
+            .is_some_and(|own| crate::creature_anim::dismount_first(own, &seam.net))
+        {
+            crate::entities::queue_drop_own_mount(&mut seam.ecs);
         }
+        let modal = seam.modal.get();
+        let read = seam.melee_read(false);
         crate::creature_anim::toggle_attack_local(
             e,
             guid,
+            read,
             false,
-            &mut seam.queued_melee,
-            &mut seam.auto_repeat,
+            seam.swing.as_deref_mut(),
+            modal,
+            false,
+            seam.queued_melee.as_mut(),
+            seam.auto_repeat.as_mut(),
             &mut seam.sheath,
             &mut seam.ecs,
             &seam.net,
+            sink,
         );
     }
 
-    /// `StartAttack()` with no unit: the press, unless already attacking.
-    pub(crate) fn start_attack(&mut self) {
-        if !self.pick.engaged() {
-            self.attack_target();
+    /// `StartAttack()` with no unit: the press, unless in the melee test (`0x5140e0`).
+    pub(crate) fn start_attack(&mut self, sink: &mut dyn crate::ui_action::signals::SignalSink) {
+        if !self.in_melee() {
+            self.attack_target(sink);
         }
     }
 
-    /// `StopAttack()` (`0x51d0b0`): only while attacking.
-    pub(crate) fn stop_attack(&mut self) {
-        if self.pick.engaged() {
-            self.attack_target_off();
+    /// `StopAttack()` (`0x51d0b0`): the teardown only in the melee test (`0x51d0d2`, `0x51d0f1`).
+    pub(crate) fn stop_attack(&mut self, sink: &mut dyn crate::ui_action::signals::SignalSink) {
+        if self.in_melee() {
+            self.attack_target_off(sink);
         }
     }
 
-    fn attack_target_off(&mut self) {
+    fn attack_target_off(&mut self, sink: &mut dyn crate::ui_action::signals::SignalSink) {
+        let engaged = self.pick.engaged();
         let Self { seam, .. } = self;
-        let Ok(e) = seam.me.single() else {
-            return;
-        };
-        crate::creature_anim::toggle_attack_local(
-            e,
-            0,
-            true,
-            &mut seam.queued_melee,
-            &mut seam.auto_repeat,
-            &mut seam.sheath,
-            &mut seam.ecs,
-            &seam.net,
-        );
+        seam.stop(engaged, sink);
     }
 
-    /// The cast attempt's attack pick for a spell press held there ([`crate::spell::HeldForPick`]):
-    /// the validator alone, with no swing after it. Whether the cast goes on, at the unit the pick
-    /// left selected.
-    pub(crate) fn pick_for_cast(&mut self, held: crate::spell::HeldCast) -> bool {
-        self.validate(held.passed, false).is_some()
+    /// The attempt's attack pick for a held spell press (`0x80d661`): the validator alone, returning the unit it bound into the attempt (`0x80d65e`) or `None` when the attempt ends.
+    pub(crate) fn pick_for_cast(
+        &mut self,
+        held: crate::spell::HeldCast,
+        sink: &mut dyn crate::ui_action::signals::SignalSink,
+    ) -> Option<u64> {
+        self.validate(held.passed, false, sink)
     }
 
     /// The attack validator: its actor checks, then its target pick. `check_range` is on for the
     /// Attack action (`0x72c2de`) and off for the cast attempt (`0x80d661`).
-    fn validate(&mut self, passed: Option<u64>, check_range: bool) -> Option<u64> {
+    fn validate(
+        &mut self,
+        passed: Option<u64>,
+        check_range: bool,
+        sink: &mut dyn crate::ui_action::signals::SignalSink,
+    ) -> Option<u64> {
         let mounted = self.mounted_gate();
         let Self {
             pick,
             selection,
             seam,
-            ui_errors,
             ..
         } = self;
         let (me, my_guid) = pick.player();
-        if attack_actor_refusal(me, my_guid, mounted, ui_errors) {
+        if attack_actor_refusal(me, my_guid, mounted, sink) {
             return None;
         }
-        pick.target(passed, selection, seam, ui_errors, check_range)
+        pick.target(passed, selection.as_mut(), seam, check_range, sink)
     }
 }
 
-/// Sends the queued GameObject openers through the cast ladder. The reference reaches its cast
-/// attempt from a right-click as from a button, so every rung applies: a second click on a chest
-/// mid-cast is the ladder's silent same-spell bail.
-pub(super) fn drain_go_openers(
-    mut queue: ResMut<crate::ui_action::GoOpenerCasts>,
-    script: Option<NonSendMut<UiScript>>,
+/// A world right-click's GameObject opener, cast in the click's own turn: the button-up's default
+/// action (`0x4f7880` at `0x5fa68d`, in the input pass at `0x47f12d`) reaches the object's use,
+/// which casts (`0x7118c8`). The reference reaches its cast attempt from a right-click as from a
+/// button, so every rung applies: a second click on a chest mid-cast is the ladder's silent
+/// same-spell bail.
+pub(crate) fn cast_go_opener(world: &mut World, opener: super::GoOpener) {
+    crate::script_calls::press_step(world, go_opener, opener);
+}
+
+/// One GameObject opener.
+fn go_opener(
+    In(opener): In<super::GoOpener>,
+    script: Option<NonSend<benilla_ui::script::UiScript>>,
+    mut ui: ResMut<crate::ui_script::live::UiEvents>,
     targeting: cast_target::CastTargeting,
     mut ladder: CastLadder,
-    // Not a `CastLadder` field: Bevy panics on a resource reachable twice from one system.
-    mut ui_errors: ResMut<UiErrorKeys>,
     mut gate: crate::ui_bind_confirm::BindGate,
 ) {
-    if queue.0.is_empty() {
-        return;
-    }
     let ctx = targeting.context();
-    let mut script = script;
-    for opener in std::mem::take(&mut queue.0) {
-        match opener {
-            super::GoOpener::Spell { spell_id, go_guid } => {
-                debug!("ui_action: gameobject opener casts {spell_id} at {go_guid:#x}");
-                ladder.send_at_object(spell_id, &ctx, go_guid);
+    match opener {
+        super::GoOpener::Spell { spell_id, go_guid } => {
+            debug!("ui_action: gameobject opener casts {spell_id} at {go_guid:#x}");
+            ladder.send_at_object(spell_id, &ctx, go_guid);
+        }
+        // The key goes through the shared item-use fork, as a bag click does.
+        super::GoOpener::Key(it) => {
+            if script.is_none() {
+                return;
             }
-            // The key goes through the shared item-use fork, as a bag click does.
-            super::GoOpener::Key(it) => {
-                let Some(script) = script.as_deref_mut() else {
-                    continue;
-                };
-                debug!(
-                    "ui_action: gameobject opener uses the key at wire {}/{} on {:?}",
-                    it.bag_index, it.slot, it.on_object
-                );
-                crate::ui_items::send_item_use(
-                    it,
-                    &ctx,
-                    &mut ladder,
-                    script,
-                    &mut gate,
-                    false,
-                    &mut ui_errors,
-                );
-            }
+            debug!(
+                "ui_action: gameobject opener uses the key at wire {}/{} on {:?}",
+                it.bag_index, it.slot, it.on_object
+            );
+            crate::ui_items::send_item_use(it, &ctx, &mut ladder, &mut ui, &mut gate, false);
         }
     }
+    // The press's cast-bar edges, fired at its step (`0x80b556`).
+    ladder.press.defer(&mut ui);
 }
 
 /// What a `UseAction` press reads and writes.
 #[derive(bevy::ecs::system::SystemParam)]
 pub(crate) struct ActionPress<'w, 's> {
-    actions: Res<'w, PlayerActions>,
+    actions: Option<Res<'w, ActionSlots>>,
     targeting: cast_target::CastTargeting<'w, 's>,
-    // The by-key error line. Not a `CastLadder` field: Bevy panics, at runtime and not in unit
-    // tests, on a resource reachable twice from one system.
-    ui_errors: ResMut<'w, UiErrorKeys>,
     ladder: CastLadder<'w, 's>,
-    gate: crate::ui_bind_confirm::BindGate<'w>,
+    gate: crate::ui_bind_confirm::BindGate<'w, 's>,
     /// Resolves the press's unit token where it takes effect.
     tokens: crate::ui_unit::UnitTokens<'w, 's>,
 }
@@ -292,32 +343,37 @@ pub(crate) enum UseOutcome {
     Attack,
     /// A pet-action slot: the pet bar's action at this 0-based index is pressed.
     PetAction(u32),
+    /// A macro slot: the 1-based macro runs, its lines' calls applying inside it (`0x5abdbc`).
+    Macro(u32),
 }
 
 /// `UseAction` on the pressed slot: a cast, an item use or a macro run, at the selection as the
 /// calls before it left it, or the Attack slot, which it hands back for the player's Attack to run.
-/// A macro's lines run inside it, so the calls they make queue for [`crate::script_calls`] to apply
-/// next.
+/// A macro slot comes back for the caller to run once the press's borrows end.
 pub(crate) fn use_action(
     p: &mut ActionPress,
     script: &mut UiScript,
+    ui: &mut crate::ui_script::live::UiEvents,
     press: benilla_ui::script::ActionUse,
 ) -> UseOutcome {
     let ActionPress {
         actions,
         targeting,
-        ui_errors,
         ladder,
         gate,
         tokens,
     } = p;
-    let selection = &targeting.selection;
+    let selection = targeting.selection();
     let action = press.action;
     let slot = match u8::try_from(action.saturating_sub(1)) {
         Ok(s) => s,
         Err(_) => return UseOutcome::Done,
     };
-    match actions.buttons.get(&slot) {
+    // Copied out: a macro's verbs may write the bar inside the press.
+    let button = actions
+        .as_deref()
+        .and_then(|a| a.buttons.get(&slot).copied());
+    match button.as_ref() {
         Some(b) if b.kind == ACTION_KIND_SPELL && b.action == SPELL_ATTACK => {
             // `UseAction` casts Attack through the cast attempt, so its dead rung comes first: "You
             // are dead", where the binding, which skips the attempt, reads "Can't attack while
@@ -335,10 +391,12 @@ pub(crate) fn use_action(
                     "ui_action: cast {} re-pressed — targeting toggles off",
                     b.action
                 );
-                ladder.ground.clear();
+                // The re-press's targeting stop (`0x5abe54` -> `0x80da80`, `0x80db83` -> `0x809a60`).
+                let stop = ladder.ground.stop();
+                ladder.press.cursor_stop(stop);
                 return UseOutcome::Done;
             }
-            // `ClickSpell` (`0x80da80`): an active spell re-pressed cancels. The form-match toggle
+            // The spell click (`0x80da80`): an active spell re-pressed cancels. The form-match toggle
             // is `CastSpell`'s alone, not `UseAction`'s.
             let auras = targeting.self_auras.iter().next();
             let store = targeting.self_store.iter().next();
@@ -351,11 +409,15 @@ pub(crate) fn use_action(
                 ladder.cancel_active_spell(b.action, store, auras);
                 return UseOutcome::Done;
             }
+            // The auto-ranged spell presses the attack icon instead (`0x80db30` -> `0x72c2b0`).
+            if ladder.modal.get() == Some(b.action) {
+                return UseOutcome::Attack;
+            }
             debug!(
                 "ui_action: cast {} at {:?} (selection {:?})",
                 b.action, press.at, selection.guid
             );
-            let aim = targeting.aim(tokens, &press.at);
+            let aim = targeting.aim(tokens, &press.at, crate::ui_unit::VmUnits::of(script));
             ladder.send_spell(b.action, &targeting.context_at(aim), aim.passed());
         }
         // An item action names an entry, so the click finds a copy. A miss only logs, with no
@@ -394,9 +456,9 @@ pub(crate) fn use_action(
                 // No quest guard: the bar tests only `InventoryType`, unlike the bag click
                 // (which starts the quest), so a quest-starter equips.
                 debug!("ui_action: item action {action} auto-equip (wire {bag_index}/{slot0})");
-                // The shared auto-equip sender, so a BoE asks before binding, as from a bag.
-                crate::ui_items::send_auto_equip(
-                    script,
+                // The bag's auto-equip (`0x6dfee0`), so a BoE asks before binding, as from a bag.
+                crate::ui_items::auto_equip_item(
+                    ui,
                     gate,
                     &ladder.objects,
                     &ladder.items,
@@ -424,22 +486,14 @@ pub(crate) fn use_action(
                     },
                     &targeting.context(),
                     ladder,
-                    script,
+                    ui,
                     gate,
                     false,
-                    ui_errors,
                 );
             }
         }
-        // The macro arm: each body line goes through the chat input, as if typed.
-        Some(b) if b.kind == ACTION_KIND_MACRO => {
-            if !crate::ui_macro::run_macro(script, b.action) {
-                debug!(
-                    "ui_action: macro action {action} (macro {}) is empty",
-                    b.action
-                );
-            }
-        }
+        // The macro arm (`0x5abda2`): the macro runs once the press's borrows end.
+        Some(b) if b.kind == ACTION_KIND_MACRO => return UseOutcome::Macro(b.action),
         // A pet-action slot presses the pet bar's action by index, at no unit (`0x5ac000` →
         // `0x5d4210`).
         Some(b) if b.kind == super::ACTION_KIND_PET => return UseOutcome::PetAction(b.action),
@@ -452,26 +506,4 @@ pub(crate) fn use_action(
         None => debug!("ui_action: UseAction({action}) on an empty slot"),
     }
     UseOutcome::Done
-}
-
-/// Applies the queued `PickupAction`/`PlaceAction` writes (packed 0 clears) to the store, which
-/// the VM already mirrors, marks it dirty for the feed and sends each as `CMSG_SET_ACTION_BUTTON`.
-pub(super) fn drain_action_sets(
-    script: Option<NonSendMut<UiScript>>,
-    mut actions: ResMut<PlayerActions>,
-    commands: Res<NetCommands>,
-) {
-    let Some(mut script) = script else {
-        return;
-    };
-    for (lua_id, packed) in script.take_action_sets() {
-        let Ok(slot) = u8::try_from(lua_id.saturating_sub(1)) else {
-            debug!("ui_action: set_action_button lua id {lua_id} out of range — ignored");
-            continue;
-        };
-        debug!(
-            "ui_action: set_action_button lua {lua_id} (wire slot {slot}) packed {packed:#010x}"
-        );
-        actions.write_slot(slot, packed, &commands);
-    }
 }

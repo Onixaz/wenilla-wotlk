@@ -334,7 +334,12 @@ fn emote_sounds(
 /// Registration hook for [`super::SoundPlugin`].
 pub(super) fn plugin(app: &mut App) {
     app.add_systems(Startup, load_emote_sounds.after(AssetSet::Open))
-        .add_systems(Update, emote_sounds.in_set(WorldStage::Present));
+        .add_systems(
+            PostUpdate,
+            emote_sounds
+                .in_set(super::SoundPlays)
+                .in_set(WorldStage::Present),
+        );
 }
 
 #[cfg(test)]
@@ -408,7 +413,7 @@ mod tests {
         use benilla_protocol::ObjectFields;
         let store = |type_mask, health| {
             ObjectStore(ObjectFields::from_pairs(&[
-                (2, type_mask),
+                (benilla_protocol::field::FIELD_OBJECT_TYPE, type_mask),
                 (FIELD_UNIT_HEALTH, health),
             ]))
         };

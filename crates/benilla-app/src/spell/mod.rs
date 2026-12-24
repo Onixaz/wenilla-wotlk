@@ -8,9 +8,6 @@
 use bevy::prelude::*;
 
 use crate::char_select::ClientState;
-use crate::ui_script::{UiFeed, UiInput};
-use crate::ui_unit::UnitFeed;
-use benilla_world::schedule::WorldStage;
 
 mod bind_gates;
 mod cast_send;
@@ -26,6 +23,7 @@ pub(crate) mod multicast;
 pub(crate) mod net;
 mod range_check;
 mod range_units;
+mod rank_pick;
 pub(crate) mod targeting;
 pub(crate) mod text_caster;
 pub(crate) mod usable;
@@ -33,19 +31,21 @@ pub(crate) mod validator;
 
 // The one cast path: every caster takes [`CastLadder`] and commits through [`CastCommit`];
 // `send_spell_cast` is private to `cast_send`, so no second send path can exist.
-pub(crate) use cast_send::{CastCommit, CastLadder, HeldCast, HeldForPick, TargetedBind};
+pub(crate) use cast_send::{
+    attack_pick_step, cast_speed, run_ladder_rest, run_send_commit, run_send_tail, start_pet_gcd,
+    CastCommit, CastLadder, HeldCast, HeldForPick, LadderRest, SendCommit, SendTail, TargetedBind,
+};
 pub(crate) use cast_target::{
     AutoChecks, AutoDismount, AutoPosture, AutoSelfCast, SecureAbilityToggle,
 };
 pub(crate) use combo::ComboPoints;
 pub(crate) use cooldowns::Cooldowns;
 pub(crate) use inflight::{
-    inflight, ActiveChannel, AutoRepeatActive, LocalMoveStart, PendingCast, QueuedMeleeSpell,
-    SelfCancel, SPELL_INTERRUPT_MOVEMENT,
+    cancel_records, cast_interrupted_by_combat, inflight, pet_setter_cancel, ActiveChannel,
+    AutoRepeatActive, PendingCast, PendingRecord, QueuedMeleeSpell, SelfCancel,
+    SPELL_INTERRUPT_MOVEMENT,
 };
-pub(crate) use mods::{
-    track_cost_inputs, ModsDiff, SpellModifiers, OP_CAST_TIME, OP_COST, OP_GCD, OP_RADIUS,
-};
+pub(crate) use mods::{SpellModifiers, OP_CAST_TIME, OP_COST, OP_DURATION, OP_GCD, OP_RADIUS};
 #[cfg(test)]
 pub(crate) use mods::{OP_COOLDOWN, OP_RANGE};
 pub(crate) use range_check::{range_check, RangeFacts};
@@ -65,25 +65,11 @@ pub(crate) struct ScriptCast<'w, 's> {
     pub(crate) tokens: crate::ui_unit::UnitTokens<'w, 's>,
 }
 
-/// The local self-cancel's set: a reader of the in-flight state orders `.after(LocalCancel)` so a
-/// cast ended by a move or jump drops its cast bar the same frame.
-#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct LocalCancel;
-
 pub(crate) struct SpellPlugin;
 
 /// `SummonProperties.dbc`, the learn registrar's companion test (`0x8009b0`); empty without data.
 #[derive(Resource, Default)]
 pub(crate) struct SummonSlots(pub(crate) benilla_formats::SummonPropertiesCatalog);
-
-/// Companion learns and unlearns mid-session, queued for [`crate::ui_companion`]: a learn's line
-/// and `COMPANION_LEARNED` wait on its creature record (`0x54278e`), an unlearn fires
-/// `COMPANION_UNLEARNED` (`0x53fad0`). The `SMSG_INITIAL_SPELLS` load queues nothing.
-#[derive(Resource, Default)]
-pub(crate) struct CompanionEdges {
-    pub(crate) learned: Vec<u32>,
-    pub(crate) unlearned: Vec<u32>,
-}
 
 fn load_summon_slots(mut commands: Commands, assets: Option<Res<benilla_assets::WorldAssets>>) {
     use benilla_assets::LockRecover;
@@ -103,10 +89,8 @@ fn load_summon_slots(mut commands: Commands, assets: Option<Res<benilla_assets::
 impl Plugin for SpellPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<PendingCast>()
-            .init_resource::<CompanionEdges>()
             .init_resource::<QueuedMeleeSpell>()
             .init_resource::<ActiveChannel>()
-            .init_resource::<LocalMoveStart>()
             .init_resource::<AutoRepeatActive>()
             .init_resource::<Cooldowns>()
             .init_resource::<ComboPoints>()
@@ -123,57 +107,36 @@ impl Plugin for SpellPlugin {
             .init_resource::<targeting::UnitPick>()
             .init_resource::<group_relation::GroupRoster>()
             .add_observer(cast_target::on_cvar)
+            // The cursor's picks, in the world frame's update before the hover reads them: the hit
+            // test reads the targeting state live (`0x4fa0c8`, `0x4fa0d1`), so a cursor a frame
+            // later in the walk arms is picked by the next frame's.
+            .add_systems(
+                crate::game_loop::WorldFrameWork,
+                (
+                    targeting::publish_picks_self,
+                    targeting::publish_corpse_pick,
+                    targeting::publish_unit_pick,
+                )
+                    .before(crate::target::WorldPick),
+            )
             .add_systems(
                 Update,
                 (
-                    inflight::local_self_cancel
-                        .in_set(UnitFeed)
-                        .in_set(LocalCancel),
+                    // After the packets, so the next press's casts read this frame's cost inputs.
                     (mods::track_class_family, mods::track_cost_inputs)
                         .chain()
-                        .after(WorldStage::Net)
-                        .before(UnitFeed),
-                    // The state push runs before the input pass's `ToggleGameMenu`, whose
-                    // `SpellStopTargeting` lands with the script calls after it. After the
-                    // old-target clear, the pet bar's writer in the feed: `"pet"` resolves off
-                    // the bar. After the aura feed, whose resolver inputs list the units the
-                    // hover verdict is asked for.
-                    targeting::feed_targeting_to_vm
-                        .in_set(UnitFeed)
-                        .after(crate::ui_pet::pet_stop_on_old_target_clear)
-                        .after(crate::ui_aura::AuraEvents),
-                    (
-                        targeting::publish_picks_self,
-                        targeting::publish_corpse_pick,
-                        targeting::publish_unit_pick,
-                    )
-                        .in_set(UiFeed),
-                    // The party slots and raid roster the party and raid words read, before
-                    // the feed's targeting push asks them.
+                        .in_set(crate::game_loop::NetStep::Handlers),
+                    // The party slots and raid roster the party and raid words read, after the
+                    // packets.
                     group_relation::publish_group_roster
-                        .in_set(UiFeed)
-                        .before(UnitFeed),
-                    // The item-target commit: after the input pass so a bag click binds the same
-                    // frame; outside the target chain, as its clicks never reach the world.
-                    targeting::commit_item_cast_on_pick.after(UiInput),
+                        .in_set(crate::game_loop::NetStep::Handlers),
                 ),
             )
             .add_systems(OnEnter(ClientState::InWorld), mods::clear_on_world_enter)
             .add_systems(OnEnter(ClientState::InWorld), combo::clear_combo_points)
+            .add_systems(OnExit(ClientState::InWorld), inflight::clear_on_world_leave)
             .init_resource::<SummonSlots>()
             .init_resource::<multicast::MultiCastLists>()
-            .add_systems(
-                Update,
-                (
-                    // The player's init puts the stored table on before the totem refill reads
-                    // the bar.
-                    net::put_action_table_on_init,
-                    multicast::run_refill,
-                )
-                    .chain()
-                    .after(WorldStage::Net)
-                    .before(UiFeed),
-            )
             .add_systems(
                 Startup,
                 load_summon_slots.after(benilla_assets::AssetSet::Open),
@@ -254,31 +217,8 @@ pub(crate) fn skill_snapshot(me: Option<&crate::net::ObjectStore>) -> SkillSnaps
     })
 }
 
-/// The skill lines whose value differs between two snapshots: a line with no slot reads 0
-/// ([`skill_line_value`]), and the first slot of a line is the one read.
-pub(crate) fn changed_skill_lines(prev: &SkillSnapshot, now: &SkillSnapshot) -> Vec<u32> {
-    let by_line = |snapshot: &SkillSnapshot| {
-        let mut lines = std::collections::HashMap::new();
-        for &(line, value) in snapshot.iter().filter(|(line, _)| *line != 0) {
-            lines.entry(u32::from(line)).or_insert(value);
-        }
-        lines
-    };
-    let (prev, now) = (by_line(prev), by_line(now));
-    let value =
-        |lines: &std::collections::HashMap<u32, u32>, line| lines.get(&line).copied().unwrap_or(0);
-    prev.keys()
-        .chain(now.keys())
-        .copied()
-        .filter(|&line| value(&prev, line) != value(&now, line))
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
     use benilla_protocol::messages::PlayerSkillSlot;
 
     fn slot(value: u16, temp_bonus: i16, perm_bonus: i16) -> PlayerSkillSlot {
@@ -290,37 +230,6 @@ mod tests {
             temp_bonus,
             perm_bonus,
         }
-    }
-
-    /// A line's change is its value's, wherever its slot sits: a moved slot is no change, a line
-    /// gained or lost is one, and a slot at 0 is a line at 0.
-    #[test]
-    fn the_changed_lines_are_those_whose_value_moved() {
-        let snapshot = |slots: &[(u16, u32)]| -> SkillSnapshot {
-            let mut s = [(0, 0); benilla_protocol::messages::PLAYER_SKILL_SLOTS as usize];
-            s[..slots.len()].copy_from_slice(slots);
-            s
-        };
-        let base = snapshot(&[(43, 100), (44, 50), (54, 0)]);
-        assert!(changed_skill_lines(&base, &base).is_empty());
-        assert!(
-            changed_skill_lines(&base, &snapshot(&[(54, 0), (44, 50), (43, 100)])).is_empty(),
-            "a reordered slot table changes no line"
-        );
-        assert_eq!(
-            changed_skill_lines(&base, &snapshot(&[(43, 101), (44, 50)])),
-            [43]
-        );
-        assert_eq!(
-            changed_skill_lines(&base, &snapshot(&[(43, 100), (44, 50), (95, 1)])),
-            [95],
-            "a gained line, and the slot at 0 that went away is no change"
-        );
-        assert_eq!(
-            changed_skill_lines(&base, &snapshot(&[(43, 100)])),
-            [44],
-            "a lost line reads 0"
-        );
     }
 
     /// The high bonus half counts only over a positive value, and unsigned; the low half is

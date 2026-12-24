@@ -14,6 +14,49 @@ mod loader_tests {
         framexml::parse(text).expect("valid FrameXML")
     }
 
+    /// The cooldown's XML load (`0x5eb0c0`): `reverse` and `drawEdge` reach the sweep, through a
+    /// template as `TargetFrame.xml`'s aura cooldowns declare them; a bare one keeps both off.
+    #[test]
+    fn the_cooldown_xml_attributes_set_reverse_and_draw_edge() {
+        let mut s = UiScript::new().unwrap();
+        s.set_screen_size(800.0, 600.0);
+        let doc = parse(
+            r#"<Ui>
+                <Cooldown name="AuraCooldownTemplate" reverse="true" drawEdge="true" virtual="true">
+                    <Size><AbsDimension x="21" y="21"/></Size>
+                </Cooldown>
+                <Frame name="AuraHost">
+                    <Size><AbsDimension x="21" y="21"/></Size>
+                    <Anchors><Anchor point="CENTER"/></Anchors>
+                    <Frames>
+                        <Cooldown name="$parentCooldown" inherits="AuraCooldownTemplate"/>
+                        <Cooldown name="$parentForward" inherits="AuraCooldownTemplate"
+                                  reverse="false"/>
+                        <Cooldown name="$parentBare"/>
+                        <Cooldown name="$parentYes" reverse="Yes" drawEdge="0"/>
+                    </Frames>
+                </Frame>
+            </Ui>"#,
+        );
+        let report = load(&s, &doc, &no_files);
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        let flags: (bool, bool, bool, bool, bool, bool, bool, bool) = s
+            .eval(
+                r#"
+            return AuraHostCooldown:GetReverse(), AuraHostCooldown:GetDrawEdge(),
+                   AuraHostForward:GetReverse(), AuraHostForward:GetDrawEdge(),
+                   AuraHostBare:GetReverse(), AuraHostBare:GetDrawEdge(),
+                   AuraHostYes:GetReverse(), AuraHostYes:GetDrawEdge()
+        "#,
+            )
+            .unwrap();
+        assert_eq!(
+            flags,
+            (true, true, false, true, false, false, true, false),
+            "inherited, overridden, bare, first-character parse"
+        );
+    }
+
     /// The minimap's XML load: `minimapArrowModel` goes to engine children 1-8,
     /// `minimapPlayerModel` to child 9 alone (`[Minimap+0x338]`); without the attributes the
     /// engine's default models stand. `Minimap.xml:97` sets both.
@@ -866,7 +909,7 @@ mod loader_tests {
         assert!(s.eval::<bool>("return FineRan == true").unwrap());
     }
 
-    /// `OnAttributeChanged` is 2.0's; no 1.12 handler resolver has a slot for it.
+    /// A script element the widget type lacks is a load warning, not an error.
     #[test]
     fn unsupported_script_name_is_a_warning() {
         let s = UiScript::new().unwrap();
@@ -1015,6 +1058,43 @@ mod loader_tests {
         );
     }
 
+    /// A node's `defaultValue` loads only with that node's own `minValue` and `maxValue`
+    /// (`0x961f13`-`0x961f42` jump past it): a bar it skipped has never held a value, so its first
+    /// `SetValue(0)` fires `OnValueChanged`, where one that loaded it holds 0 and fires nothing.
+    #[test]
+    fn statusbar_default_value_needs_its_own_nodes_range() {
+        let s = UiScript::new().unwrap();
+        let doc = parse(
+            r#"<Ui>
+                <StatusBar name="RangeTemplate" virtual="true" minValue="0" maxValue="1"/>
+                <StatusBar name="DefaultTemplate" virtual="true" defaultValue="0"/>
+                <StatusBar name="InheritedRangeBar" inherits="RangeTemplate" defaultValue="0"/>
+                <StatusBar name="InheritedDefaultBar" inherits="DefaultTemplate" minValue="0" maxValue="1"/>
+                <StatusBar name="OwnRangeBar" inherits="RangeTemplate" minValue="0" maxValue="1" defaultValue="0"/>
+                <StatusBar name="FullBar" minValue="0" maxValue="1" defaultValue="0"/>
+            </Ui>"#,
+        );
+        let report = load(&s, &doc, &no_files);
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        let fired = |bar: &str| {
+            s.eval::<i64>(&format!(
+                r#"local n = 0
+                {bar}:SetScript("OnValueChanged", function() n = n + 1 end)
+                {bar}:SetValue(0)
+                return n"#
+            ))
+            .unwrap()
+        };
+        assert_eq!(fired("InheritedRangeBar"), 1, "the range is the template's");
+        assert_eq!(
+            fired("InheritedDefaultBar"),
+            1,
+            "the template's node had no range"
+        );
+        assert_eq!(fired("OwnRangeBar"), 0, "its own node carries the range");
+        assert_eq!(fired("FullBar"), 0, "both range attributes");
+    }
+
     /// An anchorless `<Texture>` gets `SetAllPoints` after its XML load, so its `<Size>` goes
     /// unread: `StackSplitFrame.xml:10` authors 256×32 and draws 172×96.
     #[test]
@@ -1052,6 +1132,74 @@ mod loader_tests {
             (r.left, r.right, r.bottom, r.top),
             (10.0, 182.0, 10.0, 106.0),
             "implicit SetAllPoints fills the 172×96 frame; the 256×32 size is unread"
+        );
+    }
+
+    /// A texture anchored to a region its inherited template builds is not anchorless: it keeps
+    /// its `<Size>` and its one anchor, and no implicit `SetAllPoints`. 12340 loads the template
+    /// whole before the frame's own XML (`0x493393`), so the template's `$parentText` exists when
+    /// the frame's own layers anchor to it (`0x48b43d`). One whose target never comes is
+    /// anchorless, and takes the implicit anchor.
+    #[test]
+    fn texture_anchored_to_a_template_region_keeps_its_size() {
+        let mut s = UiScript::new().unwrap();
+        s.set_screen_size(800.0, 600.0);
+        let doc = parse(
+            r#"<Ui>
+                <Button name="NavTemplate" virtual="true">
+                    <Size><AbsDimension x="150" y="50"/></Size>
+                    <ButtonText name="$parentText">
+                        <Size x="40" y="10"/>
+                        <Anchors><Anchor point="CENTER"/></Anchors>
+                    </ButtonText>
+                </Button>
+                <Button name="Nav" inherits="NavTemplate">
+                    <Anchors>
+                        <Anchor point="BOTTOMLEFT"><Offset><AbsDimension x="10" y="10"/></Offset></Anchor>
+                    </Anchors>
+                    <Layers>
+                        <Layer level="OVERLAY">
+                            <Texture file="Interface\Arrow">
+                                <Size x="22" y="23"/>
+                                <Anchors>
+                                    <Anchor point="LEFT" relativeTo="$parentText" relativePoint="RIGHT"/>
+                                </Anchors>
+                            </Texture>
+                            <Texture file="Interface\Lost">
+                                <Size x="22" y="23"/>
+                                <Anchors>
+                                    <Anchor point="LEFT" relativeTo="NoSuchRegion" relativePoint="RIGHT"/>
+                                </Anchors>
+                            </Texture>
+                        </Layer>
+                    </Layers>
+                </Button>
+            </Ui>"#,
+        );
+        let report = load(&s, &doc, &no_files);
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        s.resolve();
+        let rect_of = |want: &str| {
+            s.extract()
+                .into_iter()
+                .find(|q| {
+                    matches!(&q.content,
+                        QuadContent::Texture { path: Some(p), .. } if p == want)
+                })
+                .and_then(|q| q.rect)
+                .unwrap_or_else(|| panic!("{want} draws"))
+        };
+        let arrow = rect_of("Interface\\Arrow");
+        assert_eq!(
+            (arrow.left, arrow.right, arrow.bottom, arrow.top),
+            (105.0, 127.0, 23.5, 46.5),
+            "22×23 at the button text's right edge (the button's centre 85,35 + 20)"
+        );
+        let lost = rect_of("Interface\\Lost");
+        assert_eq!(
+            (lost.left, lost.right, lost.bottom, lost.top),
+            (10.0, 160.0, 10.0, 60.0),
+            "a missing target leaves it anchorless: the implicit SetAllPoints fills the frame"
         );
     }
 
@@ -1332,7 +1480,7 @@ mod loader_tests {
         s.set_screen_size(800.0, 600.0);
         let doc = parse(
             r#"<Ui>
-                <EditBox name="XmlEdit" letters="5" numeric="true">
+                <EditBox name="XmlEdit" letters="5" numeric="true" countInvisibleLetters="true">
                     <Size><AbsDimension x="120" y="20"/></Size>
                     <Anchors>
                         <Anchor point="BOTTOMLEFT" relativePoint="BOTTOMLEFT">
@@ -1349,6 +1497,11 @@ mod loader_tests {
         assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
 
         assert_eq!(s.eval::<i64>("return XmlEdit:GetNumLetters()").unwrap(), 0);
+        assert_eq!(
+            s.eval::<i64>("return XmlEdit:IsCountInvisibleLetters()")
+                .unwrap(),
+            1
+        );
         s.run(r#"XmlEdit:Insert("12x")"#).unwrap(); // numeric: aborts
         s.run(r#"XmlEdit:Insert("123456")"#).unwrap(); // digits, capped at 5
         assert_eq!(
@@ -1444,6 +1597,353 @@ mod loader_tests {
         ] {
             assert_eq!(framexml::string_to_bool(v), want, "{v:?}");
         }
+    }
+
+    /// A texture element's `<Color>` beside a `file=` that loaded is its vertex colour, a tint on
+    /// the art (`0x485f40`), on a `<Layers>` texture, a button state texture and a `<BarTexture>`
+    /// alike; an all-zero colour or a file that failed tints nothing, and `alpha=`, read last,
+    /// replaces the colour's alpha. The texture's `SetAlpha`/`GetAlpha` are that same alpha
+    /// (`0x48c3e0`, `0x48c4c0`), so an `a=0` shine still fades in.
+    #[test]
+    fn a_colour_beside_a_texture_file_tints_it_and_its_alpha_is_the_tints() {
+        let mut s = UiScript::new().unwrap();
+        s.set_screen_size(800.0, 600.0);
+        s.set_texture_probe(Box::new(|path: &str| !path.contains("Missing")));
+        let doc = parse(
+            r#"<Ui>
+                <Frame name="Tint">
+                    <Size><AbsDimension x="100" y="100"/></Size>
+                    <Anchors><Anchor point="CENTER"/></Anchors>
+                    <Layers><Layer level="ARTWORK">
+                        <Texture name="TintBack" file="Interface\Back">
+                            <Color r="1" g="1" b="1" a="0.6"/>
+                        </Texture>
+                        <Texture name="TintShine" file="Interface\Shine" alphaMode="ADD">
+                            <Color r="1" g="1" b="1" a="0"/>
+                        </Texture>
+                        <Texture name="TintZero" file="Interface\Zero">
+                            <Color r="0" g="0" b="0" a="0"/>
+                        </Texture>
+                        <Texture name="TintMissing" file="Interface\Missing">
+                            <Color r="1" g="0" b="0"/>
+                        </Texture>
+                        <Texture name="TintLate" file="Interface\Late" alpha="0.25">
+                            <Color r="0" g="0" b="0" a="0.85"/>
+                        </Texture>
+                    </Layer></Layers>
+                    <Frames>
+                        <Button name="TintButton">
+                            <Size><AbsDimension x="10" y="10"/></Size>
+                            <Anchors><Anchor point="CENTER"/></Anchors>
+                            <NormalTexture file="Interface\Normal">
+                                <Color r="0.2" g="0.4" b="0.8"/>
+                            </NormalTexture>
+                        </Button>
+                        <StatusBar name="TintFill" minValue="0" maxValue="1" defaultValue="1">
+                            <Size><AbsDimension x="10" y="10"/></Size>
+                            <Anchors><Anchor point="CENTER"/></Anchors>
+                            <BarTexture alpha="0.5"><Color r="1" g="0" b="0"/></BarTexture>
+                        </StatusBar>
+                        <StatusBar name="TintBar" minValue="0" maxValue="1" defaultValue="1">
+                            <Size><AbsDimension x="10" y="10"/></Size>
+                            <Anchors><Anchor point="CENTER"/></Anchors>
+                            <BarTexture file="Interface\Bar">
+                                <Color r="0.6" g="0.6" b="0.6" a="1"/>
+                            </BarTexture>
+                        </StatusBar>
+                    </Frames>
+                </Frame>
+            </Ui>"#,
+        );
+        let report = load(&s, &doc, &no_files);
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        let vertex = |s: &UiScript, name: &str| -> [f32; 4] {
+            let (r, g, b, a): (f32, f32, f32, f32) =
+                s.eval(&format!("return {name}:GetVertexColor()")).unwrap();
+            [r, g, b, a]
+        };
+        assert_eq!(vertex(&s, "TintBack"), [1.0, 1.0, 1.0, 0.6], "a 60% tint");
+        assert_eq!(vertex(&s, "TintShine"), [1.0, 1.0, 1.0, 0.0]);
+        assert_eq!(
+            vertex(&s, "TintZero"),
+            [1.0; 4],
+            "an all-zero colour is no tint"
+        );
+        assert_eq!(
+            vertex(&s, "TintMissing"),
+            [1.0; 4],
+            "no tint on a file that failed"
+        );
+        assert_eq!(
+            vertex(&s, "TintLate"),
+            [0.0, 0.0, 0.0, 0.25],
+            "alpha= after the colour"
+        );
+        assert_eq!(
+            vertex(&s, "TintButton:GetNormalTexture()"),
+            [0.2, 0.4, 0.8, 1.0]
+        );
+        assert_eq!(
+            vertex(&s, "TintBar:GetStatusBarTexture()"),
+            [0.6, 0.6, 0.6, 1.0]
+        );
+        assert_eq!(s.eval::<f32>("return TintBack:GetAlpha()").unwrap(), 0.6);
+        assert_eq!(
+            s.eval::<f32>("return TintFill:GetStatusBarTexture():GetAlpha()")
+                .unwrap(),
+            0.5,
+            "a colour-filled bar's alpha= applies too"
+        );
+
+        // The drawn tint: texel × vertex colour, alpha included.
+        s.resolve();
+        let drawn = |s: &UiScript, file: &str| {
+            s.extract()
+                .into_iter()
+                .find_map(|q| match q.content {
+                    QuadContent::Texture {
+                        path: Some(p),
+                        color,
+                        ..
+                    } if p.contains(file) => Some(color.map(|c| c[3] * q.alpha)),
+                    _ => None,
+                })
+                .expect("the texture's quad")
+        };
+        assert_eq!(
+            drawn(&s, "Back"),
+            Some(0.6),
+            "the background draws see-through"
+        );
+        assert_eq!(drawn(&s, "Shine"), Some(0.0), "the shine starts invisible");
+
+        // The shine fades in through `SetAlpha`, which keeps the tint's RGB; a 3-argument
+        // `SetVertexColor` keeps the alpha (`0x48c1c0`).
+        s.run("TintShine:SetAlpha(0.75)").unwrap();
+        assert_eq!(vertex(&s, "TintShine"), [1.0, 1.0, 1.0, 0.75]);
+        assert_eq!(drawn(&s, "Shine"), Some(0.75));
+        s.run("TintShine:SetVertexColor(0, 1, 0)").unwrap();
+        assert_eq!(s.eval::<f32>("return TintShine:GetAlpha()").unwrap(), 0.75);
+    }
+
+    /// A `file=` that fails to load warns and paints the opaque green (`0x485f40`); a file that
+    /// loads keeps its art.
+    #[test]
+    fn an_xml_texture_file_that_fails_to_load_is_the_solid_green() {
+        let mut s = UiScript::new().unwrap();
+        s.set_screen_size(800.0, 600.0);
+        s.set_texture_probe(Box::new(|path: &str| !path.contains("Nope")));
+        let doc = parse(
+            r#"<Ui>
+                <Frame name="Green">
+                    <Size><AbsDimension x="100" y="100"/></Size>
+                    <Anchors><Anchor point="CENTER"/></Anchors>
+                    <Layers><Layer level="ARTWORK">
+                        <Texture name="$parentBad" file="Interface\Nope"/>
+                        <Texture name="$parentGood" file="Interface\Real"/>
+                    </Layer></Layers>
+                </Frame>
+            </Ui>"#,
+        );
+        let report = load(&s, &doc, &no_files);
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("Unable to load texture file Interface\\Nope")),
+            "warnings: {:?}",
+            report.warnings
+        );
+        s.resolve();
+        let painted: Vec<_> = s
+            .extract()
+            .into_iter()
+            .filter_map(|q| match q.content {
+                QuadContent::Texture { path, color, .. } => Some((path, color)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            painted.contains(&(None, Some([0.0, 1.0, 0.0, 1.0]))),
+            "the failed file draws the opaque green: {painted:?}"
+        );
+        assert!(
+            painted
+                .iter()
+                .any(|(p, _)| p.as_deref() == Some("Interface\\Real")),
+            "the loaded file keeps its art: {painted:?}"
+        );
+    }
+
+    /// An empty `file=""` is skipped (`0x485f40` checks `file && *file`), so `<Color>` still
+    /// paints its solid fill without warning; non-layer XML textures (`0x815f40` → `0x485f40`)
+    /// warn and paint opaque green when their `file=` fails the probe.
+    #[test]
+    fn xml_empty_file_keeps_color_and_slot_textures_fall_back_to_green() {
+        let mut s = UiScript::new().unwrap();
+        s.set_screen_size(800.0, 600.0);
+        s.set_texture_probe(Box::new(|path: &str| !path.contains("Nope")));
+        let doc = parse(
+            r#"<Ui>
+                <Frame name="EmptyFileHost">
+                    <Size><AbsDimension x="100" y="100"/></Size>
+                    <Anchors><Anchor point="CENTER"/></Anchors>
+                    <Layers><Layer level="ARTWORK">
+                        <Texture name="$parentEmpty" file="">
+                            <Color r="1" g="0" b="0" a="0.5"/>
+                        </Texture>
+                    </Layer></Layers>
+                </Frame>
+                <Button name="BadBtn">
+                    <Size><AbsDimension x="64" y="24"/></Size>
+                    <Anchors><Anchor point="TOPLEFT"/></Anchors>
+                    <NormalTexture name="$parentNorm" file="Interface\NopeBtn"/>
+                </Button>
+                <StatusBar name="BadBar" minValue="0" maxValue="1" defaultValue="1">
+                    <Size><AbsDimension x="100" y="12"/></Size>
+                    <Anchors><Anchor point="TOP"/></Anchors>
+                    <BarTexture file="Interface\NopeBar"/>
+                </StatusBar>
+                <Slider name="BadSlider" minValue="0" maxValue="1" defaultValue="0.5">
+                    <Size><AbsDimension x="100" y="12"/></Size>
+                    <Anchors><Anchor point="BOTTOM"/></Anchors>
+                    <ThumbTexture name="$parentThumb" file="Interface\NopeThumb">
+                        <Size><AbsDimension x="16" y="16"/></Size>
+                    </ThumbTexture>
+                </Slider>
+                <ColorSelect name="BadColor">
+                    <Size><AbsDimension x="64" y="64"/></Size>
+                    <Anchors><Anchor point="RIGHT"/></Anchors>
+                    <ColorWheelThumbTexture name="$parentThumb" file="Interface\NopeColor">
+                        <Size><AbsDimension x="10" y="10"/></Size>
+                    </ColorWheelThumbTexture>
+                </ColorSelect>
+            </Ui>"#,
+        );
+        let report = load(&s, &doc, &no_files);
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        for missing in [
+            "Texture BadBtnNorm: Unable to load texture file Interface\\NopeBtn",
+            "Texture <unnamed>: Unable to load texture file Interface\\NopeBar",
+            "Texture BadSliderThumb: Unable to load texture file Interface\\NopeThumb",
+            "Texture BadColorThumb: Unable to load texture file Interface\\NopeColor",
+        ] {
+            assert!(
+                report.warnings.iter().any(|w| w == missing),
+                "expected warning {missing:?}, got: {:?}",
+                report.warnings
+            );
+        }
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|w| w.contains("EmptyFileHostEmpty")),
+            "empty file= must not warn: {:?}",
+            report.warnings
+        );
+        s.resolve();
+        let painted: Vec<_> = s
+            .extract()
+            .into_iter()
+            .filter_map(|q| match q.content {
+                QuadContent::Texture { path, color, .. } => Some((path, color)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            painted.contains(&(None, Some([1.0, 0.0, 0.0, 0.5]))),
+            "empty file= keeps its <Color> fill: {painted:?}"
+        );
+        let greens = painted
+            .iter()
+            .filter(|&&(ref p, c)| p.is_none() && c == Some([0.0, 1.0, 0.0, 1.0]))
+            .count();
+        assert_eq!(
+            greens, 4,
+            "all four failed slot textures paint opaque green: {painted:?}"
+        );
+    }
+
+    /// A failed `set_texture_file_direct` probe leaves the slot's existing path and desaturation
+    /// untouched (`0x4859e0`).
+    #[test]
+    fn set_texture_file_direct_refusal_preserves_slot_state() {
+        let mut s = UiScript::new().unwrap();
+        s.set_texture_probe(Box::new(|path: &str| !path.contains("Nope")));
+        s.run(
+            r#"
+            f = CreateFrame("Frame", "KeepHost")
+            t = f:CreateTexture("KeepTex", "ARTWORK")
+            t:SetTexture("Interface\\Good")
+            t:SetDesaturated(true)
+        "#,
+        )
+        .unwrap();
+        let lua = s.lua();
+        let t: mlua::Table = lua.globals().get("KeepTex").unwrap();
+        let rh = crate::script::region::region_handle_of(lua, &t).unwrap();
+        let ok = crate::script::region::paint::set_texture_file_direct(
+            lua,
+            rh,
+            "Interface\\Nope",
+            (true, true),
+        );
+        assert!(!ok);
+        assert_eq!(
+            s.eval::<String>("return KeepTex:GetTexture()").unwrap(),
+            "Interface\\Good"
+        );
+        assert_eq!(s.eval::<i64>("return KeepTex:IsDesaturated()").unwrap(), 1);
+    }
+
+    /// Inherited template `<Color>` runs before the child's `alpha=` (`0x4873e0`), while an own
+    /// `<Color>` beats an own `alpha=`, and `<ButtonText>` reads `alpha=` through `0x4873e0`.
+    #[test]
+    fn fontstring_template_color_and_buttontext_alpha_match_xml_order() {
+        let mut s = UiScript::new().unwrap();
+        s.set_screen_size(800.0, 600.0);
+        let doc = parse(
+            r#"<Ui>
+                <FontString name="RedLabelTemplate" virtual="true" font="Fonts\FRIZQT__.TTF">
+                    <FontHeight><AbsValue val="12"/></FontHeight>
+                    <Color r="1" g="0" b="0"/>
+                </FontString>
+                <Frame name="FsOrderHost">
+                    <Size><AbsDimension x="200" y="60"/></Size>
+                    <Anchors><Anchor point="CENTER"/></Anchors>
+                    <Layers><Layer level="ARTWORK">
+                        <FontString name="$parentChildAlpha" inherits="RedLabelTemplate" alpha="0.5" text="a"/>
+                        <FontString name="$parentOwnColor" alpha="0.25" text="b">
+                            <Color r="0" g="0" b="1"/>
+                        </FontString>
+                    </Layer></Layers>
+                </Frame>
+                <Button name="AlphaBt">
+                    <Size><AbsDimension x="80" y="20"/></Size>
+                    <Anchors><Anchor point="TOPLEFT"/></Anchors>
+                    <ButtonText name="$parentLabel" alpha="0.4" text="btn"/>
+                </Button>
+            </Ui>"#,
+        );
+        let report = load(&s, &doc, &no_files);
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        assert_eq!(
+            s.eval::<(f32, f32, f32, f32)>("return FsOrderHostChildAlpha:GetTextColor()")
+                .unwrap(),
+            (1.0, 0.0, 0.0, 0.5)
+        );
+        assert_eq!(
+            s.eval::<(f32, f32, f32, f32)>("return FsOrderHostOwnColor:GetTextColor()")
+                .unwrap(),
+            (0.0, 0.0, 1.0, 1.0)
+        );
+        assert_eq!(
+            s.eval::<f32>("return AlphaBt:GetFontString():GetAlpha()")
+                .unwrap(),
+            0.4
+        );
     }
 
     // ── TexCoords and font objects ──────────────────────────────────────────────────────────────
@@ -2100,6 +2600,108 @@ mod loader_tests {
             (1, "Hello".to_string())
         );
         assert_eq!(s.eval::<i64>("return Gone:GetNumRegions()").unwrap(), 0);
+    }
+
+    /// The style attributes the 12340 loaders read into the same bits the Lua setters write: a
+    /// FontString's `wordwrap`, `nonspacewrap` and `indented` (`0x4873e0`), a texture's
+    /// `nonBlocking` (`0x485f40`), and a font's `indented` (`0x497070`), which a message frame's
+    /// or SimpleHTML's own `<FontString>` element sets on the frame's font, as stock
+    /// `ChatFrame.xml` does for every chat window.
+    #[test]
+    fn the_style_attributes_load_into_their_flags() {
+        let s = UiScript::new().unwrap();
+        let doc = parse(
+            r#"<Ui>
+                <Font name="IndentFont" font="Fonts\FRIZQT__.TTF" indented="true">
+                    <FontHeight val="12"/>
+                </Font>
+                <Font name="IndentChild" inherits="IndentFont"/>
+                <Frame name="StyleOwner">
+                    <Layers><Layer level="ARTWORK">
+                        <FontString name="StyleStr" wordwrap="false" nonspacewrap="false" indented="1"/>
+                        <FontString name="PlainStr"/>
+                        <Texture name="StyleTex" file="Interface\Icons\Spell" nonBlocking="true"/>
+                    </Layer></Layers>
+                </Frame>
+                <ScrollingMessageFrame name="StyleChat">
+                    <FontString inherits="IndentFont" justifyH="LEFT" indented="true"/>
+                </ScrollingMessageFrame>
+                <MessageFrame name="StylePlain">
+                    <FontString justifyH="LEFT"/>
+                </MessageFrame>
+                <SimpleHTML name="StyleHtml">
+                    <FontString indented="false"/>
+                    <FontStringHeader2 indented="yes"/>
+                </SimpleHTML>
+            </Ui>"#,
+        );
+        let report = load(&s, &doc, &no_files);
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        let is = |lua: &str| s.eval::<bool>(&format!("return {lua}")).unwrap();
+        assert!(is("StyleStr:CanWordWrap() == nil"));
+        assert!(is("StyleStr:CanNonSpaceWrap() == nil"));
+        // 12340's FontString answers the indented bit under the setter's name.
+        assert!(is("StyleStr:SetIndentedWordWrap() == 1"));
+        assert!(is(
+            "PlainStr:CanWordWrap() == 1 and PlainStr:SetIndentedWordWrap() == nil"
+        ));
+        assert!(is("StyleTex:GetNonBlocking() == 1"));
+        assert!(is("IndentFont:GetIndentedWordWrap() == 1"));
+        assert!(is("IndentChild:GetIndentedWordWrap() == 1"));
+        assert!(is("StyleChat:GetIndentedWordWrap() == 1"));
+        assert!(is("StylePlain:GetIndentedWordWrap() == nil"));
+        assert!(is("StyleHtml:GetIndentedWordWrap('P') == nil"));
+        assert!(is("StyleHtml:GetIndentedWordWrap('H2') == 1"));
+    }
+
+    /// A `<Font>`'s `nonspacewrap` sets the font's bit `0x1000` (`0x497307`), and a FontString of
+    /// that font inherits it through the mask `0x2107f` (`0x485317`) until it sets its own: its
+    /// getter answers 1 and its draw carries the bit.
+    #[test]
+    fn a_fonts_nonspacewrap_reaches_its_font_strings() {
+        let mut s = UiScript::new().unwrap();
+        s.set_screen_size(800.0, 600.0);
+        let doc = parse(
+            r#"<Ui>
+                <Font name="NsFont" font="Fonts\FRIZQT__.TTF" nonspacewrap="true">
+                    <FontHeight val="12"/>
+                </Font>
+                <Font name="NsChild" inherits="NsFont"/>
+                <Frame name="NsOwner">
+                    <Size x="200" y="100"/>
+                    <Anchors><Anchor point="CENTER"/></Anchors>
+                    <Layers><Layer level="ARTWORK">
+                        <FontString name="NsStr" inherits="NsChild" wordwrap="false" text="x">
+                            <Size x="80" y="20"/>
+                            <Anchors><Anchor point="TOPLEFT"/></Anchors>
+                        </FontString>
+                        <FontString name="NsOwn" inherits="NsFont" nonspacewrap="false"/>
+                    </Layer></Layers>
+                </Frame>
+            </Ui>"#,
+        );
+        let report = load(&s, &doc, &no_files);
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        let is = |lua: &str| s.eval::<bool>(&format!("return {lua}")).unwrap();
+        assert!(
+            is("NsStr:CanNonSpaceWrap() == 1"),
+            "inherited from the font"
+        );
+        assert!(is("NsOwn:CanNonSpaceWrap() == nil"), "its own bit wins");
+        s.resolve();
+        let wrap = s
+            .extract()
+            .into_iter()
+            .find_map(|q| match q.content {
+                crate::script::QuadContent::Text {
+                    text: Some(ref t),
+                    wrap,
+                    ..
+                } if t == "x" => Some(wrap),
+                _ => None,
+            })
+            .expect("NsStr's text quad");
+        assert!(wrap.non_space_wrap && !wrap.word_wrap, "{wrap:?}");
     }
 
     /// A direct-child `<FontString>` declares element font 0 and `<FontStringHeader1>` element font
@@ -2759,8 +3361,8 @@ mod script_args_tests {
             <Scripts>
                 <OnLoad>LoadSelf = self; LoadThis = this; this:RegisterEvent("ARGS_PROBE")</OnLoad>
                 <OnEvent>EventSelf = self; EventName = event; EventArg = ...; EventArg1 = arg1</OnEvent>
-                <OnUpdate>UpdateSelf = self; UpdateElapsed = elapsed</OnUpdate>
-                <OnClick>ClickSelf = self; ClickButton = button</OnClick>
+                <OnUpdate>UpdateSelf = self; UpdateElapsed = elapsed; UpdateArg1 = arg1</OnUpdate>
+                <OnClick>ClickSelf = self; ClickButton = button; ClickArgs = { arg1, arg2 }</OnClick>
             </Scripts>
         </Button>
     </Ui>"#;
@@ -2796,15 +3398,55 @@ mod script_args_tests {
         }
         assert_eq!(s.eval::<String>("return EventName").unwrap(), "ARGS_PROBE");
         assert_eq!(s.eval::<String>("return EventArg").unwrap(), "payload");
-        assert!(
-            s.eval::<bool>("return EventArg1 == nil").unwrap(),
-            "the client sets no argN global"
-        );
         assert_eq!(s.eval::<f64>("return UpdateElapsed").unwrap(), 0.25);
         assert_eq!(
             s.eval::<String>("return ClickButton").unwrap(),
             "LeftButton"
         );
+    }
+
+    /// `0x819ea0` sets one `argN` global per argument after the event name, for every script
+    /// that takes arguments, and restores each after the call.
+    #[test]
+    fn a_handler_sees_its_arguments_as_arg_globals() {
+        let s = loaded();
+        assert!(s.errors().is_empty(), "{:?}", s.errors());
+        assert_eq!(s.eval::<String>("return EventArg1").unwrap(), "payload");
+        assert_eq!(s.eval::<f64>("return UpdateArg1").unwrap(), 0.25);
+        assert!(s
+            .eval::<bool>("return ClickArgs[1] == 'LeftButton' and ClickArgs[2] == false")
+            .unwrap());
+        assert!(
+            s.eval::<bool>("return arg1 == nil and arg2 == nil and this == nil and event == nil")
+                .unwrap(),
+            "every global is restored after its handler"
+        );
+    }
+
+    /// An argument past the twentieth still gets its global, and a nested call with fewer
+    /// arguments (`Click()`'s two) sets only its own, leaving the outer handler's third in place.
+    #[test]
+    fn arg_globals_are_unbounded_and_nest() {
+        let mut s = UiScript::new().unwrap();
+        s.run(
+            "local b = CreateFrame('Button', 'NestProbe')              b:SetScript('OnClick', function() InnerSaw = { arg1, arg3 } end)              local f = CreateFrame('Frame') f:RegisterEvent('OUTER')              f:SetScript('OnEvent', function()                  OuterArg22 = arg22                  NestProbe:Click()                  OuterAfter = { arg1, arg3 }              end)",
+        )
+        .unwrap();
+        s.fire_event(
+            "OUTER",
+            (1..=22).map(crate::script::ScriptValue::Int).collect(),
+        );
+        assert!(s.errors().is_empty(), "{:?}", s.errors());
+        assert_eq!(s.eval::<i64>("return OuterArg22").unwrap(), 22);
+        assert!(s
+            .eval::<bool>("return InnerSaw[1] == 'LeftButton' and InnerSaw[2] == 3")
+            .unwrap());
+        assert!(s
+            .eval::<bool>("return OuterAfter[1] == 1 and OuterAfter[2] == 3")
+            .unwrap());
+        assert!(s
+            .eval::<bool>("return arg1 == nil and arg22 == nil")
+            .unwrap());
     }
 
     #[test]
@@ -2883,5 +3525,284 @@ mod script_args_tests {
         assert!(s
             .eval::<bool>("return NamedProbe:GetScript('OnShow') == nil")
             .unwrap());
+    }
+
+    #[test]
+    fn redefining_a_template_invalidates_the_expanded_template_cache() {
+        let mut s = UiScript::new().unwrap();
+        s.set_screen_size(800.0, 600.0);
+        let doc1 = framexml::parse(
+            r#"<Ui>
+                <Frame name="CacheBase" virtual="true">
+                    <Size><AbsDimension x="100" y="40"/></Size>
+                </Frame>
+                <Frame name="CacheChild" inherits="CacheBase" virtual="true"/>
+            </Ui>"#,
+        )
+        .unwrap();
+        let r1 = load(&s, &doc1, &no_files);
+        assert!(r1.errors.is_empty(), "{:?}", r1.errors);
+        s.run(r#"A = CreateFrame("Frame", "CacheA", nil, "CacheChild")"#)
+            .unwrap();
+        assert_eq!(s.eval::<f64>("return CacheA:GetWidth()").unwrap(), 100.0);
+
+        // Redefine the base template: the cached expansion for CacheChild must be invalidated.
+        let doc2 = framexml::parse(
+            r#"<Ui>
+                <Frame name="CacheBase" virtual="true">
+                    <Size><AbsDimension x="220" y="40"/></Size>
+                </Frame>
+            </Ui>"#,
+        )
+        .unwrap();
+        let r2 = load(&s, &doc2, &no_files);
+        assert!(r2.errors.is_empty(), "{:?}", r2.errors);
+        s.run(r#"B = CreateFrame("Frame", "CacheB", nil, "CacheChild")"#)
+            .unwrap();
+        assert_eq!(s.eval::<f64>("return CacheB:GetWidth()").unwrap(), 220.0);
+    }
+
+    #[test]
+    fn direct_template_instantiation_preserves_frame_region_and_script_parity() {
+        let mut s = UiScript::new().unwrap();
+        s.set_screen_size(800.0, 600.0);
+        let doc = framexml::parse(
+            r#"<Ui>
+                <Font name="ParityFont" font="Fonts\FRIZQT__.TTF" virtual="true">
+                    <FontHeight><AbsValue val="14"/></FontHeight>
+                </Font>
+                <Frame name="DirectParityTemplate" virtual="true" hidden="true" alpha="0.5"
+                       frameStrata="DIALOG" frameLevel="7" id="42" clampedToScreen="true"
+                       dontSavePosition="true">
+                    <Size><AbsDimension x="160" y="64"/></Size>
+                    <HitRectInsets><AbsInset left="2" right="3" top="4" bottom="5"/></HitRectInsets>
+                    <Layers>
+                        <Layer level="ARTWORK">
+                            <Texture name="$parentBg" parentKey="bg" file="Interface\Buttons\WHITE8X8"
+                                     horizTile="true" vertTile="false" alphaMode="ADD">
+                                <Size><AbsDimension x="80" y="32"/></Size>
+                                <Anchors>
+                                    <Anchor point="TOPLEFT" x="6" y="-4"/>
+                                </Anchors>
+                                <TexCoords left="0.1" right="0.9" top="0.2" bottom="0.8"/>
+                            </Texture>
+                            <FontString name="$parentLabel" parentKey="label" inherits="ParityFont"
+                                        justifyH="LEFT" justifyV="TOP" spacing="3"
+                                        nonspacewrap="true" wordwrap="false" indented="true">
+                                <Anchors>
+                                    <Anchor point="LEFT" relativeTo="$parentBg" relativePoint="RIGHT" x="4" y="0"/>
+                                </Anchors>
+                                <Color r="0.25" g="0.5" b="0.75" a="1.0"/>
+                            </FontString>
+                        </Layer>
+                    </Layers>
+                    <Scripts>
+                        <OnEnter>self.entered = true</OnEnter>
+                        <OnMouseWheel>self.wheeled = true</OnMouseWheel>
+                        <OnKeyDown>self.keyed = true</OnKeyDown>
+                    </Scripts>
+                </Frame>
+            </Ui>"#,
+        )
+        .unwrap();
+        let report = load(&s, &doc, &no_files);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+        s.run(r#"P = CreateFrame("Frame", "ParityInst", nil, "DirectParityTemplate")"#)
+            .unwrap();
+        s.run(
+            r#"
+            local l, r, t, b = P:GetHitRectInsets()
+            local ulx, uly, llx, lly, urx, ury, lrx, lry = P.bg:GetTexCoord()
+            local cr, cg, cb, ca = P.label:GetTextColor()
+            local pt, rel, rpt, ox, oy = P.label:GetPoint(1)
+            assert(not P:IsShown(), "hidden")
+            assert(math.abs(P:GetAlpha() - 127 / 255) < 1e-9, "alpha")
+            assert(P:GetFrameStrata() == "DIALOG", "strata")
+            assert(P:GetFrameLevel() == 7, "level")
+            assert(P:GetID() == 0, "template id is not inherited")
+            assert(P:IsClampedToScreen() == 1, "clampedToScreen")
+            assert(P:GetDontSavePosition() == 1, "dontSavePosition")
+            assert(P:GetWidth() == 160 and P:GetHeight() == 64, "size")
+            assert(l == 2 and r == 3 and t == 4 and b == 5, "hitRectInsets")
+            assert(P:IsMouseEnabled() == 1, "mouse")
+            assert(P:IsMouseWheelEnabled() == 1, "wheel")
+            assert(P:IsKeyboardEnabled() == 1, "keyboard")
+            assert(P.bg:GetWidth() == 80 and P.bg:GetHeight() == 32, "bg size")
+            assert(P.bg:GetBlendMode() == "ADD", "blend")
+            assert(P.bg:GetHorizTile() == 1 and P.bg:GetVertTile() == nil, "tile")
+            assert(math.abs(ulx - 0.1) < 1e-4 and math.abs(ury - 0.2) < 1e-4, "tc ul/ur")
+            assert(math.abs(lrx - 0.9) < 1e-4 and math.abs(lry - 0.8) < 1e-4, "tc lr")
+            assert(P.label:GetJustifyH() == "LEFT" and P.label:GetJustifyV() == "TOP", "justify")
+            assert(P.label:GetSpacing() == 3, "spacing")
+            assert(P.label:CanNonSpaceWrap() == 1, "nonspacewrap")
+            assert(P.label:CanWordWrap() == nil, "wordwrap")
+            assert(P.label:SetIndentedWordWrap() == 1, "indented")
+            assert(math.abs(cr - 0.25) < 1e-4 and math.abs(cg - 0.5) < 1e-4
+                and math.abs(cb - 0.75) < 1e-4 and math.abs(ca - 1.0) < 1e-4, "color")
+            assert(pt == "LEFT" and rel == P.bg and rpt == "RIGHT"
+                and ox == 4 and oy == 0, "anchor")
+            "#,
+        )
+        .unwrap();
+    }
+}
+
+/// Addon file varargs (`0x5f8200`, `0x813ee0`, `0x818ed8`): XML `<Script file=>` and `<Include>`
+/// `.lua` chunks get `(addon_name, addon_table)`; inline `<Script>` and core FrameXML get none.
+mod addon_varargs_tests {
+    use crate::framexml;
+    use crate::loader::{load_in, load_in_addon};
+    use crate::script::UiScript;
+
+    #[test]
+    fn addon_xml_file_chunks_share_varargs_while_inline_script_gets_none() {
+        let s = UiScript::new().unwrap();
+        let table = s.lua().create_table().unwrap();
+        let files = |req: &str| -> Option<Vec<u8>> {
+            match req {
+                "Interface/AddOns/Demo/a.lua" => Some(
+                    b"local n, t = ...; A_Name = n; A_Count = select('#', ...); t.from_a = 11"
+                        .to_vec(),
+                ),
+                "Interface/AddOns/Demo/b.lua" => Some(
+                    b"local n, t = ...; B_Name = n; B_SeenA = t.from_a; t.from_b = 22".to_vec(),
+                ),
+                "Interface/AddOns/Demo/sub.xml" => {
+                    Some(b"<Ui><Script file=\"c.lua\"/></Ui>".to_vec())
+                }
+                "Interface/AddOns/Demo/c.lua" => Some(
+                    b"local n, t = ...; C_Name = n; C_SeenB = t.from_b; t.from_c = 33".to_vec(),
+                ),
+                _ => None,
+            }
+        };
+        let doc = framexml::parse(
+            "<Ui>\
+                <Script file=\"a.lua\"/>\
+                <Include file=\"b.lua\"/>\
+                <Include file=\"sub.xml\"/>\
+                <Script>InlineCount = select('#', ...)</Script>\
+             </Ui>",
+        )
+        .unwrap();
+        let report = load_in_addon(
+            &s,
+            &doc,
+            "Interface/AddOns/Demo/Demo.xml",
+            &files,
+            "Demo",
+            &table,
+        );
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(s.eval::<String>("return A_Name").unwrap(), "Demo");
+        assert_eq!(s.eval::<i64>("return A_Count").unwrap(), 2);
+        assert_eq!(s.eval::<String>("return B_Name").unwrap(), "Demo");
+        assert_eq!(s.eval::<i64>("return B_SeenA").unwrap(), 11);
+        assert_eq!(s.eval::<String>("return C_Name").unwrap(), "Demo");
+        assert_eq!(s.eval::<i64>("return C_SeenB").unwrap(), 22);
+        assert_eq!(s.eval::<i64>("return InlineCount").unwrap(), 0);
+        assert_eq!(table.get::<i64>("from_c").unwrap(), 33);
+    }
+
+    #[test]
+    fn core_xml_file_chunks_get_no_varargs() {
+        let s = UiScript::new().unwrap();
+        let files = |req: &str| -> Option<Vec<u8>> {
+            (req == "Interface/FrameXML/Core.lua").then(|| b"CoreCount = select('#', ...)".to_vec())
+        };
+        let doc = framexml::parse("<Ui><Script file=\"Core.lua\"/></Ui>").unwrap();
+        let report = load_in(&s, &doc, "Interface/FrameXML/Core.xml", &files);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(s.eval::<i64>("return CoreCount").unwrap(), 0);
+    }
+
+    #[test]
+    fn script_file_and_lua_include_errors_populate_bare_errors() {
+        let s = UiScript::new().unwrap();
+        let files = |req: &str| -> Option<Vec<u8>> {
+            match req {
+                "Addon/a.lua" => Some(b"error('boom a')".to_vec()),
+                "Addon/b.lua" => Some(b"error('boom b')".to_vec()),
+                _ => None,
+            }
+        };
+        let doc =
+            framexml::parse("<Ui><Script file=\"a.lua\"/><Include file=\"b.lua\"/></Ui>").unwrap();
+        let report = load_in(&s, &doc, "Addon/host.xml", &files);
+        assert_eq!(report.errors.len(), 2);
+        assert_eq!(report.bare_errors.len(), report.errors.len());
+        assert!(report.bare_errors[0]
+            .as_deref()
+            .is_some_and(|m| m.contains("boom a")));
+        assert!(report.bare_errors[1]
+            .as_deref()
+            .is_some_and(|m| m.contains("boom b")));
+    }
+
+    #[test]
+    fn inherited_secure_template_scripts_keep_secure_taint_across_addon_templates() {
+        let s = UiScript::new().unwrap();
+        let no_files = |_: &str| -> Option<Vec<u8>> { None };
+
+        // Register a secure base template (taint 0), as FrameXML registers `SecureHandlers.xml`.
+        let secure_doc = framexml::parse(
+            "<Ui>\
+                <Frame name=\"SecureBaseTpl\" virtual=\"true\">\
+                    <Scripts>\
+                        <OnLoad>SecureOnLoadWasSecure = issecure()</OnLoad>\
+                        <OnAttributeChanged>SecureAttrWasSecure = issecure()</OnAttributeChanged>\
+                    </Scripts>\
+                </Frame>\
+             </Ui>",
+        )
+        .unwrap();
+        let r = load_in(&s, &secure_doc, "Interface/FrameXML/Secure.xml", &no_files);
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+
+        // An insecure addon defines a wrapper template inheriting `SecureBaseTpl` and instantiates
+        // it via `CreateFrame`, plus sets an attribute from insecure code.
+        s.with_addon_owner("DragonUI", || {
+            let addon_doc = framexml::parse(
+                "<Ui>\
+                    <Frame name=\"AddonWrapTpl\" inherits=\"SecureBaseTpl\" virtual=\"true\">\
+                        <Scripts>\
+                            <OnClick>AddonClickWasSecure = issecure()</OnClick>\
+                        </Scripts>\
+                    </Frame>\
+                 </Ui>",
+            )
+            .unwrap();
+            let r = load_in(
+                &s,
+                &addon_doc,
+                "Interface/AddOns/DragonUI/ui.xml",
+                &no_files,
+            );
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            s.run(
+                "local f = CreateFrame('Button', 'TestWrapBtn', UIParent, 'AddonWrapTpl') \
+                 f:SetAttribute('state-vis', 'show') \
+                 f:Click()",
+            )
+            .unwrap();
+        });
+
+        assert_eq!(
+            s.eval::<Option<i64>>("return SecureOnLoadWasSecure")
+                .unwrap(),
+            Some(1),
+            "inherited secure template OnLoad must run secure"
+        );
+        assert_eq!(
+            s.eval::<Option<i64>>("return SecureAttrWasSecure").unwrap(),
+            Some(1),
+            "inherited secure template OnAttributeChanged must run secure"
+        );
+        assert_eq!(
+            s.eval::<Option<i64>>("return AddonClickWasSecure").unwrap(),
+            None,
+            "addon's own template handler must stay tainted"
+        );
     }
 }

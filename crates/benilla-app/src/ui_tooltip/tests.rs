@@ -1,6 +1,6 @@
-//! The spell-view cell tests, against the real 5875 data, and the feed's place in the schedule.
+//! The spell-view cell tests, against the real data.
 
-use super::spell_feed::{build_view, feed_spell_tooltips, ViewCaster, ViewCtx};
+use super::spell_view::{build_view, ViewCaster, ViewCtx};
 use super::*;
 use crate::items::Items;
 use crate::net::{NetCommands, ObjectStore, Objects, SelfPlayer};
@@ -9,13 +9,13 @@ use crate::ui_action::{real_spells, PlayerActions, Spells};
 /// No known spells, for views that read none.
 static NO_SPELLS: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
 
-/// The view alone, for the cell tests; the feed keeps what it read beside it.
+/// The view, for the cell tests.
 fn spell_tooltip_view(
     spell_id: u32,
     spells: &Spells,
     vctx: &mut ViewCtx,
 ) -> Option<benilla_ui::script::SpellTooltipView> {
-    build_view(spell_id, spells, vctx).map(|(view, _)| view)
+    build_view(spell_id, spells, vctx)
 }
 
 /// A view context with no player state, the DBC-only half of the builder.
@@ -86,7 +86,7 @@ impl TestCtx {
             ),
             attack_target: None,
             objects,
-            items: &mut self.items,
+            items: &self.items,
             commands: &self.commands,
             sub_classes,
             skill_lines: self.skill_lines.as_ref(),
@@ -113,7 +113,11 @@ impl TestCtx {
 
 /// A unit's fields: level (34) and base mana (162).
 fn unit(level: u32, base_mana: u32) -> benilla_protocol::ObjectFields {
-    benilla_protocol::ObjectFields::from_pairs(&[(22u16, 100u32), (34, level), (162, base_mana)])
+    benilla_protocol::ObjectFields::from_pairs(&[
+        (benilla_protocol::field::FIELD_UNIT_HEALTH, 100u32),
+        (benilla_protocol::field::FIELD_UNIT_LEVEL, level),
+        (benilla_protocol::field::FIELD_UNIT_BASE_MANA, base_mana),
+    ])
 }
 
 /// The pet bar's views scale by the pet's level (with the selector: the charm or summon's
@@ -226,7 +230,7 @@ fn a_female_players_spell_tooltips_take_the_second_gender_form() {
     let player = |gender: u32| {
         let mut fields = unit(60, 1373);
         fields.merge(benilla_protocol::ObjectFields::from_pairs(&[(
-            36,
+            benilla_protocol::field::FIELD_UNIT_BYTES_0,
             gender << 16,
         )]));
         ObjectStore(fields)
@@ -264,7 +268,8 @@ fn no_objects() -> crate::ui_items::TestObjects {
 
 fn empty_player() -> ObjectStore {
     ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[(
-        22u16, 100u32,
+        benilla_protocol::field::FIELD_UNIT_HEALTH,
+        100u32,
     )]))
 }
 
@@ -298,7 +303,7 @@ fn battle_shout_description_scales_by_the_skill_level() {
     // (character level, skill value, attack power); the last is a level 60 at skill 5.
     for (level, skill, ap) in [(1, 5, 15), (11, 55, 20), (60, 300, 20), (60, 5, 15)] {
         let store = ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[
-            (34, level),
+            (benilla_protocol::field::FIELD_UNIT_LEVEL, level),
             (FIELD_PLAYER_SKILL_INFO_1_1, line),
             (FIELD_PLAYER_SKILL_INFO_1_1 + 1, skill | 300 << 16),
         ]));
@@ -519,11 +524,11 @@ fn cost_and_cast_cells_on_real_data() {
     // A level-60 store: max health 4000, base mana 1000 and base health 1689 (fields: health 22,
     // max health 28, level 34, base mana 162, base health 163).
     let store = ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[
-        (22u16, 3500u32),
-        (28, 4000),
-        (34, 60),
-        (162, 1000),
-        (163, 1689),
+        (benilla_protocol::field::FIELD_UNIT_HEALTH, 3500u32),
+        (benilla_protocol::field::FIELD_UNIT_MAXHEALTH, 4000),
+        (benilla_protocol::field::FIELD_UNIT_LEVEL, 60),
+        (benilla_protocol::field::FIELD_UNIT_BASE_MANA, 1000),
+        (benilla_protocol::field::FIELD_UNIT_BASE_HEALTH, 1689),
     ]));
 
     // Bloodrage (2687): 20% of base health; bare "Instant" on a non-mana type.
@@ -648,7 +653,7 @@ fn range_cell_on_real_data() {
 
     // A 4.0 reach: 4.0 + 4.0 + 1.3333334 = 9.333, rounded to 9.
     let big = ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[(
-        130u16,
+        benilla_protocol::field::FIELD_UNIT_COMBATREACH,
         4.0f32.to_bits(),
     )]));
     let v = spell_tooltip_view(1752, &spells, &mut t.ctx_for(&objects, 0, None, Some(&big)))
@@ -793,9 +798,15 @@ fn the_required_item_chance_and_reagent_lines_on_real_data() {
     // the wire's values are already percents.
     assert_eq!(v.chance, None, "no player streamed yet");
     let rated = ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[
-        (22u16, 100u32),
-        (1109u16, 2.62f32.to_bits()), // PLAYER_CRIT_PERCENTAGE
-        (1107u16, 5.5f32.to_bits()),  // PLAYER_DODGE_PERCENTAGE
+        (benilla_protocol::field::FIELD_UNIT_HEALTH, 100u32),
+        (
+            benilla_protocol::field::FIELD_PLAYER_CRIT_PERCENTAGE,
+            2.62f32.to_bits(),
+        ), // PLAYER_CRIT_PERCENTAGE
+        (
+            benilla_protocol::field::FIELD_PLAYER_DODGE_PERCENTAGE,
+            5.5f32.to_bits(),
+        ), // PLAYER_DODGE_PERCENTAGE
     ]));
     let v = spell_tooltip_view(
         6603,
@@ -914,18 +925,6 @@ fn the_skill_lock_line_ramps_a_known_opener_by_its_margin() {
     );
 }
 
-/// A trainer list that lands this frame is hoverable in this frame's tick: the trainer feed derives
-/// the subjects the spell feed pushes.
-#[test]
-fn the_spell_feed_runs_after_the_trainer_feed() {
-    let mut app = crate::game_plugins::schedule_tests::headless_client();
-    assert!(crate::test_support::runs_before(
-        &mut app,
-        crate::ui_trainer::feed_trainer,
-        feed_spell_tooltips
-    ));
-}
-
 const ME: u64 = 0x77;
 const WOLF: u64 = 0xF130_0000_4500_0001;
 const BOAR: u64 = 0xF130_0000_4600_0002;
@@ -933,8 +932,6 @@ const BOAR: u64 = 0xF130_0000_4600_0002;
 /// The world-hover driver over a bare VM holding `"player"` (us) and `"target"` (the wolf), each
 /// with its guid, as the unit feed pushes them; returns the app, the wolf and the boar.
 fn mouseover_app() -> (App, Entity, Entity) {
-    use benilla_protocol::ObjectFields;
-
     let mut app = App::new();
     let (tx, _rx) = crossbeam_channel::unbounded();
     app.insert_resource(NetCommands(tx))
@@ -942,35 +939,48 @@ fn mouseover_app() -> (App, Entity, Entity) {
         .init_resource::<Hovered>()
         .init_resource::<HoveredObject>()
         .init_resource::<NameCache>()
+        .init_resource::<crate::names::NameWaits>()
         .init_resource::<crate::net::Reputations>()
         .init_resource::<crate::net::GuidIndex>()
         .init_resource::<crate::go_templates::GameObjectTemplates>()
         .init_resource::<Items>()
         .init_resource::<PlayerActions>()
+        .init_resource::<MouseoverTrack>()
+        .init_resource::<crate::target::MouseoverGuid>()
+        .init_resource::<crate::ui_script::live::UiEvents>()
         .add_systems(Update, drive_mouseover_tooltip);
-    app.world_mut()
-        .spawn((SelfPlayer, ObjectStore(ObjectFields::default())));
-    let mut unit = || {
-        app.world_mut()
-            .spawn(ObjectStore(ObjectFields::default()))
-            .id()
-    };
-    let (wolf, boar) = (unit(), unit());
-
-    let mut script = UiScript::new().unwrap();
-    for (token, guid) in [("player", ME), ("target", WOLF)] {
-        script.set_unit(
-            token,
-            Some(UnitState {
-                exists: true,
-                has_object: true,
-                guid,
-                ..Default::default()
-            }),
-        );
-    }
-    app.insert_non_send_resource(script);
+    // Us (a player, type mask `0x19`) targeting the wolf; the wolf and the boar are units (`0x9`).
+    let me = spawn_unit(&mut app, ME, 0x19);
+    app.world_mut().entity_mut(me).insert(SelfPlayer);
+    let (wolf, boar) = (
+        spawn_unit(&mut app, WOLF, 0x9),
+        spawn_unit(&mut app, BOAR, 0x9),
+    );
+    app.insert_resource(crate::net::SelfGuid(Some(ME)))
+        .insert_resource(crate::target::Selection {
+            target: Some(wolf),
+            guid: Some(WOLF),
+            ..Default::default()
+        });
+    app.insert_non_send_resource(UiScript::new().unwrap());
     (app, wolf, boar)
+}
+
+/// A held object of type mask `kind` under `guid`, in the object manager's index.
+fn spawn_unit(app: &mut App, guid: u64, kind: u32) -> Entity {
+    use benilla_protocol::ObjectFields;
+    let entity = app
+        .world_mut()
+        .spawn((
+            crate::net::Guid(guid),
+            ObjectStore(ObjectFields::from_pairs(&[(2, kind)])),
+        ))
+        .id();
+    app.world_mut()
+        .resource_mut::<crate::net::GuidIndex>()
+        .0
+        .insert(guid, entity);
+    entity
 }
 
 /// Set this frame's pick and run the driver.
@@ -990,16 +1000,17 @@ fn hover_unit(app: &mut App, entity: Entity, guid: u64) {
     hover(app, pick, HoveredObject::default());
 }
 
+/// `lua` with the `World` lent, as every call into Lua runs: the tokens resolve at the call.
 fn eval(app: &mut App, lua: &str) -> Option<i64> {
-    app.world_mut()
-        .non_send_resource_mut::<UiScript>()
-        .eval::<Option<i64>>(lua)
-        .unwrap()
+    crate::ui_script::live::with_live_world(app.world_mut(), |s| {
+        s.eval::<Option<i64>>(lua).unwrap()
+    })
+    .expect("a VM")
 }
 
-/// The hover pushes `"mouseover"` with the hovered guid, the pair the mouseover publisher writes:
-/// `UnitIsUnit` resolves both tokens through the unit-token resolver and compares guids, so
-/// hovering the target answers 1 and hovering anyone else nil.
+/// `"mouseover"` names the hovered guid, the pair the mouseover publisher writes (`0x60aefa`):
+/// `UnitIsUnit` resolves both tokens at the call and compares guids, so hovering the target
+/// answers 1 and hovering anyone else nil.
 #[test]
 fn the_mouseover_token_carries_the_hovered_guid() {
     let (mut app, wolf, boar) = mouseover_app();
@@ -1035,8 +1046,8 @@ fn the_mouseover_token_names_the_hovered_units_creature_type() {
     use benilla_protocol::ObjectFields;
 
     /// `UNIT_FIELD_BYTES_0` and `UNIT_FIELD_BYTES_1`, absolute descriptor indices.
-    const BYTES_0: u16 = 36;
-    const BYTES_2: u16 = 164;
+    const BYTES_0: u16 = benilla_protocol::field::FIELD_UNIT_BYTES_0;
+    const BYTES_2: u16 = benilla_protocol::field::FIELD_UNIT_BYTES_2;
     const NIGHT_ELF: u32 = 4;
     const CAT_FORM: u32 = 1;
     const DRUID: u64 = 0x99;
@@ -1051,18 +1062,22 @@ fn the_mouseover_token_names_the_hovered_units_creature_type() {
         },
     );
     app.insert_resource(spells);
-    let druid = app
-        .world_mut()
-        .spawn(ObjectStore(ObjectFields::from_pairs(&[
+    let druid = spawn_unit(&mut app, DRUID, 0x19);
+    app.world_mut()
+        .entity_mut(druid)
+        .get_mut::<ObjectStore>()
+        .unwrap()
+        .0
+        .merge(ObjectFields::from_pairs(&[
             (BYTES_0, NIGHT_ELF),
             (BYTES_2, CAT_FORM << 24),
-        ])))
-        .id();
+        ]));
     let creature_type = |app: &mut App| {
-        app.world_mut()
-            .non_send_resource_mut::<UiScript>()
-            .eval::<Option<String>>(r#"return UnitCreatureType("mouseover")"#)
-            .unwrap()
+        crate::ui_script::live::with_live_world(app.world_mut(), |s| {
+            s.eval::<Option<String>>(r#"return UnitCreatureType("mouseover")"#)
+                .unwrap()
+        })
+        .expect("a VM")
     };
 
     hover_unit(&mut app, druid, DRUID);
@@ -1133,261 +1148,1143 @@ fn the_mouseover_token_clears_when_no_unit_is_hovered() {
     }
 }
 
-/// A quest panel that opens this frame is hoverable in its tick.
+/// The hover's tooltip builder runs Lua (`OnTooltipSetDefaultAnchor`, the unit render) inside the
+/// object track's pass (`0x51f8bb`), with the `World` lent: the driver is exclusive and holds no
+/// borrow across it.
 #[test]
-fn the_spell_feed_runs_after_the_quest_feed() {
-    let mut app = crate::game_plugins::schedule_tests::headless_client();
-    assert!(crate::test_support::runs_before(
-        &mut app,
-        crate::ui_quest::feed_quest,
-        feed_spell_tooltips
-    ));
-}
-
-/// The pet bar, recipe and target-of-target hovers are whole on the first hover.
-#[test]
-fn the_feed_pushes_the_spells_the_vm_holds_before_a_hover() {
-    use benilla_ui::script::{
-        AuraState, PetActionView, TradeSkillDifficulty, TradeSkillGroup, TradeSkillRecipe,
-        TradeSkillState,
-    };
-    let spell = |name: &str, description: &str| benilla_formats::SpellDisplay {
-        name: name.into(),
-        description: Some(description.into()),
-        ..Default::default()
-    };
-    let catalog = std::collections::HashMap::from([
-        (3110, spell("Firebolt", "Deals Fire damage.")),
-        (17253, spell("Bite", "Bite the enemy.")),
-        (589, spell("Shadow Word: Pain", "Shadow damage over time.")),
-    ]);
-    let (tx, _rx) = crossbeam_channel::unbounded();
-    let mut app = App::new();
-    app.insert_resource(Spells {
-        catalog: benilla_formats::SpellCatalog::from_displays(catalog),
-        ..Spells::empty_for_tests()
-    })
-    .insert_resource(NetCommands(tx))
-    .init_resource::<Items>()
-    .init_resource::<crate::net::GuidIndex>()
-    .init_resource::<crate::spell::SpellModifiers>()
-    .add_systems(Update, feed_spell_tooltips);
-
-    let mut script = UiScript::new().unwrap();
-    script.set_pet_actions(
-        true,
-        true,
-        true,
-        vec![PetActionView {
-            name: Some("Firebolt".into()),
-            spell_id: Some(3110),
-            ..Default::default()
-        }],
-    );
-    // A recipe that makes no item hovers its own spell; row 1 is its header.
-    script.set_trade_skill(Some(TradeSkillState {
-        line: 333,
-        line_name: "Enchanting".into(),
-        alt_verb: "Enchant".into(),
-        rank: 1,
-        max_rank: 75,
-        list_link: None,
-        recipes: vec![TradeSkillRecipe {
-            spell_id: 17253,
-            name: "Bite".into(),
-            difficulty: TradeSkillDifficulty::Optimal,
-            num_available: 1,
-            trivial_high: 0,
-            group: Some(TradeSkillGroup::Verb),
-            item_level: 0,
-            inv_slots: 1,
-            creates_item: false,
-            product_item: 0,
-            required_level: None,
-            icon: None,
-            min_made: 1,
-            max_made: 1,
-            cooldown_end: None,
-            description: None,
-            search_text: Vec::new(),
-            reagents: vec![],
-            tools: vec![],
-        }],
-    }));
-    // We target a mob that targets party1, whose list the VM holds by guid.
-    const ME: u64 = 0x10;
-    const MOB: u64 = 0xF130_0000_0000_0001;
-    const TOT: u64 = 0x21;
-    script.set_unit_guids(&benilla_ui::script::UnitGuids {
-        player: ME,
-        target: MOB,
-        party: [TOT, 0, 0, 0],
-        held: std::collections::HashMap::from([(ME, MOB), (MOB, TOT), (TOT, 0)]),
-        ..Default::default()
-    });
-    script.set_unit_auras(
-        TOT,
-        Some(vec![AuraState {
-            spell_id: 589,
-            name: Some("Shadow Word: Pain".into()),
-            ..Default::default()
-        }]),
-    );
-    app.insert_non_send_resource(script);
-    app.update();
-
-    let script = app.world().non_send_resource::<UiScript>();
-    script
-        .run(
-            r#"
-            local a = CreateFrame("Button", "B"); a:SetPoint("CENTER", 0, 0); a:SetWidth(10); a:SetHeight(10)
-            CreateFrame("GameTooltip", "TT")
-            local function lines()
-                local t = {}
-                for i = 1, TT:NumLines() do t[i] = getglobal("TTTextLeft" .. i):GetText() end
-                return table.concat(t, " | ")
-            end
-            TT:SetOwner(B, "ANCHOR_RIGHT"); TT:SetPetAction(1); PET = lines()
-            TT:SetOwner(B, "ANCHOR_RIGHT"); TT:SetTradeSkillItem(2); CRAFT = lines()
-            TT:SetOwner(B, "ANCHOR_RIGHT"); TT:SetUnitDebuff("targettarget", 1); TOT = lines()
-            "#,
-        )
-        .unwrap();
-    assert_eq!(
-        script.eval::<String>("return PET").unwrap(),
-        "Firebolt | Deals Fire damage."
-    );
-    assert_eq!(
-        script.eval::<String>("return CRAFT").unwrap(),
-        "Bite | Bite the enemy."
-    );
-    assert_eq!(
-        script.eval::<String>("return TOT").unwrap(),
-        "Shadow Word: Pain | Shadow damage over time."
-    );
-}
-
-/// The feed builds the pet's bar and book against the pet (the charm, else the summon), keeps the
-/// player's book on the player, and rebuilds only the pet views when the pet's level moves.
-#[test]
-fn the_feed_builds_the_pet_views_against_the_pet_and_rebuilds_them_on_its_level() {
-    use benilla_protocol::ObjectFields;
-    use benilla_ui::script::{PetActionView, PetBookState, SpellBookState, SpellSlotView};
-    const ME: u64 = 0x10;
-    const IMP: u64 = 0xF140_0000_0000_0077;
-    // `$s1` is 10 plus 1 a level, uncapped: the player, in no line of its own, reads 10.
-    let pact = benilla_formats::SpellDisplay {
-        id: 6307,
-        name: "Blood Pact".into(),
-        description: Some("Stamina by $s1.".into()),
-        effect_base_points: [9, 0, 0],
-        effect_base_dice: [1, 0, 0],
-        effect_die_sides: [1, 0, 0],
-        effect_real_points_per_level: [1.0, 0.0, 0.0],
-        ..Default::default()
-    };
-    let (tx, _rx) = crossbeam_channel::unbounded();
-    let mut app = App::new();
-    app.insert_resource(Spells {
-        catalog: benilla_formats::SpellCatalog::from_displays([(6307, pact)].into()),
-        ..Spells::empty_for_tests()
-    })
-    .insert_resource(NetCommands(tx))
-    .init_resource::<Items>()
-    .init_resource::<crate::net::GuidIndex>()
-    .init_resource::<crate::spell::SpellModifiers>()
-    .add_systems(Update, feed_spell_tooltips);
-    // The player summons the imp (`UNIT_FIELD_SUMMON`, 8-9).
-    let me = app
-        .world_mut()
-        .spawn((
-            SelfPlayer,
-            ObjectStore(ObjectFields::from_pairs(&[
-                (8, IMP as u32),
-                (9, (IMP >> 32) as u32),
-                (34, 60),
-            ])),
-        ))
-        .id();
-    let imp = app
-        .world_mut()
-        .spawn(ObjectStore(ObjectFields::from_pairs(&[(34, 14)])))
-        .id();
-    let mut index = app.world_mut().resource_mut::<crate::net::GuidIndex>();
-    index.0.insert(ME, me);
-    index.0.insert(IMP, imp);
-
-    let mut script = UiScript::new().unwrap();
-    script.set_pet_actions(
-        true,
-        true,
-        true,
-        vec![PetActionView {
-            name: Some("Blood Pact".into()),
-            spell_id: Some(6307),
-            ..Default::default()
-        }],
-    );
-    let slot = SpellSlotView {
-        spell_id: 6307,
-        name: "Blood Pact".into(),
-        ..Default::default()
-    };
-    script.set_pet_book(PetBookState {
-        token: Some("DEMON".into()),
-        slots: vec![slot.clone()],
-    });
-    script.set_spellbook(SpellBookState {
-        tabs: Vec::new(),
-        slots: vec![slot],
-        ..Default::default()
-    });
-    script
-        .run(
-            r#"
-            local a = CreateFrame("Button", "B"); a:SetPoint("CENTER", 0, 0); a:SetWidth(10); a:SetHeight(10)
-            CreateFrame("GameTooltip", "TT")
-            function DESC(set) TT:SetOwner(B, "ANCHOR_RIGHT"); set(); return TTTextLeft2:GetText() end
-            "#,
-        )
-        .unwrap();
-    app.insert_non_send_resource(script);
-    // The feed runs over the pet bar and book; the player's book's view is an ask on its hover.
-    app.update();
-    let descs = |app: &mut App| {
-        let mut script = app.world_mut().non_send_resource_mut::<UiScript>();
-        let d = script
-            .eval::<(String, String, Option<String>)>(
-                r#"return DESC(function() TT:SetPetAction(1) end),
-                    DESC(function() TT:SetSpell(1, "pet") end),
-                    DESC(function() TT:SetSpell(1, "spell") end)"#,
-            )
-            .unwrap();
-        assert!(script.take_errors().is_empty());
-        d
-    };
-    let _ = descs(&mut app);
-    app.update();
-    assert_eq!(
-        descs(&mut app),
-        (
-            "Stamina by 24.".to_string(),
-            "Stamina by 24.".to_string(),
-            Some("Stamina by 10.".to_string())
-        ),
-        "a level-14 imp's bar and book, and the player's own book"
-    );
-    // The imp dings: its views rebuild; the player's does not move.
+fn the_hover_builds_the_unit_plate_in_its_pass() {
+    let (mut app, wolf, _) = mouseover_app();
+    app.init_resource::<crate::ui_script::live::UiEvents>();
     app.world_mut()
-        .entity_mut(imp)
-        .insert(ObjectStore(ObjectFields::from_pairs(&[(34, 15)])));
+        .non_send_resource_mut::<UiScript>()
+        .run(
+            r#"Anchored = 0
+               local t = CreateFrame("GameTooltip", "GameTooltip")
+               t:SetScript("OnTooltipSetDefaultAnchor", function() Anchored = Anchored + 1 end)"#,
+        )
+        .unwrap();
+    hover_unit(&mut app, wolf, WOLF);
+    assert_eq!(eval(&mut app, "return Anchored"), Some(1));
+    hover_unit(&mut app, wolf, WOLF);
+    assert_eq!(
+        eval(&mut app, "return Anchored"),
+        Some(1),
+        "an unchanged hover makes no call"
+    );
+}
+
+/// The stock world tooltip's hooks counted: `Anchored` per plate set, `Built` per unit build,
+/// `Moused` per `UPDATE_MOUSEOVER_UNIT`.
+fn count_plates(app: &mut App) {
+    app.world_mut()
+        .non_send_resource_mut::<UiScript>()
+        .run(
+            r#"Anchored, Built, Moused = 0, 0, 0
+               UIParent = CreateFrame("Frame", "UIParent") UIParent:SetAllPoints()
+               local t = CreateFrame("GameTooltip", "GameTooltip")
+               t:Hide()
+               t:SetScript("OnTooltipSetDefaultAnchor", function()
+                   Anchored = Anchored + 1
+                   GameTooltip:SetOwner(UIParent, "ANCHOR_NONE")
+               end)
+               t:SetScript("OnTooltipSetUnit", function() Built = Built + 1 end)
+               local f = CreateFrame("Frame")
+               f:RegisterEvent("UPDATE_MOUSEOVER_UNIT")
+               f:SetScript("OnEvent", function() Moused = Moused + 1 end)"#,
+        )
+        .unwrap();
+}
+
+fn plates(app: &mut App) -> (Option<i64>, Option<i64>, Option<i64>) {
+    (
+        eval(app, "return Anchored"),
+        eval(app, "return Built"),
+        eval(app, "return Moused"),
+    )
+}
+
+/// A held player named in the cache, so its plate has lines and shows.
+const PAL: u64 = 0x55;
+
+/// `"mouseover"` names what the track published (`0x51f82d`), not the raw pick: between a new
+/// pick and the track's step, a packet's event still reads the old unit; the track publishes the
+/// new one with its plate and `UPDATE_MOUSEOVER_UNIT` (`0x51f8bb`, `0x51f8c6`) in one step.
+#[test]
+fn the_mouseover_token_follows_the_track_not_the_pick() {
+    let (mut app, pal) = named_hover_app();
+    hover_unit(&mut app, pal, PAL);
+    let guid = |app: &mut App| {
+        crate::ui_script::live::with_live_world(app.world_mut(), |s| {
+            s.eval::<Option<String>>(r#"return UnitGUID("mouseover")"#)
+                .unwrap()
+        })
+        .expect("a VM")
+    };
+    let pal_guid = Some(format!("0x{PAL:016X}"));
+    assert_eq!(guid(&mut app), pal_guid);
+    let other = spawn_unit(&mut app, 0x57, 0x19);
+    *app.world_mut().resource_mut::<Hovered>() = Hovered {
+        target: Some(other),
+        guid: Some(0x57),
+        distance: 10.0,
+        ..Default::default()
+    };
+    assert_eq!(guid(&mut app), pal_guid, "the pick alone publishes nothing");
+    app.update();
+    assert_eq!(guid(&mut app), Some(format!("0x{:016X}", 0x57)));
+}
+
+/// The pointer leaving a unit in the world for a frame that names the same unit. The focus change
+/// runs the world frame's exit behind its `OnLeave` and ahead of the new focus's `OnEnter`
+/// (`0x494704`, `0x4f5c23`, `0x494719`): the track runs with nothing (`0x4f5c28`-`0x4f5c4d`), so
+/// that `OnEnter` reads no mouseover (`0x51f82d`) and the plate fades (`0x51f807`). The frame's
+/// track then sees a change (`0x4f5c55`, `0x4f599d`): no plate is built (`0x51f891`) and
+/// `UPDATE_MOUSEOVER_UNIT` fires a second time (`0x51f8c6`). A held frame fires no more.
+#[test]
+fn a_frame_naming_the_worlds_pick_is_a_new_track() {
+    let (mut app, pal) = named_hover_app();
+    // Cursor-anchored, so the fade hides the plate at once.
+    app.world_mut()
+        .non_send_resource_mut::<UiScript>()
+        .run(
+            r#"GameTooltip:SetScript("OnTooltipSetDefaultAnchor", function()
+                   Anchored = Anchored + 1
+                   GameTooltip:SetOwner(UIParent, "ANCHOR_CURSOR")
+               end)
+               local w = CreateFrame("WorldFrame", "WorldFrame") w:SetAllPoints() w:EnableMouse(true)
+               w:SetScript("OnLeave", function() Left = UnitExists("mouseover") end)
+               local p = CreateFrame("Frame", "Pin", UIParent)
+               p:SetFrameStrata("DIALOG") p:SetPoint("BOTTOMLEFT") p:SetWidth(50) p:SetHeight(50)
+               p:EnableMouse(true)
+               p:SetScript("OnEnter", function() Entered = UnitExists("mouseover") or 0 end)"#,
+        )
+        .unwrap();
+    let walk = |app: &mut App, x: f32, y: f32| {
+        crate::ui_script::live::with_live_world(app.world_mut(), |s| {
+            s.set_screen_size(1024.0, 768.0);
+            s.resolve();
+            s.mouse_move(x, y);
+        })
+        .expect("a VM");
+    };
+    walk(&mut app, 500.0, 400.0);
+    hover_unit(&mut app, pal, PAL);
+    assert_eq!(plates(&mut app), (Some(1), Some(1), Some(1)));
+    let up = |app: &mut App| {
+        crate::ui_script::live::with_live_world(app.world_mut(), |s| s.world_tooltip_up())
+            .expect("a VM")
+    };
+    assert!(up(&mut app), "the world plate is up");
+
+    // The pointer crosses onto the frame: the exit runs inside the walk.
+    walk(&mut app, 10.0, 10.0);
+    assert_eq!(
+        eval(&mut app, "return Left"),
+        Some(1),
+        "the world frame's OnLeave runs ahead of its exit's track (0x4f5c23)"
+    );
+    assert_eq!(
+        eval(&mut app, "return Entered"),
+        Some(0),
+        "the new focus's OnEnter reads no mouseover (0x494719 behind 0x4f5c4d)"
+    );
+    assert!(!up(&mut app), "the world plate faded in the focus change");
+    assert_eq!(plates(&mut app), (Some(1), Some(1), Some(1)), "no event");
+
+    // The layer update: the frame names the same unit, a hit at distance 0.
+    app.insert_resource(crate::target::FocusFrameUnit(Some(Some(PAL))))
+        .insert_resource(crate::ui_script::PointerOverUi(true));
+    let on_frame = Hovered {
+        target: Some(pal),
+        guid: Some(PAL),
+        distance: 0.0,
+        ..Default::default()
+    };
+    hover(&mut app, on_frame, HoveredObject::default());
+    assert_eq!(
+        plates(&mut app),
+        (Some(1), Some(1), Some(2)),
+        "the event fires again and no plate is built"
+    );
+    assert_eq!(eval(&mut app, r#"return UnitExists("mouseover")"#), Some(1));
+    hover(&mut app, on_frame, HoveredObject::default());
+    assert_eq!(
+        plates(&mut app),
+        (Some(1), Some(1), Some(2)),
+        "held: no track"
+    );
+}
+
+/// [`named_hover_app`] with a mouse-enabled `WorldFrame`, a frame `Pin` in the bottom-left corner
+/// that records what its `OnEnter` reads, and a cursor-anchored plate, which a fade hides at once.
+fn crossing_app() -> (App, Entity) {
+    let (mut app, pal) = named_hover_app();
+    app.world_mut()
+        .non_send_resource_mut::<UiScript>()
+        .run(
+            r#"GameTooltip:SetScript("OnTooltipSetDefaultAnchor", function()
+                   Anchored = Anchored + 1
+                   GameTooltip:SetOwner(UIParent, "ANCHOR_CURSOR")
+               end)
+               local w = CreateFrame("WorldFrame", "WorldFrame") w:SetAllPoints() w:EnableMouse(true)
+               WorldLeaves = 0
+               w:SetScript("OnLeave", function() WorldLeaves = WorldLeaves + 1 end)
+               local p = CreateFrame("Frame", "Pin", UIParent)
+               p:SetFrameStrata("DIALOG") p:SetPoint("BOTTOMLEFT") p:SetWidth(50) p:SetHeight(50)
+               p:EnableMouse(true)
+               p:SetScript("OnEnter", function() Entered = UnitExists("mouseover") or 0 end)"#,
+        )
+        .unwrap();
+    (app, pal)
+}
+
+/// The hover walk at `(x, y)` with the `World` lent, as the input pass runs it.
+fn walk_to(app: &mut App, x: f32, y: f32) {
+    crate::ui_script::live::with_live_world(app.world_mut(), |s| {
+        s.set_screen_size(1024.0, 768.0);
+        s.resolve();
+        s.mouse_move(x, y);
+    })
+    .expect("a VM");
+}
+
+fn world_plate_up(app: &mut App) -> bool {
+    crate::ui_script::live::with_live_world(app.world_mut(), |s| s.world_tooltip_up())
+        .expect("a VM")
+}
+
+/// A nameplate is picked while the world frame holds the mouse focus (`0x4fa094`, `0x4fa0ee`): the
+/// plate takes no mouse (`0x98ffb9`), so the pointer moving from the world onto a plate runs no
+/// exit, and from the plate onto a frame runs the world frame's (`0x494704` -> `0x4f5c4d`). Off
+/// the world frame no plate is picked (`0x4fa094` -> `0x4fa147`), so the plate focus
+/// (`[0xca1204]`) stands with no kind-2 hit, and a frame naming no unit runs no track
+/// (`0x4fa270`): the plate's unit is not published again and `UPDATE_MOUSEOVER_UNIT`
+/// (`0x51f8c6`) does not fire.
+#[test]
+fn leaving_a_nameplate_for_a_frame_drops_its_unit() {
+    let (mut app, pal) = crossing_app();
+    app.init_resource::<crate::vplates::PlateHover>()
+        .init_resource::<crate::target::WorldFrameFocus>();
+    // The layer update's focus test, as its first step reads it.
+    let world_focus = |app: &mut App| {
+        crate::target::hover::pick_focus_frame_unit(app.world_mut());
+        app.world().resource::<crate::target::WorldFrameFocus>().0
+    };
+    sync_pal_plate(&mut app);
+    let plate_focus = |app: &mut App| {
+        crate::ui_script::live::with_live_world(app.world_mut(), |s| s.nameplate_focus())
+            .expect("a VM")
+    };
+    let plate_hover = |app: &mut App| app.world().resource::<crate::vplates::PlateHover>().0;
+    walk_to(&mut app, 800.0, 600.0);
+    assert!(world_focus(&mut app), "on the world");
+    hover_unit(&mut app, pal, PAL);
+    assert_eq!(plates(&mut app), (Some(1), Some(1), Some(1)));
+
+    // World -> plate: the world frame still holds the focus, so no exit's track runs.
+    walk_to(&mut app, 500.0, 384.0);
+    assert!(
+        world_focus(&mut app),
+        "the plate takes no mouse: the world frame holds the focus (0x4fa094)"
+    );
+    assert_eq!(
+        plate_focus(&mut app),
+        Some(PAL),
+        "the pick focused the plate"
+    );
+    assert_eq!(
+        plate_hover(&mut app),
+        Some(pal),
+        "the kind-2 hit (0x4fa0ff)"
+    );
+    assert_eq!(eval(&mut app, r#"return UnitExists("mouseover")"#), Some(1));
+    assert!(world_plate_up(&mut app), "no exit: the plate stands");
+
+    // Plate -> frame: the world frame's exit.
+    walk_to(&mut app, 10.0, 10.0);
+    assert!(!world_focus(&mut app), "the frame holds it (0x4fa147)");
+    assert_eq!(
+        plate_focus(&mut app),
+        Some(PAL),
+        "no pick runs off the world frame, so the plate focus stands"
+    );
+    assert_eq!(
+        eval(&mut app, "return Entered"),
+        Some(0),
+        "the new focus's OnEnter reads no mouseover (0x494719 behind 0x4f5c4d)"
+    );
+    assert!(!world_plate_up(&mut app), "the plate faded (0x51f807)");
+    assert_eq!(
+        app.world().resource::<crate::vplates::PlateHover>().0,
+        None,
+        "no plate is picked off the world frame (0x4fa147)"
+    );
+    // The layer update over the frame, which names no unit: no track.
+    app.insert_resource(crate::target::FocusFrameUnit(None))
+        .insert_resource(crate::ui_script::PointerOverUi(true));
+    hover(&mut app, Hovered::default(), HoveredObject::default());
+    hover(&mut app, Hovered::default(), HoveredObject::default());
+    assert_eq!(
+        plates(&mut app),
+        (Some(1), Some(1), Some(1)),
+        "no second plate, no second event"
+    );
+    assert_eq!(eval(&mut app, r#"return UnitExists("mouseover")"#), None);
+}
+
+/// Pal's plate, its top centre at (500, 400) on a 1024x768 screen: the pointer at (500, 384) is on
+/// it.
+fn sync_pal_plate(app: &mut App) {
+    use benilla_ui::script::{PlateGeometry, PlateState, PlateVisit};
+    crate::ui_script::live::with_live_world(app.world_mut(), |s| {
+        s.set_screen_size(1024.0, 768.0);
+        s.sync_nameplates(
+            PlateGeometry {
+                width: 128.0,
+                height: 32.0,
+                bar_off_x: 4.0,
+                bar_off_y: 4.0,
+                bar_width: 103.0,
+                bar_height: 9.0,
+                level_off_x: 11.8,
+                level_off_y: 9.1,
+                skull_size: 12.8,
+                raid_size: 25.6,
+                flash_width: 140.8,
+                flash_height: 37.1,
+                flash_off_x: -1.3,
+                flash_off_y: -8.3,
+                elite_width: 37.6,
+                elite_height: 27.5,
+                elite_off_x: 3.8,
+                elite_off_y: -1.3,
+                cast_off: 4.0,
+                cast_icon_size: 12.8,
+                name_height: 12.8,
+                level_height: 11.0,
+                shadow_offset: 1.0,
+            },
+            &[PlateVisit {
+                key: PAL,
+                state: Some(0),
+            }],
+            &[PlateState {
+                key: PAL,
+                top_centre: (500.0, 400.0),
+                health: 1.0,
+                max_health: 1.0,
+                bar_colour: [1.0, 0.0, 0.0],
+                name: "Pal".to_string(),
+                level: Some(12),
+                skull: false,
+                level_colour: [1.0, 1.0, 0.0],
+                elite: false,
+                raid_icon: None,
+                alpha: 1.0,
+                lit: false,
+                target: false,
+                depth: 10.0,
+                cast: None,
+                threat: 0,
+            }],
+        );
+    })
+    .expect("a VM");
+}
+
+/// The app's gate inputs reach the pick (`0x4fa0c8`-`0x4fa0ee`): the target's plate is passed over
+/// (`[0xbd07b0]`, `0x72720e`), and a targeting spell that takes terrain and no unit clears the
+/// focus with the lose step (`0x715c40` -> `0x98e980`).
+#[test]
+fn the_app_gates_reach_the_plate_pick() {
+    let (mut app, pal) = crossing_app();
+    app.init_resource::<crate::vplates::PlateHover>()
+        .init_resource::<crate::target::WorldFrameFocus>()
+        .init_resource::<crate::target::Selection>()
+        .init_resource::<crate::spell::SpellTargeting>();
+    sync_pal_plate(&mut app);
+    let pick = |app: &mut App| {
+        crate::target::hover::pick_focus_frame_unit(app.world_mut());
+        let focus =
+            crate::ui_script::live::with_live_world(app.world_mut(), |s| s.nameplate_focus())
+                .expect("a VM");
+        (
+            focus,
+            app.world().resource::<crate::vplates::PlateHover>().0,
+        )
+    };
+    let glow = |app: &mut App| {
+        eval(
+            app,
+            "local p = WorldFrame:GetChildren() \
+             return (select(6, p:GetRegions())):IsShown()",
+        )
+    };
+    walk_to(&mut app, 500.0, 384.0);
+
+    // The target's plate is never picked.
+    app.world_mut()
+        .resource_mut::<crate::target::Selection>()
+        .guid = Some(PAL);
+    assert_eq!(
+        pick(&mut app),
+        (None, None),
+        "the target's plate is skipped"
+    );
+    assert_eq!(glow(&mut app), None, "never gained");
+
+    // Off the target, the plate is picked and gained.
+    app.world_mut()
+        .resource_mut::<crate::target::Selection>()
+        .guid = None;
+    assert_eq!(pick(&mut app), (Some(PAL), Some(pal)));
+    assert_eq!(glow(&mut app), Some(1), "the gain shows the glow");
+
+    // A terrain-only targeting spell clears the focus with the lose step.
+    app.world_mut()
+        .resource_mut::<crate::spell::SpellTargeting>()
+        .enter(2120, crate::spell::CastCommit::Spell, 0x40);
+    assert_eq!(pick(&mut app), (None, None), "the terrain leg clears it");
+    assert_eq!(glow(&mut app), None, "the lose step hides the glow");
+}
+
+/// The mouse focus leaving the mouse index runs its exit at once (`0x4959ba`-`0x4959e0`): hiding
+/// the world frame under the pointer, or disabling its mouse, runs its track with nothing behind
+/// its `OnLeave` (`0x4f5c23`, `0x4f5c4d`), so `"mouseover"` names nobody (`0x51f82d`) and the plate
+/// fades (`0x51f807`).
+#[test]
+fn the_world_frame_leaving_the_mouse_index_runs_its_exit() {
+    for leave in ["WorldFrame:Hide()", "WorldFrame:EnableMouse(false)"] {
+        let (mut app, pal) = crossing_app();
+        walk_to(&mut app, 800.0, 600.0);
+        hover_unit(&mut app, pal, PAL);
+        assert!(world_plate_up(&mut app), "{leave}: the world plate is up");
+        crate::ui_script::live::with_live_world(app.world_mut(), |s| s.run(leave).unwrap())
+            .expect("a VM");
+        assert_eq!(eval(&mut app, "return WorldLeaves"), Some(1), "{leave}");
+        assert_eq!(
+            eval(&mut app, r#"return UnitExists("mouseover")"#),
+            None,
+            "{leave}: the exit's track with nothing"
+        );
+        assert!(!world_plate_up(&mut app), "{leave}: the plate faded");
+        assert_eq!(plates(&mut app), (Some(1), Some(1), Some(1)), "{leave}");
+    }
+}
+
+/// The world frame's exit ends on the cursor's reset to the base mode, tracked object or not
+/// (`0x4f5c62` -> `0x616920`), inside the focus change (`0x494704`) and ahead of the new focus's
+/// `OnEnter` (`0x494719`): a script's cursor does not outlive the crossing, and the entered
+/// frame's own write stands.
+#[test]
+fn the_world_frames_exit_resets_the_cursor_ahead_of_the_enter() {
+    use crate::target::CursorKind;
+    let shown = |app: &App| {
+        app.world()
+            .resource::<crate::cursor::DisplayedCursor>()
+            .0
+            .kind
+    };
+    for (enter, after) in [
+        ("", CursorKind::Point),
+        (
+            r#"Pin:SetScript("OnEnter", function() SetCursor("INSPECT_CURSOR") end)"#,
+            CursorKind::Inspect,
+        ),
+    ] {
+        let (mut app, _) = crossing_app();
+        app.init_resource::<crate::cursor::DisplayedCursor>()
+            .init_resource::<crate::cursor::CursorRestore>();
+        walk_to(&mut app, 800.0, 600.0);
+        crate::ui_script::live::with_live_world(app.world_mut(), |s| {
+            s.run(enter).unwrap();
+            s.run(r#"SetCursor("BUY_CURSOR")"#).unwrap();
+        })
+        .expect("a VM");
+        assert_eq!(shown(&app), CursorKind::Buy, "the verb's write (0x616800)");
+        // World -> frame, nothing tracked: the exit still resets.
+        walk_to(&mut app, 10.0, 10.0);
+        assert_eq!(eval(&mut app, "return WorldLeaves"), Some(1));
+        assert_eq!(shown(&app), after, "{enter}");
+    }
+}
+
+/// The world frame's exit ends on its store of 3 into the ground reticle's cell (`0x4f5c67`),
+/// behind the cursor reset (`0x4f5c62`). The layer update that lowered the cell ran earlier in the
+/// frame (`0x4fa283`), the focus change runs the exit (`0x494704`), and the draw that follows
+/// reads the cell (`0x4f9122`): no reticle is drawn in the frame the pointer leaves the world,
+/// by the hover walk or by the world frame leaving the mouse index (`0x4959ba`-`0x4959e0`).
+#[test]
+fn the_world_frames_exit_stores_not_drawn_into_the_reticles_cell() {
+    use crate::target::ReticleCell;
+    for leave in ["", "WorldFrame:Hide()", "WorldFrame:EnableMouse(false)"] {
+        let (mut app, _) = crossing_app();
+        app.init_resource::<ReticleCell>();
+        walk_to(&mut app, 800.0, 600.0);
+        // The layer update's terrain track, in range (`0x4f67e7`).
+        *app.world_mut().resource_mut::<ReticleCell>() = ReticleCell::InRange;
+        if leave.is_empty() {
+            walk_to(&mut app, 10.0, 10.0);
+        } else {
+            crate::ui_script::live::with_live_world(app.world_mut(), |s| s.run(leave).unwrap())
+                .expect("a VM");
+        }
+        assert_eq!(eval(&mut app, "return WorldLeaves"), Some(1), "{leave}");
+        assert_eq!(
+            *app.world().resource::<ReticleCell>(),
+            ReticleCell::NotDrawn,
+            "{leave}"
+        );
+    }
+}
+
+/// [`mouseover_app`] with `PAL` held and named; returns the app and `PAL`'s entity.
+fn named_hover_app() -> (App, Entity) {
+    let (mut app, _, _) = mouseover_app();
+    let pal = spawn_unit(&mut app, PAL, 0x19);
+    app.world_mut()
+        .resource_mut::<NameCache>()
+        .insert_player(PAL, "Pal".to_string(), None);
+    count_plates(&mut app);
+    (app, pal)
+}
+
+/// The track returns early on an unchanged guid (`0x4f599d`-`0x4f59ad`): a hovered unit whose
+/// level and flags move under the cursor gets no second plate and no second
+/// `UPDATE_MOUSEOVER_UNIT`; its own name callback rebuilds the plate on its guid (`0x728cd7` ->
+/// `0x512b2a`), with no anchor and no event.
+#[test]
+fn a_held_hover_is_rebuilt_by_its_callbacks_not_the_track() {
+    use benilla_protocol::field::{FIELD_UNIT_FLAGS, FIELD_UNIT_LEVEL};
+    use benilla_protocol::ObjectFields;
+
+    let (mut app, pal) = named_hover_app();
+    hover_unit(&mut app, pal, PAL);
+    assert_eq!(plates(&mut app), (Some(1), Some(1), Some(1)));
+    app.world_mut()
+        .entity_mut(pal)
+        .get_mut::<ObjectStore>()
+        .unwrap()
+        .0
+        .merge(ObjectFields::from_pairs(&[
+            (FIELD_UNIT_LEVEL, 12),
+            (FIELD_UNIT_FLAGS, 0x0008_0000),
+        ]));
+    hover_unit(&mut app, pal, PAL);
+    assert_eq!(
+        plates(&mut app),
+        (Some(1), Some(1), Some(1)),
+        "no track call"
+    );
+    unit_name_landed(app.world_mut(), PAL);
+    crate::ui_script::live::fire_handler_events(app.world_mut());
+    assert_eq!(
+        plates(&mut app),
+        (Some(1), Some(2), Some(1)),
+        "the callback"
+    );
+    // Another unit's callback leaves the plate alone (`0x512acc`).
+    unit_name_landed(app.world_mut(), WOLF);
+    crate::ui_script::live::fire_handler_events(app.world_mut());
+    assert_eq!(plates(&mut app), (Some(1), Some(2), Some(1)));
+}
+
+/// The creature record's callback rebuilds the plate of a held unit of its entry (`0x72ce26`,
+/// `0x72ce5c`), and the flags watch's skinnable leg rebuilds the plate on its guid (`0x73c55f`).
+#[test]
+fn the_creature_and_skinnable_callbacks_rebuild_the_held_plate() {
+    use benilla_protocol::ObjectFields;
+
+    let (mut app, pal) = named_hover_app();
+    app.world_mut()
+        .entity_mut(pal)
+        .get_mut::<ObjectStore>()
+        .unwrap()
+        .0
+        .merge(ObjectFields::from_pairs(&[(3, 7)]));
+    hover_unit(&mut app, pal, PAL);
+    creature_landed(app.world_mut(), 8);
+    crate::ui_script::live::fire_handler_events(app.world_mut());
+    assert_eq!(plates(&mut app), (Some(1), Some(1), Some(1)), "other entry");
+    creature_landed(app.world_mut(), 7);
+    crate::ui_script::live::fire_handler_events(app.world_mut());
+    assert_eq!(plates(&mut app), (Some(1), Some(2), Some(1)));
+    skinnable_watch(
+        &mut app
+            .world_mut()
+            .resource_mut::<crate::ui_script::live::UiEvents>(),
+        PAL,
+    );
+    crate::ui_script::live::fire_handler_events(app.world_mut());
+    assert_eq!(plates(&mut app), (Some(1), Some(3), Some(1)));
+}
+
+/// The target break's track drop (`0x5243d8`-`0x5243f4`) zeroes `"mouseover"` (`0x51f7eb`) and
+/// fades the plate (`0x51f807`); the next update's pick, now a change, sets the plate again with
+/// its `UPDATE_MOUSEOVER_UNIT`. A drop naming another guid does nothing.
+#[test]
+fn a_dropped_track_sets_the_plate_again_on_the_next_pick() {
+    let (mut app, pal) = named_hover_app();
+    hover_unit(&mut app, pal, PAL);
+    assert!(app
+        .world()
+        .non_send_resource::<UiScript>()
+        .world_tooltip_up());
+    drop_track(app.world_mut(), BOAR);
+    assert_eq!(
+        eval(&mut app, r#"return UnitExists("mouseover")"#),
+        Some(1),
+        "another guid"
+    );
+    drop_track(app.world_mut(), PAL);
+    assert_eq!(eval(&mut app, r#"return UnitExists("mouseover")"#), None);
+    hover_unit(&mut app, pal, PAL);
+    assert_eq!(plates(&mut app), (Some(2), Some(2), Some(2)));
+}
+
+/// The break's track leg compares only the published guid (`0x5243d8`): with `PAL` published and
+/// the pick already on another unit, a break on `PAL` leaves that pick standing, so this update's
+/// track publishes it with its plate and `UPDATE_MOUSEOVER_UNIT`.
+#[test]
+fn a_dropped_track_leaves_a_newer_pick_standing() {
+    let (mut app, pal) = named_hover_app();
+    hover_unit(&mut app, pal, PAL);
+    let other = spawn_unit(&mut app, 0x57, 0x19);
+    *app.world_mut().resource_mut::<Hovered>() = Hovered {
+        target: Some(other),
+        guid: Some(0x57),
+        distance: 10.0,
+        ..Default::default()
+    };
+    drop_track(app.world_mut(), PAL);
+    assert_eq!(app.world().resource::<Hovered>().guid, Some(0x57));
     app.update();
     assert_eq!(
-        descs(&mut app),
-        (
-            "Stamina by 25.".to_string(),
-            "Stamina by 25.".to_string(),
-            Some("Stamina by 10.".to_string())
-        )
+        plates(&mut app).2,
+        Some(2),
+        "the new pick's event this update"
     );
+    assert_eq!(eval(&mut app, r#"return UnitExists("mouseover")"#), Some(1));
+    assert_eq!(
+        app.world().resource::<crate::target::MouseoverGuid>().0,
+        Some(0x57)
+    );
+}
+
+/// The track publishes an object of any type (`0x51f82d`, ahead of the type switch at `0x51f882`):
+/// `InteractUnit("mouseover")` takes a hovered GameObject and corpse as they are (`0x527f4d`), the
+/// token names units only (`0x60aefa`), and `UPDATE_MOUSEOVER_UNIT` is the unit arm's alone
+/// (`0x51f8c6`). A bone pile with nothing to take fails its highlight test (`0x706590`), so nothing
+/// is published (`0x4f836f`).
+#[test]
+fn the_track_publishes_a_gameobject_and_a_corpse() {
+    use benilla_protocol::field::FIELD_CORPSE_FLAGS;
+    use benilla_protocol::ObjectFields;
+
+    const CHEST: u64 = 0xF110_0000_0000_0004;
+    const CORPSE: u64 = 0xF101_0000_0000_0003;
+    const BONES: u64 = 0xF101_0000_0000_0005;
+    let (mut app, pal) = named_hover_app();
+    app.init_resource::<crate::ui_party::GroupState>();
+    let chest = spawn_unit(&mut app, CHEST, 0x21);
+    let corpse = spawn_unit(&mut app, CORPSE, 0x81);
+    let bones = spawn_unit(&mut app, BONES, 0x81);
+    app.world_mut()
+        .entity_mut(bones)
+        .get_mut::<ObjectStore>()
+        .unwrap()
+        .0
+        .merge(ObjectFields::from_pairs(&[(FIELD_CORPSE_FLAGS, 0x1)]));
+    let on_corpse = |entity: Entity, guid: u64| Hovered {
+        corpse: Some(entity),
+        corpse_guid: Some(guid),
+        distance: 10.0,
+        ..Default::default()
+    };
+    let on_chest = HoveredObject {
+        target: Some(chest),
+        guid: Some(CHEST),
+        distance: 5.0,
+    };
+    let none = HoveredObject::default();
+    // The published guid, `InteractUnit`'s object, the token's unit and the events so far.
+    let seen = |app: &mut App| {
+        let published = app.world().resource::<crate::target::MouseoverGuid>().0;
+        let vm = app.world().non_send_resource::<UiScript>().share();
+        let used =
+            crate::target::resolve_interact_unit(app.world_mut(), vm, "mouseover".into(), false);
+        let crate::target::InteractResolve::Target(used) = used else {
+            panic!("our object is held");
+        };
+        (
+            published,
+            used,
+            eval(app, r#"return UnitExists("mouseover")"#),
+            plates(app).2,
+        )
+    };
+
+    hover(&mut app, Hovered::default(), on_chest);
+    assert_eq!(seen(&mut app), (Some(CHEST), Some(chest), None, Some(0)));
+    hover_unit(&mut app, pal, PAL);
+    assert_eq!(seen(&mut app), (Some(PAL), Some(pal), Some(1), Some(1)));
+    hover(&mut app, Hovered::default(), on_chest);
+    assert_eq!(seen(&mut app), (Some(CHEST), Some(chest), None, Some(1)));
+    hover(&mut app, on_corpse(corpse, CORPSE), none);
+    assert_eq!(seen(&mut app), (Some(CORPSE), Some(corpse), None, Some(1)));
+    hover(&mut app, on_corpse(bones, BONES), none);
+    assert_eq!(seen(&mut app), (None, None, None, Some(1)));
+    hover(&mut app, on_corpse(corpse, CORPSE), none);
+    hover(&mut app, Hovered::default(), none);
+    assert_eq!(seen(&mut app), (None, None, None, Some(1)));
+}
+
+/// A GameObject whose template is in flight still gets its plate at the pick (`0x51f97b` ->
+/// `0x626720`), named "" (`0x70cdf0`) and cleared of `PAL`, so `PAL`'s name callback no longer
+/// rebuilds anything (`0x512acc`); back on `PAL` the plate is set and `UPDATE_MOUSEOVER_UNIT` fires
+/// again (`0x51f8bb`, `0x51f8c6`).
+#[test]
+fn an_uncached_gameobject_gets_a_nameless_plate() {
+    use benilla_protocol::ObjectFields;
+
+    let (mut app, pal) = named_hover_app();
+    hover_unit(&mut app, pal, PAL);
+    assert_eq!(plates(&mut app), (Some(1), Some(1), Some(1)));
+    let chest = app
+        .world_mut()
+        .spawn(ObjectStore(ObjectFields::default()))
+        .id();
+    let uncached = HoveredObject {
+        target: Some(chest),
+        guid: Some(0xF110_0000_0000_0004),
+        distance: 5.0,
+    };
+    hover(&mut app, Hovered::default(), uncached);
+    hover(&mut app, Hovered::default(), uncached);
+    assert_eq!(
+        plates(&mut app),
+        (Some(2), Some(1), Some(1)),
+        "the plate is set once, no template asked of it"
+    );
+    assert_eq!(
+        eval(&mut app, "return GameTooltip:NumLines()"),
+        Some(1),
+        "the one line, named by the absent template"
+    );
+    unit_name_landed(app.world_mut(), PAL);
+    crate::ui_script::live::fire_handler_events(app.world_mut());
+    assert_eq!(plates(&mut app), (Some(2), Some(1), Some(1)), "no rebuild");
+    hover_unit(&mut app, pal, PAL);
+    assert_eq!(plates(&mut app), (Some(3), Some(2), Some(2)));
+}
+
+/// The corpse plate is set at the pick (`0x51f9a7` -> `0x622410`) with its owner's name asked with
+/// the callback; uncached, the plate is held empty, and the record landing builds it from the
+/// callback (`0x61dd20` -> `0x622410`), in white (`0xad2d30`), with no anchor and no frame between.
+/// A refused record runs no build, and an ask repeated while the record is pending runs one build.
+#[test]
+fn the_corpse_plate_is_built_by_its_owners_name_callback() {
+    use benilla_protocol::field::FIELD_CORPSE_OWNER;
+    use benilla_protocol::ObjectFields;
+
+    const CORPSE: u64 = 0xF100_0000_0000_0003;
+    const OWNER: u64 = 0x66;
+    let (mut app, _) = named_hover_app();
+    eval(&mut app, r#"CORPSE_TOOLTIP = "Corpse of %s" return 0"#);
+    let corpse = spawn_unit(&mut app, CORPSE, 0x81);
+    app.world_mut()
+        .entity_mut(corpse)
+        .get_mut::<ObjectStore>()
+        .unwrap()
+        .0
+        .merge(ObjectFields::from_pairs(&[(
+            FIELD_CORPSE_OWNER,
+            OWNER as u32,
+        )]));
+    let on_corpse = Hovered {
+        corpse: Some(corpse),
+        corpse_guid: Some(CORPSE),
+        distance: 10.0,
+        ..Default::default()
+    };
+    let line = |app: &mut App| {
+        crate::ui_script::live::with_live_world(app.world_mut(), |s| {
+            s.eval::<(Option<String>, bool, f32)>(
+                r#"local r = GameTooltipTextLeft1 and GameTooltipTextLeft1:GetText()
+                   local _, g = 0, 0
+                   if r then _, g = GameTooltipTextLeft1:GetTextColor() end
+                   return r, GameTooltip:IsShown(), g"#,
+            )
+            .unwrap()
+        })
+        .expect("a VM")
+    };
+    hover(&mut app, on_corpse, HoveredObject::default());
+    hover(&mut app, on_corpse, HoveredObject::default());
+    assert_eq!(plates(&mut app), (Some(1), Some(0), Some(0)), "set once");
+    let corpse_waits = |app: &App| {
+        app.world()
+            .resource::<crate::names::NameWaits>()
+            .waiting()
+            .to_vec()
+    };
+    let one_ask = [(
+        crate::names::NameKey::Player(OWNER),
+        crate::names::NameWait::Corpse,
+    )];
+    assert_eq!(corpse_waits(&app), one_ask);
+    assert_ne!(line(&mut app).0.as_deref(), Some("Corpse of Mort"));
+    // A refused record tells the callback failure: no build, the ask gone.
+    crate::names::run_waits_now(app.world_mut(), crate::names::NameKey::Player(OWNER));
+    assert!(corpse_waits(&app).is_empty());
+    assert_ne!(line(&mut app).0.as_deref(), Some("Corpse of Mort"));
+    // Hovered again from elsewhere, twice before the record lands: the ask is unique
+    // (`0x62246f`), so the pending record queues its callback once (`0x67d84a`-`0x67d876`).
+    hover(&mut app, Hovered::default(), HoveredObject::default());
+    hover(&mut app, on_corpse, HoveredObject::default());
+    hover(&mut app, Hovered::default(), HoveredObject::default());
+    hover(&mut app, on_corpse, HoveredObject::default());
+    assert_eq!(corpse_waits(&app), one_ask, "one ask");
+    app.world_mut()
+        .resource_mut::<NameCache>()
+        .insert_player(OWNER, "Mort".to_string(), None);
+    eval(
+        &mut app,
+        r#"Cleared = 0
+           GameTooltip:SetScript("OnTooltipCleared", function() Cleared = Cleared + 1 end)
+           return 0"#,
+    );
+    // The build's clear finds the held plate empty (`0x61c887`), so only a second build, clearing
+    // the line the first added, would run `OnTooltipCleared`.
+    crate::names::run_waits_now(app.world_mut(), crate::names::NameKey::Player(OWNER));
+    assert_eq!(eval(&mut app, "return Cleared"), Some(0), "one build");
+    let (text, shown, green) = line(&mut app);
+    assert_eq!(text.as_deref(), Some("Corpse of Mort"));
+    assert!(shown, "the callback's build shows the plate");
+    assert_eq!(green, 1.0, "the text colour, white");
+    assert_eq!(plates(&mut app), (Some(3), Some(0), Some(0)), "no anchor");
+    // Its one ask is spent: another landing builds nothing more.
+    crate::names::run_waits_now(app.world_mut(), crate::names::NameKey::Player(OWNER));
+    assert_eq!(eval(&mut app, "return Cleared"), Some(0), "no second build");
+}
+
+/// A building's health byte fills the bar as `byte / 255` (`0x61bf80`).
+#[test]
+fn a_building_health_byte_fills_the_bar_over_255() {
+    assert_eq!(super::health_fraction(255), 1.0);
+    assert_eq!(super::health_fraction(0), 0.0);
+    assert!((super::health_fraction(51) - 0.2).abs() < 1e-6);
+}
+
+/// `GetUnit` takes its token from `0x60b0b0`, whose last leg is the mouseover track (`0x60b3ec`):
+/// a stranger only `"mouseover"` names answers its name and `"mouseover"`; with the track dropped
+/// and no token naming it, the object's name and nil (`0x61db79`, `0x61db8b`).
+#[test]
+fn get_unit_names_the_mouseover_and_else_the_object() {
+    let (mut app, pal) = named_hover_app();
+    hover_unit(&mut app, pal, PAL);
+    let get_unit = |app: &mut App| {
+        crate::ui_script::live::with_live_world(app.world_mut(), |s| {
+            s.eval::<(Option<String>, Option<String>)>("return GameTooltip:GetUnit()")
+                .unwrap()
+        })
+        .expect("a VM")
+    };
+    assert_eq!(
+        get_unit(&mut app),
+        (Some("Pal".to_string()), Some("mouseover".to_string()))
+    );
+    drop_track(app.world_mut(), PAL);
+    assert_eq!(get_unit(&mut app), (Some("Pal".to_string()), None));
+
+    // A stranger whose name is not cached yet: the token's name read still succeeds
+    // (`0x60a3cc`-`0x60a3d7`), so the plate answers the object's UNKNOWNOBJECT and `"mouseover"`.
+    let stranger = spawn_unit(&mut app, 0x56, 0x19);
+    hover_unit(&mut app, stranger, 0x56);
+    crate::ui_script::live::with_live_world(app.world_mut(), |s| {
+        s.run(r#"UNKNOWNOBJECT = "Unknown""#).unwrap()
+    })
+    .expect("a VM");
+    assert_eq!(
+        get_unit(&mut app),
+        (Some("Unknown".to_string()), Some("mouseover".to_string()))
+    );
+}
+
+const CHEST: u64 = 0xF110_0000_0800_0004;
+
+/// [`mouseover_app`] with the wolf of entry 69 (kill credit 70; quest items 500, 501 and, past an
+/// empty one, 502), a chest of entry 8 (quest item 600) and `quests` in the log in slot order, each
+/// with its slot's four counters.
+fn quest_app(
+    quests: Vec<(benilla_protocol::messages::QuestTemplate, [u16; 4])>,
+) -> (App, Entity, Entity) {
+    use benilla_protocol::messages::field::FIELD_PLAYER_QUEST_LOG_1_1;
+    use benilla_protocol::messages::{ObjectType, QUEST_LOG_SLOT_FIELDS};
+    use benilla_protocol::ObjectFields;
+
+    let (mut app, wolf, _) = mouseover_app();
+    merge_fields(&mut app, WOLF, &[(3, 69)]);
+    let chest = spawn_unit(&mut app, CHEST, 0x21);
+    app.world_mut().entity_mut(chest).insert(ObjectStore(
+        ObjectFields::from_pairs(&[(3, 8)]).into_created(ObjectType::GameObject),
+    ));
+    app.world_mut().resource_mut::<NameCache>().insert_creature(
+        69,
+        Some(crate::names::CreatureRecord {
+            name: "Wolf".into(),
+            kill_credits: [70, 0],
+            quest_items: [500, 501, 0, 502, 0, 0],
+            ..Default::default()
+        }),
+    );
+    app.world_mut()
+        .resource_mut::<crate::go_templates::GameObjectTemplates>()
+        .insert_with_texts(
+            8,
+            3,
+            0,
+            "Chest".into(),
+            String::new(),
+            String::new(),
+            &[0; 24],
+            [600, 0, 0, 0, 0, 0],
+        );
+    let mut log = crate::ui_quest_log::QuestLog::default();
+    let mut rows = Vec::new();
+    for (slot, (quest, counters)) in (0u8..).zip(quests) {
+        let at = FIELD_PLAYER_QUEST_LOG_1_1 + QUEST_LOG_SLOT_FIELDS * u16::from(slot);
+        let [a, b, c, d] = counters.map(u32::from);
+        merge_fields(
+            &mut app,
+            ME,
+            &[
+                (at, quest.quest_id),
+                (at + 2, a | b << 16),
+                (at + 3, c | d << 16),
+            ],
+        );
+        rows.push(benilla_ui::script::QuestLogRow {
+            quest_id: quest.quest_id,
+            slot,
+            ..Default::default()
+        });
+        log.insert_template(quest);
+    }
+    app.insert_resource(log)
+        .init_non_send_resource::<crate::items::RecordWaits>();
+    let mut script = app.world_mut().non_send_resource_mut::<UiScript>();
+    script.register_cvars([("showQuestTrackingTooltips", "1")]);
+    script.set_quest_log_rows(rows);
+    script
+        .run(
+            r#"
+            QUEST_MONSTERS_KILLED = "%s slain: %d/%d"
+            QUEST_OBJECTS_FOUND = "%s: %d/%d"
+            QUEST_ITEMS_NEEDED = "%s needed: %d/%d"
+            CreateFrame("Frame", "UIParent")
+            anchored = 0
+            CreateFrame("GameTooltip", "GameTooltip", UIParent)
+            GameTooltip:SetScript("OnTooltipSetDefaultAnchor", function(self)
+                anchored = anchored + 1
+                self:SetOwner(UIParent, "ANCHOR_NONE")
+            end)
+            "#,
+        )
+        .unwrap();
+    (app, wolf, chest)
+}
+
+/// Merge `pairs` into the held object `guid`'s fields.
+fn merge_fields(app: &mut App, guid: u64, pairs: &[(u16, u32)]) {
+    let entity = app.world().resource::<crate::net::GuidIndex>().0[&guid];
+    let mut store = app.world_mut().get_mut::<ObjectStore>(entity).unwrap();
+    store
+        .0
+        .merge(benilla_protocol::ObjectFields::from_pairs(pairs));
+}
+
+/// Quest `id`, titled "Quest <id>", its first objectives the `(creature or GameObject, count)` pairs.
+fn a_quest(id: u32, objectives: &[(u32, u32)]) -> benilla_protocol::messages::QuestTemplate {
+    let mut t = benilla_protocol::messages::QuestTemplate {
+        quest_id: id,
+        title: format!("Quest {id}"),
+        ..Default::default()
+    };
+    for (row, &(target, count)) in t.objectives.iter_mut().zip(objectives) {
+        (row.creature_or_go, row.required_count) = (target, count);
+    }
+    t
+}
+
+/// Item `id`'s record lands as `name`, and the callbacks waiting on it run.
+fn item_lands(app: &mut App, id: u32, name: &str) {
+    app.world_mut()
+        .resource_mut::<Items>()
+        .insert_template(id, Some(crate::items::test_template(name)));
+    let waits = app
+        .world_mut()
+        .non_send_resource_mut::<crate::items::RecordWaits>()
+        .take(id);
+    crate::ui_script::live::with_live_world(app.world_mut(), |s| {
+        for wait in waits {
+            if let crate::items::RecordWait::Ui(wait) = wait {
+                s.item_record_callback(id, true, wait);
+            }
+        }
+    });
+}
+
+/// The plate's lines past its name.
+fn quest_lines(app: &App) -> Vec<String> {
+    let script = app.world().non_send_resource::<UiScript>();
+    let count = script.eval::<i64>("return GameTooltip:NumLines()").unwrap();
+    (2..=count)
+        .map(|i| {
+            let line = format!("return GameTooltipTextLeft{i}:GetText()");
+            script.eval(&line).unwrap()
+        })
+        .collect()
+}
+
+fn hover_chest(app: &mut App, chest: Entity) {
+    let object = HoveredObject {
+        target: Some(chest),
+        guid: Some(CHEST),
+        distance: 5.0,
+    };
+    hover(app, Hovered::default(), object);
+}
+
+/// A creature's quest lines (`0x621f30`-`0x622203`): its entry, its kill credit, then per quest item
+/// the required row and the drop rows; one title a quest however many hits, a finished objective
+/// still listed, a quest with no hit left out, an item past an empty one never looked up.
+#[test]
+fn a_hovered_creature_lists_every_quest_it_counts_for() {
+    let mut kills = a_quest(1, &[(0, 0), (69, 8), (70, 5)]);
+    kills.objectives[2].text = "Beasts culled".into();
+    let mut other = a_quest(2, &[(71, 1)]);
+    other.required_items[0] = (502, 1);
+    let mut items = a_quest(3, &[]);
+    items.required_items[4] = (500, 6);
+    items.objectives[3].item_drop = 501;
+    let (mut app, wolf, _) = quest_app(vec![
+        (kills, [0, 8, 2, 0]),
+        (other, [0; 4]),
+        (items, [0; 4]),
+    ]);
+    item_lands(&mut app, 500, "Pelt");
+    item_lands(&mut app, 501, "Fang");
+    hover_unit(&mut app, wolf, WOLF);
+    assert_eq!(
+        quest_lines(&app),
+        [
+            "Quest 1",
+            " - Wolf slain: 8/8",
+            " - Beasts culled: 2/5",
+            "Quest 3",
+            " - Pelt needed: 0/6",
+            " - Fang",
+        ]
+    );
+}
+
+/// The quest's own starting item is a hit only when more than one is asked for
+/// (`0x5e2716`-`0x5e271f`).
+#[test]
+fn a_lone_starting_item_is_no_required_item() {
+    let quest = |id, count| {
+        let mut t = a_quest(id, &[]);
+        t.src_item_id = 500;
+        t.required_items[0] = (500, count);
+        t
+    };
+    let (mut app, wolf, _) = quest_app(vec![(quest(1, 1), [0; 4]), (quest(2, 2), [0; 4])]);
+    item_lands(&mut app, 500, "Pelt");
+    hover_unit(&mut app, wolf, WOLF);
+    assert_eq!(quest_lines(&app), ["Quest 2", " - Pelt needed: 0/2"]);
+}
+
+/// The drop items leave with the quest's completion (`0x62211f`), its other hits stay.
+#[test]
+fn a_drop_item_hides_once_the_quest_is_complete() {
+    let quest = |id| {
+        let mut t = a_quest(id, &[(69, 1)]);
+        t.objectives[0].item_drop = 501;
+        t
+    };
+    let (mut app, wolf, _) = quest_app(vec![(quest(1), [0; 4]), (quest(2), [1, 0, 0, 0])]);
+    item_lands(&mut app, 501, "Fang");
+    hover_unit(&mut app, wolf, WOLF);
+    let kills = [" - Wolf slain: 0/1", " - Wolf slain: 1/1"];
+    assert_eq!(
+        quest_lines(&app),
+        ["Quest 1", kills[0], " - Fang", "Quest 2", kills[1]]
+    );
+}
+
+/// A player's summon lists no quest, a creature's does (`0x621e88`-`0x621eac`).
+#[test]
+fn a_players_summon_lists_no_quest() {
+    use benilla_protocol::messages::field::FIELD_UNIT_SUMMONEDBY;
+    let (mut app, wolf, chest) = quest_app(vec![(a_quest(1, &[(69, 1)]), [0; 4])]);
+    for (by, lines) in [(ME, 0), (BOAR, 2)] {
+        let summoner = [
+            (FIELD_UNIT_SUMMONEDBY, by as u32),
+            (FIELD_UNIT_SUMMONEDBY + 1, (by >> 32) as u32),
+        ];
+        merge_fields(&mut app, WOLF, &summoner);
+        hover_chest(&mut app, chest);
+        hover_unit(&mut app, wolf, WOLF);
+        assert_eq!(quest_lines(&app).len(), lines, "summoned by {by:#x}");
+    }
+}
+
+/// A GameObject's quest lines (`0x626aa5`-`0x626d4a`): its entry under the high bit, so a creature
+/// row of the same number is no hit, and its template's quest items; none with
+/// `showQuestTrackingTooltips` 0 at the next hover.
+#[test]
+fn a_hovered_gameobject_lists_every_quest_it_counts_for() {
+    let mut items = a_quest(3, &[]);
+    items.required_items[0] = (600, 1);
+    let (mut app, wolf, chest) = quest_app(vec![
+        (a_quest(1, &[(0x8000_0008, 2)]), [2, 0, 0, 0]),
+        (a_quest(2, &[(8, 1)]), [0; 4]),
+        (items, [0; 4]),
+    ]);
+    item_lands(&mut app, 600, "Egg");
+    hover_chest(&mut app, chest);
+    assert_eq!(
+        quest_lines(&app),
+        ["Quest 1", " - Chest: 2/2", "Quest 3", " - Egg needed: 0/1"]
+    );
+    eval(&mut app, r#"SetCVar("showQuestTrackingTooltips", 0)"#);
+    hover_unit(&mut app, wolf, WOLF);
+    hover_chest(&mut app, chest);
+    assert!(quest_lines(&app).is_empty());
+}
+
+/// A record the lines missed builds the held plate again when it lands, a unit's (`0x61ddd0`) and a
+/// GameObject's (`0x61dce0`), with no new anchor; a counter moving alone rebuilds nothing.
+#[test]
+fn a_late_item_record_rebuilds_the_held_plate_in_place() {
+    use benilla_protocol::messages::field::FIELD_PLAYER_QUEST_LOG_1_1;
+    let mut t = a_quest(1, &[(69, 3)]);
+    t.required_items[0] = (500, 6);
+    t.required_items[1] = (600, 1);
+    let (mut app, wolf, chest) = quest_app(vec![(t, [0; 4])]);
+    hover_unit(&mut app, wolf, WOLF);
+    merge_fields(&mut app, ME, &[(FIELD_PLAYER_QUEST_LOG_1_1 + 2, 2)]);
+    hover_unit(&mut app, wolf, WOLF);
+    let (none, two) = (" - Wolf slain: 0/3", " - Wolf slain: 2/3");
+    assert_eq!(quest_lines(&app), ["Quest 1", none, " - ... needed: 0/6"]);
+    item_lands(&mut app, 500, "Pelt");
+    assert_eq!(quest_lines(&app), ["Quest 1", two, " - Pelt needed: 0/6"]);
+    hover_chest(&mut app, chest);
+    assert_eq!(quest_lines(&app), ["Quest 1", " - ... needed: 0/1"]);
+    let anchored = eval(&mut app, "return anchored");
+    item_lands(&mut app, 600, "Egg");
+    hover_chest(&mut app, chest);
+    assert_eq!(quest_lines(&app), ["Quest 1", " - Egg needed: 0/1"]);
+    assert_eq!(eval(&mut app, "return anchored"), anchored);
 }

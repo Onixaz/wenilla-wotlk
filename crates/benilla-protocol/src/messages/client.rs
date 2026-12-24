@@ -75,13 +75,15 @@ pub fn char_create(req: &CharCreateReq) -> Vec<u8> {
 }
 
 /// `CMSG_MESSAGECHAT` body: `u32` type and language, the target or channel name for whisper and
-/// channel only (`None` otherwise), then the message (vmangos `Server/Packets/Chat.cpp:3-12`).
+/// channel only (`None` otherwise), then the message's bytes as the client cut them, which need not
+/// end on a UTF-8 boundary (vmangos `Server/Packets/Chat.cpp:3-12`).
 pub fn messagechat_kind(
     chat_type: u32,
     language: u32,
     target: Option<&str>,
-    message: &str,
+    message: impl AsRef<[u8]>,
 ) -> Vec<u8> {
+    let message = message.as_ref();
     let mut body = Vec::with_capacity(message.len() + target.map_or(0, str::len) + 10);
     body.extend_from_slice(&chat_type.to_le_bytes());
     body.extend_from_slice(&language.to_le_bytes());
@@ -89,7 +91,7 @@ pub fn messagechat_kind(
         body.extend_from_slice(target.as_bytes());
         body.push(0);
     }
-    body.extend_from_slice(message.as_bytes());
+    body.extend_from_slice(message);
     body.push(0);
     body
 }
@@ -238,6 +240,11 @@ pub fn query_time() -> Vec<u8> {
     Vec::new()
 }
 
+/// `CMSG_ZONEUPDATE` body (`0x78ee64`-`0x78ee68`): the zone id as one `u32`.
+pub fn zone_update(zone_id: u32) -> Vec<u8> {
+    zone_id.to_le_bytes().to_vec()
+}
+
 /// `MSG_RANDOM_ROLL` request body (`Server/Packets/Group.cpp:39-43`); the server silently drops
 /// one outside `minimum <= maximum <= 10000`.
 pub fn random_roll(min: u32, max: u32) -> Vec<u8> {
@@ -256,6 +263,16 @@ pub fn text_emote(text_id: u32, file_index: i32, target: u64) -> Vec<u8> {
     b.extend_from_slice(&file_index.to_le_bytes());
     b.extend_from_slice(&target.to_le_bytes());
     b
+}
+
+/// `CMSG_CHAT_IGNORED` body (`0x500180`): the sender's `u64` guid (`0x5001d0`), then a `u8`
+/// (`0x5001dc`): 0 for an ignored sender's whisper (`0x50c186`), 1 for one the commentator gate
+/// refuses (`0x50c134`).
+pub fn chat_ignored(guid: u64, reason: u8) -> Vec<u8> {
+    let mut body = Vec::with_capacity(9);
+    body.extend_from_slice(&guid.to_le_bytes());
+    body.push(reason);
+    body
 }
 
 pub fn full_guid(guid: u64) -> Vec<u8> {
@@ -318,7 +335,7 @@ pub fn move_spline_done(mover: u64, info: &MovementInfo, spline_id: u32) -> Vec<
 }
 
 /// `MSG_MOVE_TELEPORT_ACK` body: the mover's packed guid, the counter, the client time
-/// (`HandleMoveTeleportAck`).
+/// (`HandleMoveTeleportAck`); the reference's status is the time alone (`0x7164b0`).
 pub fn teleport_ack(guid: u64, counter: u32, time_ms: u32) -> Vec<u8> {
     let mut body = packed(guid);
     body.extend_from_slice(&counter.to_le_bytes());
@@ -376,13 +393,14 @@ pub fn knock_back_ack(guid: u64, counter: u32, info: &MovementInfo) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::messages::move_flags as mf;
     use crate::wire::Vector3d;
 
     /// AzerothCore `HandleMoveSplineDoneOpcode` reads the packed guid, the info, then the id.
     #[test]
     fn move_spline_done_body_golden() {
         let info = MovementInfo {
-            flags: 0, // no conditional MovementInfo tails
+            flags: mf::NONE, // no conditional MovementInfo tails
             timestamp: 0x1122_3344,
             position: Vector3d {
                 x: 1.0,
@@ -395,6 +413,7 @@ mod tests {
             fall_time: 0x5566_7788,
             jump: None,
             flags2: 0,
+            spline_elevation: 0.0,
         };
         let body = move_spline_done(0x3e9, &info, 0xAABB_CCDD);
         #[rustfmt::skip]
@@ -413,11 +432,20 @@ mod tests {
         assert_eq!(body, want, "CMSG_MOVE_SPLINE_DONE body");
     }
 
+    /// `CMSG_ZONEUPDATE` (`0x78ee30`): opcode `0x1f4` (`0x78ee3d`) and one `u32` zone id
+    /// (`0x78ee64`-`0x78ee68`).
+    #[test]
+    fn zone_update_body_is_one_u32_zone_id() {
+        assert_eq!(crate::messages::opcode::CMSG_ZONEUPDATE, 0x01F4);
+        assert_eq!(zone_update(12), 12u32.to_le_bytes());
+        assert_eq!(zone_update(1519), 1519u32.to_le_bytes());
+    }
+
     /// An ack's guid comes once, before its counter: the info that follows carries none.
     #[test]
     fn an_ack_packs_its_guid_once_before_the_counter() {
         let info = MovementInfo {
-            flags: 0,
+            flags: mf::NONE,
             timestamp: 0,
             position: Vector3d {
                 x: 0.0,
@@ -430,6 +458,7 @@ mod tests {
             fall_time: 0,
             jump: None,
             flags2: 0,
+            spline_elevation: 0.0,
         };
         let ack = move_flag_ack(0x3e9, 7, &info, Some(true));
         assert_eq!(&ack[..7], &[0x03, 0xE9, 0x03, 7, 0, 0, 0]);

@@ -13,10 +13,12 @@ mod art_extent;
 mod bounds;
 mod collision;
 mod key_anim;
+mod light_anim;
 mod m2_batches;
 mod m2_combiner;
 mod mat_anim;
 mod records;
+mod sky_rig;
 mod tex_anim;
 mod types;
 mod wmo;
@@ -25,11 +27,13 @@ pub use anim_summary::*;
 pub use art_extent::*;
 pub use bounds::*;
 pub use collision::*;
-pub(crate) use key_anim::{bake_track, SeqSlot};
+pub(crate) use key_anim::{bake_track, Lerp, SeqSlot};
 pub use key_anim::{KeyAnim, SeqLoops};
+pub use light_anim::{parse_m2_light_anims, LightAnim, LightSample};
 pub use m2_batches::*;
 pub use mat_anim::{AlphaAnim, AlphaSeq, RgbAnim, ScalarAnim};
 pub use records::*;
+pub use sky_rig::{skin_point, sky_band_time, sync_sky_anim, BoneMatrix, SkyRig, SkySync};
 pub use tex_anim::{rotation_2x2, uv_transform, UvAnim, UvRotAnim};
 pub use types::*;
 pub use wmo::*;
@@ -129,8 +133,11 @@ fn remap_submesh(
             section: None,
             combiner: None,
             uvs2: Vec::new(),
+            layer_blend: Vec::new(),
             sort: None,
             hit_test: false,
+            hit_skip: false,
+            always_transparent: false,
         },
         globals,
     )

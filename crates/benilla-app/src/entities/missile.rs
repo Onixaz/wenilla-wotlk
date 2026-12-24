@@ -4,7 +4,9 @@
 //!
 //! Launch is release-keyed: a GO whose cast kit plays a body animation parks its projectiles on the
 //! caster ([`PendingMissiles`]) until the animation's `$CSL`/`$CSR`/`$CST` (casting hand) or `$BWR`
-//! (ranged) event drains them from its live position. A GO with no cast-kit animation launches at
+//! (ranged) event latches where it fired, or `$BWR` its bow's HandArrow or rifle's Bullet
+//! attachment ([`ReleaseLatches`]), and the caster's next display update launches them from there
+//! (`0x734390`). A GO with no cast-kit animation launches at
 //! once, and a queue whose event never fires launches when the one-shot ends, both from the `$CSL`
 //! → `$CSR` → `$CST` → base cascade.
 //!
@@ -57,8 +59,7 @@
 //! A miss ends by its outcome ([`disposition`]): it flies past and fades, sticks in the shield,
 //! bursts, glances off at half speed or flies back at the caster.
 //!
-//! Not built: `$BWR` launches from its event marker, where the reference first tries the ranged
-//! weapon's HandArrow/Bullet attachment (`0x23`/`0x24`); homing aims at the attachment point, not
+//! Not built: homing aims at the attachment point, not
 //! the ray-sphere intercept, the same body point in practice; and a ground aim on a moving
 //! transport stays where it was, as the GO's dest is read in world space.
 
@@ -213,7 +214,7 @@ pub(super) struct Missile {
     off_path: bool,
     /// The copy's index among a motion's copies; only copy 0 floats a miss word (`0x703017`).
     index: u32,
-    /// The unit wearing the targeting kit, reaped when the flight ends (`0x6ff410`).
+    /// The unit owning the targeting kit, reaped when the flight ends (`0x6ff410`).
     targeting: Option<Targeting>,
     /// A motion script's last offset, turn and scale for the model (`0x700550`, `0x6feb20`).
     pose: Option<MotionPose>,
@@ -330,6 +331,8 @@ pub(super) struct StuckMissile {
 struct Targeting {
     unit: Entity,
     fade: u32,
+    /// The kit cleared at the flight's end (`0x744bd0`, type 7).
+    kit: u32,
 }
 
 /// A flight's fade stamp: the fire time in ms its targeting kit is played and cleared by.
@@ -338,12 +341,24 @@ fn fade_stamp(now: f32) -> u32 {
 }
 
 /// Clear a targeting kit off its unit by spell and fade stamp: its models alone carry the stamp,
-/// so its beams and anim rate stay (`0x6ff410`, `0x744cc8`).
-fn reap_targeting(t: Targeting, spell_id: u32, kit_fx: &mut MessageWriter<SpellKitFx>) {
+/// so its beams and anim rate stay (`0x6ff410`, `0x744cc8`), as does an anim-kit effect whose own
+/// fade stamp differs.
+fn reap_targeting(
+    t: Targeting,
+    spell_id: u32,
+    kit_fx: &mut MessageWriter<SpellKitFx>,
+    kit_clears: &mut MessageWriter<crate::creature_anim::KitEffectClear>,
+) {
     kit_fx.write(SpellKitFx::Reap {
         entity: t.unit,
         spell_id,
         class: FxClass::Targeting(t.fade),
+    });
+    kit_clears.write(crate::creature_anim::KitEffectClear {
+        entity: t.unit,
+        kit_id: t.kit,
+        spell_id: Some(spell_id),
+        fade: Some(t.fade),
     });
 }
 
@@ -404,16 +419,35 @@ fn attach_world_pos_offset(
     tags: impl IntoIterator<Item = u16>,
     offset: Vec3,
     units: &AttachPosQuery,
-    joints: &Query<&GlobalTransform>,
+    joints: &impl Frames,
 ) -> Option<Vec3> {
     let (base, bones, pose) = units.get(unit).ok()?;
+    let base = joints.frame(unit).unwrap_or(*base);
     let point = bones.zip(pose).and_then(|(b, p)| {
         let (bone, at) = tags
             .into_iter()
             .find_map(|tag| b.points.get(&tag).copied())?;
-        p.posed_point(joints.get(p.joints_root).ok()?, bone, at + offset)
+        p.posed_point(&joints.frame(p.joints_root)?, bone, at + offset)
     });
     Some(point.unwrap_or_else(|| base.translation() + base.rotation() * offset))
+}
+
+/// Where a position helper reads an entity's world frame: the propagated transforms, or, for a
+/// key handler ahead of the pass, this frame's ([`crate::pass_now::PlacedNow`]).
+trait Frames {
+    fn frame(&self, entity: Entity) -> Option<GlobalTransform>;
+}
+
+impl Frames for Query<'_, '_, &GlobalTransform> {
+    fn frame(&self, entity: Entity) -> Option<GlobalTransform> {
+        self.get(entity).ok().copied()
+    }
+}
+
+impl Frames for crate::pass_now::PlacedNow<'_, '_> {
+    fn frame(&self, entity: Entity) -> Option<GlobalTransform> {
+        self.global(entity)
+    }
 }
 
 /// This frame's aim; `hug` sets a unit aim's height over the target's feet (`0x6ff7e8`).
@@ -490,15 +524,16 @@ fn launch_world_pos(
     caster: Entity,
     fired: Option<[u8; 4]>,
     units: &AttachPosQuery,
-    joints: &Query<&GlobalTransform>,
+    joints: &impl Frames,
 ) -> Option<Vec3> {
     let (base, bones, pose) = units.get(caster).ok()?;
+    let base = joints.frame(caster).unwrap_or(*base);
     let point = bones.zip(pose).and_then(|(b, p)| {
         let (bone, offset) = fired
             .into_iter()
             .chain(MARKER_CASCADE)
             .find_map(|ident| b.markers.get(&ident).copied())?;
-        p.posed_point(joints.get(p.joints_root).ok()?, bone, offset)
+        p.posed_point(&joints.frame(p.joints_root)?, bone, offset)
     });
     Some(point.unwrap_or_else(|| base.translation()))
 }
@@ -530,12 +565,16 @@ struct QueuedGo {
 }
 
 /// Every caster's queue of projectiles awaiting release, the reference's unit `+0xac` list of
-/// missile nodes, filled by the spawner and drained by the release event; a caster that streams
-/// out drops its queue. It is also a gate: the `$BWR` handler tests the list head and only when a
-/// projectile waits re-animates the ranged prop, looks up the attachment and launches, so a shot's
-/// flex and launch are one act.
+/// missile nodes, filled by the spawner and drained in the unit's display update; a caster that
+/// streams out drops its queue. It is also a gate: every release key's handler tests the list head
+/// and only when a projectile waits latches its release, and `$BWR` re-animates the ranged prop.
 #[derive(Resource, Default)]
 pub(crate) struct PendingMissiles(EntityHashMap<Vec<QueuedGo>>);
+
+/// Each caster's latched release key position, the unit's `[+0xaf0]` under `[+0xa30] & 0x80000000`
+/// (`0x715a50`): set in the key's handler, launched and cleared in the next display update.
+#[derive(Resource, Default)]
+pub(crate) struct ReleaseLatches(EntityHashMap<Vec3>);
 
 impl PendingMissiles {
     /// Whether a projectile waits on `caster` for its release keyframe, the reference's list-head
@@ -721,7 +760,7 @@ pub(super) struct ArrivalOut<'w, 's> {
     defenses: MessageWriter<'w, DefenseAnim>,
     words: MessageWriter<'w, MissileMiss>,
     /// The targeting kit's play, armed at launch and cleared at the flight's end.
-    kit: crate::creature_anim::UnitKitLanes<'w>,
+    kit: crate::creature_anim::UnitKitLanes<'w, 's>,
     bursts: MessageWriter<'w, super::dest_fx::GroundBurst>,
     visuals: Option<Res<'w, SpellVisuals>>,
     clips: Query<'w, 's, &'static benilla_assets::ModelAnimations>,
@@ -974,7 +1013,7 @@ fn hop(
         return Hop::Stranded;
     };
     if let Some(t) = m.targeting.take() {
-        reap_targeting(t, m.spell_id, &mut out.kit.fx);
+        reap_targeting(t, m.spell_id, &mut out.kit.fx, &mut out.kit.kit_clears);
     }
     let from = m.impact;
     m.aim = aim;
@@ -1190,7 +1229,7 @@ fn reflect_back(
     let distance = from.distance(at);
     let speed = disposition::relaunch_speed(m.speed, distance, now - m.cast_at);
     if let Some(t) = m.targeting.take() {
-        reap_targeting(t, m.spell_id, &mut out.kit.fx);
+        reap_targeting(t, m.spell_id, &mut out.kit.fx, &mut out.kit.kit_clears);
     }
     m.aim = aim;
     m.kind = kind;
@@ -1231,6 +1270,7 @@ fn carry_stuck_missiles(
     joints: &Query<&GlobalTransform>,
     commands: &mut Commands,
     kit_fx: &mut MessageWriter<SpellKitFx>,
+    kit_clears: &mut MessageWriter<crate::creature_anim::KitEffectClear>,
 ) {
     for (entity, s, mut transform) in stuck {
         let anchor = attach_world_pos_offset(s.target, [s.tag], Vec3::ZERO, units, joints);
@@ -1239,7 +1279,7 @@ fn carry_stuck_missiles(
             .zip(units.get(s.target).ok());
         let Some((anchor, (base, ..))) = held else {
             if let Some(t) = s.targeting {
-                reap_targeting(t, s.spell_id, kit_fx);
+                reap_targeting(t, s.spell_id, kit_fx, kit_clears);
             }
             commands.entity(entity).despawn();
             continue;
@@ -1256,13 +1296,14 @@ fn end_flight(
     commands: &mut Commands,
     sounds: &mut MessageWriter<MissileSound>,
     kit_fx: &mut MessageWriter<SpellKitFx>,
+    kit_clears: &mut MessageWriter<crate::creature_anim::KitEffectClear>,
 ) {
     sounds.write(MissileSound::Stop { entity });
     for &point in &missile.targeting_points {
         commands.entity(point).despawn();
     }
     if let Some(t) = missile.targeting {
-        reap_targeting(t, missile.spell_id, kit_fx);
+        reap_targeting(t, missile.spell_id, kit_fx, kit_clears);
     }
     commands.entity(entity).despawn();
 }
@@ -1305,28 +1346,36 @@ fn arm_targeting_kit(
     }
     out.kit
         .play_targeting_kit(target, caster, spell_id, kit, fade, &visuals.0);
-    Some(Targeting { unit: target, fade })
+    Some(Targeting {
+        unit: target,
+        fade,
+        kit: kit_id,
+    })
 }
 
 /// Hold column 22's kit at a flight's ground aim, on copy 0 alone (`0x702941`): its point models and
 /// its sound there, the area subset of a kit played at a point (`0x74547b`).
 fn arm_point_targeting_kit(
-    caster: Entity,
+    targeting: Targeting,
     spell_id: u32,
     (at, deck): (Vec3, Option<(Entity, Vec3)>),
-    kit_id: u32,
     commands: &mut Commands,
     out: &mut ArrivalOut,
-) -> Vec<Entity> {
+) -> (Option<Targeting>, Vec<Entity>) {
+    let Targeting {
+        unit: caster,
+        fade,
+        kit: kit_id,
+    } = targeting;
     let Some(visuals) = out.visuals.as_deref() else {
-        return Vec::new();
+        return Default::default();
     };
     let Some(kit) = visuals.0.kit(kit_id) else {
-        return Vec::new();
+        return Default::default();
     };
     // Only a unit caster plays it (`0x7028e3`).
     if !out.kinds.get(caster).is_ok_and(|n| is_unit_kind(n.kind)) {
-        return Vec::new();
+        return Default::default();
     }
     // The play is the caster's, so a beam spell's flag-0x1 kit waits for the beam to reach it with
     // its point (`0x72af60`).
@@ -1341,13 +1390,19 @@ fn arm_point_targeting_kit(
                 Some((at, deck)),
                 now,
             );
-            return Vec::new();
+            return Default::default();
         }
     }
     if let Some(kit_sound) = kit.sound {
-        out.kit
-            .sounds
-            .write(SpellKitSound::PlayAt { pos: at, kit_sound });
+        out.kit.sounds.write(SpellKitSound::PlayAt {
+            pos: at,
+            kit_sound,
+            hold: Some((
+                caster,
+                spell_id,
+                crate::creature_anim::LoopHold::Targeting(fade),
+            )),
+        });
     }
     // A point on a transport rides it through the caster (`0x702941`).
     let ride = deck.map(|(deck, local)| crate::transport::DeckRide {
@@ -1355,11 +1410,12 @@ fn arm_point_targeting_kit(
         local,
         source: caster,
     });
-    crate::creature_anim::area_kit_models(&visuals.0, kit)
+    let points = crate::creature_anim::area_kit_models(&visuals.0, kit)
         .map(|(path, attach, scale)| {
             super::dest_fx::spawn_held_point_fx(commands, path, at, ride, attach, scale)
         })
-        .collect()
+        .collect();
+    (kit.sound.map(|_| targeting), points)
 }
 
 /// Launch one queued GO from `launch`, per target and per motion copy (`0x7336b3`); `held`, the
@@ -1537,13 +1593,18 @@ fn launch_go(
             }
             _ => None,
         };
-        let mut targeting_points = match aim_at {
+        let (mut point_sound, mut targeting_points) = match aim_at {
             Aim::Ground(at) if shape.targeting_kit != 0 && arrive_in > 0.0 => {
                 let (caster, spell_id) = (go.spawn.caster, go.spawn.spell_id);
                 let at = (at, aim_deck);
-                arm_point_targeting_kit(caster, spell_id, at, shape.targeting_kit, commands, out)
+                let owner = Targeting {
+                    unit: caster,
+                    fade: fade_stamp(now),
+                    kit: shape.targeting_kit,
+                };
+                arm_point_targeting_kit(owner, spell_id, at, commands, out)
             }
-            _ => Vec::new(),
+            _ => Default::default(),
         };
         let reflect_outcome = match aim_at {
             Aim::Unit { target, .. } => go
@@ -1607,7 +1668,7 @@ fn launch_go(
                     .then(|| FaceMotion::new(launch, aim)),
                 off_path: false,
                 index,
-                targeting,
+                targeting: targeting.or(point_sound.take()),
                 pose: None,
                 kind,
                 reflect_outcome,
@@ -1742,6 +1803,9 @@ pub(super) struct MissileEdges<'w, 's> {
     spawns: MessageReader<'w, 's, MissileSpawn>,
     releases: MessageReader<'w, 's, MissileRelease>,
     precast: PrecastHolds<'w, 's>,
+    /// The effect-list clears, which delete a unit's own missiles first.
+    list_clears: MessageReader<'w, 's, crate::creature_anim::UnitEffectClear>,
+    stuck: Query<'w, 's, (Entity, &'static StuckMissile)>,
 }
 
 /// The parts of [`spawn_missiles`] that launch a caster's queue.
@@ -1793,13 +1857,12 @@ impl Launcher<'_, '_, '_, '_> {
 }
 
 /// Takes the router's [`MissileSpawn`]s and [`MissileRelease`]s in wire order and runs the pending
-/// queue (module docs): park, drain on the release keyframe or a release, or launch at once, and
-/// flush a queue whose keyframe never comes.
+/// queue's wire half (module docs): park, drain on a release, or launch at once.
+#[allow(clippy::too_many_arguments)] // one Bevy system's full input set
 pub(super) fn spawn_missiles(
     mut commands: Commands,
     time: Res<Time>,
     mut edges: MissileEdges,
-    mut anim_events: MessageReader<AnimSoundEvent>,
     mut pending: ResMut<PendingMissiles>,
     fx: Option<ResMut<SpellFx>>,
     displays: Option<Res<ItemDisplays>>,
@@ -1807,13 +1870,6 @@ pub(super) fn spawn_missiles(
     units: AttachPosQuery,
     joints: Query<&GlobalTransform>,
     weapons: HeldWeapons,
-    casters: Query<(
-        &AnimDriver,
-        &AnimationPlayer,
-        &AnimationTransitions,
-        &benilla_assets::ModelAnimations,
-    )>,
-    anim_data: Option<Res<AnimData>>,
     mut sounds: MessageWriter<MissileSound>,
     mut out: ArrivalOut,
     mut play_seq: ResMut<crate::creature_anim::PlaySeq>,
@@ -1831,7 +1887,20 @@ pub(super) fn spawn_missiles(
         spawns,
         releases,
         precast,
+        list_clears,
+        stuck,
     } = &mut edges;
+    // A death or disable deletes the unit's queue awaiting release and the missiles lodged in it,
+    // whatever their spell (`0x729336`, `0x729350`, `0x735596`).
+    for c in list_clears.read() {
+        pending.0.remove(&c.entity);
+        for (entity, s) in stuck.iter().filter(|(_, s)| s.target == c.entity) {
+            if let Some(t) = s.targeting {
+                reap_targeting(t, s.spell_id, &mut out.kit.fx, &mut out.kit.kit_clears);
+            }
+            commands.entity(entity).despawn();
+        }
+    }
     let mut wire: Vec<(u64, Result<&MissileSpawn, MissileRelease>)> = spawns
         .read()
         .map(|sp| (sp.seq, Ok(sp)))
@@ -1971,19 +2040,129 @@ pub(super) fn spawn_missiles(
             );
         }
     }
-    // A release ident fired on a caster launches its whole queue from the event's own position.
+}
+
+/// A release key's handler latches its caster's release point (`0x715a50`) only while a projectile
+/// waits: `$CSL`/`$CSR`/`$CST` test the list head at `0x732df1` and latch where they fired
+/// (`0x732e00`); `$BWR` tests it at `0x732e4f` and latches the bow or rifle attachment its torso
+/// anim names, else where it fired ([`crate::ranged_flex::ranged_release`], `0x732f49`). Nothing
+/// launches here; the caster's next display update does ([`release_missiles`]).
+#[allow(clippy::too_many_arguments)] // one Bevy system's full input set
+pub(super) fn latch_release_keys(
+    mut anim_events: MessageReader<AnimSoundEvent>,
+    pending: Res<PendingMissiles>,
+    mut latches: ResMut<ReleaseLatches>,
+    units: AttachPosQuery,
+    // The key walk runs ahead of the propagation: this frame's world matrices (`0x7197d0`).
+    joints: crate::pass_now::PlacedNow,
+    torsos: crate::ranged_flex::TorsoQuery,
+    anim_data: Option<Res<AnimData>>,
+    frame: Res<bevy::diagnostic::FrameCount>,
+) {
     for ev in anim_events.read() {
         if !RELEASE_IDENTS.contains(&ev.ident) {
             continue;
         }
-        let Some(gos) = pending.0.remove(&ev.entity) else {
+        if !pending.releasing(ev.entity) {
+            continue;
+        }
+        let ranged = (ev.ident == *b"$BWR")
+            .then(|| {
+                let bones = units.get(ev.entity).ok().and_then(|(_, b, _)| b);
+                crate::ranged_flex::ranged_release(
+                    ev.entity,
+                    &torsos,
+                    anim_data.as_deref().map(|d| &d.0),
+                    bones,
+                )
+            })
+            .flatten();
+        let pos = match ranged {
+            Some((attachment, _)) => {
+                attach_world_pos_offset(ev.entity, [attachment], Vec3::ZERO, &units, &joints)
+            }
+            None => ev
+                .pos
+                .or_else(|| launch_world_pos(ev.entity, Some(ev.ident), &units, &joints)),
+        };
+        let Some(pos) = pos else {
             continue;
         };
-        let release = launch_world_pos(ev.entity, Some(ev.ident), &units, &joints);
+        latches.0.insert(ev.entity, pos);
+        if benilla_assets::trace::enabled_for("fx") {
+            benilla_assets::trace::line(
+                "fx",
+                &format!(
+                    "missile latch frame={} unit={} key={} queued={} at=[{:.2},{:.2},{:.2}]",
+                    frame.0,
+                    ev.entity,
+                    String::from_utf8_lossy(&ev.ident),
+                    pending.releasing(ev.entity),
+                    pos.x,
+                    pos.y,
+                    pos.z
+                ),
+            );
+        }
+    }
+}
+
+/// The queue's half of a unit's display update (`0x734390`, from the objects pass `0x4d4b30` at
+/// `0x4faa74`): a latched release key launches the queue from the latched position (`0x7343f7`),
+/// an old queue launches from the fire position (`0x734400`..`0x734428`), as does one no special
+/// idle holds (`0x73443a`, `0x73445d`); then every latch clears (`0x734466`). Here the hold is the
+/// caster's one-shot as well as its special idle (#1851).
+#[allow(clippy::too_many_arguments)] // one Bevy system's full input set
+pub(super) fn release_missiles(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut latches: ResMut<ReleaseLatches>,
+    mut pending: ResMut<PendingMissiles>,
+    mut precast: PrecastHolds,
+    units: AttachPosQuery,
+    joints: Query<&GlobalTransform>,
+    weapons: HeldWeapons,
+    casters: Query<(
+        &AnimDriver,
+        &AnimationPlayer,
+        &AnimationTransitions,
+        &benilla_assets::ModelAnimations,
+    )>,
+    anim_data: Option<Res<AnimData>>,
+    mut sounds: MessageWriter<MissileSound>,
+    mut out: ArrivalOut,
+    mut play_seq: ResMut<crate::creature_anim::PlaySeq>,
+    frame: Res<bevy::diagnostic::FrameCount>,
+) {
+    let launcher = Launcher {
+        now: time.elapsed_secs(),
+        units: &units,
+        joints: &joints,
+        weapons: &weapons,
+    };
+    let precast = &mut precast;
+    // A latched release key launches its caster's whole queue from where the key fired.
+    for (caster, release) in latches.0.drain() {
+        let Some(gos) = pending.0.remove(&caster) else {
+            continue;
+        };
+        if benilla_assets::trace::enabled_for("fx") {
+            benilla_assets::trace::line(
+                "fx",
+                &format!(
+                    "missile launch frame={} unit={caster} latched gos={} at=[{:.2},{:.2},{:.2}]",
+                    frame.0,
+                    gos.len(),
+                    release.x,
+                    release.y,
+                    release.z
+                ),
+            );
+        }
         launcher.release(
-            ev.entity,
+            caster,
             &gos,
-            release,
+            Some(release),
             Some(PrecastDrop::Any),
             precast,
             &mut commands,
@@ -2172,6 +2351,8 @@ fn attach_item_glow(
             false,
             EffectHost {
                 parent: Some(missile),
+                slot: Some(slot as u16),
+                ..Default::default()
             },
             None,
             materials,
@@ -2363,6 +2544,7 @@ pub(super) fn move_missiles(
         &joints,
         &mut commands,
         &mut out.kit.fx,
+        &mut out.kit.kit_clears,
     );
     for (entity, mut missile, mut transform) in &mut missiles {
         // Re-place a transport's point each step; once the transport goes, the aim stays (`0x6ff320`).
@@ -2491,6 +2673,7 @@ pub(super) fn move_missiles(
                     &mut commands,
                     &mut sounds,
                     &mut out.kit.fx,
+                    &mut out.kit.kit_clears,
                 );
             }
             continue;
@@ -2574,6 +2757,7 @@ pub(super) fn move_missiles(
                 &mut commands,
                 &mut sounds,
                 &mut out.kit.fx,
+                &mut out.kit.kit_clears,
             );
         }
     }
@@ -2651,6 +2835,7 @@ fn on_pre_resurrect(
     mut commands: Commands,
     mut sounds: MessageWriter<MissileSound>,
     mut kit_fx: MessageWriter<SpellKitFx>,
+    mut kit_clears: MessageWriter<crate::creature_anim::KitEffectClear>,
 ) {
     let benilla_protocol::SessionEvent::PreResurrect { guid } = ev else {
         return;
@@ -2660,7 +2845,14 @@ fn on_pre_resurrect(
     };
     for (entity, missile) in &missiles {
         if matches!(missile.aim, Aim::Unit { target, .. } if target == unit) {
-            end_flight(entity, missile, &mut commands, &mut sounds, &mut kit_fx);
+            end_flight(
+                entity,
+                missile,
+                &mut commands,
+                &mut sounds,
+                &mut kit_fx,
+                &mut kit_clears,
+            );
         }
     }
 }
@@ -2768,8 +2960,11 @@ mod tests {
         app.init_resource::<Time>();
         app.init_resource::<super::super::spell_fx::SpellFx>();
         app.init_resource::<PendingMissiles>();
+        app.init_resource::<ReleaseLatches>();
+        app.init_resource::<bevy::diagnostic::FrameCount>();
         app.init_resource::<PlaySeq>();
         app.add_message::<MissileSpawn>()
+            .add_message::<crate::creature_anim::UnitEffectClear>()
             .add_message::<MissileRelease>()
             .add_message::<AnimSoundEvent>()
             .add_message::<MissileSound>()
@@ -2784,11 +2979,17 @@ mod tests {
             .add_message::<crate::creature_anim::SpellKitShake>()
             .add_message::<crate::weapon_trail::TrailArm>()
             .add_message::<crate::creature_anim::BaseAnimRecompute>()
+            .add_message::<crate::creature_anim::AnimKitEffectAdd>()
+            .add_message::<crate::creature_anim::KitEffectClear>()
             .add_message::<crate::creature_anim::SheathRequest>()
             .add_message::<crate::aura_visual::BodyProcPlay>()
             .add_message::<crate::aura_visual::AuraProc>()
             .add_message::<crate::entities::dest_fx::GroundBurst>();
-        app.add_systems(Update, spawn_missiles);
+        // The world update's queue and display update, then the render's key handlers.
+        app.add_systems(
+            Update,
+            (spawn_missiles, release_missiles, latch_release_keys).chain(),
+        );
         app
     }
 
@@ -2799,11 +3000,51 @@ mod tests {
         app.update();
     }
 
+    /// A death or disable deletes the unit's own missiles, whatever their spell: its queue awaiting
+    /// release and the missiles lodged in it; another unit's stay (`0x729336`, `0x729350`).
+    #[test]
+    fn a_list_clear_deletes_the_units_queued_and_lodged_missiles() {
+        use crate::creature_anim::{EffectListClear, UnitEffectClear};
+        for mode in [EffectListClear::Death, EffectListClear::Release] {
+            let mut app = app();
+            let (unit, other) = (caster(&mut app, Vec3::ZERO), caster(&mut app, Vec3::ZERO));
+            PendingMissiles::queue_a_shot(&mut app, unit);
+            PendingMissiles::queue_a_shot(&mut app, other);
+            let lodge = |app: &mut App, target| {
+                app.world_mut()
+                    .spawn(StuckMissile {
+                        target,
+                        tag: 0,
+                        local: Vec3::ZERO,
+                        turn: Quat::IDENTITY,
+                        until: 99.0,
+                        spell_id: 75,
+                        targeting: None,
+                    })
+                    .id()
+            };
+            let (in_unit, in_other) = (lodge(&mut app, unit), lodge(&mut app, other));
+            app.world_mut()
+                .write_message(UnitEffectClear { entity: unit, mode });
+            step(&mut app, 0.0);
+            let pending = app.world().resource::<PendingMissiles>();
+            assert!(!pending.releasing(unit), "{mode:?}: the queue goes");
+            assert!(pending.releasing(other), "{mode:?}: another's stays");
+            assert!(
+                app.world().get_entity(in_unit).is_err(),
+                "{mode:?}: lodged goes"
+            );
+            assert!(app.world().get_entity(in_other).is_ok());
+        }
+    }
+
     /// A caster whose `$CSL` marker, on bone 0 of its pose, sits at `hand`.
     fn caster(app: &mut App, hand: Vec3) -> Entity {
         let caster = app
             .world_mut()
             .spawn((
+                // The key walk reads the unit's place off its `Transform`, ahead of propagation.
+                Transform::default(),
                 GlobalTransform::default(),
                 BoneAttach {
                     points: HashMap::new(),
@@ -2979,6 +3220,8 @@ mod tests {
                     .insert(key.to_string(), super::super::empty_shell());
             }
             let caster = caster(&mut app, Vec3::ZERO);
+            *app.world_mut().get_mut::<Transform>(caster).unwrap() =
+                Transform::from_scale(Vec3::splat(1.5));
             *app.world_mut().get_mut::<GlobalTransform>(caster).unwrap() =
                 GlobalTransform::from(Transform::from_scale(Vec3::splat(1.5)));
             let mut world = app.world_mut().entity_mut(caster);
@@ -3031,16 +3274,137 @@ mod tests {
             pos: None,
         });
         step(&mut app, 0.05);
+        assert!(missiles(&mut app).is_empty(), "the key only latches");
+        step(&mut app, 0.05);
         let launched = missiles(&mut app);
         assert_eq!(launched.len(), 1);
         let (arrive_in, at) = launched[0];
         assert_eq!(at, hand, "launched from the fired marker's position");
-        // 24 units at speed 24 = 1.0 s, minus the 0.10 s spent queued (the two parked frames;
-        // the release frame's drain runs before its backstop aging).
+        // 24 units at speed 24 = 1.0 s, minus the 0.15 s spent queued (the two parked frames and
+        // the key's; the display update's latched launch runs before its aging, `0x7343f7`).
         assert!(
-            (arrive_in - 0.90).abs() < 1e-3,
-            "flight time {arrive_in} ≠ 1.0 − 0.10 queued"
+            (arrive_in - 0.85).abs() < 1e-3,
+            "flight time {arrive_in} ≠ 1.0 − 0.15 queued"
         );
+    }
+
+    /// A release key latches where it fired (`0x715a50` at `0x732e00`); the caster's next display
+    /// update launches from the latch (`0x7343f7` in `0x734390`), not from its pose by then.
+    #[test]
+    fn a_release_key_launches_in_the_next_display_update_from_where_it_fired() {
+        let mut app = app();
+        let caster = caster(&mut app, Vec3::new(0.0, 1.5, 0.0));
+        let target = app
+            .world_mut()
+            .spawn(GlobalTransform::from_xyz(24.0, 1.5, 0.0))
+            .id();
+        app.world_mut().write_message(go(caster, target, true));
+        step(&mut app, 0.016);
+        let fired = Vec3::new(0.3, 1.7, -0.2);
+        app.world_mut().write_message(AnimSoundEvent {
+            entity: caster,
+            ident: *b"$CSL",
+            data: 0,
+            anim_id: 0,
+            pos: Some(fired),
+        });
+        step(&mut app, 0.016);
+        assert!(
+            missiles(&mut app).is_empty(),
+            "nothing launches in the key's frame"
+        );
+        let moved = benilla_world::testing::test_rig_pose(caster, &[Vec3::new(5.0, 1.5, 0.0)]);
+        app.world_mut().entity_mut(caster).insert(moved);
+        step(&mut app, 0.016);
+        let launched = missiles(&mut app);
+        assert_eq!(launched.len(), 1, "the next display update launches");
+        assert_eq!(launched[0].1, fired, "from the latched key position");
+        assert!(app.world().resource::<ReleaseLatches>().0.is_empty());
+    }
+
+    /// No release key latches without a queue: `$CSL` tests the list head at `0x732df1`, `$BWR` at
+    /// `0x732e4f` (its `je 0x732f4e` skips the latch), so a queue made after either stays parked.
+    #[test]
+    fn no_release_key_latches_without_a_queue() {
+        let mut app = app();
+        let caster = caster(&mut app, Vec3::new(0.0, 1.5, 0.0));
+        let target = app
+            .world_mut()
+            .spawn(GlobalTransform::from_xyz(24.0, 1.5, 0.0))
+            .id();
+        for ident in [*b"$CSL", *b"$BWR"] {
+            app.world_mut().write_message(AnimSoundEvent {
+                entity: caster,
+                ident,
+                data: 0,
+                anim_id: 46,
+                pos: Some(Vec3::new(9.0, 9.0, 9.0)),
+            });
+            step(&mut app, 0.016);
+            assert!(
+                app.world().resource::<ReleaseLatches>().0.is_empty(),
+                "{} latched with no queue",
+                String::from_utf8_lossy(&ident)
+            );
+        }
+        app.world_mut().write_message(go(caster, target, true));
+        step(&mut app, 0.016);
+        step(&mut app, 0.016);
+        assert!(missiles(&mut app).is_empty(), "the queue waits for its key");
+    }
+
+    /// With a queue, `$BWR` latches HandArrow under a bow torso anim (`0x732e89`), Bullet under a
+    /// rifle one (`0x732ef3`), and only otherwise where the key fired (`0x732f2f`); the torso
+    /// (`0x717260` at `0x732e5e`) decides, not the Stand clip the key here fires from.
+    #[test]
+    fn a_bow_release_latches_its_hand_arrow_and_a_rifle_release_its_bullet() {
+        let (arrow, bullet, marker) = (
+            Vec3::new(0.4, 1.6, 0.2),
+            Vec3::new(0.7, 1.3, -0.1),
+            Vec3::new(9.0, 9.0, 9.0),
+        );
+        for (anim_id, want) in [(46u16, arrow), (49, bullet), (0, marker)] {
+            let mut app = app();
+            let caster = app
+                .world_mut()
+                .spawn((
+                    GlobalTransform::default(),
+                    BoneAttach {
+                        points: HashMap::from([
+                            (crate::entities::attach_id::HAND_ARROW, (1u16, Vec3::ZERO)),
+                            (crate::entities::attach_id::BULLET, (2u16, Vec3::ZERO)),
+                        ]),
+                        markers: HashMap::new(),
+                    },
+                    crate::ranged_flex::torso_playing(anim_id),
+                ))
+                .id();
+            let pose = benilla_world::testing::test_rig_pose(caster, &[Vec3::ZERO, arrow, bullet]);
+            app.world_mut().entity_mut(caster).insert(pose);
+            let target = app
+                .world_mut()
+                .spawn(GlobalTransform::from_xyz(24.0, 1.5, 0.0))
+                .id();
+            app.world_mut().write_message(go(caster, target, true));
+            step(&mut app, 0.016);
+            app.world_mut().write_message(AnimSoundEvent {
+                entity: caster,
+                ident: *b"$BWR",
+                data: 0,
+                anim_id: 0,
+                pos: Some(marker),
+            });
+            step(&mut app, 0.016);
+            assert_eq!(
+                app.world().resource::<ReleaseLatches>().0.get(&caster),
+                Some(&want),
+                "anim {anim_id}"
+            );
+            step(&mut app, 0.016);
+            let launched = missiles(&mut app);
+            assert_eq!(launched.len(), 1, "anim {anim_id}");
+            assert_eq!(launched[0].1, want, "anim {anim_id} leaves from its latch");
+        }
     }
 
     #[test]
@@ -3062,6 +3426,7 @@ mod tests {
             anim_id: 0,
             pos: None,
         });
+        step(&mut app, 0.016);
         step(&mut app, 0.016);
         assert!(missiles(&mut app).is_empty(), "no flight entity");
         let impacts: Vec<_> = app
@@ -3144,6 +3509,7 @@ mod tests {
             pos: None,
         });
         step(&mut app, 0.016);
+        step(&mut app, 0.016);
         assert!(missiles(&mut app).is_empty(), "no flight entity");
         let events: Vec<_> = app
             .world_mut()
@@ -3160,6 +3526,53 @@ mod tests {
             },
             "the ground arm, carrying the landing point"
         );
+    }
+
+    /// `0x73442f`: a caster's latched cast anim holds its queue past the wait window, up to 2 s
+    /// (`0x734406`); a latched anim of another behavior, an eat, holds nothing.
+    #[test]
+    fn a_latched_cast_anim_holds_the_queue_up_to_two_seconds() {
+        for (latched, held) in [(53, true), (61, false)] {
+            let mut app = app();
+            let hand = Vec3::new(0.0, 1.5, 0.0);
+            let caster = caster(&mut app, hand);
+            app.world_mut().entity_mut(caster).insert((
+                AnimDriver::latched(latched),
+                AnimationPlayer::default(),
+                AnimationTransitions::new(),
+                benilla_assets::ModelAnimations {
+                    graph: Handle::default(),
+                    clips: Vec::new(),
+                    hand_close: [None, None],
+                    playable_animation_lookup: Vec::new(),
+                    animation_lookup: Vec::new(),
+                    global_bones: Vec::new(),
+                    first_seq: None,
+                    pose: Default::default(),
+                },
+            ));
+            let target = app
+                .world_mut()
+                .spawn(GlobalTransform::from_xyz(24.0, 1.5, 0.0))
+                .id();
+            app.world_mut().write_message(go(caster, target, true));
+            let queued = |app: &App| app.world().resource::<PendingMissiles>().releasing(caster);
+            for _ in 0..3 {
+                step(&mut app, 0.10); // 0.30 s, past RELEASE_WAIT_MAX
+            }
+            assert_eq!(
+                queued(&app),
+                held,
+                "anim {latched}: held past the wait window"
+            );
+            for _ in 0..16 {
+                step(&mut app, 0.10); // 1.90 s
+            }
+            assert_eq!(queued(&app), held, "anim {latched}: held up to 2 s");
+            step(&mut app, 0.10);
+            step(&mut app, 0.10); // 2.10 s, past SPECIAL_IDLE_HOLD_MAX
+            assert!(!queued(&app), "anim {latched}: launched");
+        }
     }
 
     #[test]
@@ -3190,7 +3603,7 @@ mod tests {
         let mut app = app();
         app.init_resource::<crate::net::GuidIndex>()
             .init_resource::<crate::net::SelfGuid>()
-            .add_systems(Update, move_missiles.after(spawn_missiles));
+            .add_systems(Update, move_missiles.after(release_missiles));
         app
     }
 
@@ -3410,6 +3823,7 @@ mod tests {
                 KIT,
                 VisualKit {
                     effect_slots: slots,
+                    sound: Some(77),
                     ..Default::default()
                 },
             )]),
@@ -3429,6 +3843,7 @@ mod tests {
         let at = Vec3::new(24.0, 0.0, 0.0);
         let mut spawn = ground_go(caster, at);
         spawn.shape.targeting_kit = KIT;
+        let spell = spawn.spell_id;
         app.world_mut().write_message(spawn);
         step(&mut app, 0.016);
         let held = |app: &mut App| -> Vec<Vec3> {
@@ -3439,7 +3854,24 @@ mod tests {
                 .collect()
         };
         assert_eq!(held(&mut app), vec![at], "the base slot alone, at the aim");
-        fly_out(&mut app);
+        let mut rig = crate::sound::LoopRig::new();
+        rig.take(
+            app.world_mut()
+                .resource_mut::<Messages<SpellKitSound>>()
+                .drain(),
+        );
+        assert_eq!(rig.live(), [(caster, 77, spell)]);
+        for _ in 0..200 {
+            step(&mut app, 0.02);
+            for clear in app
+                .world_mut()
+                .resource_mut::<Messages<crate::creature_anim::KitEffectClear>>()
+                .drain()
+            {
+                rig.end_flight(&clear);
+            }
+            assert_eq!(rig.live().is_empty(), held(&mut app).is_empty());
+        }
         assert!(held(&mut app).is_empty(), "reaped with the flight");
     }
 
@@ -3494,6 +3926,7 @@ mod tests {
             anim_id: 0,
             pos: None,
         });
+        step(&mut app, 0.05);
         step(&mut app, 0.05);
         let mut from: Vec<Vec3> = missiles(&mut app).into_iter().map(|(_, at)| at).collect();
         from.sort_by(|a, b| a.y.total_cmp(&b.y));
@@ -3660,7 +4093,7 @@ mod tests {
         let mut app = app();
         app.init_resource::<crate::net::GuidIndex>()
             .init_resource::<crate::net::SelfGuid>()
-            .add_systems(Update, move_missiles.after(spawn_missiles));
+            .add_systems(Update, move_missiles.after(release_missiles));
         let caster = caster(&mut app, Vec3::ZERO);
         let at = Vec3::new(40.0, 0.0, 0.0);
         let trajectory = crate::creature_anim::Trajectory {
@@ -3801,7 +4234,7 @@ mod tests {
         let mut app = app();
         app.init_resource::<crate::net::GuidIndex>()
             .init_resource::<crate::net::SelfGuid>()
-            .add_systems(Update, move_missiles.after(spawn_missiles));
+            .add_systems(Update, move_missiles.after(release_missiles));
         let mut slots = [None; 9];
         slots[2] = Some(EFFECT);
         app.insert_resource(SpellVisuals(
@@ -3906,7 +4339,7 @@ mod tests {
         let mut app = app();
         app.init_resource::<crate::net::GuidIndex>()
             .init_resource::<crate::net::SelfGuid>()
-            .add_systems(Update, move_missiles.after(spawn_missiles));
+            .add_systems(Update, move_missiles.after(release_missiles));
         let mut slots = [None; 9];
         slots[2] = Some(EFFECT);
         app.insert_resource(SpellVisuals(SpellVisualCatalog::from_tables_with_paths(
@@ -4011,6 +4444,7 @@ mod tests {
         };
         assert_eq!(entity, target);
         let mut reaps = Vec::new();
+        let mut clears = Vec::new();
         for _ in 0..40 {
             step(&mut app, 0.05);
             reaps.extend(
@@ -4026,11 +4460,26 @@ mod tests {
                         SpellKitFx::Begin { .. } | SpellKitFx::Hold { .. } => None,
                     }),
             );
+            clears.extend(
+                app.world_mut()
+                    .resource_mut::<Messages<crate::creature_anim::KitEffectClear>>()
+                    .drain(),
+            );
         }
         assert_eq!(
             reaps,
             vec![(target, spell_id, FxClass::Targeting(stamp))],
             "the stamped models alone; no beam clear exists for the flight"
+        );
+        assert_eq!(
+            clears,
+            vec![crate::creature_anim::KitEffectClear {
+                entity: target,
+                kit_id: KIT,
+                spell_id: Some(spell_id),
+                fade: Some(stamp),
+            }],
+            "the flight's end clears the targeting kit's anim effect by spell and fade stamp"
         );
     }
 
@@ -4235,7 +4684,7 @@ mod tests {
         let mut app = app();
         app.init_resource::<crate::net::GuidIndex>()
             .init_resource::<crate::net::SelfGuid>()
-            .add_systems(Update, move_missiles.after(spawn_missiles));
+            .add_systems(Update, move_missiles.after(release_missiles));
         let caster = caster(&mut app, Vec3::ZERO);
         let target = app
             .world_mut()
@@ -4281,7 +4730,7 @@ mod tests {
                 Update,
                 (run_missile_motion, move_missiles)
                     .chain()
-                    .after(spawn_missiles),
+                    .after(release_missiles),
             );
         app.insert_resource(SpellVisuals(
             SpellVisualCatalog::from_tables(HashMap::new(), HashMap::new()).with_missile_motion(

@@ -164,9 +164,16 @@ pub(super) fn load_factions(mut commands: Commands, world_assets: Option<Res<Wor
 
 /// Place, size and colour the ring under the current target, or hide it: radius the model's ring
 /// footprint ([`SelectionRadius`]) times its scale, colour resolved every frame as faction can
-/// change live.
+/// change live. Its clears are setter steps.
+pub(crate) fn update_ring(world: &mut World) {
+    super::setter_step(world, |world| {
+        crate::script_calls::step_ran(world.run_system_cached(ring_step));
+    });
+}
+
+/// [`update_ring`]'s pass.
 #[allow(clippy::type_complexity)]
-pub(super) fn update_ring(
+fn ring_step(
     mut selection: ResMut<Selection>,
     factions: Option<Res<Factions>>,
     reputations: Res<Reputations>,
@@ -180,7 +187,11 @@ pub(super) fn update_ring(
     // Last frame's (guid, dead), tracked every frame: a respawned creature reuses its guid, so
     // state armed only on a selection change would miss its second death.
     mut last_vitals: Local<Option<(u64, bool)>>,
-    mut seam: crate::creature_anim::AttackSeam,
+    // The clears' seam, and the queue their raises join, fired as the step's one-shot returns.
+    (mut seam, mut signals): (
+        crate::creature_anim::AttackSeam,
+        crate::ui_action::signals::QueuedSignals,
+    ),
     // Net entities are roots, so `Transform` is this frame's world position. `.0` filters on
     // `Guid`, which a torn-down unit sheds at the teardown while its model fades on. `.1` gives a
     // mounted target the mount model's footprint at its rendered scale, as the reference's ring
@@ -201,6 +212,10 @@ pub(super) fn update_ring(
         Res<crate::ui_party::GroupState>,
         // The friend list: the highlight's friend colour.
         Res<crate::ui_social::SocialState>,
+        // The active battlefield's arena test, which drops the highlight's PvP flag.
+        crate::ui_arena::ArenaInstance,
+        // The highlight's viewer: the possessed unit or the flagged seat's vehicle (`0x521ded`).
+        crate::far_sight::Viewer,
     ),
     self_store: Query<&ObjectStore, With<SelfPlayer>>,
     // Our auto-attack; both clear paths end it, as the reference's death and teardown edges do.
@@ -270,8 +285,11 @@ pub(super) fn update_ring(
                         factions.as_deref(),
                         &reputations,
                         &targets.2,
-                        self_store.single().ok(),
+                        targets.5.colour_store(),
+                        targets.4.active(),
+                        targets.5.player_store(),
                         |g| targets.3.is_friend(g),
+                        |g| roster.held(g),
                     )
                 });
                 let is_player = net.is_some_and(|n| n.kind == EntityKind::Player);
@@ -286,7 +304,8 @@ pub(super) fn update_ring(
                 *last_vitals = selection.guid.map(|g| (g, is_dead));
                 if died {
                     // The selection set to nothing, so the dead target becomes the last one.
-                    deselect(&mut selection, &mut seam, !engaged.is_empty());
+                    deselect(&mut selection, &mut seam, !engaged.is_empty(), &mut signals);
+                    signals.flush(&mut seam.ecs);
                     *last_vitals = None;
                     state.shown = false;
                     state.verts.clear();
@@ -319,7 +338,8 @@ pub(super) fn update_ring(
             // both removal paths. This also drops a selected corpse at respawn, which the server
             // destroys before the fresh create.
             Err(_) => {
-                clear(&mut selection, &mut seam, !engaged.is_empty());
+                clear(&mut selection, &mut seam, !engaged.is_empty(), &mut signals);
+                signals.flush(&mut seam.ecs);
                 *last_vitals = None;
                 *logged_guid = None;
                 true
@@ -461,7 +481,7 @@ pub(super) fn push_ring(
 /// reputation slot answers with our reputation rank, even in GM mode; any other goes to the
 /// template comparator. Neutral when anything is missing. The reference caps that answer at 6, so
 /// Revered and Exalted both read 6. A party rung lands on this same generic leg, `0x71f770` with
-/// the unit as `this` and the player as the actor. Not applied: the contested guard and the summon
+/// the unit as `this` and the player as the actor ([`generic_reaction`]). Not applied: the summon
 /// tail.
 pub(crate) fn ring_reaction(
     factions: Option<&Factions>,
@@ -475,32 +495,115 @@ pub(crate) fn ring_reaction(
             return rank;
         }
     }
-    let resolved = (|| {
+    let template = target_store.and_then(|t| t.0.unit_faction_template());
+    // A clamp (`cmp esi,6` / `jl` / `mov esi,6`) caps the reference's answer: Exalted's 7 reads 6.
+    template
+        .map_or(Reaction::Neutral as u8, |id| {
+            generic_reaction(factions, reputations, id, self_store)
+        })
+        .min(REACTION_CAP)
+}
+
+/// The vendor's reaction toward our player (`0x7251c0`) capped at 7 (Exalted), as
+/// `0x7279a0` reads it for the 5%/10%/15%/20% standing discount.
+pub(super) fn unit_reaction_for_discount(
+    factions: Option<&Factions>,
+    reputations: &Reputations,
+    party: &dyn GroupMembers,
+    target_store: Option<&ObjectStore>,
+    self_store: Option<&ObjectStore>,
+) -> u8 {
+    if let (Some(target), Some(own)) = (target_store, self_store) {
+        if let PvpRung::Rank(rank) = pvp_rungs(&target.0, &own.0, party) {
+            return rank;
+        }
+    }
+    let template = target_store.and_then(|t| t.0.unit_faction_template());
+    template
+        .map_or(Reaction::Neutral as u8, |id| {
+            generic_reaction(factions, reputations, id, self_store)
+        })
+        .min(7)
+}
+
+/// `UNIT_FIELD_FLAGS_2` bit `0x4`: the viewer's reputation is not asked (`0x71f845`).
+const UNIT_FLAG2_IGNORE_REPUTATION: u32 = 0x4;
+/// `PLAYER_FLAGS` `0x100`, contested PvP, hostile to a template carrying bit `0x1000` (`0x71f809`).
+const PLAYER_FLAGS_CONTESTED_PVP: u32 = 0x100;
+/// The `FactionTemplate.dbc` flag that turns a contested player hostile (`0x71f7f7`).
+const TEMPLATE_FLAG_CONTESTED_GUARD: u32 = 0x1000;
+
+/// The generic reaction of faction template `template` toward our player (`0x71f770`): neutral
+/// when either template is missing (`0x71f87a`); for a player-controlled viewer, hostile when
+/// contested against a guard template (`0x71f7f7`), then a forced reaction (`0x71f822`), then our
+/// standing when the faction has reputation and the viewer does not ignore it (`0x71f845`,
+/// `0x71f85e`); else the template comparator (`0x71f86d`).
+pub(crate) fn generic_reaction(
+    factions: Option<&Factions>,
+    reputations: &Reputations,
+    template: u32,
+    self_store: Option<&ObjectStore>,
+) -> u8 {
+    (|| {
         let catalog = &factions?.0;
-        let self_store = self_store?;
-        let target_tpl = catalog.template(target_store?.0.unit_faction_template()?)?;
-        // A forced reaction, for a player-controlled viewer (`0x71f7d5`).
-        if self_store.0.unit_flags() & UNIT_FLAG_PVP_ATTACKABLE != 0 {
-            if let Some(forced) = reputations.forced_reaction(target_tpl.faction) {
+        let own = &self_store?.0;
+        let tpl = catalog.template(template)?;
+        let self_tpl = catalog.template(own.unit_faction_template()?)?;
+        if own.unit_flags() & UNIT_FLAG_PVP_ATTACKABLE != 0 {
+            if catalog.template_flags(template) & TEMPLATE_FLAG_CONTESTED_GUARD != 0
+                && own.player_flags() & PLAYER_FLAGS_CONTESTED_PVP != 0
+            {
+                return Some(Reaction::Hostile as u8);
+            }
+            if let Some(forced) = reputations.forced_reaction(tpl.faction) {
                 return Some(u8::try_from(forced).unwrap_or(u8::MAX));
             }
+            if own.unit_flags2() & UNIT_FLAG2_IGNORE_REPUTATION == 0 {
+                if let Some(info) = catalog.reputation_faction(tpl.faction) {
+                    let standing = reputations
+                        .0
+                        .get(info.rep_index as usize)
+                        .map_or(0, |&(_flags, s)| s);
+                    let race = own.unit_race().unwrap_or(0);
+                    let class = own.unit_class().unwrap_or(0);
+                    return Some(reputation_rank(info.base_for(race, class) + standing));
+                }
+            }
         }
-        // A reputation faction: our rank with it.
-        if let Some(info) = catalog.reputation_faction(target_tpl.faction) {
-            let standing = reputations
-                .0
-                .get(info.rep_index as usize)
-                .map_or(0, |&(_flags, s)| s);
-            let race = self_store.0.unit_race().unwrap_or(0);
-            let class = self_store.0.unit_class().unwrap_or(0);
-            return Some(reputation_rank(info.base_for(race, class) + standing));
-        }
-        // The template comparator: 1, 3 or 4 on the rank scale.
-        let self_tpl = catalog.template(self_store.0.unit_faction_template()?)?;
-        Some(target_tpl.reaction_toward(self_tpl) as u8)
-    })();
-    // A clamp (`cmp esi,6` / `jl` / `mov esi,6`) caps the reference's answer: Exalted's 7 reads 6.
-    resolved.map_or(Reaction::Neutral as u8, |rank| rank.min(REACTION_CAP))
+        Some(tpl.reaction_toward(self_tpl) as u8)
+    })()
+    .unwrap_or(Reaction::Neutral as u8)
+}
+
+/// A GameObject's reaction toward our player (`0x70edd0`): its creator's, when the creator is a
+/// unit in view (`0x70edff` -> `0x7251c0`); else its `GAMEOBJECT_FACTION` template's generic
+/// reaction (`0x70ee16`); else neutral (`0x70ee23`).
+pub(crate) fn gameobject_reaction(
+    factions: Option<&Factions>,
+    reputations: &Reputations,
+    party: &dyn GroupMembers,
+    creator: Option<&ObjectStore>,
+    go_faction: u32,
+    self_store: Option<&ObjectStore>,
+) -> u8 {
+    if let Some(creator) = creator.filter(|c| c.0.is_unit()) {
+        return ring_reaction(factions, reputations, party, Some(creator), self_store);
+    }
+    if go_faction != 0 {
+        return generic_reaction(factions, reputations, go_faction, self_store);
+    }
+    Reaction::Neutral as u8
+}
+
+/// Whether our player may interact with a GameObject (`0x71f8b0`): never as a ghost (`0x71f8c1`),
+/// else at a reaction of neutral or better (`0x71f8e3`).
+pub(crate) fn can_interact_with_gameobject(self_store: Option<&ObjectStore>, reaction: u8) -> bool {
+    const PLAYER_FLAGS_GHOST: u32 = 0x10;
+    let ghost = self_store.is_some_and(|s| {
+        s.0.object_type() == Some(benilla_protocol::messages::ObjectType::Player)
+            && s.0.player_flags() & PLAYER_FLAGS_GHOST != 0
+    });
+    !ghost && reaction >= Reaction::Neutral as u8
 }
 
 /// Revered, the highest rank `UnitReaction`'s generic leg answers.
@@ -529,11 +632,21 @@ fn duel_reaction(
 /// than the active player's sits in our party slots or raid roster.
 pub(crate) trait GroupMembers {
     fn is_member(&self, guid: u64) -> bool;
+
+    /// Whether `guid` (other than the active player) sits in `party1..party4` (`0x5129f0` /
+    /// `0x52c680`). Defaults to [`Self::is_member`].
+    fn is_party_slot(&self, guid: u64) -> bool {
+        self.is_member(guid)
+    }
 }
 
 impl GroupMembers for GroupState {
     fn is_member(&self, guid: u64) -> bool {
         GroupState::is_member(self, guid)
+    }
+
+    fn is_party_slot(&self, guid: u64) -> bool {
+        self.party_slots().any(|m| m.guid == guid)
     }
 }
 
@@ -542,6 +655,10 @@ pub(crate) struct NoGroup;
 
 impl GroupMembers for NoGroup {
     fn is_member(&self, _guid: u64) -> bool {
+        false
+    }
+
+    fn is_party_slot(&self, _guid: u64) -> bool {
         false
     }
 }
@@ -848,17 +965,18 @@ pub(crate) fn faction_group_mask(
     )
 }
 
-/// The cooperation check from the local player: equal faction-group masks, neither side charmed,
-/// and not the same unit; it reads no party or raid state.
-pub(crate) fn can_cooperate_with_player(
+/// The whole cooperation test from the local player (`0x729b30`): never with itself (`0x729b36`), never with either side charmed (`0x729b4a`, `0x729b58`), never across faction-group masks when both template rows are held (`0x729b9f`-`0x729baf`), and then only a unit the attack test refuses (`0x729bb5`).
+pub(crate) fn cooperates_with_player(
     factions: Option<&Factions>,
+    reputations: &Reputations,
+    party: &dyn GroupMembers,
     target_store: Option<&ObjectStore>,
     self_store: Option<&ObjectStore>,
+    target_is_player: bool,
 ) -> bool {
     let (Some(target), Some(own)) = (target_store, self_store) else {
         return false;
     };
-    // The first leg: a unit never cooperates with itself.
     if std::ptr::eq(target, own) {
         return false;
     }
@@ -867,18 +985,25 @@ pub(crate) fn can_cooperate_with_player(
     {
         return false;
     }
-    let resolved = (|| {
-        let catalog = &factions?.0;
-        let target_tpl = catalog.template(target.0.unit_faction_template()?)?;
-        let self_tpl = catalog.template(own.0.unit_faction_template()?)?;
-        Some(target_tpl.group_mask == self_tpl.group_mask)
-    })();
-    resolved.unwrap_or(false)
+    let mask = |store| faction_group_mask(factions, Some(store));
+    if let (Some(theirs), Some(ours)) = (mask(target), mask(own)) {
+        if theirs != ours {
+            return false;
+        }
+    }
+    !can_attack_from_player(
+        factions,
+        reputations,
+        party,
+        target_store,
+        self_store,
+        target_is_player,
+    )
 }
 
 /// The V-plate category: `true` is the friendly bucket (Shift-V, bit `0x8`), `false` the enemy one
 /// (V, bit `0x1`). A unit is friendly when the attack check refuses it, and a player only when the
-/// cooperation check also passes; no reaction rank takes part.
+/// cooperation check (`0x729b30`) also passes; no reaction rank takes part.
 pub(crate) fn plate_is_friendly(
     factions: Option<&Factions>,
     reputations: &Reputations,
@@ -887,18 +1012,17 @@ pub(crate) fn plate_is_friendly(
     self_store: Option<&ObjectStore>,
     target_is_player: bool,
 ) -> bool {
-    let attackable = can_attack_from_player(
-        factions,
-        reputations,
-        party,
-        target_store,
-        self_store,
-        target_is_player,
-    );
     if target_is_player {
-        can_cooperate_with_player(factions, target_store, self_store) && !attackable
+        cooperates_with_player(factions, reputations, party, target_store, self_store, true)
     } else {
-        !attackable
+        !can_attack_from_player(
+            factions,
+            reputations,
+            party,
+            target_store,
+            self_store,
+            false,
+        )
     }
 }
 
@@ -963,8 +1087,8 @@ pub(crate) fn duel_rung(
 #[cfg(test)]
 mod tests {
     use super::{
-        can_attack_from_player, can_cooperate_with_player, plate_is_friendly, ring_reaction,
-        Factions, NoGroup, UNIT_FLAG_PVP_ATTACKABLE,
+        can_attack_from_player, cooperates_with_player, plate_is_friendly, ring_reaction, Factions,
+        NoGroup, UNIT_FLAG_PVP_ATTACKABLE,
     };
 
     /// A reaction forced on the target's faction answers both directions ahead of every other leg
@@ -988,10 +1112,16 @@ mod tests {
         let mut chain = benilla_formats::open_chain(&data).expect("open chain");
         let factions = Factions(benilla_formats::load_faction_catalog(&mut chain).expect("dbc"));
         // A Chicken, template 31: neutral by the comparator.
-        let chicken = ObjectStore(ObjectFields::from_pairs(&[(35, 31)]));
+        let chicken = ObjectStore(ObjectFields::from_pairs(&[(
+            benilla_protocol::field::FIELD_UNIT_FACTIONTEMPLATE,
+            31,
+        )]));
         let me = ObjectStore(ObjectFields::from_pairs(&[
-            (35, 1),
-            (46, UNIT_FLAG_PVP_ATTACKABLE),
+            (benilla_protocol::field::FIELD_UNIT_FACTIONTEMPLATE, 1),
+            (
+                benilla_protocol::field::FIELD_UNIT_FLAGS,
+                UNIT_FLAG_PVP_ATTACKABLE,
+            ),
         ]));
         let faction = factions.0.template(31).expect("template 31").faction;
         let forced = Reputations(Vec::new(), vec![(faction + 1, 4), (faction, 1)]);
@@ -1009,7 +1139,10 @@ mod tests {
         };
         assert_eq!(both(&Reputations::default(), &me), (3, 3));
         assert_eq!(both(&forced, &me), (1, 1), "hostile by force");
-        let uncontrolled = ObjectStore(ObjectFields::from_pairs(&[(35, 1)]));
+        let uncontrolled = ObjectStore(ObjectFields::from_pairs(&[(
+            benilla_protocol::field::FIELD_UNIT_FACTIONTEMPLATE,
+            1,
+        )]));
         assert_eq!(
             both(&forced, &uncontrolled),
             (3, 3),
@@ -1028,11 +1161,19 @@ mod tests {
         let mut chain = benilla_formats::open_chain(&data).expect("open chain");
         let factions = Factions(benilla_formats::load_faction_catalog(&mut chain).expect("dbc"));
         // Field indices: 35 = UNIT_FIELD_FACTIONTEMPLATE, 46 = UNIT_FIELD_FLAGS.
-        let unit = |tpl: u32| ObjectStore(ObjectFields::from_pairs(&[(35, tpl)]));
+        let unit = |tpl: u32| {
+            ObjectStore(ObjectFields::from_pairs(&[(
+                benilla_protocol::field::FIELD_UNIT_FACTIONTEMPLATE,
+                tpl,
+            )]))
+        };
         // Us: a player-controlled Human, faction template 1.
         let me = ObjectStore(ObjectFields::from_pairs(&[
-            (35, 1),
-            (46, UNIT_FLAG_PVP_ATTACKABLE),
+            (benilla_protocol::field::FIELD_UNIT_FACTIONTEMPLATE, 1),
+            (
+                benilla_protocol::field::FIELD_UNIT_FLAGS,
+                UNIT_FLAG_PVP_ATTACKABLE,
+            ),
         ]));
         let quiet = Reputations::default(); // nothing at war
         let category = |unit: &ObjectStore, reps: &Reputations| {
@@ -1087,15 +1228,15 @@ mod tests {
     #[test]
     fn the_reputation_rank_is_capped_at_revered() {
         use crate::net::ObjectStore;
-        use crate::target::{stormwind_fixture, HUMAN_WARRIOR};
+        use crate::target::stormwind_fixture;
         use benilla_protocol::field::FIELD_UNIT_FACTIONTEMPLATE;
         use benilla_protocol::ObjectFields;
 
-        /// `UNIT_FIELD_BYTES_0`, absolute descriptor index.
-        const BYTES_0: u16 = 36;
         let data = benilla_formats::wow_data_or_skip!();
         let mut chain = benilla_formats::open_chain(&data).expect("open chain");
-        let me = ObjectStore(ObjectFields::from_pairs(&[(BYTES_0, HUMAN_WARRIOR)]));
+        let me = ObjectStore(ObjectFields::from_pairs(
+            &crate::target::human_warrior_fields(),
+        ));
         // Both sides of the Honored, Revered and Exalted thresholds, and the wire's own ceiling.
         for (total, want) in [
             (8_999, 4),
@@ -1136,11 +1277,17 @@ mod tests {
         let factions = Factions(benilla_formats::load_faction_catalog(&mut chain).expect("dbc"));
         // 35 = UNIT_FIELD_FACTIONTEMPLATE, 46 = UNIT_FIELD_FLAGS, 147 = UNIT_NPC_FLAGS.
         let npc = |tpl: u32, npc_flags: u32| {
-            ObjectStore(ObjectFields::from_pairs(&[(35, tpl), (147, npc_flags)]))
+            ObjectStore(ObjectFields::from_pairs(&[
+                (benilla_protocol::field::FIELD_UNIT_FACTIONTEMPLATE, tpl),
+                (benilla_protocol::field::FIELD_UNIT_NPC_FLAGS, npc_flags),
+            ]))
         };
         let me = ObjectStore(ObjectFields::from_pairs(&[
-            (35, 1), // Human
-            (46, UNIT_FLAG_PVP_ATTACKABLE),
+            (benilla_protocol::field::FIELD_UNIT_FACTIONTEMPLATE, 1), // Human
+            (
+                benilla_protocol::field::FIELD_UNIT_FLAGS,
+                UNIT_FLAG_PVP_ATTACKABLE,
+            ),
         ]));
         let quiet = Reputations::default(); // nothing at war
         let mut slots = vec![(0u8, 0i32); 64];
@@ -1220,8 +1367,11 @@ mod tests {
         let reps = Reputations::default();
         let player = |tpl: u32| {
             ObjectStore(ObjectFields::from_pairs(&[
-                (35, tpl),
-                (46, UNIT_FLAG_PVP_ATTACKABLE),
+                (benilla_protocol::field::FIELD_UNIT_FACTIONTEMPLATE, tpl),
+                (
+                    benilla_protocol::field::FIELD_UNIT_FLAGS,
+                    UNIT_FLAG_PVP_ATTACKABLE,
+                ),
             ]))
         };
         let category = |subject: &ObjectStore, me: &ObjectStore| {
@@ -1268,7 +1418,12 @@ mod tests {
             );
         }
         // …while NPCs keep theirs: the cooperation check is never asked for an NPC.
-        let npc = |tpl: u32| ObjectStore(ObjectFields::from_pairs(&[(35, tpl)]));
+        let npc = |tpl: u32| {
+            ObjectStore(ObjectFields::from_pairs(&[(
+                benilla_protocol::field::FIELD_UNIT_FACTIONTEMPLATE,
+                tpl,
+            )]))
+        };
         let npc_category = |subject: &ObjectStore, me: &ObjectStore| {
             plate_is_friendly(
                 Some(&factions),
@@ -1282,12 +1437,62 @@ mod tests {
         assert!(npc_category(&npc(12), &gm), "the guard keeps his bucket");
         assert!(!npc_category(&npc(14), &gm), "and the mob keeps his");
 
-        // Nobody cooperates with themselves.
-        assert!(!can_cooperate_with_player(
+        // Nobody cooperates with themselves (`0x729b36`).
+        assert!(!cooperates_with_player(
             Some(&factions),
+            &reps,
+            &NoGroup,
             Some(&me),
-            Some(&me)
+            Some(&me),
+            true,
         ));
+
+        // `#1745` (`0x729b30`): a same-faction FFA player is attackable and does not cooperate;
+        // a unit with a missing faction template row still cooperates when not attackable.
+        let ffa_me = ObjectStore(ObjectFields::from_pairs(&[
+            (benilla_protocol::field::FIELD_OBJECT_TYPE, 0x19),
+            (benilla_protocol::field::FIELD_UNIT_FACTIONTEMPLATE, 1),
+            (
+                benilla_protocol::field::FIELD_UNIT_FLAGS,
+                UNIT_FLAG_PVP_ATTACKABLE,
+            ),
+            (benilla_protocol::field::FIELD_UNIT_BYTES_2, 0x0000_0400),
+        ]));
+        let ffa_other = ObjectStore(ObjectFields::from_pairs(&[
+            (benilla_protocol::field::FIELD_OBJECT_TYPE, 0x19),
+            (benilla_protocol::field::FIELD_UNIT_FACTIONTEMPLATE, 1),
+            (
+                benilla_protocol::field::FIELD_UNIT_FLAGS,
+                UNIT_FLAG_PVP_ATTACKABLE,
+            ),
+            (benilla_protocol::field::FIELD_UNIT_BYTES_2, 0x0000_0400),
+        ]));
+        assert!(
+            !cooperates_with_player(
+                Some(&factions),
+                &reps,
+                &NoGroup,
+                Some(&ffa_other),
+                Some(&ffa_me),
+                true,
+            ),
+            "FFA same-faction player fails the attack leg of 0x729b30"
+        );
+        let no_row = ObjectStore(ObjectFields::from_pairs(&[
+            (benilla_protocol::field::FIELD_UNIT_FACTIONTEMPLATE, 999_999),
+            (benilla_protocol::field::FIELD_UNIT_FLAGS, 0x2),
+        ]));
+        assert!(
+            cooperates_with_player(
+                Some(&factions),
+                &reps,
+                &NoGroup,
+                Some(&no_row),
+                Some(&me),
+                false,
+            ),
+            "missing faction template row passes when not attackable"
+        );
     }
 
     /// The attack check's flag refusals beat a hostile reaction.
@@ -1300,11 +1505,19 @@ mod tests {
         let mut chain = benilla_formats::open_chain(&data).expect("open chain");
         let factions = Factions(benilla_formats::load_faction_catalog(&mut chain).expect("dbc"));
         let me = ObjectStore(ObjectFields::from_pairs(&[
-            (35, 1),
-            (46, UNIT_FLAG_PVP_ATTACKABLE),
+            (benilla_protocol::field::FIELD_UNIT_FACTIONTEMPLATE, 1),
+            (
+                benilla_protocol::field::FIELD_UNIT_FLAGS,
+                UNIT_FLAG_PVP_ATTACKABLE,
+            ),
         ]));
         let reps = Reputations::default();
-        let mob = |flags: u32| ObjectStore(ObjectFields::from_pairs(&[(35, 14), (46, flags)]));
+        let mob = |flags: u32| {
+            ObjectStore(ObjectFields::from_pairs(&[
+                (benilla_protocol::field::FIELD_UNIT_FACTIONTEMPLATE, 14),
+                (benilla_protocol::field::FIELD_UNIT_FLAGS, flags),
+            ]))
+        };
 
         // Template 14, Monster: hostile by the comparator.
         assert_eq!(
@@ -1387,7 +1600,7 @@ mod tests {
                 // `OBJECT_FIELD_TYPE` (2) 0x9, object and unit, as a creature's create carries it:
                 // the selection set's selectable test refuses any other type.
                 fields: ObjectFields::from_pairs(&[
-                    (2, 0x9),
+                    (benilla_protocol::field::FIELD_OBJECT_TYPE, 0x9),
                     (FIELD_UNIT_HEALTH, 100),
                     (FIELD_UNIT_MAXHEALTH, 100),
                     (FIELD_UNIT_LEVEL, 9),
@@ -1430,9 +1643,7 @@ mod tests {
                 ..Default::default()
             };
             // Control: a live target keeps its selection through a ring pass.
-            world
-                .run_system_once(super::super::update_ring)
-                .expect("the ring runs on the built client");
+            super::super::update_ring(world);
             assert_eq!(world.resource::<Selection>().guid, Some(MOB));
             // The create's name query is on the channel too; only a selection send matters.
             assert!(
@@ -1452,9 +1663,7 @@ mod tests {
                 "the model outlives the object"
             );
             assert!(world.get::<DespawnFade>(mob).is_some(), "…and fades");
-            world
-                .run_system_once(super::super::update_ring)
-                .expect("the ring runs on the built client");
+            super::super::update_ring(world);
             let sel = world.resource::<Selection>();
             assert_eq!(
                 (sel.target, sel.guid),
@@ -1490,9 +1699,8 @@ mod tests {
                     .run_system_once(
                         |mut pick: AttackPick,
                          mut sel: ResMut<Selection>,
-                         mut seam: crate::creature_anim::AttackSeam,
-                         mut errors: ResMut<crate::ui_action::UiErrorKeys>| {
-                            pick.target(None, &mut sel, &mut seam, &mut errors, false)
+                         mut seam: crate::creature_anim::AttackSeam| {
+                            pick.target(None, &mut sel, &mut seam, false, &mut Vec::new())
                         },
                     )
                     .expect("the scan runs on the built client")

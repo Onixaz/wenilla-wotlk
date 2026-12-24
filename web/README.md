@@ -249,7 +249,7 @@ autorun and interaction have no Lua verbs in 1.12, which is why the bridge goes 
 bindings instead of through the VM for them. Casting, targeting by name, quests, bags and
 reading state back out go through the VM: `lua(chunk)` evaluates a chunk and returns its
 results as plain values (tables to depth 4, at most 512 values). Turning is
-`Player::turn_aim` — the scripted mouse-turn the probe harness uses. NPC and gameobject
+`Player::queue_facing` — the scripted mouse-turn the probe harness uses. NPC and gameobject
 interaction (a right-click) is not exposed yet.
 
 Considered and not chosen: synthesizing DOM key events on the canvas (no Rust change, but

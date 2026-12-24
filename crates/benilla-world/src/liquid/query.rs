@@ -800,6 +800,7 @@ mod tests {
             indices: vec![0, 1, 2, 1, 3, 2],
             liquid_type: 1,
             material_id: None,
+            height_range: Some([z, z]),
             kind: LiquidKind::Still,
         }
     }
@@ -1189,6 +1190,7 @@ mod tests {
             interior: true,
             show_skybox: false,
             liquid_queried: false,
+            flags: 0,
             bbox_min: [-10.0, -10.0, 0.0],
             bbox_max: [10.0, 10.0, 4.0],
         };

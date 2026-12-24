@@ -9,7 +9,6 @@ use crate::go_templates::GameObjectTemplates;
 use crate::net::Guid;
 use crate::ui_party::GroupState;
 use crate::ui_transfer::MapDifficulties;
-use benilla_world::schedule::WorldStage;
 use benilla_world::world_map::CurrentMap;
 use benilla_world::world_unit::ObjectHidden;
 
@@ -154,11 +153,15 @@ pub(crate) fn tag(entity: &mut EntityCommands, kind: EntityKind, type_id: i32, d
 }
 
 pub(crate) fn plugin(app: &mut App) {
+    // The object's display update (`0x70d040` at `0x4f69ca`): its type's leg, `0x710a50`, at `0x70d058`.
     app.add_systems(
         Update,
         step_difficulty_objects
-            .after(crate::ui_party::drain_party)
-            .in_set(WorldStage::Present),
+            .after(crate::entities::EntityVisualsSet)
+            // The walk visits each object once (`0x4f6970`): a unit's legs and a game object's
+            // touch different objects, so the type legs run one after another.
+            .in_set(crate::entities::DisplayReadSet)
+            .in_set(crate::game_loop::WorldStep::Objects),
     );
 }
 

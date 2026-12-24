@@ -1,8 +1,7 @@
 //! Handler firing: the FrameScript calling convention for events, ticks and show/hide. The
-//! reference sets `this`, `event` and `arg1..argN` around the call, restoring each after, and
-//! `pcall`s with no arguments; the handler here also gets the same values as `(self, event, ...)`
-//! arguments, which 1.12 does not pass. Handler errors return to the caller, which records them in
-//! [`super::Model::errors`].
+//! reference (`0x819ea0`) sets `this`, `event` and `arg1..argN` around the call, restoring each
+//! after, and calls the handler with the same values as `(self, event, ...)`. Handler errors
+//! return to the caller, which records them in [`super::Model::errors`].
 
 use mlua::{Function, Lua, Table, Value};
 
@@ -76,8 +75,8 @@ impl UpdateSweep {
         })
     }
 
-    /// Fire frame `id`'s `OnUpdate(self, elapsed)` with `this` set and `this`/`event` restored
-    /// after, as [`fire`] does; a no-op when the frame has none.
+    /// Fire frame `id`'s `OnUpdate(self, elapsed)` with `this` and `arg1` set and restored after,
+    /// as [`fire`] does; a no-op when the frame has none.
     pub(super) fn fire(&self, lua: &Lua, id: u32, elapsed: f32) -> mlua::Result<()> {
         let func: Function = match self.scripts.raw_get::<Value>(id)? {
             Value::Table(per) => match per.raw_get::<Value>(&self.on_update)? {
@@ -92,9 +91,12 @@ impl UpdateSweep {
         };
         let _fire = super::handler_prof::armed()
             .then(|| super::handler_prof::Fire::open(lua, id, "OnUpdate"));
-        self.fire
-            .call((func, wrapper, f64::from(elapsed)))
-            .and_then(super::stdlib::pcall_outcome)
+        let taint = super::taint::script_taint(lua, id, "OnUpdate");
+        super::taint::run_as(taint, || {
+            self.fire
+                .call((func, wrapper, f64::from(elapsed)))
+                .and_then(super::stdlib::pcall_outcome)
+        })
     }
 }
 
@@ -130,7 +132,7 @@ pub(super) fn fire_size_changes(lua: &Lua) {
 /// `Show`/`Hide` (`0x48f660`/`0x48f620`): set the frame's own flag, then run the visibility
 /// cascade live from it ([`show_this`], [`hide_this`]), whose step is a virtual call, so a kind's
 /// override runs even when the flag already held.
-pub(super) fn set_shown(lua: &Lua, h: FrameHandle, shown: bool) {
+pub(crate) fn set_shown(lua: &Lua, h: FrameHandle, shown: bool) {
     {
         let mut model = crate::script::model_mut_of(lua);
         let quiet = model.epoch();
@@ -252,7 +254,7 @@ fn hide_step(lua: &Lua, h: FrameHandle, kind_override: bool) {
     if kind_override && is_tooltip(lua, h) {
         super::tooltip::hide_this_override(lua, h);
     }
-    let (children, left) = {
+    let (children, left, world_exit) = {
         let mut model = crate::script::model_mut_of(lua);
         let quiet = model.epoch();
         if !model.arena.hide_this(h) {
@@ -266,24 +268,25 @@ fn hide_step(lua: &Lua, h: FrameHandle, kind_override: bool) {
         let notified = super::button::hover_notify_runs(&model, hovered);
         if hovered.is_some() {
             model.mouseover = None;
-            if model.drag.as_ref().is_some_and(|d| d.source == h) {
-                model.drag = None;
-            }
+            super::button::hover_step(&mut model, h, false);
+            model.drag.remove(&h);
             model.hover_repick = true;
         }
         let left = hovered.filter(|_| notified).map(|m| model.frame_id(m));
+        let world_exit = hovered.is_some_and(|m| super::pointer::is_world_handle(&model, m));
         let children = model
             .arena
             .frame(h)
             .map(|f| f.children.clone())
             .unwrap_or_default();
-        (children, left)
+        (children, left, world_exit)
     };
     if let Some(id) = left {
         if let Err(e) = fire_widget_handler(lua, id, "OnLeave", vec![Value::Boolean(false)]) {
             crate::script::model_mut_of(lua).record_lua_error(&e);
         }
     }
+    focus_left_index(lua, world_exit);
     for c in children {
         hide_this(lua, c);
     }
@@ -293,8 +296,8 @@ fn hide_step(lua: &Lua, h: FrameHandle, kind_override: bool) {
 /// `EnableMouse` (`0x48f6a0`, `0x48f6f0`): a change on a visible frame joins or leaves the mouse
 /// index at once. Leaving drops the capture and the press and, for the hovered frame, the hover
 /// and drag arm with `OnLeave(false)`; unlike a hide, a held Button keeps its PUSHED art.
-pub(super) fn set_mouse_enabled(lua: &Lua, h: FrameHandle, enable: bool) {
-    let left = {
+pub(crate) fn set_mouse_enabled(lua: &Lua, h: FrameHandle, enable: bool) {
+    let (left, world_exit) = {
         let mut model = crate::script::model_mut_of(lua);
         if model.arena.is_mouse_enabled(h) == enable {
             return;
@@ -314,16 +317,27 @@ pub(super) fn set_mouse_enabled(lua: &Lua, h: FrameHandle, enable: bool) {
         }
         let notified = super::button::hover_notify_runs(&model, Some(h));
         model.mouseover = None;
-        if model.drag.as_ref().is_some_and(|d| d.source == h) {
-            model.drag = None;
-        }
+        super::button::hover_step(&mut model, h, false);
+        model.drag.remove(&h);
         model.hover_repick = true;
-        notified.then(|| model.frame_id(h))
+        let world_exit = super::pointer::is_world_handle(&model, h);
+        (notified.then(|| model.frame_id(h)), world_exit)
     };
     if let Some(id) = left {
         if let Err(e) = fire_widget_handler(lua, id, "OnLeave", vec![Value::Boolean(false)]) {
             crate::script::model_mut_of(lua).record_lua_error(&e);
         }
+    }
+    focus_left_index(lua, world_exit);
+}
+
+/// The mouse focus leaving the mouse index runs its exit at once (`0x4959ba`-`0x4959e0`); the
+/// world frame's, behind its `OnLeave` (`0x4f5c23`), has the host run its track with nothing
+/// (`0x4f5c4d`). 12340 skips it for a frame in its destructor (`0x49278c`, `0x4959cc`), which no
+/// frame is while its VM runs.
+fn focus_left_index(lua: &Lua, world_exit: bool) {
+    if world_exit {
+        let _ = super::calls::ask_host(lua, &super::HostAsk::WorldFrameExit);
     }
 }
 
@@ -397,7 +411,7 @@ pub(super) fn fire_visibility_changes(lua: &Lua, changed: Vec<FrameHandle>) {
     // before its `OnHide`, clears the hover and the drag-arm (`+0x100`/`+0x104`) and arms the
     // re-pick; a show arms it too. This leave is how a tooltip closes with its window; the
     // reference has no other.
-    let left: Option<(FrameHandle, u32)> = {
+    let (left, world_exit): (Option<(FrameHandle, u32)>, bool) = {
         let mut model = crate::script::model_mut_of(lua);
         for &(h, _, _) in items.iter().filter(|&&(_, _, vis)| !vis) {
             drop_mouse_holds(&mut model, h);
@@ -410,23 +424,25 @@ pub(super) fn fire_visibility_changes(lua: &Lua, changed: Vec<FrameHandle>) {
         let notified = super::button::hover_notify_runs(&model, hidden_hover);
         if let Some(m) = hidden_hover {
             model.mouseover = None;
-            if model.drag.as_ref().is_some_and(|d| d.source == m) {
-                model.drag = None;
-            }
+            super::button::hover_step(&mut model, m, false);
+            model.drag.remove(&m);
         }
         let mouse_shown = items
             .iter()
             .any(|&(h, _, vis)| vis && model.arena.is_mouse_enabled(h));
         model.hover_repick |= hidden_hover.is_some() || mouse_shown;
-        hidden_hover
+        let world_exit = hidden_hover.is_some_and(|m| super::pointer::is_world_handle(&model, m));
+        let left = hidden_hover
             .filter(|_| notified)
-            .map(|m| (m, model.frame_id(m)))
+            .map(|m| (m, model.frame_id(m)));
+        (left, world_exit)
     };
     if let Some((_, oid)) = left {
         if let Err(e) = fire_widget_handler(lua, oid, "OnLeave", vec![Value::Boolean(false)]) {
             crate::script::model_mut_of(lua).record_lua_error(&e);
         }
     }
+    focus_left_index(lua, world_exit);
     for (h, id, visible) in items {
         if visible {
             let mut model = crate::script::model_mut_of(lua);
@@ -483,7 +499,11 @@ fn fire(
     // when the guard drops, unwinds included.
     let _fire =
         super::handler_prof::armed().then(|| super::handler_prof::Fire::open(lua, id, script));
-    invoke_with_globals(lua, wrapper, &func, event_name, extra)
+    // The handler runs under the taint it was set with, the caller's put back after (`0x81a2c0`).
+    let taint = super::taint::script_taint(lua, id, script);
+    super::taint::run_as(taint, || {
+        invoke_with_globals(lua, wrapper, &func, event_name, extra)
+    })
 }
 
 /// The parameter list an XML handler body of `script` is compiled under: one of `Wow.exe`'s
@@ -521,9 +541,9 @@ pub(crate) fn script_parameters(script: &str) -> &'static str {
 }
 
 /// The calling convention, shared by [`fire`] and the loader's `OnLoad`: the handler is called
-/// with `self`, then `event` for `OnEvent`, then the arguments. `this` and `event` are still set
-/// as globals and restored after the call, even on error, so nested fires are safe; no `argN` is
-/// (the client has no such name).
+/// with `self`, then `event` for `OnEvent`, then the arguments. As `0x819ea0` does, `this`, `event`
+/// and one `argN` global per argument after the event name are set around the call and restored
+/// after it, even on error, so nested fires are safe; a higher `argN` is left as it was.
 pub(crate) fn invoke_with_globals(
     lua: &Lua,
     wrapper: Table,
@@ -531,9 +551,13 @@ pub(crate) fn invoke_with_globals(
     event_name: Option<&str>,
     extra: Vec<Value>,
 ) -> mlua::Result<()> {
+    super::world_loan::assert_not_held();
     let g = lua.globals();
     let saved_this: Value = g.get("this")?;
     let saved_event: Value = g.get("event")?;
+    let saved_args: Vec<Value> = (1..=extra.len())
+        .map(|n| g.get(arg_name(n)))
+        .collect::<mlua::Result<_>>()?;
 
     g.set("this", wrapper.clone())?;
     let event_value = match event_name {
@@ -542,6 +566,9 @@ pub(crate) fn invoke_with_globals(
     };
     if let Some(ev) = &event_value {
         g.set("event", ev.clone())?;
+    }
+    for (n, value) in (1..).zip(&extra) {
+        g.set(arg_name(n), value.clone())?;
     }
 
     let args: mlua::MultiValue = std::iter::once(Value::Table(wrapper))
@@ -553,8 +580,24 @@ pub(crate) fn invoke_with_globals(
 
     g.set("this", saved_this)?;
     g.set("event", saved_event)?;
+    for (n, value) in (1..).zip(saved_args) {
+        g.set(arg_name(n), value)?;
+    }
 
     outcome
+}
+
+/// The global the `n`th handler argument is set under (`0x819ea0` writes the number into its
+/// `"arg0"` buffer, `0xaf57f4`), with no upper bound.
+fn arg_name(n: usize) -> std::borrow::Cow<'static, str> {
+    const NAMES: [&str; 20] = [
+        "arg1", "arg2", "arg3", "arg4", "arg5", "arg6", "arg7", "arg8", "arg9", "arg10", "arg11",
+        "arg12", "arg13", "arg14", "arg15", "arg16", "arg17", "arg18", "arg19", "arg20",
+    ];
+    match NAMES.get(n.wrapping_sub(1)) {
+        Some(name) => (*name).into(),
+        None => format!("arg{n}").into(),
+    }
 }
 
 #[cfg(test)]

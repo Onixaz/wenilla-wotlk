@@ -1,8 +1,10 @@
 //! World collision: the layers and traces the body and the camera query. The reference's walking
 //! box query drops MOPY DETAIL faces (`0x04`) and its camera/LOS segment query drops NOCAMCOLLIDE
-//! faces (`0x02`), so the camera hits a low beam the body walks under. avian cannot filter one
-//! trimesh per face, so each WMO bakes one collider per audience; terrain, doodads and GameObjects
-//! sit on the default layer, which both see.
+//! faces (`0x02`), so the camera hits a low beam the body walks under; the mouse pick's trace drops
+//! MOPY `0x88` and blended faces, and the ground-decal gather MOPY `0x88` alone. avian cannot filter
+//! one trimesh per face, so each WMO bakes one collider per audience (the decal set as the pick's
+//! faces plus a blended rest); terrain, doodads and GameObjects sit on the default layer, which the
+//! body and the camera see.
 
 use avian3d::character_controller::move_and_slide::{
     MoveAndSlide, MoveAndSlideConfig, MoveAndSlideHitData, MoveAndSlideHitResponse,
@@ -28,6 +30,9 @@ pub(crate) enum CollisionLayer {
     Walk,
     /// A WMO's camera/LOS collider, every face but NOCAMCOLLIDE (`0x02`); only the camera sees it.
     Camera,
+    /// A WMO's mouse-pick occluder, every face but MOPY `0x88` and blended materials; only the
+    /// pick's world trace sees it ([`PickOccluder`]).
+    Pick,
     /// Liquid surfaces, every MCLQ layer's and WMO pool's wet cells, hit only by a query that asks.
     /// `cameraWaterCollision` ORs `0xf0000` into the trace mask the camera solver hands its three
     /// collision queries, and the chunk query reads that nibble to gate the chunk's four MCLQ slots
@@ -48,6 +53,11 @@ pub(crate) fn walk_layers() -> CollisionLayers {
 /// `CollisionLayers` for a WMO's camera/LOS collider, which the body query never hits.
 pub(crate) fn camera_layers() -> CollisionLayers {
     CollisionLayers::new(CollisionLayer::Camera, LayerMask::ALL)
+}
+
+/// `CollisionLayers` for a WMO's mouse-pick occluder, which neither the body nor the camera hits.
+pub(crate) fn pick_layers() -> CollisionLayers {
+    CollisionLayers::new(CollisionLayer::Pick, LayerMask::ALL)
 }
 
 /// `CollisionLayers` for a liquid surface, inert to every query that does not ask for it: a
@@ -86,23 +96,31 @@ pub(crate) fn track_collider_removals(
     }
 }
 
-/// Marks a static trimesh that receives ground decals (the selection ring). The reference collects
-/// only terrain and WMO group faces (draw flags `0x200122`, liquid off), so the ring draws under a
-/// barrel, not onto it, and filters WMO faces by MOPY class mask `0x88` alone, so it drapes down
-/// step faces. The mark rides the WMO walk collider (every face but DETAIL `0x04`); a `0x88` face
-/// set of its own is not built.
+/// Marks a static trimesh that receives ground decals (the selection ring, the spell reticle). The
+/// reference collects only terrain and WMO group faces (draw flags `0x200122`, liquid off), so the
+/// ring draws under a barrel, not onto it, and its box and frustum face tests (`0x7c9b10`,
+/// `0x7c7660`) read the MOPY flag byte alone under the mask `0x88`: DETAIL and blended faces
+/// receive, the collision-only blockers do not. The mark rides the WMO pick collider, whose faces
+/// the reticle's point lands on, and the blended rest beside it.
 #[derive(Component)]
 pub struct GroundDecalSurface;
 
 /// Marks a static collider that occludes the mouse pick: the world frame's hit test traces the
 /// world with flags `0x1000124` and drops the object hit when the world hit is strictly nearer, so
 /// a unit behind a wall is not hoverable. Occluders are terrain and WMO group faces. Doodads
-/// occlude by their drawn batches ([`crate::interact::DoodadOccluders`]), never by a hull.
-/// Deviation: the WMO term is the walk collider (every face but DETAIL `0x04`), where the trace's
-/// ignore mask (`0x7ae140` → `0x188`) drops MOPY `0x88` faces and blended materials (`0x7c6c30`); a
-/// third face set per WMO costs its build and memory.
+/// occlude by their drawn batches ([`crate::interact::DoodadOccluders`]), never by a hull. The WMO
+/// term is its own face set on [`CollisionLayer::Pick`]: the WMO ignore-mask builder (`0x7ae140`)
+/// gives the trace the ignore mask `0x188`, so the segment query's face test (`0x7c6c30`) passes
+/// MOPY `0x88` faces (the collision-only blockers, such as Dalaran's bank counters) and blended
+/// materials, and stops on DETAIL faces, which the walk collider drops.
 #[derive(Component)]
 pub struct PickOccluder;
+
+/// Marks the body's ground: terrain and the WMO walk collider (every face but DETAIL), never a
+/// doodad, GameObject or impassable fence. The conform tilt's down-ray asks it of its hit, the
+/// reference's walkable contact faces.
+#[derive(Component)]
+pub struct WalkGround;
 
 /// Colliders the local mover's trace skips this frame (the game's half of the reference's
 /// per-trace mask), applied by [`WorldCollision::cast_mover`]; empty on an ordinary frame.
@@ -119,11 +137,19 @@ pub struct WorldCollision<'w, 's> {
 
 impl WorldCollision<'_, '_> {
     /// What a walking body collides with: the default layer and the WMO walking colliders. Public
-    /// for the lanes that hand a filter elsewhere (the mouse pick's occlusion trace, the mount-tilt
-    /// probe); the casts below apply it themselves.
+    /// for the lanes that hand a filter elsewhere (the mouse pick's GameObject ground leg, the
+    /// mount-tilt probe); the casts below apply it themselves.
     pub fn body_filter() -> SpatialQueryFilter {
         SpatialQueryFilter::from_mask(LayerMask(
             CollisionLayer::Default.to_bits() | CollisionLayer::Walk.to_bits(),
+        ))
+    }
+
+    /// What the mouse pick's world trace reaches: the default layer (terrain) and the WMO pick
+    /// colliders; [`PickOccluder`] picks the occluders within.
+    pub fn pick_filter() -> SpatialQueryFilter {
+        SpatialQueryFilter::from_mask(LayerMask(
+            CollisionLayer::Default.to_bits() | CollisionLayer::Pick.to_bits(),
         ))
     }
 
@@ -364,35 +390,63 @@ pub(crate) fn add_moved_position_sync(
     );
 }
 
-/// avian's `update_child_collider_position`, writing only a moved pose: avian's rewrites every
-/// body-attached collider each step, which marks it moved and has the next step refit its AABB
-/// (~500 hulls in Dalaran, every tick).
+/// avian's `update_child_collider_position`, visiting only child colliders whose parent body moved
+/// or whose own attachment/local transform changed: avian's rewrites every body-attached collider
+/// each step (~500 static hulls in Dalaran, every tick).
 #[allow(clippy::type_complexity)]
 fn sync_child_collider_poses(
-    mut colliders: bevy::ecs::system::Query<
-        (
-            &ColliderTransform,
-            &mut Position,
-            &mut Rotation,
-            &ColliderOf,
-        ),
-        bevy::ecs::query::Without<RigidBody>,
-    >,
-    bodies: bevy::ecs::system::Query<
-        (&Position, &Rotation),
+    mut colliders: bevy::ecs::system::ParamSet<(
+        bevy::ecs::system::Query<
+            (
+                &ColliderTransform,
+                &mut Position,
+                &mut Rotation,
+                &ColliderOf,
+            ),
+            (
+                bevy::ecs::query::Without<RigidBody>,
+                bevy::ecs::query::Or<(
+                    bevy::ecs::query::Added<ColliderOf>,
+                    bevy::ecs::query::Changed<ColliderTransform>,
+                )>,
+            ),
+        >,
+        bevy::ecs::system::Query<
+            (&ColliderTransform, &mut Position, &mut Rotation),
+            bevy::ecs::query::Without<RigidBody>,
+        >,
+    )>,
+    all_bodies: bevy::ecs::system::Query<(&Position, &Rotation), bevy::ecs::query::With<RigidBody>>,
+    moved_bodies: bevy::ecs::system::Query<
+        (&Position, &Rotation, &avian3d::prelude::RigidBodyColliders),
         (
             bevy::ecs::query::With<RigidBody>,
-            bevy::ecs::query::With<bevy::prelude::Children>,
+            bevy::ecs::query::Or<(
+                bevy::ecs::query::Changed<Position>,
+                bevy::ecs::query::Changed<Rotation>,
+            )>,
         ),
     >,
 ) {
     use bevy::ecs::change_detection::DetectChangesMut;
-    for (local, mut position, mut rotation, of) in &mut colliders {
-        let Ok((body_pos, body_rot)) = bodies.get(of.body) else {
+    for (local, mut position, mut rotation, of) in &mut colliders.p0() {
+        let Ok((body_pos, body_rot)) = all_bodies.get(of.body) else {
             continue;
         };
         position.set_if_neq(Position(body_pos.0 + body_rot * local.translation));
         rotation.set_if_neq((body_rot.0 * local.rotation.0).normalize().into());
+    }
+    if moved_bodies.is_empty() {
+        return;
+    }
+    let mut child_query = colliders.p1();
+    for (body_pos, body_rot, attached) in &moved_bodies {
+        for &child in attached.iter() {
+            if let Ok((local, mut position, mut rotation)) = child_query.get_mut(child) {
+                position.set_if_neq(Position(body_pos.0 + body_rot * local.translation));
+                rotation.set_if_neq((body_rot.0 * local.rotation.0).normalize().into());
+            }
+        }
     }
 }
 
@@ -465,6 +519,9 @@ pub fn refit_changed_collider_aabbs<F: bevy::ecs::query::QueryFilter + 'static>(
             moved.push((*key, obvhs::aabb::Aabb::from(enlarged.get())));
         }
     }
+    if moved.is_empty() {
+        return;
+    }
     for tree_type in ColliderTreeType::ALL {
         let tree = trees.tree_for_type_mut(tree_type);
         tree.bvh.init_primitives_to_nodes_if_uninit();
@@ -508,6 +565,66 @@ pub(crate) fn use_change_aware_aabb_refit(app: &mut bevy::app::App) {
             .in_set(avian3d::collider_tree::ColliderTreeSystems::UpdateAabbs)
             .ambiguous_with_all(),
     );
+}
+
+/// Drop avian's collider mass update from `schedule`: nothing reads a mass with
+/// `MassPropertyPlugin` off, and the system the collider backend still adds walks every triangle
+/// of each trimesh attached that step, which avian's insert hook has just done. Call after
+/// `PhysicsPlugins`.
+pub(crate) fn drop_collider_mass_update(
+    app: &mut bevy::app::App,
+    schedule: impl bevy::ecs::schedule::ScheduleLabel,
+) {
+    let _ = app.remove_systems_in_set(
+        schedule,
+        avian3d::dynamics::rigid_body::mass_properties::MassPropertySystems::UpdateColliderMassProperties,
+        bevy::ecs::schedule::ScheduleCleanupPolicy::RemoveSystemsOnly,
+    );
+}
+
+/// With the update dropped a collider keeps the mass its insert computed: a density written later,
+/// which only the update answers, moves nothing.
+#[cfg(test)]
+mod collider_mass_update {
+    use super::*;
+    use bevy::prelude::*;
+
+    fn mass_after_a_density_write(drop: bool) -> (f32, f32) {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::transform::TransformPlugin,
+            bevy::asset::AssetPlugin::default(),
+            bevy::scene::ScenePlugin,
+            PhysicsPlugins::new(bevy::app::PostUpdate),
+        ));
+        if drop {
+            drop_collider_mass_update(&mut app, bevy::app::PostUpdate);
+        }
+        app.init_asset::<Mesh>();
+        app.finish();
+        app.cleanup();
+        let e = app
+            .world_mut()
+            .spawn((RigidBody::Static, Collider::sphere(0.5)))
+            .id();
+        app.update();
+        let before = app.world().get::<ColliderMassProperties>(e).unwrap().mass;
+        app.world_mut().get_mut::<ColliderDensity>(e).unwrap().0 = 2.0;
+        app.update();
+        let after = app.world().get::<ColliderMassProperties>(e).unwrap().mass;
+        (before, after)
+    }
+
+    #[test]
+    fn a_dropped_update_leaves_the_insert_hooks_mass() {
+        let (before, after) = mass_after_a_density_write(true);
+        assert!(before > 0.0, "the insert hook computed a mass");
+        assert_eq!(before, after, "no system answered the density");
+        // The control: avian's own update doubles it, so the write is one it answers.
+        let (before, after) = mass_after_a_density_write(false);
+        assert!((after - 2.0 * before).abs() < 1e-4, "{before} -> {after}");
+    }
 }
 
 /// The filtered sync places a spawned collider, follows a moved one, and seats a collider attached

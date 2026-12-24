@@ -7,13 +7,17 @@
 # The character must be a Death Knight on the checkout's probe account: WOW_PROBE_AS names the
 # .probe-identity entry, STRETCH_CHAR the character on it (default the entry's). WOW_HOST and
 # WOW_DATA as for any run. --watch slows each step by STRETCH_BEAT seconds (default 1.5) so the run
-# can be followed; keep the mouse off the window, as a real pointer overrides the probe's.
+# can be followed; keep the mouse off the window, as a real pointer overrides the probe's. Each quest
+# window stays up STRETCH_DIALOG seconds (default 5, 0 answers at once) before its answer, and the
+# setup resets the character to level STRETCH_LEVEL (default 60).
 #
 # Each run boots the stock interface on a fresh config root (no third-party addons, default
 # bindings) and writes target/stretch/<name>-<stamp>/: client.log, trace.txt, the filmstrip (one shot
 # per step, and every STRETCH_EVERY seconds, default 4) and index.html, which lays the shots along
 # the steps and the wire audit's lines. Exit: 0 pass, 3 a wire rule broken, 4 no verdict by the
-# timeout (STRETCH_TIMEOUT, default 600 s), 5 a failed step, 1 a setup problem.
+# timeout (STRETCH_TIMEOUT, default 600 s), 5 a failed step, 1 a setup problem. Every frame slower
+# than STRETCH_PHASES ms (default 250) logs its phase breakdown (`WOW_FRAME_PHASES`), so a stall
+# says where it was spent.
 set -uo pipefail
 
 root="$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null || true)"
@@ -68,13 +72,18 @@ shared="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/../
 [ -f "$shared" ] && grep -i '^SET realmName' "$shared" >"$home/WTF/Config.wtf"
 beat=""
 [ -n "$watch" ] && beat="STRETCH_BEAT = ${STRETCH_BEAT:-1.5}"
+knobs=""
+[ -n "${STRETCH_DIALOG:-}" ] && knobs="STRETCH_DIALOG = $STRETCH_DIALOG"
+[ -n "${STRETCH_LEVEL:-}" ] && knobs="$knobs
+STRETCH_LEVEL = $STRETCH_LEVEL"
 chunk="$beat
+$knobs
 $(cat scripts/stretches/lib.lua)
 $(cat "$script")"
 
 echo "stretch: $name -> $out"
 env BENILLA_HOME="$home" WOW_STRETCH="$name" WOW_STRETCH_DIR="$out" WOW_STRETCH_EVERY="${STRETCH_EVERY:-4}" \
-    WOW_UNATTENDED=1 WOW_NOSOUND=1 WOW_MOVE_TRACE="$out/trace.txt" \
+    WOW_UNATTENDED=1 WOW_NOSOUND=1 WOW_MOVE_TRACE="$out/trace.txt"     WOW_FRAME_PHASES="${STRETCH_PHASES:-250}" \
     WOW_PROBE_LUA="$chunk" WOW_PROBE_LUA_AT=5 WOW_PROBE_EXIT_AT="${STRETCH_TIMEOUT:-600}" \
     ${STRETCH_CHAR:+WOW_CHAR="$STRETCH_CHAR"} \
     ./target/debug/benilla >"$out/client.log" 2>&1

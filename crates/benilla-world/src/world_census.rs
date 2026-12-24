@@ -10,7 +10,7 @@ use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
 use crate::doodad_anim::{TintAnimMaterials, UvAnimMaterials};
-use crate::exterior_cull::{ExteriorCullVerdict, ExteriorScene};
+use crate::exterior_cull::ExteriorScene;
 use crate::interact::WorldObject;
 use crate::model_render::{ModelKind, ModelPart};
 use crate::particles::ParticleEmitter;
@@ -27,7 +27,6 @@ pub struct WorldCensus<'w, 's> {
     streamer: Option<Res<'w, crate::terrain_stream::TerrainStreamer>>,
     claim: Option<Res<'w, CameraInteriorClaim>>,
     windows: Option<Res<'w, ExteriorWindows>>,
-    verdict: Option<Res<'w, ExteriorCullVerdict>>,
     cull_probe: Option<Res<'w, crate::wmo_portal::WmoCullProbe>>,
     skybox: Option<Res<'w, crate::skybox::CameraSkybox>>,
     ribbons: Option<Res<'w, crate::ribbons::RibbonVerdict>>,
@@ -86,11 +85,10 @@ pub struct CensusReport {
     /// The eye the portal authority computed [`Self::room`], [`Self::windows`] and the PVS from,
     /// the last propagated camera transform; after a teleport it lags the drawn eye.
     pub pvs_eye: Option<Vec3>,
-    /// The backdrop: `"dome"` for the `Light.dbc` gradient, else the WMO skybox model (whose
-    /// batches carry no [`ModelPart`], so no other count sees them); `None` without that lane.
+    /// The backdrop: `"dome"` for the `Light.dbc` gradient alone, else the drawn sky models and
+    /// their weights (whose batches carry no [`ModelPart`], so no other count sees them); `None`
+    /// without that lane.
     pub sky: Option<String>,
-    /// What the exterior cull did this frame, `None` if it did not run.
-    pub cull: Option<CullTerms>,
     /// Resident asset counts: the leak meter.
     pub mats: usize,
     /// Built materials `model_render::lazy` parks until something visible binds them.
@@ -102,22 +100,6 @@ pub struct CensusReport {
     /// `AssetEvent::Modified` totals per asset type since the window opened, sorted by label.
     /// Empty unless [`WorldCensus::churn_counters`] is installed.
     pub churn: Vec<(&'static str, usize)>,
-}
-
-/// [`ExteriorCullVerdict`] as plain numbers; that type documents each term.
-pub struct CullTerms {
-    /// The window count it was given, or `"unrestricted"`.
-    pub windows: String,
-    pub frusta: usize,
-    pub tested: usize,
-    pub hidden: usize,
-    pub unbounded: usize,
-    /// The body leg, counted apart from `tested` and `hidden`.
-    pub bodies: usize,
-    pub bodies_hidden: usize,
-    /// The liquid subset of `tested` and `hidden`.
-    pub liquid: usize,
-    pub liquid_hidden: usize,
 }
 
 impl WorldCensus<'_, '_> {
@@ -244,8 +226,8 @@ impl WorldCensus<'_, '_> {
         };
 
         let sky = self.skybox.as_ref().map(|s| {
-            s.0.as_deref()
-                .map_or_else(|| "dome".to_string(), str::to_ascii_lowercase)
+            s.summary()
+                .map_or_else(|| "dome".to_string(), |s| s.to_ascii_lowercase())
         });
 
         CensusReport {
@@ -276,19 +258,6 @@ impl WorldCensus<'_, '_> {
             pvs_eye: self.cull_probe.as_deref().map(|p| p.eye),
             sky,
             ribbons: self.ribbons.as_deref().map(|r| (r.trails, r.drawn)),
-            cull: self.verdict.as_deref().map(|v| CullTerms {
-                windows: v
-                    .windows
-                    .map_or("unrestricted".to_string(), |n| n.to_string()),
-                frusta: v.frusta,
-                tested: v.tested,
-                hidden: v.hidden,
-                unbounded: v.unbounded,
-                bodies: v.bodies,
-                bodies_hidden: v.bodies_hidden,
-                liquid: v.liquid,
-                liquid_hidden: v.liquid_hidden,
-            }),
             mats: self.mats.len(),
             mats_parked: crate::model_render::lazy::pending_len(),
             meshes: self.meshes.len(),

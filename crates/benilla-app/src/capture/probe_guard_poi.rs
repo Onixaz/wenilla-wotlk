@@ -34,7 +34,7 @@ pub(crate) struct ProbeGuardPoiPlugin;
 impl Plugin for ProbeGuardPoiPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<GuardPoiProbe>()
-            .add_systems(Update, guard_poi_probe);
+            .add_systems(Update, guard_poi_probe.in_set(crate::game_loop::Probe::Act));
     }
 }
 
@@ -82,7 +82,7 @@ fn guard_poi_probe(
             let _ = net.0.send(ClientCommand::Chat {
                 kind: crate::net::ChatKind::Say,
                 target: None,
-                text: format!(".go xyz {x} {y} {z} 0"),
+                text: format!(".go xyz {x} {y} {z} 0").into(),
                 language: None,
             });
             probe.phase = Phase::Hopped { sent_at: now };

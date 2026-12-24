@@ -1,6 +1,6 @@
 //! Frame methods: visibility, hierarchy, strata, level, scale, alpha, backdrop and input flags.
 
-use mlua::{Lua, Table, Value};
+use mlua::{Lua, MultiValue, Table, Value};
 
 use crate::script::region_map::{set_shared, Side};
 
@@ -13,6 +13,8 @@ use super::{decode_id, draw_layer_from_str, frame_handle_of, frame_wrapper, stra
 /// Populate `m`'s visibility, hierarchy, strata, backdrop and input methods.
 pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     // Show / Hide / visibility. No `SetShown`: no 1.12 method table registers it.
+    // `0x49fd70`/`0x49fdd0` over the frame's show and hide (`0x48f660`/`0x48f620`), each behind
+    // the protected gate.
     m.set(
         "Show",
         lua.create_function(|lua, this: Table| set_shown(lua, &this, true))?,
@@ -77,6 +79,9 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     m.set(
         "SetID",
         lua.create_function(|lua, (this, id): (Table, i64)| {
+            if !crate::script::taint::gate(lua, &this)? {
+                return Ok(());
+            }
             let h = frame_handle_of(lua, &this)?;
             let mut model = crate::script::model_mut_of(lua);
             if let Some(f) = model.arena.frame_mut(h) {
@@ -212,18 +217,26 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
 
     set_shared(lua, m, Side::Frame, "GetParent", |lua, this: Table| {
         let h = frame_handle_of(lua, &this)?;
-        let parent_id = {
-            let mut model = crate::script::model_mut_of(lua);
-            model
-                .arena
-                .frame(h)
-                .and_then(|f| f.parent)
-                .map(|p| model.frame_id(p))
+        let parent = {
+            let model = lua
+                .app_data_ref::<crate::script::ModelCell>()
+                .expect("model app_data");
+            let Some(p) = model.arena.frame(h).and_then(|f| f.parent) else {
+                return Ok(Value::Nil);
+            };
+            match model.frame_to_id.get(&p).copied() {
+                Some(pid) => return Ok(Value::Table(frame_wrapper(lua, pid)?)),
+                None => p,
+            }
         };
-        match parent_id {
-            Some(pid) => Ok(Value::Table(frame_wrapper(lua, pid)?)),
-            None => Ok(Value::Nil),
-        }
+        let pid = {
+            let mut model = crate::script::model_mut_of(lua);
+            let quiet = model.epoch();
+            let pid = model.frame_id(parent);
+            model.set_epoch(quiet);
+            pid
+        };
+        Ok(Value::Table(frame_wrapper(lua, pid)?))
     })?;
     // ── GetChildren / GetNumChildren / GetRegions / GetNumRegions ──
     //
@@ -361,6 +374,9 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     m.set(
         "SetFrameStrata",
         lua.create_function(|lua, (this, strata): (Table, String)| {
+            if !crate::script::taint::gate(lua, &this)? {
+                return Ok(());
+            }
             let h = frame_handle_of(lua, &this)?;
             // A name off the table raises, naming the frame or `<unnamed>`, and the stratum stays.
             let Some(s) = strata_from_str(&strata) else {
@@ -395,6 +411,9 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     m.set(
         "SetFrameLevel",
         lua.create_function(|lua, (this, level): (Table, i64)| {
+            if !crate::script::taint::gate(lua, &this)? {
+                return Ok(());
+            }
             let h = frame_handle_of(lua, &this)?;
             let lvl = level.clamp(0, i64::from(u16::MAX)) as u16;
             // A script level change carries the same-strata children along: `0x49e9d0` calls
@@ -420,6 +439,9 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     m.set(
         "SetScale",
         lua.create_function(|lua, (this, scale): (Table, f32)| {
+            if !crate::script::taint::gate(lua, &this)? {
+                return Ok(());
+            }
             let h = frame_handle_of(lua, &this)?;
             crate::script::model_mut_of(lua).set_frame_scale(h, scale);
             Ok(())
@@ -439,8 +461,9 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
         "SetAlpha",
         lua.create_function(|lua, (this, alpha): (Table, f32)| {
             let h = frame_handle_of(lua, &this)?;
-            // The reference clamps to 0..1; stock fade code passing a 0..255 alpha relies on it.
-            let alpha = alpha.clamp(0.0, 1.0);
+            // The reference clamps to 0..1, which stock fade code passing a 0..255 alpha relies on,
+            // and truncates `alpha × 255` to a byte (`0x49fa46`).
+            let alpha = (alpha.clamp(0.0, 1.0) * 255.0) as u8;
             let mut model = crate::script::model_mut_of(lua);
             // Paint only: the alpha carries down the subtree, whose targets the extract re-reads.
             let targets = model.arena.subtree_targets(h);
@@ -448,6 +471,7 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    // GetAlpha (`0x49f980`): the frame's own byte over 255.
     m.set(
         "GetAlpha",
         lua.create_function(|lua, this: Table| {
@@ -455,7 +479,8 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model");
-            Ok(model.arena.frame(h).map(|f| f.alpha).unwrap_or(1.0))
+            let byte = model.arena.frame(h).map_or(255, |f| f.alpha);
+            Ok(f64::from(byte) * (1.0 / 255.0))
         })?,
     )?;
     // `SetBackdrop(table|nil)` frees the old textures and builds the nine new ones (`0x4905a0`);
@@ -596,6 +621,9 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     m.set(
         "EnableMouse",
         lua.create_function(|lua, (this, enable): (Table, bool)| {
+            if !crate::script::taint::gate(lua, &this)? {
+                return Ok(());
+            }
             let h = frame_handle_of(lua, &this)?;
             crate::script::event::set_mouse_enabled(lua, h, enable);
             Ok(())
@@ -618,6 +646,9 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     m.set(
         "EnableKeyboard",
         lua.create_function(|lua, (this, enable): (Table, bool)| {
+            if !crate::script::taint::gate(lua, &this)? {
+                return Ok(());
+            }
             let h = frame_handle_of(lua, &this)?;
             crate::script::model_mut_of(lua)
                 .arena
@@ -668,6 +699,9 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     m.set(
         "EnableMouseWheel",
         lua.create_function(|lua, (this, enable): (Table, bool)| {
+            if !crate::script::taint::gate(lua, &this)? {
+                return Ok(());
+            }
             let h = frame_handle_of(lua, &this)?;
             crate::script::model_mut_of(lua)
                 .arena
@@ -684,6 +718,36 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
                 .expect("model");
             Ok(crate::script::binding_abi::flag(
                 model.arena.is_mouse_wheel_enabled(h),
+            ))
+        })?,
+    )?;
+    // EnableJoystick (`0x4a11d0`) / IsJoystickEnabled: the frame's joystick flag, behind the
+    // protected gate; no joystick input reaches a frame here.
+    m.set(
+        "EnableJoystick",
+        lua.create_function(|lua, (this, enable): (Table, bool)| {
+            if !crate::script::taint::gate(lua, &this)? {
+                return Ok(());
+            }
+            let h = frame_handle_of(lua, &this)?;
+            let mut model = crate::script::model_mut_of(lua);
+            if enable {
+                model.joystick_enabled.insert(h);
+            } else {
+                model.joystick_enabled.remove(&h);
+            }
+            Ok(())
+        })?,
+    )?;
+    m.set(
+        "IsJoystickEnabled",
+        lua.create_function(|lua, this: Table| {
+            let h = frame_handle_of(lua, &this)?;
+            let model = lua
+                .app_data_ref::<crate::script::ModelCell>()
+                .expect("model");
+            Ok(crate::script::binding_abi::flag(
+                model.joystick_enabled.contains(&h),
             ))
         })?,
     )?;
@@ -747,6 +811,94 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
             ))
         })?,
     )?;
+    // SetDepth(additiveDepth) (`0x4a1c40`): a number, else the named Usage; a change under
+    // 2.38e-7 is none (`0x48f5d0`). Answers nothing.
+    m.set(
+        "SetDepth",
+        lua.create_function(|lua, (this, depth): (Table, Value)| {
+            let Some(depth) = lua.coerce_number(depth)? else {
+                let who: Option<String> =
+                    this.get::<mlua::Function>("GetName")?.call(this.clone())?;
+                return Err(mlua::Error::runtime(format!(
+                    "Usage: {}:SetDepth(additiveDepth)",
+                    who.as_deref().unwrap_or(super::anchor_args::UNNAMED)
+                )));
+            };
+            let h = frame_handle_of(lua, &this)?;
+            if let Some(f) = crate::script::model_mut_of(lua).arena.frame_mut(h) {
+                if (f.depth - depth as f32).abs() >= 2.384_185_8e-7 {
+                    f.depth = depth as f32;
+                }
+            }
+            Ok(())
+        })?,
+    )?;
+    // GetDepth (`0x4a1cc0`) answers the frame's own depth, GetEffectiveDepth (`0x4a1d20`) it plus
+    // its parent's effective depth, a top-level frame's parent depth being the constructor's 1.0.
+    // A nameplate answers nothing to either: its constructor sets flag `0x40000` (`0x98f790`).
+    for (name, effective) in [("GetDepth", false), ("GetEffectiveDepth", true)] {
+        m.set(
+            name,
+            lua.create_function(move |lua, this: Table| {
+                let h = frame_handle_of(lua, &this)?;
+                let model = crate::script::model_mut_of(lua);
+                if crate::script::nameplate::is_world_seated(&model, h) {
+                    return Ok(None);
+                }
+                let own = model.arena.frame(h).map_or(0.0, |f| f.depth);
+                if !effective {
+                    return Ok(Some(f64::from(own)));
+                }
+                let mut total = 1.0 + own;
+                let mut at = model.arena.frame(h).and_then(|f| f.parent);
+                while let Some(p) = at.and_then(|p| model.arena.frame(p)) {
+                    total += p.depth;
+                    at = p.parent;
+                }
+                Ok(Some(f64::from(total)))
+            })?,
+        )?;
+    }
+    // SetDontSavePosition(flag) (`0x4a08c0`): the boolean argument (`0x815500`, an absent one on)
+    // into frame flag `0x80000`; GetDontSavePosition (`0x4a0910`) answers 1 or nil.
+    m.set(
+        "SetDontSavePosition",
+        lua.create_function(|lua, args: MultiValue| {
+            let this = match args.front() {
+                Some(Value::Table(t)) => t.clone(),
+                _ => return Err(mlua::Error::runtime("expected a frame")),
+            };
+            let on = crate::script::binding_abi::bool_or_default(args.get(1), true);
+            let h = frame_handle_of(lua, &this)?;
+            if let Some(f) = crate::script::model_mut_of(lua).arena.frame_mut(h) {
+                f.dont_save_position = on;
+            }
+            Ok(())
+        })?,
+    )?;
+    m.set(
+        "GetDontSavePosition",
+        lua.create_function(|lua, this: Table| {
+            let h = frame_handle_of(lua, &this)?;
+            let model = crate::script::model_mut_of(lua);
+            Ok(crate::script::binding_abi::flag(
+                model.arena.frame(h).is_some_and(|f| f.dont_save_position),
+            ))
+        })?,
+    )?;
+    // GetEffectiveAlpha (`0x49f900`): the product of the own and the inherited byte over 255.
+    m.set(
+        "GetEffectiveAlpha",
+        lua.create_function(|lua, this: Table| {
+            let h = frame_handle_of(lua, &this)?;
+            let model = crate::script::model_mut_of(lua);
+            let byte = model
+                .arena
+                .frame(h)
+                .map_or(255, |f| f.effective_alpha_byte());
+            Ok(f64::from(byte) * (1.0 / 255.0))
+        })?,
+    )?;
     // SetClampRectInsets(left, right, top, bottom) (`0x4a0310`): four numbers, else the named
     // Usage (`0x9ecf00`); the clamp lets the frame that far past each screen edge (`0x48944e`).
     m.set(
@@ -798,6 +950,9 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
         "SetHitRectInsets",
         lua.create_function(
             |lua, (this, left, right, top, bottom): (Table, f32, f32, f32, f32)| {
+                if !crate::script::taint::gate(lua, &this)? {
+                    return Ok(());
+                }
                 let h = frame_handle_of(lua, &this)?;
                 crate::script::model_mut_of(lua)
                     .arena
@@ -877,6 +1032,9 @@ fn strata_name(s: Strata) -> &'static str {
 }
 
 fn set_shown(lua: &Lua, this: &Table, shown: bool) -> mlua::Result<()> {
+    if !crate::script::taint::gate(lua, this)? {
+        return Ok(());
+    }
     let h = frame_handle_of(lua, this)?;
     event::set_shown(lua, h, shown);
     Ok(())
@@ -885,32 +1043,84 @@ fn set_shown(lua: &Lua, this: &Table, shown: bool) -> mlua::Result<()> {
 /// The frame's child ids in link order, the one walk `GetChildren` and `GetNumChildren` share.
 fn children_of(lua: &Lua, this: &Table) -> mlua::Result<Vec<u32>> {
     let h = frame_handle_of(lua, this)?;
+    {
+        let model = lua
+            .app_data_ref::<crate::script::ModelCell>()
+            .expect("model app_data");
+        let Some(f) = model.arena.frame(h) else {
+            return Ok(Vec::new());
+        };
+        if f.children.iter().all(|c| model.frame_to_id.contains_key(c)) {
+            return Ok(f.children.iter().map(|c| model.frame_to_id[c]).collect());
+        }
+    }
     let mut model = crate::script::model_mut_of(lua);
+    let quiet = model.epoch();
     let Some(children) = model.arena.frame(h).map(|f| f.children.clone()) else {
+        model.set_epoch(quiet);
         return Ok(Vec::new());
     };
-    Ok(children.into_iter().map(|c| model.frame_id(c)).collect())
+    let out = children.into_iter().map(|c| model.frame_id(c)).collect();
+    model.set_epoch(quiet);
+    Ok(out)
 }
 
 /// The frame's region ids in link order, the one walk `GetRegions` and `GetNumRegions` share. A
 /// detached region is left out (`SetParent(nil)` unlinks it), and so is the title region, which
 /// never reaches the linker; a Button's label and state textures are in.
+///
+/// A ScrollingMessageFrame lays out its line strings first, which are regions in link order, and
+/// leaves out its font holder ([`crate::script::messageframe::line_strings`]).
 fn regions_of(lua: &Lua, this: &Table) -> mlua::Result<Vec<u32>> {
     let h = frame_handle_of(lua, this)?;
+    let lines = crate::script::messageframe::line_strings(lua, h);
+    {
+        let model = lua
+            .app_data_ref::<crate::script::ModelCell>()
+            .expect("model app_data");
+        let Some(f) = model.arena.frame(h) else {
+            return Ok(Vec::new());
+        };
+        let title = f.title_region;
+        let mut out = Vec::with_capacity(f.regions.len());
+        let mut all_minted = true;
+        for &r in &f.regions {
+            if Some(r) == title
+                || !model.arena.region(r).is_some_and(|reg| !reg.detached)
+                || lines.as_ref().is_some_and(|l| Some(r) == l.font_holder)
+            {
+                continue;
+            }
+            if let Some(&id) = model.region_to_id.get(&r) {
+                out.push(id);
+            } else {
+                all_minted = false;
+                break;
+            }
+        }
+        if all_minted {
+            return Ok(out);
+        }
+    }
     let mut model = crate::script::model_mut_of(lua);
+    let quiet = model.epoch();
     let Some((regions, title)) = model
         .arena
         .frame(h)
         .map(|f| (f.regions.clone(), f.title_region))
     else {
+        model.set_epoch(quiet);
         return Ok(Vec::new());
     };
     let live: Vec<_> = regions
         .into_iter()
         .filter(|r| Some(*r) != title)
         .filter(|r| model.arena.region(*r).is_some_and(|reg| !reg.detached))
+        .filter(|r| lines.as_ref().is_none_or(|l| Some(*r) != l.font_holder))
         .collect();
-    Ok(live.into_iter().map(|r| model.region_id(r)).collect())
+    let out = live.into_iter().map(|r| model.region_id(r)).collect();
+    model.set_epoch(quiet);
+    Ok(out)
 }
 
 /// One backdrop colour channel as `SetBackdropColor` and `SetBackdropBorderColor` convert it: r, g,

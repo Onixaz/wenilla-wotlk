@@ -73,10 +73,12 @@ pub(super) fn plugin(app: &mut App) {
     // `None` on a hermetic capture, which still gets the watchdog. The folder is created only
     // when there is a sample to write.
     let dir = crate::local_state::diagnostics_dir();
-    START
-        .set(Instant::now())
-        .expect("stall_sample plugin built twice");
     app.add_systems(Last, beat);
+    // One epoch and one watchdog a process: a second app built in it (a test binary builds many)
+    // beats the same heartbeat.
+    if START.set(Instant::now()).is_err() {
+        return;
+    }
     std::thread::Builder::new()
         .name("stall-sample".into())
         .spawn(move || watchdog(dir))
@@ -95,7 +97,10 @@ fn arm_injectors(app: &mut App) {
             ms,
             fired: false,
         })
-        .add_systems(Update, stall_inject);
+        .add_systems(
+            PostUpdate,
+            stall_inject.in_set(crate::game_loop::Probe::Read),
+        );
     }
     if let Ok(ms) = std::env::var("WOW_TEARDOWN_INJECT") {
         if let Ok(ms) = ms.parse::<u64>() {

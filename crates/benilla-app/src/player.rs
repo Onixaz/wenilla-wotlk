@@ -16,16 +16,11 @@ use bevy::prelude::*;
 use bevy::window::{CursorOptions, PrimaryWindow};
 
 use crate::creature_anim::{move_flags, wrap_pi, BodyTwist, MovementState};
-use crate::net::{ClientCommand, Embodied, NetCommands, TeleportMessage, WorldportMessage};
-use crate::target::WorldDropClick;
-use crate::ui_script::InspectMode;
-use benilla_assets::coords::wow_to_bevy;
+use crate::net::{ClientCommand, Embodied, NetCommands, WorldportMessage};
 use benilla_assets::AssetSet;
-use benilla_world::interact::{WorldClick, WorldRightClick};
 use benilla_world::schedule::WorldStage;
 
 mod approach;
-mod arc;
 mod net;
 // Writes the frame onto the body we drive: pose, `MovementState`, the counter-twist gap.
 mod body_pose;
@@ -40,9 +35,12 @@ mod camera_saved;
 mod camera_water;
 // The five named camera views, inside `player/` to write the rig's `pub(super)` fields.
 pub(crate) mod camera_view;
+mod driven;
 mod drunk;
+#[cfg(test)]
+pub(crate) use drunk::wobble_mover;
 mod embody;
-mod flags;
+mod facet_probe;
 mod flight;
 mod follow;
 
@@ -51,7 +49,10 @@ mod input;
 // `pub(crate)` for its `LandHere` message, which the debug panel writes.
 pub(crate) mod land;
 mod move_trace;
+pub(crate) use move_trace::{path_json, status_json, unit_applies_on, unit_apply};
+pub(crate) mod move_queue;
 mod movement_net;
+pub(crate) mod mover_sync;
 mod posture;
 // `pub(crate)`: a remote mover's dead-reckon (`crate::net::motion::remote`) steps through the same
 // walk resolve, as the reference runs every mover through one controller.
@@ -62,10 +63,9 @@ mod ride;
 mod server_ride;
 mod setup;
 mod state;
-pub(crate) mod step_probe;
 mod swim;
 mod vertical;
-mod view_subject;
+pub(crate) mod view_subject;
 mod walk;
 mod wire_in;
 
@@ -76,38 +76,51 @@ pub(crate) use camera_saved::{
     restore_from_cvars as restore_camera_from_cvars, save_to_cvars as save_camera_to_cvars,
 };
 use controller::control;
+pub(crate) use controller::take_relative_move;
+
 // The private camera and `state` items are re-imported for the modules beside this one, which
 // name them `super::X`.
-pub(crate) use camera::{head_height, CameraControl, CameraPivot};
-use camera::{model_pivot_height, run_look_session, CollisionArm, FlyCam, LookButton};
+pub(crate) use camera::{
+    clamp_pivot, head_height, pivot_ceiling, CameraControl, CameraPivot, FlyCam, VehicleChase,
+    VehicleFade,
+};
+use camera::{model_pivot_height, run_look_session, CollisionArm, LookButton};
 use camera_zoom::{apply_zoom_scroll, CAM_DIST_DEFAULT};
 // The area-trigger check's heartbeat ahead of `CMSG_AREATRIGGER`.
+pub(crate) use driven::deck_matrix;
 pub(crate) use movement_net::heartbeat_now;
+pub(crate) use posture::{set_stand, sit_or_stand, toggle_sheath};
+pub(crate) use server_ride::{
+    build_ride_at_receipt, our_body_move_at_receipt, seat_ride_at_receipt,
+};
+pub(crate) use wire_in::{body_acks_before_the_return, movement_destroyed, receive_server_moves};
+pub(crate) use wire_in::{
+    clear_deferred_control, control_update, hand_back_control_at_create, in_local_control,
+    mover_activated, mover_outgoing, mover_stored, replay_deferred_control,
+};
 // `/follow`: chat sends the request, `crate::target` resolves the subject into the state, and
 // `follow` owns the motion.
-pub(crate) use follow::{FollowRequest, FollowState, LEASH_SQ as FOLLOW_LEASH_SQ};
+pub(crate) use follow::{FollowState, LEASH_SQ as FOLLOW_LEASH_SQ};
 // Click to Move: `crate::target`'s dispatchers start it and run the verb it owes on arrival.
 pub(crate) use approach::{
-    can_auto_interact, talk_stop, Approach, ApproachVerb, AutoMove, Refused, Subject,
-    RANGE_STOP_FRACTION,
+    can_auto_interact, sky_arm_pitch, talk_stop, Approach, ApproachVerb, AutoMove, Refused,
+    Subject, RANGE_STOP_FRACTION,
 };
 use state::{
-    MoveSpeed, PlayerRide, AIR_NUDGE_SPEED, FALL_FAR_DROP, FALL_FAR_TIME, FOOT_CONE_HEIGHT,
-    GROUND_COS, GROUND_PROBE, JUMP_SPEED, LAND_PROBE, MOUSELOOK_PITCH_CLAMP, RUN_BACK_RATIO,
-    SKIN_WIDTH, STATIONARY_CHASE_RATE, STEP_SLOPE_RATIO, STEP_SNAP_SLACK, STEP_UP_ADVANCE_PER_YARD,
-    TURN_RATE, TURN_RATE_MOVING, WALK_RATIO, WATER_WALK_PITCH_FLOOR, WEDGE_MIN_FALL,
-    WEDGE_STALL_RATIO, WEDGE_STILL_FRAMES,
+    MoveSpeed, PlayerRide, RUN_BACK_RATIO, STATIONARY_CHASE_GAP_SECS, STATIONARY_CHASE_RATE,
+    TURN_RATE, WALK_RATIO,
 };
 pub(crate) use state::{
-    Player, PlayerCapsule, CAPSULE_HEIGHT, CAPSULE_RADIUS, CREATURE_STEP_UP_HEIGHT,
-    DEFAULT_COLLISION_HEIGHT, FEATHER_TERMINAL_VELOCITY, GRAVITY, HOVER_CLIMB_RATE, HOVER_HEIGHT,
-    SETTLE_TIMEOUT, STEP_UP_HEIGHT, TERMINAL_VELOCITY,
+    Player, CAPSULE_HEIGHT, CAPSULE_RADIUS, DEFAULT_COLLISION_HEIGHT, FEATHER_TERMINAL_VELOCITY,
+    GRAVITY, MOUSELOOK_PITCH_CLAMP, SETTLE_TIMEOUT, TERMINAL_VELOCITY,
 };
 /// The swim boundary `0.75·h`, also the wade ceiling, for the creature swim marker and the
 /// footstep splash, which have no `Player`.
 pub(crate) use swim::{may_swim, swim_enter_depth};
 /// The camera's followed unit when not our body; [`crate::camera_shake`] takes its body frame and
 /// two suspend gates from it, as the reference does from `[cam+0x88]`.
+#[cfg(test)]
+pub(crate) use view_subject::CameraPose;
 pub(crate) use view_subject::{RemoteView, VehicleFocus, ViewSubject};
 
 /// The camera subject's publish, which the vehicle camera's feed precedes.
@@ -186,13 +199,16 @@ pub(super) type BodyQuery<'w, 's> = Query<
         Option<&'static crate::creature_anim::Wielded>,
         // The raw `OBJECT_FIELD_SCALE_X` for the pivot height, not the transform's 2 s-eased scale.
         Option<&'static crate::net::NetEntity>,
+        // The pivot's ceiling, from the unit's collision height (`0x718080`).
+        Option<&'static crate::entities::CollisionHeight>,
     ),
     (With<Embodied>, Without<FlyCam>),
 >;
 
-/// The armed transports, for the deck carry ([`ride`]). `ColliderAabb` is for the ride trace:
-/// avian refreshes it in `FixedPostUpdate`, before `tick_transports` moves the deck in `Update`, so
-/// the broad-phase box lags its deck by a frame.
+/// The streamed objects a ride, the board and the deck carry ([`ride`]) resolve by guid or
+/// entity; [`is_transport`] picks the ones the board and the deck list take. `ColliderAabb` is for
+/// the ride trace: avian refreshes it in `FixedPostUpdate`, before `tick_transports` moves the
+/// deck in `Update`, so the broad-phase box lags its deck by a frame.
 pub(super) type TransportQuery<'w, 's> = Query<
     'w,
     's,
@@ -200,18 +216,45 @@ pub(super) type TransportQuery<'w, 's> = Query<
         &'static Transform,
         &'static crate::net::Guid,
         Option<&'static avian3d::prelude::ColliderAabb>,
+        Option<&'static crate::transport::TransportHull>,
+        Entity,
+        &'static crate::net::ObjectStore,
     ),
-    (
-        With<crate::transport::Transport>,
-        Without<Embodied>,
-        Without<FlyCam>,
-    ),
+    (Without<Embodied>, Without<FlyCam>),
 >;
+
+/// An object the board takes (`0x74b3f0` at `0x6ec43d`): a game object whose `GAMEOBJECT_FLAGS`
+/// carries `0x8` (`0x712f20`), from its create, whatever its template or arm.
+pub(super) fn is_transport(store: &crate::net::ObjectStore) -> bool {
+    use benilla_protocol::messages::ObjectType;
+    store.0.object_type() == Some(ObjectType::GameObject) && store.0.gameobject_flags() & 0x8 != 0
+}
+
+/// A game object's descriptor with `GAMEOBJECT_FLAGS` set to `flags`, for the board's tests.
+#[cfg(test)]
+pub(crate) fn go_store(flags: u32) -> crate::net::ObjectStore {
+    use benilla_protocol::field::{FIELD_GAMEOBJECT_FLAGS, FIELD_OBJECT_TYPE};
+    use benilla_protocol::messages::{ObjectFields, ObjectType};
+    crate::net::ObjectStore(
+        ObjectFields::from_pairs(&[(FIELD_OBJECT_TYPE, 0x21), (FIELD_GAMEOBJECT_FLAGS, flags)])
+            .into_created(ObjectType::GameObject),
+    )
+}
 
 /// The controller's ordering handle, for anything that writes the aim or the camera rig before
 /// `control` reads them (`capture::probe_look`, `capture::probe_cam`).
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct PlayerControlSet;
+
+/// The camera update (`0x607b00`, at `0x4fa7bc` in the world update `0x4fa5f0`): the views the
+/// frame asked for, the seat, then the shake and a cinematic's pose over it.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct CameraSeatSet;
+
+/// The settle hold's one release, after the stream that lands the ground under it: the world
+/// entry's, a teleport's and a cinematic's hold all end here, with the teleport's deferred fall.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct PostSnapRelease;
 
 /// The player and camera: spawns the camera and avatar resources, and runs the controller.
 pub(crate) struct PlayerPlugin;
@@ -222,28 +265,43 @@ impl Plugin for PlayerPlugin {
         follow::plugin(app);
         approach::plugin(app);
         camera_view::plugin(app);
-        // The stream focus is published after `control`'s teleport snap and before the stream
-        // stage, and the post-snap hold released after it. Both edges are needed: without
-        // `.after(Input)` the focus can precede the snap, the world streams around the departure,
-        // and the hold releases at once.
+        // The stream focus is published ahead of the stream stage, and the settle hold
+        // released after it, in the world's update at the camera, whose area of interest is the
+        // stream (`0x780860` at `0x783209`); the movement idle's snap ran before the paint.
         app.add_systems(
             Update,
+            // The viewer, then the focus the area of interest streams from (`0x780860` at
+            // `0x783209`), which may put the body the viewer read on the settle hold.
             (world_focus::publish_viewer, world_focus::publish_view_focus)
-                .after(benilla_world::schedule::WorldStage::Input)
+                .chain()
+                .in_set(crate::game_loop::StreamStep::Interest)
                 .before(benilla_world::schedule::WorldStage::Stream),
         )
         .add_systems(
             Update,
-            world_focus::release_post_snap_hold.after(benilla_world::schedule::WorldStage::Stream),
+            world_focus::release_post_snap_hold
+                .in_set(PostSnapRelease)
+                .in_set(crate::game_loop::StreamStep::Interest)
+                .after(benilla_world::schedule::WorldStage::Stream),
         );
+        // `WOW_FACET_PROBE`: the map's facet query asked about our feet, after our move.
+        if let Some(probe) = facet_probe::from_env() {
+            app.insert_resource(probe).add_systems(
+                crate::game_loop::IdleWork(crate::game_loop::IdleHandler::Movement),
+                facet_probe::probe_facets
+                    .after(control)
+                    .in_set(crate::char_select::InWorldGated),
+            );
+        }
         app.add_observer(camera::on_cvar);
         app.add_observer(camera_dynamics::on_cvar);
         app.init_resource::<camera::LookConfig>();
+        app.init_resource::<camera::WorldClickTests>();
         app.init_resource::<camera_zoom::ZoomLimit>();
         app.init_resource::<camera_zoom::VehicleSeatZoom>();
         app.init_resource::<camera::FollowConfig>();
         app.init_resource::<camera_dynamics::CameraOptions>();
-        // Far sight resolves `PLAYER_FARSIGHT` to a pose before `control` seats the camera: a
+        // Far sight resolves `PLAYER_FARSIGHT` to a pose before the camera is seated: a
         // separate system, as `control` holds our `Transform` mutably and cannot read another's.
         view_subject::register(app);
         app.init_resource::<view_subject::ViewSubject>()
@@ -251,7 +309,7 @@ impl Plugin for PlayerPlugin {
             .init_resource::<view_subject::VehicleFocus>()
             .init_resource::<scoped_view::ScopedView>()
             .add_systems(
-                Update,
+                crate::game_loop::IdleWork(crate::game_loop::IdleHandler::Movement),
                 (
                     view_subject::publish_view_subject.in_set(ViewSubjectPublish),
                     // The spyglass zoom (aura 76), before `control`, which reads it to hold the
@@ -270,15 +328,30 @@ impl Plugin for PlayerPlugin {
                 .after(crate::cvars::CvarLoad),
         )
         // The world camera renders only in world or under the loading screen, whose covered
-        // render compiles the world's pipelines before the first visible frame.
-        .add_systems(Update, setup::gate_world_camera)
+        // render compiles the world's pipelines before the first visible frame: benilla's switch
+        // for the render that follows the frame, after the layers decided the cover.
+        .add_systems(
+            PostUpdate,
+            setup::gate_world_camera
+                .in_set(crate::game_loop::RenderStep::Layers)
+                .after(crate::cinematic::FadeLayer),
+        )
         // Off in capture mode, where the harness pins the camera, and in world only, so the glue
         // screens keep the cursor and send no movement.
         .add_systems(
-            Update,
+            crate::game_loop::IdleWork(crate::game_loop::IdleHandler::Movement),
             control
                 .in_set(PlayerControlSet)
                 .in_set(WorldStage::Input)
+                .run_if(not(resource_exists::<crate::run_mode::CaptureMode>))
+                .in_set(crate::char_select::InWorldGated),
+        )
+        // The camera's seat, in the world update after every `OnUpdate`; off where `control` is.
+        .init_resource::<controller::CameraSeat>()
+        .add_systems(
+            Update,
+            controller::seat
+                .in_set(CameraSeatSet)
                 .run_if(not(resource_exists::<crate::run_mode::CaptureMode>))
                 .in_set(crate::char_select::InWorldGated),
         )
@@ -288,31 +361,25 @@ impl Plugin for PlayerPlugin {
         // Land-here, before `control`, so the frame that applies the teleport takes control back.
         .add_message::<land::LandHere>()
         .add_systems(
-            Update,
+            crate::game_loop::IdleWork(crate::game_loop::IdleHandler::Movement),
             land::land_here
                 .in_set(WorldStage::Input)
                 .before(control)
                 .in_set(crate::char_select::InWorldGated),
         )
-        // A server spline driving us (Charge, knockback, taxi) is mirrored into `Player` before
-        // `control` reads `pos`; gated as `control` is.
-        .add_systems(
-            Update,
-            server_ride::drive_self_ride
-                .in_set(WorldStage::Input)
-                .before(control)
-                .run_if(not(resource_exists::<crate::run_mode::CaptureMode>))
-                .in_set(crate::char_select::InWorldGated),
-        )
         // A session end (a `/logout` or a lost session) drops `active`, re-arming the take-control
-        // latch for the next login; ungated, as the message lands while the state flips.
+        // latch for the next login: the game's destroy drops the movement's state (`0x4065e6` in
+        // `0x406510`), here off the session's end in the poll, with the handlers' data ahead of
+        // the passes that raise; ungated, as the message lands while the state flips.
         .add_systems(
             Update,
-            wire_in::release_on_session_end.in_set(WorldStage::Input),
+            wire_in::release_on_session_end
+                .in_set(crate::game_loop::NetStep::Handlers)
+                .before(crate::char_select::debug_logout_smoke),
         )
         // Embodiment, before every reader of the marker.
         .add_systems(
-            Update,
+            crate::game_loop::IdleWork(crate::game_loop::IdleHandler::Movement),
             embody::maintain_embodiment
                 .in_set(WorldStage::Input)
                 .before(control)
@@ -320,66 +387,57 @@ impl Plugin for PlayerPlugin {
         )
         // Before `control`, which evaluates the swim depth lines.
         .add_systems(
-            Update,
+            crate::game_loop::IdleWork(crate::game_loop::IdleHandler::Movement),
             mirror_mover_collision_height
                 .in_set(WorldStage::Input)
                 .before(control),
         )
-        // The shake adds its offset after `control` seats the camera, so its distance falloff
-        // measures the unshaken eye.
+        // The shake adds its offset after the camera is seated, so its distance falloff measures
+        // the unshaken eye.
         .add_systems(
             Update,
             crate::camera_shake::apply_camera_shake
-                .in_set(WorldStage::Input)
-                .after(control)
+                .in_set(CameraSeatSet)
+                .after(controller::seat)
                 // Off in capture mode, where the camera is pinned.
                 .run_if(not(resource_exists::<crate::run_mode::CaptureMode>)),
         )
-        // Which mouse buttons the world owns, decoded ahead of its three readers: `/follow`'s
-        // both-button cancel, the look session and the camera's command word. Not in `control`:
-        // `steer_follow` runs before it and would read the latch a frame late.
+        // The world frame's idle's display update (`0x6deb30`): with no walk on, the drunk
+        // wobble's sets; with one, `/follow` and Click to Move walk instead (`0x7317a0` at
+        // `0x6deb8c`), behind every 0.0 handler. The next frame's `control` reads both.
         .add_systems(
-            Update,
-            camera::latch_world_mouse
-                .in_set(WorldStage::Input)
-                .before(control)
-                .before(follow::steer_follow)
-                .in_set(crate::char_select::InWorldGated),
-        )
-        // The world's right mouse-down, off that latch and ahead of `control`, the button's
-        // binding, as the reference's world frame runs its hook before executing the binding; off
-        // in capture mode, like `control`.
-        .add_systems(
-            Update,
-            camera::send_world_right_press
-                .in_set(WorldStage::Input)
-                .after(camera::latch_world_mouse)
-                .before(control)
-                .run_if(not(resource_exists::<crate::run_mode::CaptureMode>))
-                .in_set(crate::char_select::InWorldGated),
-        )
-        // `/follow` and Click to Move steer before `control`, so the player's own turn input
-        // lands after them and wins over their steering.
-        .add_systems(
-            Update,
-            (follow::steer_follow, approach::steer_approach)
+            crate::game_loop::IdleWork(crate::game_loop::IdleHandler::WorldFrame),
+            (
+                drunk::wobble_mover,
+                follow::steer_follow,
+                approach::steer_approach,
+                mover_sync::sync_tracking_bits,
+            )
                 .chain()
-                .in_set(WorldStage::Input)
-                .before(control)
                 .in_set(crate::char_select::InWorldGated),
         )
         // The self-avatar fade shares the `MeshTag` and material channel with the interior
         // classifier and the appear and despawn fades, and writes `Visibility` for the
-        // first-person hide, so it runs after them and the model-visibility set; off in capture
-        // mode, like the `control` whose alpha it reads.
+        // first-person hide, so in the scene's animate it runs after the batch-alpha writers and
+        // ahead of the model-visibility authority, which skips the composed product; off in
+        // capture mode, like the `control` whose alpha it reads.
         .add_systems(
-            Update,
+            PostUpdate,
             apply_self_model_fade
-                .after(benilla_world::interior::classify_entity_interior)
-                .after(benilla_world::model_fade::apply_render_fade)
-                .after(benilla_world::model_render::ModelVisSet)
+                .in_set(benilla_world::schedule::ModelAlphaComposeSet)
+                .after(crate::aura_visual::apply_aura_alpha)
                 .run_if(not(resource_exists::<crate::run_mode::CaptureMode>)),
         );
+        #[cfg(target_os = "macos")]
+        app.insert_resource(crate::bindings::RelativeMoves::Polled)
+            .add_systems(
+                PreUpdate,
+                camera::poll_macos_mouse_delta
+                    .after(bevy::input::InputSystems)
+                    .before(crate::loading_screen::CoverInput)
+                    .run_if(resource_equals(crate::bindings::RelativeMoves::Polled))
+                    .run_if(not(resource_exists::<crate::run_mode::CaptureMode>)),
+            );
     }
 }
 

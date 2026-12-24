@@ -1,9 +1,9 @@
-//! The 1.12.1 WDT (map tile table) reader, and the tile and world coordinate helpers.
+//! The 3.3.5a WDT (map tile table) reader, and the tile and world coordinate helpers.
 //!
 //! A `.wdt` holds `MVER`, `MPHD`, `MAIN` and, on a WMO-only map, `MWMO` and one `MODF`. `MAIN` is a
 //! 64×64 table of 8-byte entries whose flag bit 0 marks a tile with an `.adt`. `MPHD` dword 0 bit 0
-//! marks a map with no terrain, whose whole world is the one building the `MODF` places: 20 of the
-//! 43 shipped maps, every WMO dungeon, each with an empty `MAIN`.
+//! marks a map with no terrain, whose whole world is the one building the `MODF` places: 39 of the
+//! 106 shipped WDTs, every WMO dungeon, each with an empty `MAIN`.
 
 use std::io::{Read, Seek, SeekFrom};
 
@@ -80,6 +80,8 @@ pub struct GlobalWmo {
     pub doodad_set: u16,
     /// MODF name-set index, the placement's `WMOAreaTable.NameSetID` variant.
     pub name_set: u16,
+    /// MODF flags.
+    pub flags: u16,
 }
 
 /// A parsed WDT: the 64×64 tile-existence grid, plus the global WMO on a WMO-only map.
@@ -222,6 +224,7 @@ impl<R: Read + Seek> WdtReader<R> {
                 rotation: [f32_at(&e, 20), f32_at(&e, 24), f32_at(&e, 28)],
                 // 0x20..0x38 is the bounding box. `uniqueId` at +4 is unread: the reference
                 // overwrites it from its own counter.
+                flags: u16_at(&e, 56),
                 doodad_set: u16_at(&e, 58),
                 name_set: u16_at(&e, 60),
             }),

@@ -5,11 +5,11 @@
 use std::sync::Arc;
 
 use benilla_formats::{
-    hand_grip_finger_poses, parse_m2_animations, parse_m2_attachments, parse_m2_bounds,
-    parse_m2_collision_hull, parse_m2_global_sequence_bones, parse_m2_lights,
-    parse_m2_particle_emitters, parse_m2_portrait_camera, parse_m2_render_submeshes,
-    parse_m2_ribbon_emitters, parse_m2_skeleton, CollisionMesh, M2Bounds, M2Light,
-    ParticleEmitterDef,
+    hand_grip_finger_poses, parse_m2_animations, parse_m2_attachment_visibility,
+    parse_m2_attachments, parse_m2_bounds, parse_m2_collision_hull, parse_m2_global_sequence_bones,
+    parse_m2_lights, parse_m2_particle_emitters, parse_m2_portrait_camera,
+    parse_m2_render_submeshes, parse_m2_ribbon_emitters, parse_m2_skeleton, CollisionMesh,
+    M2Bounds, M2Light, ParticleEmitterDef,
 };
 use bevy::animation::graph::AnimationGraph;
 use bevy::asset::io::Reader;
@@ -34,6 +34,9 @@ pub struct M2Model {
     pub bounds: Option<M2Bounds>,
     /// The collision hull in WoW model space; `None` means the model does not collide.
     pub collision: Option<CollisionMesh>,
+    /// The collision the map's facet query reads (`0x82ec30`), kept even for a model with no hull:
+    /// its box still bounds a placed doodad.
+    pub hull: Arc<benilla_movement::doodad::Model>,
     /// Particle emitters, positions in WoW model space.
     pub emitters: Vec<ModelEmitter>,
     /// Ribbon emitters (trails), the reference's `CRibbonEmitter`.
@@ -51,22 +54,31 @@ pub struct M2Model {
     /// arms `animationLookup[0]`'s sequence, not the first; the two coincide on every effect model
     /// checked.
     pub first_seq_span: Option<f32>,
+    /// The loader-idle sequence's bounds sphere `(center, radius)` in Bevy model space (id 0, else
+    /// the first sequence), kept even when [`Self::animations`] is `None`, so static models still
+    /// run the mouse trace's sphere test (`0x81cff0`).
+    pub idle_seq_bounds: Option<(Vec3, f32)>,
     /// Every parsed sequence in file order, listed even when [`Self::animations`] is `None`: the
     /// UI model pane's clock reads them.
     pub sequences: Vec<M2SequenceInfo>,
     /// Attachment points (hands, sheaths), each on its bone.
     pub attachments: Vec<ModelAttachment>,
+    /// Each attachment's visibility track baked per sequence slot (`0x82e550` -> `0x82e5b8`):
+    /// the child walk's slot byte (`0x828f50`).
+    pub attachment_visibility: std::sync::Arc<benilla_formats::AttachmentVisibility>,
     /// The event table's positional markers, queried by 4CC, first match.
     pub markers: Vec<crate::ModelMarker>,
     /// The unit-frame portrait camera, `cameraLookup[0]`, rendered as authored: `lookAt` and the
     /// record's perspective, with no framing on top.
     pub portrait_camera: Option<PortraitCamera>,
+    /// The portrait camera is listed but the loader rejected it, so the reference bakes the
+    /// portrait with no camera set; `false` for a model that lists none.
+    pub portrait_camera_rejected: bool,
     /// The camera table's first record, the glue scenes' `Model:SetCamera(0)`; their
     /// `cameraLookup[0]` is the `0xffff` none sentinel.
     pub camera0: Option<PortraitCamera>,
-    /// The camera table's second record, which a `<PlayerModel>` (paper doll, inspect, pet page)
-    /// renders through: raw index 1, not through `cameraLookup`. `None` with fewer than two
-    /// cameras, where the reference builds a fixed camera.
+    /// `cameraLookup[1]`, which a `<PlayerModel>` (paper doll, inspect, pet page) renders through.
+    /// `None` when unlisted or rejected, where the reference builds a fixed camera.
     pub pane_camera: Option<PortraitCamera>,
     /// The whole camera table by raw index, for `SetCamera(n)`; an index past its end leaves the
     /// pane on the orthographic leg.
@@ -95,6 +107,8 @@ pub struct M2SequenceInfo {
     pub start_ms: u32,
     /// Loops (flag bit 0 clear); a clamped sequence holds its last frame.
     pub looping: bool,
+    /// The ground-tilt mode, flags `& 0xE`: 2 blends the ground basis in, 4 out, 8 holds it.
+    pub ground_tilt: u8,
 }
 
 /// An authored camera in Bevy space, at model scale 1 as the reference bakes portraits.
@@ -212,10 +226,26 @@ pub struct ModelRibbon {
 
 /// One M2 light and its bone's rest pivot: the reference moves the light with the live bone each
 /// frame, so a torch's glow follows the hand.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct ModelLight {
     pub def: M2Light,
     pub bone_pivot: [f32; 3],
+    /// Its tracks per sequence, `None` when no frame differs from [`Self::def`]: the reference
+    /// re-samples the visibility on the playing sequence each frame, and the colour and intensity
+    /// as [`benilla_formats::LightAnim`] says.
+    pub anim: Option<std::sync::Arc<benilla_formats::LightAnim>>,
+}
+
+impl ModelLight {
+    /// Whether the light can ever register: a point light that some sequence shows. A static
+    /// light is judged by its first visibility key, an animated one by every frame of every slot.
+    pub fn spawns(&self) -> bool {
+        self.def.is_point()
+            && self
+                .anim
+                .as_ref()
+                .map_or(!self.def.visibility_off, |a| a.ever_visible())
+    }
 }
 
 /// Bevy [`AssetLoader`] decoding `*.m2` → [`M2Model`].
@@ -276,6 +306,7 @@ impl AssetLoader for M2ModelLoader {
         });
         // An empty hull is no hull: the model does not collide.
         let collision = Some(parse_m2_collision_hull(&m2)).filter(|c| !c.is_empty());
+        let hull = Arc::new(crate::movement::m2_hull(&m2));
 
         let mut submeshes = Vec::with_capacity(subs.len());
         for sub in subs {
@@ -393,9 +424,12 @@ impl AssetLoader for M2ModelLoader {
             })
             .collect();
 
+        let light_anims = benilla_formats::parse_m2_light_anims(&m2);
         let lights = light_defs
             .into_iter()
-            .map(|def| ModelLight {
+            .zip(light_anims)
+            .map(|(def, anim)| ModelLight {
+                anim,
                 bone_pivot: skeleton_raw
                     .bones
                     .get(def.bone as usize)
@@ -412,6 +446,7 @@ impl AssetLoader for M2ModelLoader {
         // Attachments, markers and clip events all take the pivots the joints were built from.
         let attachments =
             build_attachments(&parse_m2_attachments(&m2), &skeleton_pivots(&skeleton_raw));
+        let attachment_visibility = std::sync::Arc::new(parse_m2_attachment_visibility(&m2));
         let markers = crate::model::build_markers(
             &benilla_formats::parse_m2_event_markers(&m2),
             &skeleton_pivots(&skeleton_raw),
@@ -420,6 +455,11 @@ impl AssetLoader for M2ModelLoader {
 
         let sequences = parse_m2_animations(&m2);
         let first_seq_span = sequences.first().map(|a| a.duration).filter(|d| *d > 0.0);
+        let idle_seq_bounds = sequences
+            .iter()
+            .find(|a| a.anim_id == 0)
+            .or_else(|| sequences.first())
+            .map(|a| (wow_to_bevy(a.bounds_center), a.bounds_radius));
         let sequence_infos: Vec<M2SequenceInfo> = sequences
             .iter()
             .map(|a| M2SequenceInfo {
@@ -428,14 +468,26 @@ impl AssetLoader for M2ModelLoader {
                 duration_ms: a.end_ms.saturating_sub(a.start_ms),
                 start_ms: a.start_ms,
                 looping: a.looping,
+                ground_tilt: a.ground_tilt,
             })
             .collect();
         let animations = {
             let mut graph = AnimationGraph::new();
             let root = graph.root;
             // The pose bake mirrors the graph: update it beside every mask group and `add_clip*`.
+            let key_bones: Vec<(u8, u16)> = (0..35i16)
+                .filter(|&k| k != 26)
+                .filter_map(|k| {
+                    skeleton_raw
+                        .bones
+                        .iter()
+                        .position(|b| b.key_bone == k)
+                        .map(|i| (k as u8, i as u16))
+                })
+                .collect();
             let mut pose = crate::model::PoseSource {
                 bone_masks: vec![0u64; skeleton_raw.bones.len()],
+                key_bones,
                 ..Default::default()
             };
             // Groups 0 and 1 hold every joint outside the right and the left arm, so a node masked
@@ -526,6 +578,7 @@ impl AssetLoader for M2ModelLoader {
                         pose.set_node(n, pose_idx, 1 << 2);
                         n
                     });
+                    pose.set_node_seq(node, anim.seq_index);
                     clips.push(AnimClip {
                         anim_id: anim.anim_id,
                         seq_index: anim.seq_index,
@@ -598,9 +651,11 @@ impl AssetLoader for M2ModelLoader {
             // Global-sequence channels alone earn `ModelAnimations` (the `GlobalSeqOnly` tier).
             let global_bones = build_global_bones(&parse_m2_global_sequence_bones(&m2), &skeleton);
             // A model animates if a bone poses, a global sequence runs, or something samples the
-            // sequence clock: emitters, ribbons, or a material's alpha, colour or UV loop.
+            // sequence clock: emitters, ribbons, an attachment's visibility track, or a material's
+            // alpha, colour or UV loop.
             let samples_sequence = !emitters.is_empty()
                 || !ribbons.is_empty()
+                || !attachment_visibility.is_empty()
                 || submeshes
                     .iter()
                     .any(|s| s.alpha_anim.is_some() || s.uv_anim.is_some() || s.rgb_anim.is_some());
@@ -637,9 +692,11 @@ impl AssetLoader for M2ModelLoader {
             near: c.near_clip,
             far: c.far_clip,
         };
-        let portrait_camera = parse_m2_portrait_camera(&m2).map(to_bevy);
+        let portrait_pick = parse_m2_portrait_camera(&m2);
+        let portrait_camera_rejected = portrait_pick == benilla_formats::M2CameraPick::Rejected;
+        let portrait_camera = portrait_pick.camera().map(to_bevy);
         let camera0 = benilla_formats::parse_m2_camera(&m2, 0).map(to_bevy);
-        let pane_camera = benilla_formats::parse_m2_camera(&m2, 1).map(to_bevy);
+        let pane_camera = benilla_formats::parse_m2_pane_camera(&m2).map(to_bevy);
         let cameras: Vec<PaneCamera> = benilla_formats::parse_m2_pane_cameras(&m2)
             .into_iter()
             .map(|c| PaneCamera {
@@ -664,6 +721,7 @@ impl AssetLoader for M2ModelLoader {
             submeshes,
             bounds,
             collision,
+            hull,
             emitters,
             ribbons,
             lights,
@@ -671,10 +729,13 @@ impl AssetLoader for M2ModelLoader {
             inverse_bindposes,
             animations,
             first_seq_span,
+            idle_seq_bounds,
             sequences: sequence_infos,
             attachments,
+            attachment_visibility,
             markers,
             portrait_camera,
+            portrait_camera_rejected,
             camera0,
             pane_camera,
             cameras,

@@ -12,15 +12,15 @@ use mlua::{Lua, MultiValue, Value};
 
 use crate::bindings_xml::Binding;
 
-/// A host request queued by Lua. `Save(set)` persists set 1 or 2 under `benilla-config/bindings/`;
-/// `Save(1)` also deletes the character set's file.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum KeybindRequest {
-    Save(u32),
-}
-
 /// One key of a set: the chord and the command name it runs, as `SetBinding` stored it.
 pub type KeyBinding = (String, String);
+
+/// 12340's four binding modes (`0x55e470`, `0x55e550`, `0x5641c0`): 0 default, 1 combat
+/// (`0x5206e0`), 2 and 3 available for scripts.
+pub const BINDING_MODES: usize = 4;
+
+/// A binding set's four mode tables (`0..=3`), indexed by 0-based mode.
+pub type ModeBindings = [Vec<KeyBinding>; BINDING_MODES];
 
 /// `SetBinding`'s only refusal: the alias step of the binding table's setter, then the key-string
 /// validator; no command is consulted. `Some` is the key to store, upper-cased because the table's
@@ -125,36 +125,73 @@ enum Row {
     Command(usize),
 }
 
-/// The commands, the key sets and the queued host requests; lives in [`Model`].
+/// The commands and the key sets; lives in [`Model`].
 #[derive(Default)]
 pub(crate) struct KeybindState {
     entries: Vec<Entry>,
     /// The display list, headers and commands in load order.
     rows: Vec<Row>,
     by_name: HashMap<String, usize>,
-    /// The live keys the dispatcher probes, in bind order: one command per chord, and a command's
-    /// keys in the order `GetBindingKey` answers them.
-    live: Vec<KeyBinding>,
+    /// The live keys per mode (`0..=3`), in bind order: one command per chord per mode, and a
+    /// command's keys in the order `GetBindingKey` answers them.
+    live: ModeBindings,
     /// Set 0, the defaults `LoadBindings(0)` restores, in file order.
-    defaults: Vec<KeyBinding>,
+    defaults: ModeBindings,
     /// Stored sets: `[0]` account (set 1), `[1]` character (set 2, if any).
-    stored: [Option<Vec<KeyBinding>>; 2],
+    stored: [Option<ModeBindings>; 2],
+    /// Enabled binding modes bitmask (`+0x134`, `0x55e550`), bit `1 << mode`.
+    enabled_modes: u32,
+    /// Toggled binding modes bitmask (`+0x138`, `0x55e550`), XORed with `enabled_modes` on lookup.
+    flipped_modes: u32,
     /// The set the live table edits (`GetCurrentBindingSet`): 1 account, 2 character.
     current_set: u32,
-    /// Bumped by every change to the live table or the commands: the app's signal to re-derive
-    /// dispatch.
+    /// Bumped by every change to the live table, modes, or commands: the app's signal to
+    /// re-derive dispatch.
     generation: u64,
-    requests: Vec<KeybindRequest>,
+    /// The sets a copy wrote since the load, bit `1 << set` (`0x562b80`); the UI shutdown's save
+    /// writes the files they name (`0x55f3d0`).
+    dirty_sets: u8,
     /// The `<ModifiedClick>` table, whose sets load and save with the keys.
     pub(crate) clicks: super::modified_click::ModifiedClicks,
 }
 
-/// `SetBinding(set, key, command)` on one key list: unbind `key` everywhere, then bind it to the
-/// command unless that is empty (where an empty action is the unbind). The key is one
+/// Normalize every mode of a 4-mode set through [`key_list`].
+fn mode_key_lists(modes: ModeBindings) -> ModeBindings {
+    let mut mode = 0;
+    modes.map(|keys| {
+        let list = key_list_in(keys, mode);
+        mode += 1;
+        list
+    })
+}
+
+/// Wrap a mode-0 key list into a 4-mode table (modes 1..3 empty).
+fn mode0_only(keys: Vec<KeyBinding>) -> ModeBindings {
+    [key_list(keys), Vec::new(), Vec::new(), Vec::new()]
+}
+
+/// The literal a bind stores for an empty command (`0x562ed0`).
+pub const UNBOUND: &str = "NONE";
+
+/// `SetBinding(set, key, command)` on one mode's key list (`0x562ed0`): the same command leaves the
+/// key where it is, so its key index holds; any other moves it to the end of the new command's
+/// keys (`0x55f430` closes the gap it leaves, `0x55e7e0` numbers it last). In mode 0 an empty
+/// command unbinds the key; in modes 1..=3 it binds the literal `NONE`, which the active walk
+/// (`0x55e470`) takes as a hit, so the key no longer reaches a lower mode's command. The key is one
 /// [`normalize_binding_key`] accepted.
-fn bind_key(list: &mut Vec<KeyBinding>, key: String, command: Option<&str>) {
+fn bind_key(list: &mut Vec<KeyBinding>, key: String, command: Option<&str>, mode: usize) {
+    let command = match command.filter(|c| !c.is_empty()) {
+        Some(c) => Some(c),
+        None if mode > 0 => Some(UNBOUND),
+        None => None,
+    };
+    if let Some(c) = command {
+        if list.iter().any(|(k, held)| k == &key && held == c) {
+            return;
+        }
+    }
     list.retain(|(k, _)| k != &key);
-    if let Some(command) = command.filter(|c| !c.is_empty()) {
+    if let Some(command) = command {
         list.push((key, command.to_owned()));
     }
 }
@@ -162,10 +199,15 @@ fn bind_key(list: &mut Vec<KeyBinding>, key: String, command: Option<&str>) {
 /// A list of `(key, command)` pairs applied in order through [`bind_key`], a key the validator
 /// refuses dropped: how the `.wtf` loader fills a set, line by line.
 fn key_list(pairs: impl IntoIterator<Item = KeyBinding>) -> Vec<KeyBinding> {
+    key_list_in(pairs, 0)
+}
+
+/// [`key_list`] for one mode's list.
+fn key_list_in(pairs: impl IntoIterator<Item = KeyBinding>, mode: usize) -> Vec<KeyBinding> {
     let mut list = Vec::new();
     for (key, command) in pairs {
         if let Some(key) = normalize_binding_key(&key) {
-            bind_key(&mut list, key, Some(&command));
+            bind_key(&mut list, key, Some(&command), mode);
         }
     }
     list
@@ -198,12 +240,110 @@ impl KeybindState {
         })
     }
 
-    /// The live keys bound to `command`, in bind order; names compare case-insensitively.
+    /// Whether binding mode `mode` (`0..=3`) is currently active (`0x55e470`): mode 0 is always
+    /// active; modes 1..=3 are active when `((flipped_modes ^ enabled_modes) & (1 << mode)) != 0`.
+    fn mode_active(&self, mode: usize) -> bool {
+        mode == 0 || ((self.flipped_modes ^ self.enabled_modes) & (1u32 << mode)) != 0
+    }
+
+    /// Look up `key` (already upper-cased) in a specific mode `0..=3` or, when `mode` is `None`,
+    /// walking active modes `3, 2, 1, 0` (`0x55e470`).
+    fn lookup_command(&self, key: &str, mode: Option<usize>) -> Option<&str> {
+        if let Some(m) = mode {
+            return self
+                .live
+                .get(m)?
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, c)| c.as_str());
+        }
+        for m in (0..BINDING_MODES).rev() {
+            if !self.mode_active(m) {
+                continue;
+            }
+            if let Some((_, c)) = self.live[m].iter().find(|(k, _)| k == key) {
+                return Some(c.as_str());
+            }
+        }
+        None
+    }
+
+    /// `0x55e550`: enable or disable binding mode `mode` (`1..=3`; mode 0 is ignored). Updates
+    /// `enabled_modes` (`+0x134`) and clears `flipped_modes` (`+0x138`) for that bit. Returns `true`
+    /// when the effective active bit changed, bumping `generation`.
+    fn switch_mode(&mut self, mode: u32, enable: bool) -> bool {
+        if mode == 0 || (mode as usize) >= BINDING_MODES {
+            return false;
+        }
+        let bit = 1u32 << mode;
+        let before = (self.flipped_modes ^ self.enabled_modes) & bit;
+        if enable {
+            self.enabled_modes |= bit;
+        } else {
+            self.enabled_modes &= !bit;
+        }
+        self.flipped_modes &= !bit;
+        let after = (self.flipped_modes ^ self.enabled_modes) & bit;
+        if before == after {
+            return false;
+        }
+        self.generation += 1;
+        true
+    }
+
+    /// The live keys bound to `command` in mode 0, in bind order; names compare case-insensitively.
     fn keys_of<'a>(&'a self, command: &'a str) -> impl Iterator<Item = &'a String> + 'a {
-        self.live
+        self.live[0]
             .iter()
             .filter(move |(_, c)| c.eq_ignore_ascii_case(command))
             .map(|(k, _)| k)
+    }
+
+    /// A key's command and key index in `mode` (`0x55e4e0`): a set mode reads its own slot; `None`
+    /// is the active walk (`0x55e470`), the topmost active mode that holds the key. The index is
+    /// the key's place among that mode's keys for the same command, in bind order.
+    fn command_and_index(&self, key: &str, mode: Option<usize>) -> Option<(&str, usize)> {
+        let m = match mode {
+            Some(m) => m,
+            None => (0..BINDING_MODES)
+                .rev()
+                .find(|&m| self.mode_active(m) && self.live[m].iter().any(|(k, _)| k == key))?,
+        };
+        let list = self.live.get(m)?;
+        let command = list.iter().find(|(k, _)| k == key)?.1.as_str();
+        let index = list
+            .iter()
+            .take_while(|(k, _)| k != key)
+            .filter(|(_, c)| c.eq_ignore_ascii_case(command))
+            .count();
+        Some((command, index))
+    }
+
+    /// The keys `GetBindingKey` answers (`0x55e9b0`): for index 0, 1, ... the first key whose
+    /// command in `mode` is `command` at that index (`0x55e750`), stopping at the first index with
+    /// none. In the active walk a key shadowed by a higher mode leaves its index empty, which ends
+    /// the answer there.
+    fn keys_in_mode(&self, command: &str, mode: Option<usize>) -> Vec<String> {
+        let mut keys: Vec<&str> = Vec::new();
+        for list in &self.live {
+            for (k, _) in list {
+                if !keys.contains(&k.as_str()) {
+                    keys.push(k);
+                }
+            }
+        }
+        let held: Vec<(&str, usize)> = keys
+            .into_iter()
+            .filter_map(|k| {
+                let (c, i) = self.command_and_index(k, mode)?;
+                c.eq_ignore_ascii_case(command).then_some((k, i))
+            })
+            .collect();
+        let mut out = Vec::new();
+        while let Some(&(k, _)) = held.iter().find(|&&(_, i)| i == out.len()) {
+            out.push(k.to_owned());
+        }
+        out
     }
 
     /// Open a section: a `HEADER_<header>` row, unless one of that name exists, which the reference
@@ -219,14 +359,15 @@ impl KeybindState {
         }
     }
 
-    /// `SetBinding(key[, command])` on the live set: refused only for a key string the validator
-    /// rejects. The command is never read, so a name no `Bindings.xml` declared is stored and
-    /// answered like any other.
-    fn set_binding(&mut self, key: &str, command: Option<&str>) -> bool {
+    /// `SetBinding(key[, command][, mode])` on the live set: refused only for a key string the
+    /// validator rejects. The command is never read, so a name no `Bindings.xml` declared is
+    /// stored and answered like any other.
+    fn set_binding(&mut self, key: &str, command: Option<&str>, mode: usize) -> bool {
         let Some(key) = normalize_binding_key(key) else {
             return false;
         };
-        bind_key(&mut self.live, key, command);
+        let slot = mode.min(BINDING_MODES - 1);
+        bind_key(&mut self.live[slot], key, command, slot);
         self.generation += 1;
         true
     }
@@ -269,7 +410,11 @@ impl KeybindState {
         }
         self.clicks.save(which);
         self.current_set = which;
-        self.requests.push(KeybindRequest::Save(which));
+        // Each copy marks its set (`0x564109`; the account's into the character's `0x564118`).
+        self.dirty_sets |= 1 << which;
+        if which == 1 {
+            self.dirty_sets |= 1 << 2;
+        }
     }
 
     /// Append one parsed `Bindings.xml`, as the loader does: a foreign `platform` skips the node; a
@@ -340,18 +485,28 @@ impl super::UiScript {
     /// Set 0, the defaults, from `WTF\DefaultBindings.wtf` ([`parse_bindings_wtf`]), as the
     /// reference loads it: each pair through `SetBinding(0, key, command)`.
     pub fn set_default_bindings(&mut self, pairs: Vec<KeyBinding>) {
-        set_field!(self, keybinds.defaults, key_list(pairs));
+        set_field!(self, keybinds.defaults, mode0_only(pairs));
     }
 
-    /// Set 0, the defaults, in file order.
+    /// Set 0, the defaults (mode 0), in file order.
     pub fn default_bindings(&self) -> Vec<KeyBinding> {
-        self.model_mut().keybinds.defaults.clone()
+        self.model_mut().keybinds.defaults[0].clone()
     }
 
-    /// Seed stored set 1 (account) or 2 (character) from `benilla-config/bindings/`; `None` clears
-    /// it. The live table is untouched until [`Self::load_binding_set`].
+    /// Set 0, all four binding modes (`0..=3`), in file order.
+    pub fn default_binding_modes(&self) -> ModeBindings {
+        self.model_ref().keybinds.defaults.clone()
+    }
+
+    /// Seed stored set 1 (account) or 2 (character) (mode 0) from `benilla-config/bindings/`;
+    /// `None` clears it. The live table is untouched until [`Self::load_binding_set`].
     pub fn seed_binding_set(&mut self, set: u32, keys: Option<Vec<KeyBinding>>) {
-        let keys = keys.map(key_list);
+        self.seed_binding_set_modes(set, keys.map(mode0_only));
+    }
+
+    /// Seed all four modes (`0..=3`) of stored set 1 (account) or 2 (character).
+    pub fn seed_binding_set_modes(&mut self, set: u32, keys: Option<ModeBindings>) {
+        let keys = keys.map(mode_key_lists);
         let mut model = self.model_mut();
         match set {
             1 => model.keybinds.stored[0] = keys,
@@ -360,18 +515,45 @@ impl super::UiScript {
         }
     }
 
-    /// Host-side `LoadBindings` (world entry: character set if it exists, else account).
+    /// The load's finish (`0x562d60`): no set owes its file, then `set` (the character's if it
+    /// exists, else the account's) copied into the live one.
     pub fn load_binding_set(&mut self, set: u32) {
-        self.model_mut().keybinds.load(set);
+        let mut model = self.model_mut();
+        model.keybinds.dirty_sets = 0;
+        model.keybinds.load(set);
     }
 
-    /// The live keys as `(chord, command)` in bind order, for dispatch.
+    /// `0x55e550`: enable or disable binding mode `mode` (`1..=3`), firing `UPDATE_BINDINGS`
+    /// when the effective mode bit changed.
+    pub fn set_binding_mode(&mut self, mode: u32, enable: bool) -> bool {
+        let changed = self.model_mut().keybinds.switch_mode(mode, enable);
+        if changed {
+            self.fire_event("UPDATE_BINDINGS", Vec::new());
+        }
+        changed
+    }
+
+    /// Whether binding mode `mode` (`0..=3`) is currently active (`0x55e470`).
+    pub fn binding_mode_enabled(&self, mode: u32) -> bool {
+        (mode as usize) < BINDING_MODES && self.model_ref().keybinds.mode_active(mode as usize)
+    }
+
+    /// The live keys as `(chord, command)` in active-mode order (`0`, then enabled `1..=3` so
+    /// higher active modes override lower ones, matching `0x55e470`'s `3..=0` walk), for dispatch.
     pub fn binding_keys(&self) -> Vec<KeyBinding> {
-        self.model_mut().keybinds.live.clone()
+        let model = self.model_ref();
+        let kb = &model.keybinds;
+        let mut out = Vec::new();
+        for mode in 0..BINDING_MODES {
+            if kb.mode_active(mode) {
+                out.extend(kb.live[mode].iter().cloned());
+            }
+        }
+        out
     }
 
-    /// The live table as `(command, chords)`: every declared command in registration order, then
-    /// any other name a key is bound to, for the save and the tests.
+    /// The live table (mode 0) as `(command, chords)`: every declared command in registration
+    /// order, then any other name a key is bound to, for the save and the tests.
     pub fn keybind_snapshot(&self) -> Vec<(String, Vec<String>)> {
         let model = self.model_mut();
         let kb = &model.keybinds;
@@ -380,7 +562,7 @@ impl super::UiScript {
             .iter()
             .map(|e| (e.name.clone(), kb.keys_of(&e.name).cloned().collect()))
             .collect();
-        for (key, command) in &kb.live {
+        for (key, command) in &kb.live[0] {
             if kb.by_name.contains_key(&command.to_ascii_uppercase()) {
                 continue;
             }
@@ -400,9 +582,10 @@ impl super::UiScript {
         self.model_ref().keybinds.generation
     }
 
-    /// Drain the queued host requests.
-    pub fn take_keybind_requests(&mut self) -> Vec<KeybindRequest> {
-        drain_field!(self, keybinds.requests)
+    /// The sets a `SaveBindings` wrote since the load, bit `1 << set`, which the UI shutdown's
+    /// save reads (`0x55f3d0`: `0x55f3e8` the account's, `0x55f410` the character's).
+    pub fn binding_sets_dirty(&self) -> u8 {
+        self.model_ref().keybinds.dirty_sets
     }
 
     /// Which set the live table edits: 1 account, 2 character.
@@ -410,9 +593,15 @@ impl super::UiScript {
         self.model_mut().keybinds.current_set
     }
 
-    /// Stored set 1 (account) or 2 (character), what its `bindings-cache.wtf` holds; `None` for a
-    /// character with no set of its own.
+    /// Stored set 1 (account) or 2 (character) (mode 0), what its `bindings-cache.wtf` holds;
+    /// `None` for a character with no set of its own.
     pub fn stored_binding_set(&self, set: u32) -> Option<Vec<KeyBinding>> {
+        self.stored_binding_set_modes(set)
+            .map(|mut m| std::mem::take(&mut m[0]))
+    }
+
+    /// Stored set 1 (account) or 2 (character), all four binding modes (`0..=3`).
+    pub fn stored_binding_set_modes(&self, set: u32) -> Option<ModeBindings> {
         let model = self.model_ref();
         match set {
             1 => model.keybinds.stored[0].clone(),
@@ -465,6 +654,35 @@ pub(crate) fn run_command(lua: &Lua, command: &str, down: bool) -> mlua::Result<
     ran.map(|()| true)
 }
 
+/// Parse an optional 1-based Lua binding mode (`1..=4` -> `Some(0..=3)`), as `0x56355d`,
+/// `0x563638`, `0x56258c`, and `0x562632` do.
+fn lua_binding_mode(val: Option<&Value>) -> Option<usize> {
+    let n = match val {
+        Some(Value::Integer(i)) => *i,
+        Some(Value::Number(f)) => *f as i64,
+        Some(Value::String(s)) => s.to_string_lossy().trim().parse::<f64>().ok()? as i64,
+        _ => return None,
+    };
+    let idx = n.checked_sub(1)?;
+    (0..BINDING_MODES as i64)
+        .contains(&idx)
+        .then_some(idx as usize)
+}
+
+/// The tail the command setters share (`0x5635e0` to `0x563940`): the protected-action check, the
+/// bind on the live set, and 1 for a bound key, else nil.
+fn set_command(lua: &Lua, key: &str, command: &str, mode: usize) -> mlua::Result<Option<i64>> {
+    if !super::taint::lockdown_allows(lua) {
+        return Ok(None);
+    }
+    let mut model = crate::script::model_mut_of(lua);
+    let bound = model.keybinds.set_binding(key, Some(command), mode);
+    if bound {
+        model.raise("UPDATE_BINDINGS", Vec::new());
+    }
+    Ok(bound.then_some(1))
+}
+
 /// A chord and its modifier reductions in the reference's reduced-binding order (`0x5622e0`): up to
 /// three `MOD-` prefixes, every subset tried from all of them down to the bare key.
 pub(super) fn reduced_keys(key: &str) -> Vec<String> {
@@ -507,32 +725,99 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     lua.globals().set(
         "GetBinding",
-        lua.create_function(|lua, i: usize| {
+        lua.create_function(|lua, (i, mode): (usize, Option<Value>)| {
             let model = crate::script::model_mut_of(lua);
             let kb = &model.keybinds;
             let Some(row) = i.checked_sub(1).and_then(|i| kb.visible().nth(i)) else {
                 return Ok(MultiValue::new());
             };
+            // `0x55e8d0`: mode 0 unless argument 2 names one (`1..=4`).
+            let mode = lua_binding_mode(mode.as_ref()).unwrap_or(0);
             let mut out = Vec::new();
             match row {
                 Row::Header(h) => out.push(Value::String(lua.create_string(h)?)),
                 Row::Command(c) => {
                     let name = &kb.entries[*c].name;
                     out.push(Value::String(lua.create_string(name)?));
-                    for k in kb.keys_of(name) {
-                        out.push(Value::String(lua.create_string(k)?));
+                    for k in kb.keys_in_mode(name, Some(mode)) {
+                        out.push(Value::String(lua.create_string(&k)?));
                     }
                 }
             }
             Ok(MultiValue::from_iter(out))
         })?,
     )?;
+    // The bind (`0x563520` -> `0x562ed0`) asks the protected-action check first, kind 13, which
+    // refuses tainted code while protected actions are barred: the setter then answers nil.
     lua.globals().set(
         "SetBinding",
-        lua.create_function(|lua, (key, command): (String, Option<String>)| {
-            let mut model = crate::script::model_mut_of(lua);
-            let ok = model.keybinds.set_binding(&key, command.as_deref());
-            Ok(if ok { Some(1) } else { None })
+        lua.create_function(
+            |lua, (key, command, mode): (String, Option<String>, Option<Value>)| {
+                if !super::taint::lockdown_allows(lua) {
+                    return Ok(None);
+                }
+                let mode = lua_binding_mode(mode.as_ref()).unwrap_or(0);
+                let mut model = crate::script::model_mut_of(lua);
+                let ok = model.keybinds.set_binding(&key, command.as_deref(), mode);
+                // The bound key's signal, inside the call (`0x5635a0`).
+                if ok {
+                    model.raise("UPDATE_BINDINGS", Vec::new());
+                }
+                Ok(if ok { Some(1) } else { None })
+            },
+        )?,
+    )?;
+    // `SetBindingSpell`, `Item` and `Macro(key, target[, mode])` (`0x5635e0`, `0x563700`,
+    // `0x563820`): `SetBinding` of `"<PREFIX> <target>"`, the command the runner reads back
+    // (`0x563150`). Both arguments must be strings or numbers; optional `mode` is 1-based `1..=4`.
+    for (verb, usage, prefix) in [
+        (
+            "SetBindingSpell",
+            "Usage: SetBindingSpell(\"KEY\", \"spellname\"[, mode])",
+            "SPELL",
+        ),
+        (
+            "SetBindingItem",
+            "Usage: SetBindingItem(\"KEY\", \"itemname\"[, mode])",
+            "ITEM",
+        ),
+        (
+            "SetBindingMacro",
+            "Usage: SetBindingMacro(\"KEY\", \"macroname\"|macroid[, mode])",
+            "MACRO",
+        ),
+    ] {
+        lua.globals().set(
+            verb,
+            lua.create_function(move |lua, args: MultiValue| {
+                let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Nil);
+                let key = super::binding_abi::optional_string(lua, &arg(0));
+                let target = super::binding_abi::optional_string(lua, &arg(1));
+                let (Some(key), Some(target)) = (key, target) else {
+                    return Err(mlua::Error::runtime(usage));
+                };
+                let mode = lua_binding_mode(args.get(2)).unwrap_or(0);
+                set_command(lua, &key, &format!("{prefix} {target}"), mode)
+            })?,
+        )?;
+    }
+    // `SetBindingClick(key, button[, mouseButton][, mode])` (`0x563940`): `"CLICK
+    // <button>:<mouseButton>"`, the mouse button `LeftButton` when absent.
+    lua.globals().set(
+        "SetBindingClick",
+        lua.create_function(|lua, args: MultiValue| {
+            const USAGE: &str =
+                "Usage: SetBindingClick(\"KEY\", \"buttonName\"[, \"mouseButton\"][, mode])";
+            let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Nil);
+            let key = super::binding_abi::optional_string(lua, &arg(0));
+            let button = super::binding_abi::optional_string(lua, &arg(1));
+            let (Some(key), Some(button)) = (key, button) else {
+                return Err(mlua::Error::runtime(USAGE));
+            };
+            let mouse = super::binding_abi::optional_string(lua, &arg(2))
+                .unwrap_or_else(|| "LeftButton".to_string());
+            let mode = lua_binding_mode(args.get(3)).unwrap_or(0);
+            set_command(lua, &key, &format!("CLICK {button}:{mouse}"), mode)
         })?,
     )?;
     // `RunBinding(command[, "up"])`: the command's body through the command run, a release when the
@@ -553,37 +838,35 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     lua.globals().set(
         "GetBindingKey",
-        lua.create_function(|lua, command: String| {
+        lua.create_function(|lua, (command, mode): (String, Option<Value>)| {
             let model = crate::script::model_mut_of(lua);
             let kb = &model.keybinds;
+            // `0x55e9b0`: the active walk unless argument 2 names a mode, every matching key.
+            let mode = lua_binding_mode(mode.as_ref());
             let mut out = Vec::new();
-            for k in kb.keys_of(&command).take(2) {
-                out.push(Value::String(lua.create_string(k)?));
+            for k in kb.keys_in_mode(&command, mode) {
+                out.push(Value::String(lua.create_string(&k)?));
             }
             Ok(MultiValue::from_iter(out))
         })?,
     )?;
     lua.globals().set(
         "GetBindingAction",
-        lua.create_function(|lua, (key, check_override): (String, Option<Value>)| {
-            let model = crate::script::model_mut_of(lua);
-            let key = key.to_ascii_uppercase();
-            // `0x562490`: the override first, when the caller asks.
-            let over = super::binding_abi::bool_or_default(check_override.as_ref(), false)
-                .then(|| model.override_bindings.active(&key))
-                .flatten();
-            let name = over
-                .or_else(|| {
-                    model
-                        .keybinds
-                        .live
-                        .iter()
-                        .find(|(k, _)| k == &key)
-                        .map(|(_, c)| c.as_str())
-                })
-                .unwrap_or("");
-            lua.create_string(name)
-        })?,
+        lua.create_function(
+            |lua, (key, check_override, mode): (String, Option<Value>, Option<Value>)| {
+                let model = crate::script::model_mut_of(lua);
+                let key = key.to_ascii_uppercase();
+                let mode = lua_binding_mode(mode.as_ref());
+                // `0x562490`: the override first, when the caller asks.
+                let over = super::binding_abi::bool_or_default(check_override.as_ref(), false)
+                    .then(|| model.override_bindings.active(&key))
+                    .flatten();
+                let name = over
+                    .or_else(|| model.keybinds.lookup_command(&key, mode))
+                    .unwrap_or("");
+                lua.create_string(name)
+            },
+        )?,
     )?;
     // `GetBindingByKey(key[, mode])` (`0x5625f0`): the command bound to `key` or to its first
     // modifier reduction that has one (`0x5622e0`), else no value.
@@ -600,6 +883,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                     ))
                 }
             };
+            let mode = lua_binding_mode(args.get(1));
             let model = crate::script::model_mut_of(lua);
             let found = reduced_keys(&key.to_ascii_uppercase())
                 .into_iter()
@@ -609,14 +893,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                         .override_bindings
                         .active(&k)
                         .map(str::to_string)
-                        .or_else(|| {
-                            model
-                                .keybinds
-                                .live
-                                .iter()
-                                .find(|(bound, _)| *bound == k)
-                                .map(|(_, c)| c.clone())
-                        })
+                        .or_else(|| model.keybinds.lookup_command(&k, mode).map(str::to_string))
                 });
             match found {
                 Some(c) => Ok(MultiValue::from_iter([Value::String(
@@ -626,19 +903,36 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             }
         })?,
     )?;
+    // `LoadBindings` and `SaveBindings` copy a set through `0x562b80`, which asks kind 13 first.
     lua.globals().set(
         "LoadBindings",
         lua.create_function(|lua, set: u32| {
-            let mut model = crate::script::model_mut_of(lua);
-            model.keybinds.load(set);
+            // A set past 2 is a usage error before the copy is reached (`0x564087`, `0x564092`).
+            if set >= 3 {
+                return Err(mlua::Error::RuntimeError(
+                    "Usage: LoadBindings(0||1||2)".into(),
+                ));
+            }
+            if super::taint::lockdown_allows(lua) {
+                let mut model = crate::script::model_mut_of(lua);
+                model.keybinds.load(set);
+                model.keybinds.dirty_sets |= 1;
+                // The copy into the live set signals and marks it (`0x562b80` at `0x5640a8`).
+                model.raise("UPDATE_BINDINGS", Vec::new());
+            }
             Ok(())
         })?,
     )?;
+    // `0x5640c0`: the current set moves before the copy is asked, so a refused save still makes
+    // `which` current.
     lua.globals().set(
         "SaveBindings",
         lua.create_function(|lua, which: u32| {
-            let mut model = crate::script::model_mut_of(lua);
-            model.keybinds.save(which);
+            if super::taint::lockdown_allows(lua) {
+                crate::script::model_mut_of(lua).keybinds.save(which);
+            } else if which == 1 || which == 2 {
+                crate::script::model_mut_of(lua).keybinds.current_set = which;
+            }
             Ok(())
         })?,
     )?;
@@ -654,7 +948,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_bindings_wtf, reduced_keys, KeybindRequest};
+    use super::{parse_bindings_wtf, reduced_keys};
     use crate::bindings_xml::parse;
     use crate::script::UiScript;
 
@@ -834,14 +1128,18 @@ mod tests {
 
     #[test]
     fn the_three_set_model_loads_saves_and_deletes_like_the_reference() {
-        let mut s = script();
+        let s = script();
         assert_eq!(s.current_binding_set(), 1);
         assert!(!s.character_bindings_exist());
         s.run(r#"SetBinding("F", "JUMP")"#).unwrap();
         s.run("SaveBindings(2)").unwrap();
         assert_eq!(s.current_binding_set(), 2);
         assert!(s.character_bindings_exist());
-        assert_eq!(s.take_keybind_requests(), vec![KeybindRequest::Save(2)]);
+        assert_eq!(
+            s.binding_sets_dirty(),
+            1 << 2,
+            "the character's file is owed"
+        );
         // Reset To Default keeps the character set current.
         s.run("LoadBindings(0)").unwrap();
         assert_eq!(
@@ -863,7 +1161,30 @@ mod tests {
         s.run("SaveBindings(1)").unwrap();
         assert_eq!(s.current_binding_set(), 1);
         assert!(!s.character_bindings_exist());
-        assert_eq!(s.take_keybind_requests(), vec![KeybindRequest::Save(1)]);
+        assert_eq!(s.binding_sets_dirty() & 0b110, 0b110, "both files are owed");
+    }
+
+    /// `LoadBindings` of a set past 2 is a usage error raised before the copy (`0x564087`,
+    /// `0x564092`): the live table, the dirty bits and the event listeners never hear of it.
+    #[test]
+    fn load_bindings_past_set_two_is_a_usage_error() {
+        let s = script();
+        s.run(
+            r#"HEARD = 0 local f = CreateFrame("Frame") f:RegisterEvent("UPDATE_BINDINGS")
+               f:SetScript("OnEvent", function() HEARD = HEARD + 1 end)
+               SetBinding("F", "JUMP")"#,
+        )
+        .unwrap();
+        s.run("HEARD = 0").unwrap();
+        let dirty = s.binding_sets_dirty();
+        let err = s.run("LoadBindings(3)").unwrap_err().to_string();
+        assert!(err.contains("Usage: LoadBindings(0||1||2)"), "{err}");
+        assert_eq!(s.eval::<i64>("return HEARD").unwrap(), 0);
+        assert_eq!(s.binding_sets_dirty(), dirty);
+        assert_eq!(
+            s.eval::<String>(r#"return GetBindingAction("F")"#).unwrap(),
+            "JUMP"
+        );
     }
 
     #[test]
@@ -1142,5 +1463,260 @@ mod addon_persistence_tests {
         s.load_binding_set(2);
         s.register_addon_bindings("MyAddon", &[binding("MYADDONTOGGLE")]);
         assert_eq!(keys(&s, "MYADDONTOGGLE"), ["ALT-Z"]);
+    }
+
+    /// `0x5635e0` to `0x563940`: each setter binds its prefixed command on the live set, answers 1
+    /// or nil as `SetBinding` does, and raises its usage without a key and a target.
+    #[test]
+    fn the_command_setters_bind_their_prefixed_commands() {
+        let s = UiScript::new().unwrap();
+        let answers: String = s
+            .eval(
+                "return table.concat({ tostring(SetBindingSpell('SHIFT-1', 'Fireball')), \
+                 tostring(SetBindingItem('2', 'Hearthstone')), tostring(SetBindingMacro('3', 7)), \
+                 tostring(SetBindingClick('4', 'MyButton')), \
+                 tostring(SetBindingClick('5', 'MyButton', 'RightButton', 2)), \
+                 tostring(SetBindingSpell('SHIFT-LEFTBRACKET', 'Fireball')) }, ' ')",
+            )
+            .unwrap();
+        assert_eq!(
+            answers, "1 1 1 1 1 nil",
+            "a key the validator refuses answers nil"
+        );
+        for (key, command) in [
+            ("SHIFT-1", "SPELL Fireball"),
+            ("2", "ITEM Hearthstone"),
+            ("3", "MACRO 7"),
+            ("4", "CLICK MyButton:LeftButton"),
+        ] {
+            let got: String = s
+                .eval(&format!("return GetBindingAction('{key}')"))
+                .unwrap();
+            assert_eq!(got, command, "{key}");
+        }
+        // Key `'5'` was bound into Lua mode 2 (internal mode 1, inactive until enabled).
+        assert_eq!(
+            s.eval::<String>("return GetBindingAction('5')").unwrap(),
+            ""
+        );
+        assert_eq!(
+            s.eval::<String>("return GetBindingAction('5', false, 2)")
+                .unwrap(),
+            "CLICK MyButton:RightButton"
+        );
+        for call in [
+            "SetBindingSpell('1')",
+            "SetBindingItem(nil, 'x')",
+            "SetBindingMacro({}, 1)",
+            "SetBindingClick('1')",
+        ] {
+            assert!(s.run(call).is_err(), "{call}");
+        }
+    }
+
+    /// `0x562ed0`, `0x562b80`: tainted code in combat binds, loads and saves nothing, and the
+    /// blocked event names it; secure code still binds, and out of combat the addon does too.
+    #[test]
+    fn a_tainted_bind_in_combat_is_refused() {
+        let mut s = UiScript::new().unwrap();
+        s.run(
+            "Blocked = {} \
+             local f = CreateFrame('Frame') f:RegisterEvent('ADDON_ACTION_BLOCKED') \
+             f:SetScript('OnEvent', function(_, _, who, what) Blocked[#Blocked + 1] = who .. '|' .. what end)",
+        )
+        .unwrap();
+        s.set_regen_enabled(false);
+        s.with_addon_owner("TaintTest", || {
+            s.run(
+                "R1 = SetBinding('F', 'JUMP') R2 = SetBindingSpell('G', 'Fireball') \
+                 LoadBindings(0) SaveBindings(2)",
+            )
+        })
+        .unwrap();
+        assert_eq!(s.eval::<Option<i64>>("return R1").unwrap(), None);
+        assert_eq!(s.eval::<Option<i64>>("return R2").unwrap(), None);
+        assert_eq!(
+            s.eval::<String>("return GetBindingAction('F')").unwrap(),
+            ""
+        );
+        assert_eq!(
+            s.eval::<Vec<String>>("return Blocked").unwrap(),
+            [
+                "TaintTest|SetBinding()",
+                "TaintTest|SetBindingSpell()",
+                "TaintTest|LoadBindings()",
+                "TaintTest|SaveBindings()",
+            ]
+        );
+        assert_eq!(s.binding_sets_dirty(), 0, "no save was copied");
+        assert_eq!(
+            s.current_binding_set(),
+            2,
+            "the refused save still moved the set"
+        );
+        assert_eq!(s.eval::<i64>("return SetBinding('F', 'JUMP')").unwrap(), 1);
+        s.set_regen_enabled(true);
+        s.with_addon_owner("TaintTest", || s.run("SetBindingItem('H', 'Hearthstone')"))
+            .unwrap();
+        assert_eq!(
+            s.eval::<String>("return GetBindingAction('H')").unwrap(),
+            "ITEM Hearthstone"
+        );
+    }
+
+    /// `#1695` (`0x55e470`, `0x55e550`): modes 1..=3 layer over mode 0 only while enabled,
+    /// `SetBinding*`/`GetBinding*` take 1-based Lua modes `1..=4`, and toggling a mode fires
+    /// `UPDATE_BINDINGS` on an edge only.
+    #[test]
+    fn binding_modes_layer_over_mode_zero_and_signal_on_edge() {
+        let mut s = crate::script::UiScript::new().unwrap();
+        s.run(
+            r#"
+            UPDATES = 0
+            local f = CreateFrame("Frame")
+            f:RegisterEvent("UPDATE_BINDINGS")
+            f:SetScript("OnEvent", function() UPDATES = UPDATES + 1 end)
+            SetBinding("F", "JUMP")
+            SetBinding("F", "MOVEFORWARD", 2)
+            "#,
+        )
+        .unwrap();
+        s.run("UPDATES = 0").unwrap();
+
+        // Mode 1 (Lua mode 2) is inactive until enabled: active lookup sees mode 0, explicit mode 2 sees mode 1.
+        assert!(!s.binding_mode_enabled(1));
+        assert_eq!(
+            s.eval::<String>("return GetBindingAction('F')").unwrap(),
+            "JUMP"
+        );
+        assert_eq!(
+            s.eval::<String>("return GetBindingAction('F', false, 2)")
+                .unwrap(),
+            "MOVEFORWARD"
+        );
+        assert_eq!(
+            s.eval::<String>("return GetBindingByKey('F')").unwrap(),
+            "JUMP"
+        );
+        assert_eq!(
+            s.eval::<String>("return GetBindingByKey('F', 2)").unwrap(),
+            "MOVEFORWARD"
+        );
+
+        // Enabling mode 1 bumps generation, fires UPDATE_BINDINGS once, and shadows mode 0.
+        let g0 = s.keybinds_generation();
+        assert!(s.set_binding_mode(1, true));
+        assert!(
+            !s.set_binding_mode(1, true),
+            "no-op repeat does not fire again"
+        );
+        assert!(s.binding_mode_enabled(1));
+        assert!(s.keybinds_generation() > g0);
+        assert_eq!(s.eval::<i64>("return UPDATES").unwrap(), 1);
+        assert_eq!(
+            s.eval::<String>("return GetBindingAction('F')").unwrap(),
+            "MOVEFORWARD"
+        );
+        assert_eq!(
+            s.eval::<String>("return GetBindingByKey('F')").unwrap(),
+            "MOVEFORWARD"
+        );
+        assert_eq!(
+            s.binding_keys()
+                .into_iter()
+                .rfind(|(k, _)| k == "F")
+                .map(|(_, c)| c),
+            Some("MOVEFORWARD".to_string())
+        );
+
+        // Disabling mode 1 restores mode 0 and fires UPDATE_BINDINGS once.
+        assert!(s.set_binding_mode(1, false));
+        assert!(!s.set_binding_mode(1, false));
+        assert!(!s.binding_mode_enabled(1));
+        assert_eq!(s.eval::<i64>("return UPDATES").unwrap(), 2);
+        assert_eq!(
+            s.eval::<String>("return GetBindingAction('F')").unwrap(),
+            "JUMP"
+        );
+    }
+
+    /// `GetBindingKey` (`0x55e9b0`) reads the active walk by default and every key, an explicit
+    /// mode that mode's slot; `GetBinding` (`0x55e8d0`) reads mode 0 unless told otherwise.
+    #[test]
+    fn binding_key_lookups_follow_the_mode() {
+        let mut s = crate::script::UiScript::new().unwrap();
+        s.run(
+            r#"
+            SetBinding("Z", "PROBE_ONE")
+            SetBinding("X", "PROBE_ONE")
+            SetBinding("V", "PROBE_ONE")
+            SetBinding("Z", "PROBE_TWO", 2)
+            "#,
+        )
+        .unwrap();
+        let keys = |s: &crate::script::UiScript, chunk: &str| -> Vec<String> {
+            s.eval::<mlua::MultiValue>(chunk)
+                .unwrap()
+                .into_iter()
+                .filter_map(|v| v.as_string().map(|s| s.to_string_lossy()))
+                .collect()
+        };
+        // Mode 1 off: all three keys, past the old two-key cap.
+        assert_eq!(
+            keys(&s, "return GetBindingKey('PROBE_ONE')"),
+            ["Z", "X", "V"]
+        );
+        assert!(keys(&s, "return GetBindingKey('PROBE_TWO')").is_empty());
+        assert_eq!(keys(&s, "return GetBindingKey('PROBE_TWO', 2)"), ["Z"]);
+        // Mode 1 on: Z answers its mode-1 command in the active walk, and PROBE_ONE's index 0
+        // (Z's in mode 0) is empty there, so the walk stops before X and V (`0x55e9b0`).
+        assert!(s.set_binding_mode(1, true));
+        assert!(keys(&s, "return GetBindingKey('PROBE_ONE')").is_empty());
+        assert_eq!(keys(&s, "return GetBindingKey('PROBE_TWO')"), ["Z"]);
+        assert_eq!(
+            keys(&s, "return GetBindingKey('PROBE_ONE', 1)"),
+            ["Z", "X", "V"]
+        );
+    }
+
+    /// An unbind in a higher mode binds `NONE` there (`0x562ed0`), which the active walk takes as
+    /// a hit (`0x55e470`): the key stops reaching mode 0's command while the mode is on.
+    #[test]
+    fn an_unbind_in_a_higher_mode_shadows_the_lower_modes() {
+        let mut s = crate::script::UiScript::new().unwrap();
+        s.run(r#"SetBinding("Z", "PROBE_ONE") SetBinding("Z", nil, 2)"#)
+            .unwrap();
+        let action =
+            |s: &crate::script::UiScript| s.eval::<String>("return GetBindingAction('Z')").unwrap();
+        assert_eq!(action(&s), "PROBE_ONE");
+        assert!(s.set_binding_mode(1, true));
+        assert_eq!(action(&s), "NONE");
+        assert_eq!(
+            s.eval::<String>("return GetBindingAction('Z', false, 1)")
+                .unwrap(),
+            "PROBE_ONE"
+        );
+    }
+
+    /// Binding a key to the command it holds leaves its key index (`0x562ed0` skips an equal
+    /// command), so `GetBindingKey` keeps its order.
+    #[test]
+    fn a_rebind_to_the_same_command_keeps_the_keys_place() {
+        let s = crate::script::UiScript::new().unwrap();
+        s.run(
+            r#"
+            SetBinding("Z", "PROBE_ONE")
+            SetBinding("X", "PROBE_ONE")
+            SetBinding("Z", "PROBE_ONE")
+            "#,
+        )
+        .unwrap();
+        let keys: Vec<String> = s
+            .eval::<mlua::MultiValue>("return GetBindingKey('PROBE_ONE')")
+            .unwrap()
+            .into_iter()
+            .filter_map(|v| v.as_string().map(|s| s.to_string_lossy()))
+            .collect();
+        assert_eq!(keys, ["Z", "X"]);
     }
 }

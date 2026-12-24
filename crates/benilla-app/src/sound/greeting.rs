@@ -14,23 +14,26 @@
 //!
 //! ## The window hello and goodbye (right-click)
 //!
-//! Opening any interaction window (14 call sites, none a mouseover) plays the NPC's hello once with
-//! a free-picked take, the same `+0x4` slot. Closing to nothing plays the goodbye (`+0x8`). A swap
-//! to another NPC's window plays the new hello and suppresses the old goodbye (:
-//! `dl = (new_guid != 0)`). The active NPC is the union of the window sessions ([`MerchantOpen`],
-//! [`GossipState`], [`QuestGiver`], [`TrainerOpen`]).
+//! The vocal belongs to the interact target, not to any one window. Setting the target (`0x51fce0`)
+//! plays the NPC sound's hello (`0x720860`, `+0x4`, free-picked take) when it changes to a
+//! different non-player unit. Clearing it (`0x518d50`) plays the goodbye (`+0x8`) only when it
+//! clears to nothing: the set clears the old target with "the new guid is non-zero", so a swap to
+//! another target plays the new hello with no goodbye for the old one. Every NPC window opener sets
+//! the target, the taxi map's `SMSG_SHOWTAXINODES` open (`0x5932e0`) among them, and the NPC sound
+//! itself stays silent while the player is dead or a ghost or the NPC reads dead
+//! ([`npc_sound_silenced`]). The set and the clear hand their line here as an
+//! [`InteractCue::Sound`].
 
 use bevy::prelude::*;
 
 use benilla_formats::NpcGreetingCatalog;
 use benilla_protocol::EntityKind;
 
-use crate::net::{GuidIndex, NetEntity, ObjectStore};
-use crate::ui_gossip::GossipState;
-use crate::ui_merchant::MerchantOpen;
-use crate::ui_quest::QuestGiver;
-use crate::ui_trainer::TrainerOpen;
+use crate::net::{GuidIndex, NetEntity, ObjectStore, SelfPlayer};
+use crate::ui_session::InteractCue;
 use benilla_assets::{AssetSet, LockRecover, WorldAssets};
+use benilla_protocol::field::UNIT_DYNFLAG_DEAD;
+use benilla_protocol::ObjectFields;
 use benilla_world::schedule::WorldStage;
 use benilla_world::view::WorldCamera;
 
@@ -80,40 +83,6 @@ fn greet_line(seq: usize, pissed_variations: usize) -> (GreetLine, usize) {
             // edi >= count: hello, variation -1, counter reset.
             (GreetLine::Hello, 0)
         }
-    }
-}
-
-/// The vocal an active-NPC change produces (the reference's active-NPC set).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WindowVocal {
-    Hello(u64),
-    Goodbye(u64),
-    None,
-}
-
-/// The active interaction NPC, the union of the window sessions. Every NPC-bound window must be
-/// in it: one left out makes a swap to it look like a close and plays a stray goodbye.
-fn active_interaction_npc(
-    merchant: &MerchantOpen,
-    gossip: &GossipState,
-    quest: &QuestGiver,
-    trainer: &TrainerOpen,
-) -> Option<u64> {
-    merchant
-        .vendor
-        .or(gossip.npc)
-        .or(quest.npc)
-        .or(trainer.trainer)
-}
-
-/// Open or swap plays the new NPC's hello with no goodbye for the old (`dl = new_guid != 0`);
-/// closing to nothing plays the goodbye.
-fn window_vocal(prev: Option<u64>, active: Option<u64>) -> WindowVocal {
-    match (prev, active) {
-        (p, a) if p == a => WindowVocal::None,
-        (_, Some(new)) => WindowVocal::Hello(new),
-        (Some(old), None) => WindowVocal::Goodbye(old),
-        (None, None) => WindowVocal::None,
     }
 }
 
@@ -242,14 +211,21 @@ fn play_select_greetings(
     }
 }
 
-/// The window hello and goodbye, from the active NPC's change.
+/// The NPC sound's own gates (`0x720860`), past its player check and the channel latch
+/// [`play_line`] keeps: no active player, a dead or ghost one, or an NPC whose health reads 0 or
+/// that carries `UNIT_DYNFLAG_DEAD` plays nothing. An NPC with no fields yet is not gated.
+fn npc_sound_silenced(player: Option<&ObjectFields>, npc: Option<&ObjectFields>) -> bool {
+    player.is_none_or(|p| p.is_dead_or_ghost())
+        || npc.is_some_and(|n| {
+            n.unit_health().unwrap_or(0) == 0 || n.unit_dynamic_flags() & UNIT_DYNFLAG_DEAD != 0
+        })
+}
+
+/// The window hello and goodbye, as the interact target's set and clear call them (`0x51fda4`, `0x518da5`).
+#[allow(clippy::too_many_arguments)] // one Bevy system's full input set
 fn play_window_greetings(
-    merchant: Res<MerchantOpen>,
-    gossip: Res<GossipState>,
-    quest: Res<QuestGiver>,
-    trainer: Res<TrainerOpen>,
+    mut cues: MessageReader<InteractCue>,
     index: Res<GuidIndex>,
-    mut prev_active: Local<Option<u64>>,
     units: Query<(&NetEntity, &Transform, Option<&ObjectStore>)>,
     greetings: Option<Res<NpcGreetings>>,
     kits: Option<ResMut<SoundKits>>,
@@ -257,40 +233,44 @@ fn play_window_greetings(
     mut out: NonSendMut<SoundOutput>,
     config: Res<SoundConfig>,
     cam: Query<&Transform, (With<WorldCamera>, Without<NetEntity>)>,
+    self_q: Query<&ObjectStore, With<SelfPlayer>>,
 ) {
-    let active = active_interaction_npc(&merchant, &gossip, &quest, &trainer);
-    let vocal = window_vocal(*prev_active, active);
-    if matches!(vocal, WindowVocal::None) {
-        return;
-    }
-    *prev_active = active;
-
+    let lines: Vec<(u64, bool)> = cues
+        .read()
+        .filter_map(|c| match *c {
+            InteractCue::Sound { guid, hello } => Some((guid, hello)),
+            _ => None,
+        })
+        .collect();
     let (Some(greetings), Some(mut kits), Some(assets)) = (greetings, kits, assets) else {
         return;
     };
     let listener = cam.single().map(|t| t.translation).unwrap_or(Vec3::ZERO);
-
-    // A despawned NPC resolves nothing: the reference's teardown clear is silent.
-    let (guid, hello) = match vocal {
-        WindowVocal::Hello(g) => (g, true),
-        WindowVocal::Goodbye(g) => (g, false),
-        WindowVocal::None => return,
-    };
-    let Some(&npc) = index.0.get(&guid) else {
-        return;
-    };
-    let Some((row, pos)) = resolve(npc, &units, &greetings) else {
-        return;
-    };
-    let kit_id = if hello { row.hello } else { row.goodbye };
-    // Both window lines free-pick their take (`variation = -1`).
-    play_line(
-        npc, kit_id, None, pos, listener, &mut kits, &assets, &mut out, &config,
-    );
+    for (guid, hello) in lines {
+        // A despawned NPC resolves nothing: the reference's sound needs the held unit (`0x518d8b`).
+        let Some(&npc) = index.0.get(&guid) else {
+            continue;
+        };
+        let Some((row, pos)) = resolve(npc, &units, &greetings) else {
+            continue;
+        };
+        let npc_fields = units.get(npc).ok().and_then(|(_, _, s)| s).map(|s| &s.0);
+        if npc_sound_silenced(self_q.single().ok().map(|s| &s.0), npc_fields) {
+            continue;
+        }
+        let kit_id = if hello { row.hello } else { row.goodbye };
+        // Both window lines free-pick their take (`variation = -1`).
+        play_line(
+            npc, kit_id, None, pos, listener, &mut kits, &assets, &mut out, &config,
+        );
+    }
 }
 
 /// A despawning unit stops its greeting.
-fn stop_on_despawn(mut removed: RemovedComponents<NetEntity>, mut out: NonSendMut<SoundOutput>) {
+pub(super) fn stop_on_despawn(
+    mut removed: RemovedComponents<NetEntity>,
+    mut out: NonSendMut<SoundOutput>,
+) {
     for entity in removed.read() {
         kit::stop_source(&mut out, entity);
     }
@@ -301,12 +281,13 @@ pub(super) fn plugin(app: &mut App) {
     app.add_message::<NpcGreetingRequest>()
         .add_systems(Startup, load_npc_greetings.after(AssetSet::Open))
         .add_systems(
-            Update,
+            PostUpdate,
             (
                 play_select_greetings,
                 play_window_greetings,
                 stop_on_despawn,
             )
+                .in_set(super::SoundPlays)
                 .in_set(WorldStage::Present),
         );
 }
@@ -329,48 +310,28 @@ mod tests {
     }
 
     #[test]
-    fn window_vocal_opens_closes_and_suppresses_swap_goodbye() {
-        assert_eq!(window_vocal(None, Some(0x1)), WindowVocal::Hello(0x1)); // open
-        assert_eq!(window_vocal(Some(0x1), None), WindowVocal::Goodbye(0x1)); // close to nothing
-        assert_eq!(window_vocal(Some(0x1), Some(0x2)), WindowVocal::Hello(0x2)); // swap: no goodbye
-        assert_eq!(window_vocal(Some(0x1), Some(0x1)), WindowVocal::None); // no change
-        assert_eq!(window_vocal(None, None), WindowVocal::None);
-    }
+    fn the_npc_sound_is_silent_for_a_dead_player_or_a_dead_npc() {
+        use benilla_protocol::field::{
+            FIELD_PLAYER_FLAGS, FIELD_UNIT_DYNAMIC_FLAGS, FIELD_UNIT_HEALTH, FIELD_UNIT_MAXHEALTH,
+        };
+        let unit = |health: u32, extra: &[(u16, u32)]| {
+            let mut pairs = vec![(FIELD_UNIT_HEALTH, health), (FIELD_UNIT_MAXHEALTH, 100)];
+            pairs.extend_from_slice(extra);
+            ObjectFields::from_pairs(&pairs)
+        };
+        let (alive, dead) = (unit(100, &[]), unit(0, &[]));
+        let ghost = unit(1, &[(FIELD_PLAYER_FLAGS, 0x10)]);
+        let feigning = unit(100, &[(FIELD_UNIT_DYNAMIC_FLAGS, UNIT_DYNFLAG_DEAD)]);
 
-    /// A gossip→trainer handoff on one NPC is a silent swap, not a close with a goodbye.
-    // The sessions have private fields, so they are built from `default()` and a field set.
-    #[test]
-    #[allow(clippy::field_reassign_with_default)]
-    fn gossip_to_trainer_on_one_npc_is_a_silent_swap() {
-        let npc = 0x1234_u64;
-        let (empty_merchant, empty_gossip, empty_quest, empty_trainer) = (
-            MerchantOpen::default(),
-            GossipState::default(),
-            QuestGiver::default(),
-            TrainerOpen::default(),
+        assert!(!npc_sound_silenced(Some(&alive), Some(&alive)));
+        assert!(
+            !npc_sound_silenced(Some(&alive), None),
+            "no fields yet: not gated"
         );
-
-        assert_eq!(
-            active_interaction_npc(&empty_merchant, &empty_gossip, &empty_quest, &empty_trainer),
-            None,
-        );
-
-        // Frame 1: gossip open on `npc`.
-        let mut gossip = GossipState::default();
-        gossip.npc = Some(npc);
-        let before = active_interaction_npc(&empty_merchant, &gossip, &empty_quest, &empty_trainer);
-
-        // Frame 2: gossip closed, the trainer open on the same NPC.
-        let mut trainer = TrainerOpen::default();
-        trainer.trainer = Some(npc);
-        let after = active_interaction_npc(&empty_merchant, &empty_gossip, &empty_quest, &trainer);
-
-        assert_eq!(before, Some(npc), "gossip drove the active NPC");
-        assert_eq!(after, Some(npc), "the trainer keeps the same NPC active");
-        assert_eq!(
-            window_vocal(before, after),
-            WindowVocal::None,
-            "gossip→trainer on one NPC is a silent swap — no goodbye",
-        );
+        assert!(npc_sound_silenced(None, Some(&alive)), "no active player");
+        assert!(npc_sound_silenced(Some(&dead), Some(&alive)));
+        assert!(npc_sound_silenced(Some(&ghost), Some(&alive)));
+        assert!(npc_sound_silenced(Some(&alive), Some(&dead)));
+        assert!(npc_sound_silenced(Some(&alive), Some(&feigning)));
     }
 }

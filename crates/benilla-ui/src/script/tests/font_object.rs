@@ -225,6 +225,8 @@ fn set_font_object_takes_the_object_or_the_name() {
             justify_v: None,
             shadow: None,
             spacing: None,
+            indented_word_wrap: false,
+            non_space_wrap: false,
         },
     );
     s.run(
@@ -286,6 +288,8 @@ fn dewdrop_recolors_a_row_from_its_own_font_object() {
             justify_v: None,
             shadow: None,
             spacing: None,
+            indented_word_wrap: false,
+            non_space_wrap: false,
         },
     );
     s.run(
@@ -322,6 +326,8 @@ fn mutating_a_font_object_repaints_everything_that_inherits_it() {
             justify_v: None,
             shadow: None,
             spacing: None,
+            indented_word_wrap: false,
+            non_space_wrap: false,
         },
     );
     s.run(
@@ -509,6 +515,8 @@ fn fonz_appraiser_copies_a_shipped_object_then_overrides_the_face() {
             justify_v: None,
             shadow: None,
             spacing: None,
+            indented_word_wrap: false,
+            non_space_wrap: false,
         },
     );
     s.run(
@@ -996,8 +1004,8 @@ fn msbt_paints_its_own_face_size_outline_and_fade_over_the_font_object_it_inheri
         .find(|q| matches!(&q.content, QuadContent::Text { text: Some(t), .. } if t == "-64"))
         .expect("MSBT's text quad");
     assert_eq!(
-        q.alpha, 0.5,
-        "the scroll animation's fade is the quad's alpha"
+        q.alpha, 1.0,
+        "the fade is the colour's alpha (`0x48d030`), not the quad's"
     );
     match q.content {
         QuadContent::Text {
@@ -1015,7 +1023,11 @@ fn msbt_paints_its_own_face_size_outline_and_fade_over_the_font_object_it_inheri
             );
             assert_eq!(font_height, Some(18.0), "the profile's master size");
             assert_eq!(outline, Outline::Normal, "its OUTLINE flag");
-            assert_eq!(color, Some([1.0, 1.0, 1.0, 1.0]));
+            assert_eq!(
+                color,
+                Some([1.0, 1.0, 1.0, 0.5]),
+                "the scroll animation's fade"
+            );
             assert!(
                 shadow.is_some(),
                 "MasterFont's <Shadow> is the one axis the string never set, so it inherits"
@@ -1273,4 +1285,194 @@ fn message_lines_step_the_font_height_plus_spacing() {
     assert_eq!(newer.2 - newer.1, 10.0, "one row is the font height");
     assert_eq!(older.1 - newer.2, 4.0, "one spacing between messages");
     assert_eq!(newer.3, 4.0, "wrapped rows draw at the gap");
+}
+
+/// A FontString's alpha is its colour's (`SetAlpha 0x48d030`, `GetAlpha 0x48cfc0`), so the last
+/// write wins over a 4-argument `SetTextColor`, and `SetAlpha` leaves the label linked: the font
+/// object's next colour push (`0x4872f0`) rewrites the alpha too. XML `alpha=` is read after the
+/// font object's colour (`0x4873e0`).
+#[test]
+fn a_fontstring_alpha_is_its_colour_alpha_and_stays_linked() {
+    let mut s = script();
+    s.set_screen_size(800.0, 600.0);
+    load(
+        &s,
+        r#"<Ui>
+             <Font name="GameFontNormal" font="Fonts\FRIZQT__.TTF">
+               <FontHeight><AbsValue val="12"/></FontHeight>
+               <Color r="1" g="0.82" b="0"/>
+             </Font>
+             <Frame name="AlphaLabelHost">
+               <Size><AbsDimension x="200" y="40"/></Size>
+               <Anchors><Anchor point="CENTER"/></Anchors>
+               <Layers><Layer level="ARTWORK">
+                 <FontString name="$parentFaded" inherits="GameFontNormal" alpha="0.5" text="faded">
+                   <Anchors><Anchor point="TOP"/></Anchors>
+                 </FontString>
+                 <FontString name="$parentLinked" inherits="GameFontNormal" text="linked">
+                   <Anchors><Anchor point="BOTTOM"/></Anchors>
+                 </FontString>
+               </Layer></Layers>
+             </Frame>
+           </Ui>"#,
+    );
+    s.resolve();
+    let alpha = |s: &UiScript, text: &str| painted(s, text).2.expect("a colour")[3];
+    let get = |s: &UiScript, lua: &str| s.eval::<f32>(lua).unwrap();
+
+    // `alpha=` survives the font object's colour at load.
+    assert_eq!(get(&s, "return AlphaLabelHostFaded:GetAlpha()"), 0.5);
+    assert_eq!(alpha(&s, "faded"), 0.5);
+    assert_eq!(
+        get(&s, "return select(4, AlphaLabelHostFaded:GetTextColor())"),
+        0.5
+    );
+
+    // The last write wins: no product of `SetAlpha` and the colour's alpha.
+    s.run("AlphaLabelHostFaded:SetTextColor(1, 1, 1, 0.8)")
+        .unwrap();
+    assert_eq!(get(&s, "return AlphaLabelHostFaded:GetAlpha()"), 0.8);
+    assert_eq!(alpha(&s, "faded"), 0.8);
+    s.run("AlphaLabelHostFaded:SetAlpha(0.25)").unwrap();
+    assert_eq!(painted(&s, "faded").2, Some([1.0, 1.0, 1.0, 0.25]));
+
+    // `SetAlpha` keeps the label linked: the object's colour comes through, its alpha included.
+    s.run("AlphaLabelHostLinked:SetAlpha(0.3)").unwrap();
+    assert_eq!(painted(&s, "linked").2, Some([1.0, 0.82, 0.0, 0.3]));
+    s.run("GameFontNormal:SetTextColor(0, 1, 0)").unwrap();
+    s.resolve();
+    assert_eq!(painted(&s, "linked").2, Some([0.0, 1.0, 0.0, 1.0]));
+    assert_eq!(get(&s, "return AlphaLabelHostLinked:GetAlpha()"), 1.0);
+    // The severed label keeps its own colour.
+    assert_eq!(painted(&s, "faded").2, Some([1.0, 1.0, 1.0, 0.25]));
+
+    // A button's label on its normal font keeps a `SetAlpha`: that colour is not overlaid per paint.
+    s.run(
+        r#"
+        b = CreateFrame("Button", "AlphaLabelButton")
+        b:SetWidth(80); b:SetHeight(22); b:SetPoint("TOPLEFT", 0, 0)
+        b:SetText("go")
+        b:SetNormalFontObject(GameFontNormal)
+        b:GetFontString():SetAlpha(0.4)
+    "#,
+    )
+    .unwrap();
+    s.resolve();
+    assert_eq!(painted(&s, "go").2, Some([0.0, 1.0, 0.0, 0.4]));
+}
+
+/// A font-object edit pushes only the axes that changed (`0x4963f0` → `0x4872f0`), so an
+/// unrelated setter (`SetSpacing`, `SetJustifyH`, `SetShadowOffset`, or a no-op `SetTextColor`)
+/// leaves a linked FontString's `SetAlpha` intact; 3-arg `Font:SetTextColor` resets alpha to 1.0
+/// (`0x4a3c50`).
+#[test]
+fn font_object_unrelated_edits_preserve_linked_fontstring_alpha() {
+    let mut s = script();
+    s.set_screen_size(800.0, 600.0);
+    load(
+        &s,
+        r#"<Ui>
+             <Font name="DirtyFont" font="Fonts\FRIZQT__.TTF">
+               <FontHeight><AbsValue val="12"/></FontHeight>
+               <Color r="1" g="0.82" b="0"/>
+             </Font>
+             <Frame name="DirtyHost">
+               <Size><AbsDimension x="200" y="40"/></Size>
+               <Anchors><Anchor point="CENTER"/></Anchors>
+               <Layers><Layer level="ARTWORK">
+                 <FontString name="$parentLabel" inherits="DirtyFont" text="hello"/>
+               </Layer></Layers>
+             </Frame>
+           </Ui>"#,
+    );
+    s.run("DirtyHostLabel:SetAlpha(0.3)").unwrap();
+    // Unrelated axes and an unchanged colour push must not overwrite the label's alpha.
+    s.run(
+        r#"
+        DirtyFont:SetSpacing(3)
+        DirtyFont:SetJustifyH("LEFT")
+        DirtyFont:SetShadowOffset(1, -1)
+        DirtyFont:SetTextColor(1, 0.82, 0, 1)
+    "#,
+    )
+    .unwrap();
+    s.resolve();
+    assert_eq!(painted(&s, "hello").2, Some([1.0, 0.82, 0.0, 0.3]));
+
+    // Changing the font's alpha pushes it; then 3-arg `SetTextColor` defaults alpha back to 1.0.
+    s.run("DirtyFont:SetAlpha(0.6)").unwrap();
+    s.resolve();
+    assert_eq!(painted(&s, "hello").2, Some([1.0, 0.82, 0.0, 0.6]));
+    s.run("DirtyFont:SetTextColor(0, 1, 0)").unwrap();
+    s.resolve();
+    assert_eq!(painted(&s, "hello").2, Some([0.0, 1.0, 0.0, 1.0]));
+    assert_eq!(s.eval::<f32>("return DirtyFont:GetAlpha()").unwrap(), 1.0);
+}
+
+/// Button state fonts are pushed on state transitions (`0x96f4a0` → `0x485160` → `0x4872f0`), not
+/// overlaid per frame: `SetAlpha` made while hovered or disabled holds until the next state
+/// change, and leaving that state re-links the normal font and replaces the alpha.
+#[test]
+fn button_state_font_pushes_on_transitions_and_keeps_in_state_alpha() {
+    let mut s = script();
+    s.set_screen_size(800.0, 600.0);
+    load(
+        &s,
+        r#"<Ui>
+             <Font name="BtnNorm" font="Fonts\FRIZQT__.TTF">
+               <FontHeight><AbsValue val="12"/></FontHeight>
+               <Color r="1" g="0.82" b="0"/>
+             </Font>
+             <Font name="BtnHigh" font="Fonts\FRIZQT__.TTF">
+               <FontHeight><AbsValue val="12"/></FontHeight>
+               <Color r="1" g="1" b="1"/>
+             </Font>
+             <Font name="BtnDis" font="Fonts\FRIZQT__.TTF">
+               <FontHeight><AbsValue val="12"/></FontHeight>
+               <Color r="0.5" g="0.5" b="0.5"/>
+             </Font>
+             <Button name="StateAlphaBtn" text="click">
+               <Size><AbsDimension x="100" y="24"/></Size>
+               <Anchors><Anchor point="TOPLEFT"/></Anchors>
+               <NormalFont style="btnnorm"/>
+               <HighlightFont style="BtnHigh"/>
+               <DisabledFont style="BtnDis"/>
+             </Button>
+           </Ui>"#,
+    );
+    s.resolve();
+    assert_eq!(painted(&s, "click").2, Some([1.0, 0.82, 0.0, 1.0]));
+
+    // Normal state with case-differing name keeps `SetAlpha`.
+    s.run("StateAlphaBtn:GetFontString():SetAlpha(0.4)")
+        .unwrap();
+    s.resolve();
+    assert_eq!(painted(&s, "click").2, Some([1.0, 0.82, 0.0, 0.4]));
+
+    // Entering highlight pushes highlight font's colour + alpha, replacing 0.4; setting alpha while
+    // highlighted holds until highlight ends.
+    s.run("StateAlphaBtn:LockHighlight()").unwrap();
+    s.resolve();
+    assert_eq!(painted(&s, "click").2, Some([1.0, 1.0, 1.0, 1.0]));
+    s.run("StateAlphaBtn:GetFontString():SetAlpha(0.35)")
+        .unwrap();
+    s.resolve();
+    assert_eq!(painted(&s, "click").2, Some([1.0, 1.0, 1.0, 0.35]));
+
+    // Leaving highlight pushes normal font's colour + alpha (does not resurrect old 0.4).
+    s.run("StateAlphaBtn:UnlockHighlight()").unwrap();
+    s.resolve();
+    assert_eq!(painted(&s, "click").2, Some([1.0, 0.82, 0.0, 1.0]));
+
+    // Disabling pushes disabled font; `SetAlpha` while disabled holds; re-enabling pushes normal.
+    s.run("StateAlphaBtn:Disable()").unwrap();
+    s.resolve();
+    assert_eq!(painted(&s, "click").2, Some([0.5, 0.5, 0.5, 1.0]));
+    s.run("StateAlphaBtn:GetFontString():SetAlpha(0.25)")
+        .unwrap();
+    s.resolve();
+    assert_eq!(painted(&s, "click").2, Some([0.5, 0.5, 0.5, 0.25]));
+    s.run("StateAlphaBtn:Enable()").unwrap();
+    s.resolve();
+    assert_eq!(painted(&s, "click").2, Some([1.0, 0.82, 0.0, 1.0]));
 }

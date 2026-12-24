@@ -13,6 +13,53 @@ use super::{
     size_bits_eq,
 };
 
+/// Direct `Region:SetWidth` on a region handle, shared by the Lua binding and the XML loader.
+pub(crate) fn set_region_width_direct(model: &mut Model, rh: crate::widget::RegionHandle, w: f32) {
+    let d = model.region_data.entry(rh).or_default();
+    let new = Some((w, d.size.map_or(0.0, |s| s.1)));
+    let changed = !size_bits_eq(d.size, new);
+    d.size = new;
+    if changed {
+        // No edge or roster change; the width, as wrap width, keys a FontString's measure.
+        model.touch_layout_region(rh);
+        model.touch_measure(rh);
+    }
+}
+
+/// Direct `Region:SetHeight` on a region handle, shared by the Lua binding and the XML loader.
+pub(crate) fn set_region_height_direct(model: &mut Model, rh: crate::widget::RegionHandle, h: f32) {
+    let d = model.region_data.entry(rh).or_default();
+    let new = Some((d.size.map_or(0.0, |s| s.0), h));
+    let changed = !size_bits_eq(d.size, new);
+    d.size = new;
+    if changed {
+        // No edge or roster change; the width, as wrap width, keys a FontString's measure.
+        model.touch_layout_region(rh);
+        model.touch_measure(rh);
+    }
+}
+
+/// Direct `Region:SetAllPoints` to the region's owner, shared by the XML loader.
+pub(crate) fn set_region_all_points_to_owner(model: &mut Model, rh: crate::widget::RegionHandle) {
+    let rel_id = region_owner_id(model, rh);
+    let pair = [
+        Anchor::new(Point::TopLeft, rel_id, Point::TopLeft, 0.0, 0.0),
+        Anchor::new(Point::BottomRight, rel_id, Point::BottomRight, 0.0, 0.0),
+    ];
+    let d = model.region_data.entry(rh).or_default();
+    let same = d.anchors.len() == 2
+        && d.anchors
+            .iter()
+            .zip(&pair)
+            .all(|(a, b)| anchor_bits_eq(a, b));
+    if !same {
+        let old: Vec<u32> = d.anchors.iter().map(|a| a.relative_to).collect();
+        d.anchors.clear();
+        d.anchors.extend_from_slice(&pair);
+        model.touch_layout_retarget_region(rh, &old, &[rel_id, rel_id]);
+    }
+}
+
 /// Install the layout methods into `m`.
 pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     crate::script::object::protection::install(lua, m, Side::Region)?;
@@ -112,6 +159,25 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
         })?;
     }
 
+    // GetRect() (`0x49ce50`): left, bottom, width, height in the owner's units; nothing for a
+    // region never resolved.
+    set_shared(lua, m, Side::Region, "GetRect", |lua, this: Table| {
+        let rh = region_handle_of(lua, &this)?;
+        crate::script::object::layout_methods::settle(lua);
+        let model = lua
+            .app_data_ref::<crate::script::ModelCell>()
+            .expect("model");
+        let inv = 1.0 / owner_scale(&model, rh);
+        Ok(match model.region_resolved.get(&rh) {
+            Some(r) => mlua::MultiValue::from_vec(
+                [r.left, r.bottom, r.right - r.left, r.top - r.bottom]
+                    .map(|v| mlua::Value::Number(f64::from(v * inv)))
+                    .to_vec(),
+            ),
+            None => mlua::MultiValue::new(),
+        })
+    })?;
+
     // SetPoint, ClearAllPoints and SetAllPoints write the region's anchors. `relativeTo` defaults
     // to the owner frame, and a named one may be a frame or a sibling region, as stock XML uses.
     set_shared(
@@ -184,9 +250,24 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     // GetParent: the owner frame, which a region always has, so never nil.
     set_shared(lua, m, Side::Region, "GetParent", |lua, this: Table| {
         let rh = region_handle_of(lua, &this)?;
-        let owner = {
-            let mut model = crate::script::model_mut_of(lua);
-            region_owner_id(&mut model, rh)
+        let cached = {
+            let model = lua
+                .app_data_ref::<crate::script::ModelCell>()
+                .expect("model app_data");
+            model
+                .arena
+                .region(rh)
+                .and_then(|r| model.frame_to_id.get(&r.owner).copied())
+        };
+        let owner = match cached {
+            Some(id) => id,
+            None => {
+                let mut model = crate::script::model_mut_of(lua);
+                let quiet = model.epoch();
+                let id = region_owner_id(&mut model, rh);
+                model.set_epoch(quiet);
+                id
+            }
         };
         frame_wrapper(lua, owner)
     })?;

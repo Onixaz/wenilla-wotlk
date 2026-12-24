@@ -16,8 +16,8 @@ use super::{mixer, SoundConfig, SoundOutput};
 /// (`[0x9ebbc4]`), linear in amplitude.
 const GLUE_MUSIC_FADE_OUT_MS: u64 = 3000;
 
-/// The stock glue screens' music verbs, which drive the theme.
-#[derive(Message, Clone, Debug, PartialEq)]
+/// The stock glue screens' music verbs, which drive the theme, each run inside its call.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum GlueMusicRequest {
     /// `PlayGlueMusic(name)` (`0x4dc070` → `0x9861c0`): the same kit still streaming plays on; the
     /// remembered name is kept (its poll restarts it); another name cuts the old kit and starts.
@@ -41,7 +41,7 @@ const STOP_GLUE_AMBIENCE_FADE_MS: u64 = 1000;
 
 /// The held glue-music stream and its starvation watch. The handle is kept through the stop-fade
 /// so the watch still sees the stream during the world-entry load burst.
-struct GlueMusic {
+pub(super) struct GlueMusic {
     handle: Option<mixer::StreamingSoundHandle<kira::sound::FromFileError>>,
     /// The kit name `PlayGlueMusic` last started (`0xdce968`); empty once stopped.
     track: String,
@@ -68,6 +68,9 @@ struct GlueMusic {
     /// fire a fresh `fetch` on each one. It retries after [`GLUE_MUSIC_RETRY`].
     #[cfg(target_arch = "wasm32")]
     retry_at: Option<bevy::platform::time::Instant>,
+    /// The verbs taken, in the order their calls made them, for a rig with no device.
+    #[cfg(test)]
+    taken: Vec<GlueMusicRequest>,
 }
 
 /// wasm32: how long a failed theme load waits before the next attempt.
@@ -92,8 +95,38 @@ impl Default for GlueMusic {
             pending_ambience: None,
             #[cfg(target_arch = "wasm32")]
             retry_at: None,
+            #[cfg(test)]
+            taken: Vec::new(),
         }
     }
+}
+
+/// Seat the glue theme over a sound engine with no device, for a rig that reads [`test_taken`].
+#[cfg(test)]
+pub(crate) fn test_rig(world: &mut World) {
+    world.insert_non_send_resource(GlueMusic::default());
+    world.insert_non_send_resource(SoundOutput {
+        mixer: None,
+        channels: Vec::new(),
+        probe: None,
+        zone_streams: 0,
+        glue_streams: 0,
+        cinematic_streams: 0,
+        movie_streams: 0,
+        voices_stolen: 0,
+        voices_denied: 0,
+        copies_dropped: 0,
+        engine: super::engine::EngineSettings::default(),
+        voice_filters: super::dsp::VoiceFilters::default(),
+    });
+    world.init_resource::<SoundConfig>();
+}
+
+/// The glue music verbs the theme has taken so far, emptied, and the name it remembers.
+#[cfg(test)]
+pub(crate) fn test_taken(world: &mut World) -> (Vec<GlueMusicRequest>, String) {
+    let mut music = world.non_send_resource_mut::<GlueMusic>();
+    (std::mem::take(&mut music.taken), music.track.clone())
 }
 
 /// Stream a picked variation of the kit named `name` as the held theme, at its SoundEntries volume
@@ -343,68 +376,76 @@ fn play_action(name: &str, remembered: &str, same_kit_streaming: bool) -> PlayAc
     }
 }
 
-/// The stock glue screens' music verbs.
-fn drive_glue_music_requests(
-    mut requests: MessageReader<GlueMusicRequest>,
+/// A glue music verb inside its call (`0x4dc070`, `0x4dc1a0`, `0x4dc0c0`, `0x4dc130`); a world
+/// with no sound engine plays nothing.
+pub(crate) fn run_request(world: &mut World, request: GlueMusicRequest) {
+    if world.run_system_cached_with(play_request, request).is_err() {
+        debug!("glue music: no sound engine takes the verb");
+    }
+}
+
+/// [`run_request`]'s step over the theme and the mixer.
+fn play_request(
+    In(request): In<GlueMusicRequest>,
     mut music: NonSendMut<GlueMusic>,
     mut out: NonSendMut<SoundOutput>,
     assets: Option<Res<WorldAssets>>,
     mut kits: Option<ResMut<SoundKits>>,
     config: Res<SoundConfig>,
 ) {
-    for request in requests.read() {
-        match request {
-            GlueMusicRequest::Play(name) => {
-                let asked = kits
-                    .as_deref()
-                    .and_then(|k| k.catalog().by_name(name))
-                    .map(|k| k.id);
-                let streaming = music.handle.is_some() && !music.fading;
-                let same = streaming && asked.is_some() && asked == music.kit;
-                if play_action(name, &music.track, same) == PlayAction::Switch {
-                    fade_glue_music(&mut music, glue_cut());
-                    music.track = name.clone();
-                    open_glue_music(
-                        &mut music,
-                        &mut out,
-                        assets.as_deref(),
-                        kits.as_deref_mut(),
-                        &config,
-                        name,
-                    );
-                }
-            }
-            GlueMusicRequest::Stop => {
-                music.track.clear();
+    #[cfg(test)]
+    music.taken.push(request.clone());
+    match &request {
+        GlueMusicRequest::Play(name) => {
+            let asked = kits
+                .as_deref()
+                .and_then(|k| k.catalog().by_name(name))
+                .map(|k| k.id);
+            let streaming = music.handle.is_some() && !music.fading;
+            let same = streaming && asked.is_some() && asked == music.kit;
+            if play_action(name, &music.track, same) == PlayAction::Switch {
                 fade_glue_music(&mut music, glue_cut());
-            }
-            GlueMusicRequest::Ambience { name, fade } => {
-                let asked = kits
-                    .as_deref()
-                    .and_then(|k| k.catalog().by_name(name))
-                    .map(|k| k.id);
-                if asked.is_some() && asked == music.ambience_kit && music.ambience.is_some() {
-                    continue;
-                }
-                // wasm32: the same kit still loading counts as the same kit playing.
-                #[cfg(target_arch = "wasm32")]
-                if asked.is_some() && music.pending_ambience.as_ref().map(|p| p.kit_id) == asked {
-                    continue;
-                }
-                fade_glue_ambience(&mut music, mixer::fade(GLUE_AMBIENCE_SWITCH_FADE_MS));
-                open_glue_ambience(
+                music.track = name.clone();
+                open_glue_music(
                     &mut music,
                     &mut out,
                     assets.as_deref(),
                     kits.as_deref_mut(),
                     &config,
                     name,
-                    *fade,
                 );
             }
-            GlueMusicRequest::StopAmbience => {
-                fade_glue_ambience(&mut music, mixer::fade(STOP_GLUE_AMBIENCE_FADE_MS));
+        }
+        GlueMusicRequest::Stop => {
+            music.track.clear();
+            fade_glue_music(&mut music, glue_cut());
+        }
+        GlueMusicRequest::Ambience { name, fade } => {
+            let asked = kits
+                .as_deref()
+                .and_then(|k| k.catalog().by_name(name))
+                .map(|k| k.id);
+            if asked.is_some() && asked == music.ambience_kit && music.ambience.is_some() {
+                return;
             }
+            // wasm32: the same kit still loading counts as the same kit playing.
+            #[cfg(target_arch = "wasm32")]
+            if asked.is_some() && music.pending_ambience.as_ref().map(|p| p.kit_id) == asked {
+                return;
+            }
+            fade_glue_ambience(&mut music, mixer::fade(GLUE_AMBIENCE_SWITCH_FADE_MS));
+            open_glue_ambience(
+                &mut music,
+                &mut out,
+                assets.as_deref(),
+                kits.as_deref_mut(),
+                &config,
+                name,
+                *fade,
+            );
+        }
+        GlueMusicRequest::StopAmbience => {
+            fade_glue_ambience(&mut music, mixer::fade(STOP_GLUE_AMBIENCE_FADE_MS));
         }
     }
 }
@@ -502,19 +543,18 @@ fn watch_glue_music(
 
 /// A sound-system restart stops the theme and the ambience (`0x87ded0`); on the glue screens
 /// [`watch_glue_music`] starts the remembered theme again.
-fn stop_on_restart(
-    mut restarts: MessageReader<super::engine::SoundRestart>,
-    mut music: NonSendMut<GlueMusic>,
-) {
-    if restarts.read().count() == 0 {
-        return;
+pub(super) fn stop_for_restart(world: &mut World) {
+    if let Some(mut music) = world.get_non_send_resource_mut::<GlueMusic>() {
+        fade_glue_music(&mut music, glue_cut());
+        fade_glue_ambience(&mut music, glue_cut());
     }
-    fade_glue_music(&mut music, glue_cut());
-    fade_glue_ambience(&mut music, glue_cut());
 }
 
 /// Report the glue theme's voice into the global budget; it plays into `InWorld` too.
-fn report_stream_voices(music: NonSend<GlueMusic>, mut out: NonSendMut<super::SoundOutput>) {
+pub(super) fn report_stream_voices(
+    music: NonSend<GlueMusic>,
+    mut out: NonSendMut<super::SoundOutput>,
+) {
     let live = |h: &Option<mixer::StreamingSoundHandle<kira::sound::FromFileError>>| {
         usize::from(
             h.as_ref()
@@ -525,23 +565,22 @@ fn report_stream_voices(music: NonSend<GlueMusic>, mut out: NonSendMut<super::So
 }
 
 pub(super) fn plugin(app: &mut App) {
-    app.add_message::<GlueMusicRequest>()
-        .insert_non_send_resource(GlueMusic::default())
+    app.insert_non_send_resource(GlueMusic::default())
         .add_systems(
             Update,
             (
-                // The stock screens' `PlayGlueMusic`/`StopGlueMusic`.
-                drive_glue_music_requests
-                    .after(crate::ui_script::glue_mgr::drive_glue_mgr)
-                    .before(watch_glue_music),
                 // No run condition: the theme plays into `InWorld`, and the entry load burst is
                 // the window the watch exists for.
-                hand_off_glue_music,
-                stop_on_restart
-                    .after(super::engine::RestartSet)
-                    .before(watch_glue_music),
-                watch_glue_music.after(hand_off_glue_music),
-                report_stream_voices,
+                // The music's update, registered on the poll when it starts (`0x9862b0`).
+                (hand_off_glue_music, watch_glue_music)
+                    .chain()
+                    .after(super::engine::restart_on_lost_device)
+                    .in_set(crate::game_loop::NetStep::Runtime),
+                // The voice budget's count, on the sound engine's heartbeat (`0x87c9be` ->
+                // `0x87c4b0`).
+                report_stream_voices
+                    .after(super::poll_mix_health)
+                    .in_set(crate::game_loop::NetStep::Startup),
             ),
         );
 }

@@ -1,6 +1,6 @@
 //! The [`ServerPacket`] to [`SessionEvent`] mapping: pure functions of the packet, no state.
 
-use crate::messages::{CastOutcome, MovementBlock, Object, ObjectFields, ObjectType, ServerPacket};
+use crate::messages::{CastOutcome, Object, ObjectFields, ObjectType, ServerPacket};
 use crate::wire::Vector3d;
 
 use super::{EntityKind, MoveSpeeds, SessionEvent};
@@ -148,12 +148,16 @@ pub fn decode(packet: ServerPacket) -> Vec<SessionEvent> {
         } => match outcome {
             CastOutcome::Ok => Vec::new(),
             CastOutcome::Failed {
-                reason, arg, wire, ..
+                reason,
+                arg,
+                arg2,
+                wire,
             } => vec![SessionEvent::PetCastFailed {
                 cast_count,
                 spell_id,
                 reason,
                 arg,
+                arg2,
                 wire_reason: wire,
             }],
         },
@@ -306,7 +310,11 @@ pub fn decode(packet: ServerPacket) -> Vec<SessionEvent> {
                 spell_id: s.spell_id,
                 cast_flags: s.cast_flags,
                 cast_time_ms: s.cast_time_ms,
-                target: s.targets.unit_target,
+                // The cast's one object target (`0x72ab60` stores it at `+0xa70`): a unit, or the
+                // GameObject an open-lock cast opens.
+                target: s.targets.unit_target.or(s.targets.go_target),
+                target_mask: s.targets.mask,
+                power: s.power,
                 ammo_display_id: s.ammo_display_id,
                 immunities: s.immunities,
             }];
@@ -315,6 +323,7 @@ pub fn decode(packet: ServerPacket) -> Vec<SessionEvent> {
                 spell_id: s.spell_id,
                 cast_flags: s.cast_flags,
                 runes,
+                start: true,
             }));
             events
         }
@@ -325,6 +334,7 @@ pub fn decode(packet: ServerPacket) -> Vec<SessionEvent> {
                 spell_id: s.spell_id,
                 cast_flags: s.cast_flags,
                 runes,
+                start: false,
             });
             let mut events = vec![SessionEvent::SpellGo {
                 caster,
@@ -346,6 +356,7 @@ pub fn decode(packet: ServerPacket) -> Vec<SessionEvent> {
                     .targets
                     .dest
                     .map(|d| ([d.x, d.y, d.z], s.targets.dest_transport)),
+                power: s.power,
                 ammo: s.ammo,
                 // Against the resolved caster: a GameObject's own guid in slot 1 is not an item.
                 item_caster: (s.item_or_caster != caster).then_some(s.item_or_caster),
@@ -1057,7 +1068,11 @@ pub fn decode(packet: ServerPacket) -> Vec<SessionEvent> {
             run_mode,
             arc,
             facing_fixed,
+            falling,
+            animation,
             cycle,
+            spline_flags,
+            waypoints,
         } => vec![SessionEvent::MonsterMove {
             guid,
             transport,
@@ -1065,6 +1080,8 @@ pub fn decode(packet: ServerPacket) -> Vec<SessionEvent> {
             start: v3(start),
             spline_id,
             path: path.into_iter().map(v3).collect(),
+            waypoints: waypoints.into_iter().map(v3).collect(),
+            spline_flags,
             facing,
             stop,
             duration_ms,
@@ -1072,6 +1089,8 @@ pub fn decode(packet: ServerPacket) -> Vec<SessionEvent> {
             run_mode,
             arc,
             facing_fixed,
+            falling,
+            animation,
             cycle,
         }],
         ServerPacket::PlayerMove {
@@ -1086,6 +1105,7 @@ pub fn decode(packet: ServerPacket) -> Vec<SessionEvent> {
             fall_time,
             jump,
             transport,
+            spline_elevation,
         } => vec![SessionEvent::UnitMove {
             guid,
             position: v3(position),
@@ -1097,6 +1117,8 @@ pub fn decode(packet: ServerPacket) -> Vec<SessionEvent> {
             fall_time,
             jump,
             transport,
+            flags2,
+            spline_elevation,
         }],
         ServerPacket::Teleport {
             guid,
@@ -1133,7 +1155,8 @@ pub fn decode(packet: ServerPacket) -> Vec<SessionEvent> {
         }],
         ServerPacket::TransferPending { map, transport } => vec![SessionEvent::TransferPending {
             map_id: map,
-            transport_entry: transport.map(|(entry, _old_map)| entry),
+            transport_entry: transport.map(|(entry, _)| entry),
+            transport_map: transport.map(|(_, old_map)| old_map),
         }],
         ServerPacket::TransferAborted { map, reason, arg } => {
             vec![SessionEvent::TransferAborted { map, reason, arg }]
@@ -1226,9 +1249,8 @@ pub fn decode(packet: ServerPacket) -> Vec<SessionEvent> {
         ServerPacket::TalentWipeConfirm { trainer, cost } => {
             vec![SessionEvent::TalentWipeConfirm { trainer, cost }]
         }
-        ServerPacket::PetUnlearnConfirm { trainer, cost } => {
-            vec![SessionEvent::PetUnlearnConfirm { trainer, cost }]
-        }
+        // 12340 registers no handler for 0x2F1: the packet is dropped.
+        ServerPacket::PetUnlearnConfirm { .. } => Vec::new(),
         ServerPacket::RaidGroupOnly { delay_ms, reason } => {
             vec![SessionEvent::RaidGroupOnly { delay_ms, reason }]
         }
@@ -1300,6 +1322,7 @@ pub fn decode(packet: ServerPacket) -> Vec<SessionEvent> {
             race,
             gender,
             class,
+            declensions,
         } => vec![SessionEvent::PlayerName {
             guid,
             name,
@@ -1307,13 +1330,20 @@ pub fn decode(packet: ServerPacket) -> Vec<SessionEvent> {
             race,
             gender,
             class,
+            declensions,
         }],
         ServerPacket::NameQueryMiss { guid, miss } => {
             vec![SessionEvent::PlayerNameMiss { guid, miss }]
         }
-        ServerPacket::PetNameQueryResponse { pet_number, name } => {
-            vec![SessionEvent::PetName { pet_number, name }]
-        }
+        ServerPacket::PetNameQueryResponse {
+            pet_number,
+            name,
+            declensions,
+        } => vec![SessionEvent::PetName {
+            pet_number,
+            name,
+            declensions,
+        }],
         ServerPacket::CreatureQueryResponse { entry, info } => {
             let (
                 name,
@@ -1327,6 +1357,9 @@ pub fn decode(packet: ServerPacket) -> Vec<SessionEvent> {
                 civilian,
                 racial_leader,
                 modifiers,
+                kill_credits,
+                quest_items,
+                movement_id,
             ) = match info {
                 Some(i) => (
                     Some(i.name),
@@ -1342,8 +1375,26 @@ pub fn decode(packet: ServerPacket) -> Vec<SessionEvent> {
                     i.civilian,
                     i.racial_leader,
                     (i.health_modifier, i.power_modifier),
+                    i.kill_credits,
+                    i.quest_items,
+                    i.movement_id,
                 ),
-                None => (None, None, None, None, 0, 0, 0, 0, false, false, (0.0, 0.0)),
+                None => (
+                    None,
+                    None,
+                    None,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    false,
+                    false,
+                    (0.0, 0.0),
+                    [0; 2],
+                    [0; 6],
+                    0,
+                ),
             };
             vec![SessionEvent::CreatureName {
                 entry,
@@ -1358,6 +1409,9 @@ pub fn decode(packet: ServerPacket) -> Vec<SessionEvent> {
                 civilian,
                 racial_leader,
                 modifiers,
+                kill_credits,
+                quest_items,
+                movement_id,
             }]
         }
         ServerPacket::PageTextQueryResponse {
@@ -1377,14 +1431,20 @@ pub fn decode(packet: ServerPacket) -> Vec<SessionEvent> {
                     type_id: i.type_id,
                     display_id: i.display_id,
                     name: i.name,
+                    open_text: i.cast_bar_caption,
+                    close_text: i.close_text,
                     data: i.data,
+                    quest_items: i.quest_items,
                 },
                 None => SessionEvent::GameObjectInfo {
                     entry,
                     type_id: 0,
                     display_id: 0,
                     name: String::new(),
+                    open_text: String::new(),
+                    close_text: String::new(),
                     data: [0; 24],
+                    quest_items: [0; 6],
                 },
             };
             vec![event]
@@ -1426,6 +1486,7 @@ pub fn decode(packet: ServerPacket) -> Vec<SessionEvent> {
             vec![SessionEvent::SpeedChanged { guid, kind, speed }]
         }
         // `MSG_MOVE_SET_*_SPEED` is a speed and a fresh pose: emit both, for the same drain.
+        // Another unit takes the pose, then the speed (`0x6edbe0` for the run speed).
         ServerPacket::MoveSetSpeed {
             guid,
             kind,
@@ -1438,6 +1499,8 @@ pub fn decode(packet: ServerPacket) -> Vec<SessionEvent> {
             jump,
             transport,
             speed,
+            flags2,
+            spline_elevation,
         } => vec![
             SessionEvent::UnitMove {
                 guid,
@@ -1451,9 +1514,12 @@ pub fn decode(packet: ServerPacket) -> Vec<SessionEvent> {
                 fall_time,
                 jump,
                 transport,
+                flags2,
+                spline_elevation,
             },
             SessionEvent::SpeedChanged { guid, kind, speed },
         ],
+        // Another unit takes the pose, then the height (`0x6ee810`).
         ServerPacket::MoveCollisionHeight {
             guid,
             flags,
@@ -1465,6 +1531,8 @@ pub fn decode(packet: ServerPacket) -> Vec<SessionEvent> {
             jump,
             transport,
             height,
+            flags2,
+            spline_elevation,
         } => vec![
             SessionEvent::UnitMove {
                 guid,
@@ -1477,6 +1545,8 @@ pub fn decode(packet: ServerPacket) -> Vec<SessionEvent> {
                 fall_time,
                 jump,
                 transport,
+                flags2,
+                spline_elevation,
             },
             SessionEvent::CollisionHeightChanged { guid, height },
         ],
@@ -1597,7 +1667,8 @@ pub fn decode(packet: ServerPacket) -> Vec<SessionEvent> {
     }
 }
 
-/// Fan an object-update list out into create/move/remove/values events, moving each mask.
+/// Fan an object-update list out into create/move/remove/values events, moving each mask, closed
+/// by the update's end.
 fn decode_objects(objects: Vec<Object>) -> Vec<SessionEvent> {
     let mut out = Vec::new();
     for object in objects {
@@ -1618,9 +1689,7 @@ fn decode_objects(objects: Vec<Object>) -> Vec<SessionEvent> {
                     });
                     continue;
                 }
-                if let Some((position, orientation)) =
-                    create_placement(object_type, &mask, &movement)
-                {
+                if let Some((position, orientation)) = movement.position {
                     let display = display_id(object_type, &mask);
                     let scale = object_scale(object_type, &mask);
                     let speeds = movement.speeds.map(MoveSpeeds::from_wire);
@@ -1672,6 +1741,7 @@ fn decode_objects(objects: Vec<Object>) -> Vec<SessionEvent> {
             }
         }
     }
+    out.push(SessionEvent::ObjectUpdateEnd);
     out
 }
 
@@ -1716,17 +1786,43 @@ fn object_scale(t: ObjectType, mask: &ObjectFields) -> f32 {
     raw.filter(|s| *s > 0.0).unwrap_or(1.0)
 }
 
-/// A create's pose: a GameObject's `GAMEOBJECT_POS_*` when sent, else the movement block, since
-/// vmangos never sets those fields on a transport. Gate on `gameobject_pos_sent`, not `.or`: a
-/// create reads absent fields as zero, so `gameobject_position()` is `Some` even when unsent.
-fn create_placement(
-    object_type: ObjectType,
-    mask: &ObjectFields,
-    movement: &MovementBlock,
-) -> Option<(Vector3d, f32)> {
-    if object_type == ObjectType::GameObject && mask.gameobject_pos_sent() {
-        mask.gameobject_position()
-    } else {
-        movement.position
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::messages::{SpellCastTargets, SpellStart};
+
+    /// An open-lock cast names its chest through `TARGET_FLAG_GAMEOBJECT` (0x800); the start's
+    /// target is the cast's one object target, as `0x72ab60` stores it at `+0xa70`.
+    #[test]
+    fn a_spell_start_at_a_gameobject_carries_its_guid() {
+        const CHEST: u64 = 0xF110_0000_7B00_0001;
+        let start = |mask: u32, unit_target, go_target| SpellStart {
+            item_or_caster: 0x10,
+            caster: 0x10,
+            cast_count: 1,
+            spell_id: 3365,
+            cast_flags: 0,
+            cast_time_ms: 5000,
+            targets: SpellCastTargets {
+                mask,
+                unit_target,
+                go_target,
+                src: None,
+                dest: None,
+                src_transport: 0,
+                dest_transport: 0,
+            },
+            power: None,
+            ammo_display_id: None,
+            runes: None,
+            immunities: None,
+        };
+        let target_of = |s| match decode(ServerPacket::SpellStart(s)).first() {
+            Some(SessionEvent::SpellStart { target, .. }) => *target,
+            other => panic!("not a start: {other:?}"),
+        };
+        assert_eq!(target_of(start(0x800, None, Some(CHEST))), Some(CHEST));
+        assert_eq!(target_of(start(0x2, Some(0x20), None)), Some(0x20));
+        assert_eq!(target_of(start(0, None, None)), None);
     }
 }

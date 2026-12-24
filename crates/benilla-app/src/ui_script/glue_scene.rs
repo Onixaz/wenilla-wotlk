@@ -12,9 +12,11 @@
 //! The scene fills the pane at the pane's own aspect, as the reference frames it, and starts over
 //! with each `SetModel` instance; the pane's showing resets the glue glow.
 
+#[cfg(test)]
+use benilla_ui::script::UiScript;
 use bevy::prelude::*;
 
-use benilla_ui::script::{GlueScenePane, UiScript, VmKind};
+use benilla_ui::script::{GlueScenePane, VmKind};
 
 use super::glue_mgr::GlueMgr;
 use crate::portrait::{
@@ -23,8 +25,8 @@ use crate::portrait::{
 
 /// What the booth stands while the stock glue screens are up: `pane` is the shown `ModelFFX`'s
 /// scene, `standing` the character on its attachment 0, `facing` the select facing cell in
-/// radians, `building` the create screen's character. A file that names none of the shipped
-/// scenes stands nothing.
+/// radians, `building` the create screen's character. Any file stands, as `SetModel` loads
+/// whatever file it is given (`0x960530`).
 fn stock_preview(
     pane: Option<&GlueScenePane>,
     standing: Option<&benilla_protocol::Character>,
@@ -35,12 +37,6 @@ fn stock_preview(
         return StockPreview::default();
     };
     let scene = GlueScene::from_model_path(&pane.path);
-    if scene.is_none() {
-        warn_once!(
-            "glue scene: {} is none of the shipped glue scenes; the glue booth stands nothing",
-            pane.path
-        );
-    }
     // The character and the facing are the select frame's scene's and the create frame's
     // (its customize frame, the character attached at `0x4e0040`) alone.
     let (look, yaw) = if pane.select {
@@ -103,22 +99,24 @@ pub(crate) struct StockFeed {
 /// Feed the glue booth from the glue VM while the stock glue screens are up, and stand it down
 /// once they are not (the world entered, the VM gone).
 pub(crate) fn feed_stock_glue_preview(
-    script: Option<NonSend<UiScript>>,
+    script: Option<NonSend<benilla_ui::script::UiScript>>,
     mgr: Res<GlueMgr>,
     state: Option<Res<State<crate::char_select::ClientState>>>,
     mut preview: ResMut<GluePreview>,
     mut feed: Local<super::VmMemo<StockFeed>>,
 ) {
     let in_world = state.is_some_and(|s| *s.get() == crate::char_select::ClientState::InWorld);
-    let script = script.filter(|s| s.vm_kind() == VmKind::Glue && !in_world);
-    let pane = script.as_deref().and_then(|s| s.glue_scene());
+    let script = script
+        .as_deref()
+        .filter(|s| s.vm_kind() == VmKind::Glue && !in_world);
+    let pane = script.and_then(|s| s.glue_scene());
     let StockPreview {
         scene,
         look,
         yaw,
         fog,
         lights,
-    } = match script.as_deref() {
+    } = match script {
         Some(s) => {
             let standing = s.glue_standing_guid().and_then(|g| mgr.roster_character(g));
             stock_preview(
@@ -131,7 +129,7 @@ pub(crate) fn feed_stock_glue_preview(
         None => StockPreview::default(),
     };
     // A new VM's panes are new frames: the memo starts over with it.
-    let feed = feed.get_for(script.as_deref());
+    let feed = feed.get_for(script);
     // A pane that was not the one shown last frame has just shown: its OnShow.
     let shown = pane.as_ref().map(|p| p.handle);
     if shown.is_some() && shown != feed.shown {
@@ -243,17 +241,12 @@ mod tests {
     }
 
     #[test]
-    fn no_shown_pane_and_an_unknown_file_stand_nothing() {
+    fn no_shown_pane_stands_nothing_and_any_file_stands_its_scene() {
         assert_eq!(stock_preview(None, None, 0.0, None).scene, None);
+        let odd = "Interface\\Glues\\Models\\UI_Alliance\\UI_Alliance.m2";
         assert_eq!(
-            stock_preview(
-                Some(&pane("Interface\\Glues\\Models\\Odd.mdx", true, None)),
-                None,
-                0.0,
-                None
-            )
-            .scene,
-            None
+            stock_preview(Some(&pane(odd, false, None)), None, 0.0, None).scene,
+            Some(GlueScene::Other(odd))
         );
     }
 }

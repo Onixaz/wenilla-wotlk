@@ -7,7 +7,7 @@ use mlua::{Lua, Table, Value};
 
 use crate::script::object::frame_handle_of;
 use crate::script::UiScript;
-use crate::widget::{KindState, ScrollingMessageState};
+use crate::widget::{InsertMode, KindState, LineTags, ScrollingMessageState};
 
 /// Registry key of the ScrollingMessageFrame method table (the MAXCSTACK discipline).
 pub(crate) const REG_SCROLLINGMESSAGEFRAME_METHODS: &str =
@@ -38,6 +38,22 @@ fn is_number(v: &Value) -> bool {
         Value::Integer(_) | Value::Number(_) => true,
         Value::String(s) => s.to_str().is_ok_and(|s| s.trim().parse::<f64>().is_ok()),
         _ => false,
+    }
+}
+
+/// `lua_tointeger` (`0x84e070`): 0 for anything but a number or numeric string, else a `fistp` to
+/// a dword at the default round-to-nearest-even, the integer indefinite out of range.
+fn tointeger(lua: &Lua, v: Value) -> i32 {
+    match lua.coerce_number(v) {
+        Ok(Some(n)) => {
+            let n = n.round_ties_even();
+            if (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&n) {
+                n as i32
+            } else {
+                i32::MIN
+            }
+        }
+        _ => 0,
     }
 }
 
@@ -78,19 +94,93 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 
     // The justify quartet, on both classes ([`super::install_justify`]).
     super::install_justify(lua, &m, "ScrollingMessageFrame")?;
+    crate::script::font::install_frame_indented_wrap(lua, &m, false)?;
 
-    // AddMessage(text [, r, g, b,] id, backFill): white without rgb; the state quantizes the colour
-    // and makes the line opaque. The rgb test is three `lua_isnumber` checks; the id is stack index
-    // 6 when they pass and index 3, `r`'s, when they fail, which makes `AddMessage(text, id)` work
-    // and gives `AddMessage(text, nil, nil, nil, nil, 5)` id 0. A missing id is 0, which
-    // `UpdateColorByID` never matches. `backFill` is stack index 7 or 4 and counts only as a
-    // boolean (`0x972f20`). The text gate is the plain class's ([`super::message_text`]).
+    // GetCurrentLine (`0x973750`): the newest line's ring slot, -1 with none.
+    m.set(
+        "GetCurrentLine",
+        lua.create_function(|lua, this: Table| with_smf(lua, &this, |s| s.head as f64))?,
+    )?;
+    // GetCurrentScroll (`0x9736f0`): the lines scrolled back from the newest, 0 with none.
+    m.set(
+        "GetCurrentScroll",
+        lua.create_function(|lua, this: Table| {
+            with_smf(lua, &this, |s| {
+                if s.lines.is_empty() || s.head < 0 {
+                    0.0
+                } else {
+                    s.scroll_offset as f64
+                }
+            })
+        })?,
+    )?;
+    // GetNumLinesDisplayed (`0x9736a0`): how many messages the view shows.
+    m.set(
+        "GetNumLinesDisplayed",
+        lua.create_function(|lua, this: Table| {
+            let h = frame_handle_of(lua, &this)?;
+            let model = crate::script::model_mut_of(lua);
+            let rows = UiScript::message_viewport_rows(&model, h);
+            Ok(match model.arena.frame(h).map(|f| &f.kind_state) {
+                Some(KindState::ScrollingMessage(s)) => s.displayed_count(rows) as f64,
+                _ => return Err(mlua::Error::runtime("not a ScrollingMessageFrame")),
+            })
+        })?,
+    )?;
+    // SetInsertMode("TOP" or "BOTTOM") (`0x973b10`), case-insensitive, anything else the named
+    // Usage; GetInsertMode (`0x973bd0`) answers the name.
+    m.set(
+        "SetInsertMode",
+        lua.create_function(|lua, (this, mode): (Table, Value)| {
+            let mode = match &mode {
+                Value::String(s) if s.as_bytes().eq_ignore_ascii_case(b"TOP") => InsertMode::Top,
+                Value::String(s) if s.as_bytes().eq_ignore_ascii_case(b"BOTTOM") => {
+                    InsertMode::Bottom
+                }
+                _ => {
+                    let who: Option<String> =
+                        this.get::<mlua::Function>("GetName")?.call(this.clone())?;
+                    return Err(mlua::Error::runtime(format!(
+                        "Usage: {}:SetInsertMode(\"TOP\" or \"BOTTOM\")",
+                        who.as_deref()
+                            .unwrap_or(crate::script::object::anchor_args::UNNAMED)
+                    )));
+                }
+            };
+            with_smf(lua, &this, |s| {
+                if s.insert_mode != mode {
+                    s.insert_mode = mode;
+                    s.lines_gen = s.lines_gen.wrapping_add(1);
+                }
+            })
+        })?,
+    )?;
+    m.set(
+        "GetInsertMode",
+        lua.create_function(|lua, this: Table| {
+            with_smf(lua, &this, |s| match s.insert_mode {
+                InsertMode::Top => "TOP",
+                InsertMode::Bottom => "BOTTOM",
+            })
+        })?,
+    )?;
+
+    // AddMessage(text [, r, g, b,] id, backFill, accessID, extraData): white without rgb; the state
+    // quantizes the colour and makes the line opaque. The rgb test is three `lua_isnumber` checks;
+    // the id is stack index 6 when they pass and index 3, `r`'s, when they fail, which makes
+    // `AddMessage(text, id)` work and gives `AddMessage(text, nil, nil, nil, nil, 5)` id 0. A
+    // missing id is 0, which `UpdateColorByID` never matches. `backFill` is stack index 7 or 4 and
+    // counts only as a boolean; the access id and extra data are indices 8 and 9 or 5 and 6, each
+    // `lua_isnumber`-gated and truncated (`0x972f20`). The text gate is the plain class's
+    // ([`super::message_text`]).
     m.set(
         "AddMessage",
         lua.create_function(
             |lua,
-             (this, text, r, g, b, id, back_fill): (
+             (this, text, r, g, b, id, back_fill, access, extra): (
                 Table,
+                Value,
+                Value,
                 Value,
                 Value,
                 Value,
@@ -104,15 +194,35 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 // The line's font string takes it through the grammar pass.
                 let text = crate::language::process_owned(text);
                 let has_rgb = is_number(&r) && is_number(&g) && is_number(&b);
-                // The chat-type index (`ChatFrame.lua` passes `info.id`), stack index 6 or 3.
-                let id = match if has_rgb { &id } else { &r } {
+                // Without rgb every slot after the text moves down three: the type id, `backFill`,
+                // the access id and the extra data sit at 3 to 6 (`0x9730ac`).
+                let (id, back_fill, access, extra) = if has_rgb {
+                    (&id, &back_fill, &access, &extra)
+                } else {
+                    (&r, &g, &b, &id)
+                };
+                // The chat-type index (`ChatFrame.lua` passes `info.id`).
+                let id = match id {
                     Value::Integer(i) => u32::try_from(*i).unwrap_or(0),
                     Value::Number(n) if n.is_finite() && *n >= 0.0 => *n as u32,
                     _ => 0,
                 };
-                // Stack index 7 or 4; the combat log's refilter passes it (`COMBATLOG:AddMessage`).
-                let back_fill =
-                    matches!(if has_rgb { &back_fill } else { &g }, Value::Boolean(true));
+                // The combat log's refilter passes it (`COMBATLOG:AddMessage`).
+                let back_fill = matches!(back_fill, Value::Boolean(true));
+                let tag = |v: &Value| {
+                    if !is_number(v) {
+                        return 0;
+                    }
+                    lua.coerce_number(v.clone())
+                        .ok()
+                        .flatten()
+                        .map_or(0, crate::script::binding_abi::ftol)
+                };
+                let tags = LineTags {
+                    id,
+                    access_id: tag(access),
+                    extra: tag(extra),
+                };
                 let (r, g, b) = if has_rgb {
                     (num_f32(&r), num_f32(&g), num_f32(&b))
                 } else {
@@ -120,9 +230,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 };
                 with_smf(lua, &this, |smf| {
                     if back_fill {
-                        smf.add_back_fill(text, r, g, b, id);
+                        smf.add_back_fill(text, r, g, b, tags);
                     } else {
-                        smf.add_with_id(text, r, g, b, id);
+                        smf.add_tagged(text, r, g, b, tags);
                     }
                 })
             },
@@ -150,7 +260,11 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 
     m.set(
         "Clear",
-        lua.create_function(|lua, this: Table| with_smf(lua, &this, ScrollingMessageState::clear))?,
+        lua.create_function(|lua, this: Table| {
+            with_smf(lua, &this, ScrollingMessageState::clear)?;
+            super::free_line_strings(lua, frame_handle_of(lua, &this)?);
+            Ok(())
+        })?,
     )?;
     m.set(
         "ScrollUp",
@@ -226,16 +340,71 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     m.set(
         "SetMaxLines",
         lua.create_function(|lua, (this, n): (Table, i64)| {
-            with_smf(lua, &this, |smf| smf.set_max_lines(n.max(1) as usize))
+            with_smf(lua, &this, |smf| smf.set_max_lines(n.max(1) as usize))?;
+            super::free_line_strings(lua, frame_handle_of(lua, &this)?);
+            Ok(())
         })?,
     )?;
     m.set(
         "GetMaxLines",
         lua.create_function(|lua, this: Table| with_smf(lua, &this, |smf| smf.max_lines as i64))?,
     )?;
+    // GetNumMessages([accessID]) (`0x973640`): the id through `lua_tointeger`, so nil is 0 and
+    // counts every line (`0x969300`).
     m.set(
         "GetNumMessages",
-        lua.create_function(|lua, this: Table| with_smf(lua, &this, |smf| smf.lines.len() as i64))?,
+        lua.create_function(|lua, (this, access): (Table, Value)| {
+            let access = tointeger(lua, access);
+            with_smf(lua, &this, |smf| smf.count_access(access) as i64)
+        })?,
+    )?;
+    // GetMessageInfo(index[, accessID]) (`0x973150`): a non-number index raises the usage; the
+    // index truncates and counts from the oldest line, only the id's lines for a non-zero id
+    // (`0x969670`). A missing line raises, naming the index less one as the reference formats it
+    // (`0x973210`). Answers the text, the access id, the type id and the extra data.
+    m.set(
+        "GetMessageInfo",
+        lua.create_function(|lua, (this, index, access): (Table, Value, Value)| {
+            let h = frame_handle_of(lua, &this)?;
+            let index = match is_number(&index).then(|| lua.coerce_number(index)) {
+                Some(Ok(Some(n))) => crate::script::binding_abi::ftol(n),
+                _ => {
+                    return Err(mlua::Error::runtime(format!(
+                        "Usage: {}:GetMessageInfo(index[, accessID])",
+                        crate::script::tooltip::display_name(lua, h)
+                    )))
+                }
+            };
+            let access = tointeger(lua, access);
+            let found = with_smf(lua, &this, |smf| {
+                smf.line_by_access(index.wrapping_sub(1), access)
+                    .map(|l| (l.text.clone(), l.access_id, l.id, l.extra))
+            })?;
+            let Some((text, access_id, id, extra)) = found else {
+                return Err(mlua::Error::runtime(format!(
+                    "{}:GetMessageInfo - A line with accessID {access} and index {} does not exist.",
+                    crate::script::tooltip::display_name(lua, h),
+                    index.wrapping_sub(1)
+                )));
+            };
+            Ok((text, f64::from(access_id), f64::from(id), f64::from(extra)))
+        })?,
+    )?;
+    // RemoveMessagesByAccessID(accessID) (`0x973270`): a non-number raises the usage; otherwise
+    // every line holding the id goes (`0x96a510`).
+    m.set(
+        "RemoveMessagesByAccessID",
+        lua.create_function(|lua, (this, access): (Table, Value)| {
+            if !is_number(&access) {
+                let h = frame_handle_of(lua, &this)?;
+                return Err(mlua::Error::runtime(format!(
+                    "Usage: {}:RemoveMessagesByAccessID(accessID)",
+                    crate::script::tooltip::display_name(lua, h)
+                )));
+            }
+            let access = tointeger(lua, access);
+            with_smf(lua, &this, |smf| smf.remove_access(access))
+        })?,
     )?;
 
     m.set(
@@ -874,7 +1043,13 @@ mod tests {
         };
         smf.add("newest".into(), 1.0, 1.0, 1.0);
         for n in 1..=2 {
-            smf.add_back_fill(format!("older {n}"), 1.0, 1.0, 1.0, 0);
+            smf.add_back_fill(
+                format!("older {n}"),
+                1.0,
+                1.0,
+                1.0,
+                crate::widget::LineTags::default(),
+            );
             assert!(smf.at_bottom(), "the view stays at the bottom");
             assert_eq!(smf.lines.back().unwrap().text, "newest");
         }
@@ -885,14 +1060,26 @@ mod tests {
         smf.scroll_up(1);
         let before = smf.displayed_range(1);
         let gen = smf.lines_gen;
-        smf.add_back_fill("older 3".into(), 1.0, 1.0, 1.0, 0);
+        smf.add_back_fill(
+            "older 3".into(),
+            1.0,
+            1.0,
+            1.0,
+            crate::widget::LineTags::default(),
+        );
         assert_ne!(smf.lines_gen, gen, "a backfill is a redraw");
         assert_eq!(smf.scroll_offset, 1);
         assert_eq!(smf.lines[smf.displayed_range(1).start].text, "older 1");
         assert_eq!(before.len(), smf.displayed_range(1).len());
 
         // Full: the slot before the oldest is the oldest's, overwritten in place.
-        smf.add_back_fill("older 4".into(), 1.0, 1.0, 1.0, 0);
+        smf.add_back_fill(
+            "older 4".into(),
+            1.0,
+            1.0,
+            1.0,
+            crate::widget::LineTags::default(),
+        );
         let texts: Vec<&str> = smf.lines.iter().map(|l| l.text.as_str()).collect();
         assert_eq!(texts, ["older 4", "older 2", "older 1", "newest"]);
     }
@@ -1029,5 +1216,140 @@ mod tests {
         let reqs = s.message_lines_needing_measure();
         assert_eq!(reqs.len(), 3, "a new wrap width re-measures every line");
         assert!(reqs.iter().all(|r| (r.wrap_width - 300.0).abs() < 0.5));
+    }
+
+    /// The access id and extra data are stack indices 8 and 9 with rgb and 5 and 6 without, each
+    /// truncated (`0x972f20`); `GetMessageInfo` answers the text, the access id, the type id and
+    /// the extra data, counting from the oldest line (`0x973150`).
+    #[test]
+    fn get_message_info_reads_the_tags_addmessage_stored_from_the_oldest_line() {
+        let s = UiScript::new().unwrap();
+        s.run(
+            "BenillaMI = CreateFrame('ScrollingMessageFrame') BenillaMI:SetMaxLines(16) \
+             BenillaMI:AddMessage('coloured', 1, 1, 1, 7, nil, 3, 9.9) \
+             BenillaMI:AddMessage('bare', 4, nil, 2, -5.7) \
+             BenillaMI:AddMessage('plain')",
+        )
+        .unwrap();
+        let rows: Vec<(String, f64, f64, f64)> = (1..=3)
+            .map(|i| {
+                s.eval::<(String, f64, f64, f64)>(&format!("return BenillaMI:GetMessageInfo({i})"))
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("coloured".into(), 3.0, 7.0, 9.0),
+                ("bare".into(), 2.0, 4.0, -5.0),
+                ("plain".into(), 0.0, 0.0, 0.0),
+            ]
+        );
+        // The Warden check's walk: every index up to the count answers.
+        s.run(
+            "for i = 1, BenillaMI:GetNumMessages() do \
+                 local text = BenillaMI:GetMessageInfo(i) assert(text) \
+             end",
+        )
+        .unwrap();
+    }
+
+    /// A non-zero access id counts and indexes only its own lines (`0x969300`, `0x969670`); 0, or
+    /// none, reads every line.
+    #[test]
+    fn an_access_id_filters_the_count_and_the_index() {
+        let s = UiScript::new().unwrap();
+        s.run(
+            "BenillaAF = CreateFrame('ScrollingMessageFrame') BenillaAF:SetMaxLines(16) \
+             BenillaAF:AddMessage('a1', 1, 1, 1, 0, nil, 1) \
+             BenillaAF:AddMessage('b1', 1, 1, 1, 0, nil, 2) \
+             BenillaAF:AddMessage('a2', 1, 1, 1, 0, nil, 1)",
+        )
+        .unwrap();
+        let counts: (i64, i64, i64, i64) = s
+            .eval(
+                "return BenillaAF:GetNumMessages(), BenillaAF:GetNumMessages(0), \
+                 BenillaAF:GetNumMessages(1), BenillaAF:GetNumMessages(3)",
+            )
+            .unwrap();
+        assert_eq!(counts, (3, 3, 2, 0));
+        let second: String = s.eval("return (BenillaAF:GetMessageInfo(2, 1))").unwrap();
+        assert_eq!(second, "a2", "the second line holding access id 1");
+        let any: String = s.eval("return (BenillaAF:GetMessageInfo(2))").unwrap();
+        assert_eq!(any, "b1", "the second line of all");
+    }
+
+    /// A missing line raises naming the index less one, as the reference formats it (`0x973210`),
+    /// and a non-number index raises the usage (`0x9731a0`).
+    #[test]
+    fn get_message_info_raises_on_a_missing_line_and_a_bad_index() {
+        let s = UiScript::new().unwrap();
+        s.run(
+            "BenillaME = CreateFrame('ScrollingMessageFrame', 'BenillaME') \
+             BenillaME:AddMessage('only', 1, 1, 1)",
+        )
+        .unwrap();
+        let err = |chunk: &str| s.run(chunk).unwrap_err().to_string();
+        let past = err("BenillaME:GetMessageInfo(2)");
+        assert!(
+            past.contains(
+                "BenillaME:GetMessageInfo - A line with accessID 0 and index 1 does not exist."
+            ),
+            "{past}"
+        );
+        for chunk in [
+            "BenillaME:GetMessageInfo(0)",
+            "BenillaME:GetMessageInfo(1, 4)",
+        ] {
+            assert!(err(chunk).contains("does not exist"), "{chunk}");
+        }
+        let usage = err("BenillaME:GetMessageInfo('x')");
+        assert!(
+            usage.contains("Usage: BenillaME:GetMessageInfo(index[, accessID])"),
+            "{usage}"
+        );
+    }
+
+    /// `RemoveMessagesByAccessID` drops the id's lines and keeps the rest in order, landing the
+    /// view on the newest line; removing the last line clears the frame, and a non-number raises
+    /// the usage (`0x973270`, `0x96a510`).
+    #[test]
+    fn remove_messages_by_access_id_drops_the_ids_lines() {
+        let s = UiScript::new().unwrap();
+        s.run(
+            "BenillaRM = CreateFrame('ScrollingMessageFrame', 'BenillaRM') BenillaRM:SetMaxLines(16) \
+             BenillaRM:AddMessage('a1', 1, 1, 1, 0, nil, 1) \
+             BenillaRM:AddMessage('b1', 1, 1, 1, 0, nil, 2) \
+             BenillaRM:AddMessage('a2', 1, 1, 1, 0, nil, 1) \
+             BenillaRM:AddMessage('b2', 1, 1, 1, 0, nil, 2) \
+             BenillaRM:ScrollUp() \
+             BenillaRM:RemoveMessagesByAccessID(1)",
+        )
+        .unwrap();
+        let frame: mlua::Table = s.eval("return BenillaRM").unwrap();
+        let (texts, offset, head) = super::with_smf(s.lua(), &frame, |smf| {
+            let texts: Vec<String> = smf.lines.iter().map(|l| l.text.clone()).collect();
+            (texts, smf.scroll_offset, smf.head)
+        })
+        .unwrap();
+        assert_eq!(texts, vec!["b1", "b2"]);
+        assert_eq!(offset, 0, "the view lands on the newest line");
+        assert_eq!(
+            head, 1,
+            "the newest slot steps back by the two dropped lines"
+        );
+        s.run("BenillaRM:RemoveMessagesByAccessID(2)").unwrap();
+        let (empty, head) =
+            super::with_smf(s.lua(), &frame, |smf| (smf.lines.is_empty(), smf.head)).unwrap();
+        assert!(empty);
+        assert_eq!(head, -1, "an emptied frame clears");
+        let usage = s
+            .run("BenillaRM:RemoveMessagesByAccessID('x')")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            usage.contains("Usage: BenillaRM:RemoveMessagesByAccessID(accessID)"),
+            "{usage}"
+        );
     }
 }

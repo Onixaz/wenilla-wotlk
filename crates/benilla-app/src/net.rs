@@ -6,8 +6,9 @@
 //! It runs in [`WorldStage::Net`], before `Input`, so a server teleport snaps, streams and covers
 //! in one frame. Coordinates cross from WoW into Bevy space here (`wow_to_bevy`).
 
+use crate::creature_anim::move_flags::MoveFlags;
 use bevy::platform::time::Instant;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::Duration;
 
 use benilla_protocol::{
@@ -31,27 +32,25 @@ pub(crate) use objects::tear_down;
 pub(crate) use parked::ParkedObjects;
 mod session;
 mod world;
+pub(crate) use session::{control_flag_half, LoadedMap};
 
-pub(crate) use apply::apply_net_updates;
-pub(crate) use apply::enter_world_on_self_create;
-use apply::tag_self_player;
+pub(crate) use apply::{apply_net_updates, tag_self_player};
 pub(crate) use handlers::NetHandlerApp;
 
 pub(crate) use io::LoginRequest;
 use motion::{
-    drain_pending_moves, extrapolate_remote_units, ground_clamp_creatures, mark_swimming_creatures,
+    mark_spline_drowns, mark_swimming_creatures, move_remote_units, move_spline_units,
     sample_splines,
 };
 // `pub(crate)`: `creature_anim` reads the shuffle latch it produces, and a test runs both.
-pub(crate) use motion::{apply_walk_end_facing, drive_display_facing, facing_bearing, FacingHold};
 pub(crate) use motion::{
-    ground_derived, grounded_y, jump_seed, CreatureSwimming, FacingStep, RemoteMotion, Spline,
-    SplineStopped, SwimFlyTransition, UnitMoveModes,
+    apply_walk_end_facing, drive_display_facing, facing_bearing, DisplayFacing, FacingHold,
 };
-// Only the ground-census probe reads this, so a build without the instruments leaves it unused.
-// Not a `cfg`: seam knowledge lives in three fixed places, and this file is not one of them.
-#[allow(unused_imports)]
-pub(crate) use motion::GroundClamped;
+pub(crate) use motion::{body_monster_move, created_path, path_gait, PathGait, UnitBody};
+pub(crate) use motion::{
+    jump_seed, CreatureSwimming, FacingStep, RemoteBody, RemoteMotion, Spline, SplineStopped,
+    SwimFlyTransition, UnitMoveModes,
+};
 
 /// The net subsystem: spawns the background IO threads and drives the per-frame event drain.
 pub(crate) struct NetPlugin {
@@ -75,8 +74,9 @@ impl Plugin for NetPlugin {
         if !self.connect {
             app.insert_resource(NetOffline);
         }
-        // The web's write half. It runs *before* the event drain so a command the app issued last
-        // frame is on the wire by the time this frame's inbound state lands on it.
+        // The web's write half. It runs ahead of the loop, so a command the app issued last frame is
+        // on the wire by the time this frame's inbound state lands on it, and so the keepalive and
+        // the queue keep going while a UI load holds the loop's poll, as the native thread does.
         #[cfg(target_arch = "wasm32")]
         app.insert_resource(WebWriter {
             writer: None,
@@ -86,16 +86,12 @@ impl Plugin for NetPlugin {
             next_ping: None,
             warned: 0,
         })
-        .add_systems(
-            Update,
-            web_writer_pump
-                .in_set(WorldStage::Net)
-                .before(apply_net_updates),
-        );
-        // In the net stage: the lighting resolve runs after it and reads this frame's clock.
+        .add_systems(PreUpdate, web_writer_pump);
+        // The clock the packets set (`SMSG_LOGIN_SETTIMESPEED` in its handler), handed to the day
+        // and night the paint's world update reads (`0x4f8410` at `0x4fa820`).
         app.add_systems(
             Update,
-            publish_world_time.in_set(benilla_world::schedule::WorldStage::Net),
+            publish_world_time.in_set(crate::game_loop::NetStep::Handlers),
         );
         world::register(app);
         session::register(app);
@@ -112,8 +108,10 @@ impl Plugin for NetPlugin {
             .init_resource::<GuidIndex>()
             .init_resource::<ParkedObjects>()
             .init_resource::<SelfGuid>()
+            .init_resource::<ForcedMoveArrivals>()
             .init_resource::<AddonInfoReply>()
             .init_resource::<AccountExpansion>()
+            .init_resource::<BillingTimeRested>()
             .init_resource::<PendingTransfer>()
             .init_resource::<KickReason>()
             .init_resource::<NetStatus>()
@@ -122,19 +120,22 @@ impl Plugin for NetPlugin {
             .init_resource::<ServerWallClock>()
             .init_resource::<Reputations>()
             .init_resource::<HomeBind>()
-            .init_resource::<PlayedTimeAnswer>()
             .init_resource::<PlayedClock>()
             .init_resource::<Proficiencies>()
+            .init_resource::<ControlFlag>()
             .init_resource::<crate::names::NameCache>()
+            .init_resource::<crate::names::NameWaits>()
             .init_resource::<crate::go_templates::GameObjectTemplates>()
             .init_resource::<crate::items::Items>()
+            .init_non_send_resource::<crate::items::RecordWaits>()
             .init_resource::<crate::world_state::WorldStates>()
             .add_message::<TeleportMessage>()
             .add_message::<FieldChanged>()
             .add_message::<SelfMoveMessage>()
+            .add_message::<DrivenMove>()
+            .add_message::<DrivenCreate>()
             .add_message::<SelfCreateMover>()
             .add_message::<SpeedChangeMessage>()
-            .add_message::<ClientControlMessage>()
             .add_message::<MoveModeMessage>()
             .add_message::<KnockBackMessage>()
             .add_message::<ServerSoundMessage>()
@@ -143,6 +144,7 @@ impl Plugin for NetPlugin {
             .add_message::<PetTalkMessage>()
             .add_message::<PetDismissSoundMessage>()
             .add_message::<WorldportMessage>()
+            .add_message::<TransferPendingMessage>()
             .add_message::<RealmListMessage>()
             .add_message::<CharListMessage>()
             .add_message::<WorldAuthMessage>()
@@ -150,8 +152,6 @@ impl Plugin for NetPlugin {
             .add_message::<CharActionResultMessage>()
             .add_message::<CharacterLoginFailedMessage>()
             .add_message::<EnteredWorldMessage>()
-            .add_message::<WorldEnterCascadeMessage>()
-            .add_message::<CinematicTriggeredMessage>()
             .add_message::<ServerSaidMessage>()
             .add_message::<LoggedOutMessage>()
             .add_message::<LoginStageMessage>()
@@ -163,37 +163,43 @@ impl Plugin for NetPlugin {
                 (
                     apply_net_updates,
                     tag_self_player,
-                    enter_world_on_self_create,
                     sample_splines,
                     // Swim state from the water at the feet (the wire never carries it for
-                    // creatures), before the clamp so a swimmer is exempt the same frame.
+                    // creatures).
                     mark_swimming_creatures,
-                    // After the raw spline Z: re-ground walkers (the client discards a ground
-                    // spline's Z); a swimmer keeps its wire Z.
-                    ground_clamp_creatures,
-                    // Due relays fire before the extrapolator advances the fresh state.
-                    drain_pending_moves,
-                    extrapolate_remote_units,
+                    // A flyer bound under liquid drowns when it dies (`0x73af80`).
+                    mark_spline_drowns,
                     // A finished walk's final facing becomes the pump's raw goal.
                     apply_walk_end_facing,
-                    // After the movers, so a turn reads the goal's position this frame.
-                    drive_display_facing,
                 )
                     .chain()
                     .in_set(WorldStage::Net),
-                // `ui_session::feed_interact_npc` seats itself inside this chain, after
-                // `apply_net_updates` and before `drive_display_facing`, so the `"npc"` token is
-                // current when a window's show handler reads it.
             )
-            // Not part of the movement chain above: the cascade's time query, after the self create
-            // has claimed the mover.
+            // The units' display facing, in the world update after its tail (`0x739630` at
+            // `0x4fabb7`).
             .add_systems(
                 Update,
-                send_query_time
-                    .in_set(WorldStage::Net)
-                    .after(enter_world_on_self_create),
+                drive_display_facing.in_set(crate::game_loop::WorldStep::Facing),
             )
-            .add_systems(Update, population_pulse.in_set(WorldStage::Net));
+            // The movement idle moves the units (`0x6f13e0` at `0x6f14cc`) after the transports
+            // (`0x6f14ae`): other players through the frame's update, on their relayed statuses,
+            // and the server-moved units along their paths.
+            .add_systems(
+                crate::game_loop::IdleWork(crate::game_loop::IdleHandler::Movement),
+                (move_remote_units, move_spline_units)
+                    .chain()
+                    .after(crate::transport::ground_deck_riders)
+                    .before(WorldStage::Input),
+            )
+            // An instrument with no 12340 counterpart: the count the frame's packets left.
+            .add_systems(
+                Update,
+                population_pulse.in_set(crate::game_loop::NetStep::Handlers),
+            )
+            .add_systems(
+                Startup,
+                motion::load_chase_rates.after(benilla_assets::AssetSet::Open),
+            );
     }
 }
 
@@ -300,29 +306,29 @@ pub(crate) struct UnitSpeeds(pub(crate) MoveSpeeds);
 ///
 /// No zero-`walk` fallback: the constructor's zeroed speeds are never observable, since the
 /// post-create apply applies our own speed block as it does a remote one.
-pub(crate) fn current_speed(s: &MoveSpeeds, flags: u32) -> f32 {
+pub(crate) fn current_speed(s: &MoveSpeeds, flags: MoveFlags) -> f32 {
     use crate::creature_anim::move_flags as f;
-    if flags & (f::ANY_MOVE | f::ASCENDING | f::DESCENDING) == 0 {
+    if !flags.intersects(f::ANY_MOVE | f::ASCENDING | f::DESCENDING) {
         return 0.0;
     }
-    if flags & f::FLYING != 0 {
-        return if flags & f::BACKWARD != 0 {
+    if flags.intersects(f::FLYING) {
+        return if flags.intersects(f::BACKWARD) {
             s.flight_back.min(s.flight)
         } else {
             s.flight
         };
     }
-    if flags & f::SWIMMING != 0 {
-        return if flags & f::BACKWARD != 0 {
+    if flags.intersects(f::SWIMMING) {
+        return if flags.intersects(f::BACKWARD) {
             s.swim_back.min(s.swim)
         } else {
             s.swim
         };
     }
-    if flags & f::WALK_MODE != 0 {
+    if flags.intersects(f::WALKING) {
         return s.walk.min(s.run);
     }
-    if flags & f::BACKWARD != 0 {
+    if flags.intersects(f::BACKWARD) {
         return s.run_back.min(s.run);
     }
     s.run
@@ -334,8 +340,8 @@ pub(crate) fn current_speed(s: &MoveSpeeds, flags: u32) -> f32 {
 pub(crate) struct ObjectStore(pub(crate) ObjectFields);
 
 impl ObjectStore {
-    /// The object manager's unit lookup (`ecx = 8`): a unit or a player, which share the unit
-    /// block; a game object, corpse or item is not one.
+    /// The verbs' unit lookup (`0x60c1f0`), type mask 8 (`0x60c21e`): a unit or a player, which
+    /// share the unit block; a game object, corpse or item is not one.
     pub(crate) fn is_unit(&self) -> bool {
         use benilla_protocol::messages::ObjectType;
         matches!(
@@ -370,28 +376,6 @@ impl FieldChanged {
     /// The edge on one named unit field.
     pub fn unit_field(&self, index: u16) -> bool {
         self.is_unit() && self.index == index
-    }
-}
-
-/// The field edges one feed saw this run, by guid and index: the reference fans a moved field out
-/// to every unit token naming the unit.
-#[derive(Default)]
-pub(crate) struct FieldEdges(HashSet<(u64, u16)>);
-
-impl FieldEdges {
-    pub fn collect(reader: &mut MessageReader<FieldChanged>) -> Self {
-        Self(reader.read().map(|e| (e.guid, e.index)).collect())
-    }
-    pub fn moved(&self, guid: u64, index: u16) -> bool {
-        self.0.contains(&(guid, index))
-    }
-    /// Whether any index in `range` moved on `guid`: one watch over a field window.
-    pub fn moved_in(&self, guid: u64, range: std::ops::Range<u16>) -> bool {
-        self.0.iter().any(|&(g, i)| g == guid && range.contains(&i))
-    }
-    #[cfg(test)]
-    pub fn of(edges: &[(u64, u16)]) -> Self {
-        Self(edges.iter().copied().collect())
     }
 }
 
@@ -472,7 +456,47 @@ pub(crate) struct ActiveMover;
 
 /// The inbound event channel, drained each frame by [`apply_net_updates`].
 #[derive(Resource)]
-pub(crate) struct NetEvents(Receiver<SessionEvent>);
+pub(crate) struct NetEvents(pub(crate) Receiver<SessionEvent>);
+
+/// Our create's tail (`0x6e8186`): our object tagged ours, the played-time ask (`0x6e6e27`) and the
+/// active-mover send (`0x6e8160` -> `0x513880`), then the UI's world entry (`0x528010`) in the step,
+/// ahead of every later packet; with no in-game UI up yet (12340's UI init always comes first) only
+/// its pet step runs here, and the UI init's end runs the entry (`0x52ae84`).
+pub(crate) fn enter_world_at_create(world: &mut World, guid: u64) {
+    let me = world
+        .get_resource::<GuidIndex>()
+        .and_then(|i| i.0.get(&guid).copied());
+    if let Some(me) = me {
+        world.entity_mut(me).insert(SelfPlayer);
+    }
+    // A create's world entry runs outside any UI reload (`0xbd0790` clear).
+    if let Some(mut reload) = world.get_resource_mut::<crate::ui_script::ReloadEntry>() {
+        reload.0 = false;
+    }
+    if benilla_assets::trace::enabled() {
+        benilla_assets::trace::line(
+            "mvr",
+            &format!("SET_ACTIVE_MOVER guid={guid:#x} (self create)"),
+        );
+    }
+    // The player's constructor unseeds the played clock (`0x6e6dfe`), so it reads 0 until this
+    // player's answer (`0x6cf443`), then seeds it with an unshown ask (`0x6e6e27`), ahead of the mover.
+    if let Some(mut clock) = world.get_resource_mut::<PlayedClock>() {
+        clock.0 = None;
+    }
+    if let Some(net) = world.get_resource::<NetCommands>() {
+        let _ = net.0.send(ClientCommand::PlayedTime { show: false });
+        let _ = net.0.send(ClientCommand::SetActiveMover { guid });
+    }
+    if crate::ui_script::ingame_ui_up_in(world) {
+        crate::ui_unit::world_entry(world);
+        return;
+    }
+    let stepped = world.contains_resource::<crate::ui_pet::possess::WorldEntryPetStep>();
+    if let Some(me) = me.filter(|_| stepped) {
+        crate::ui_pet::possess::world_entry_at_create(world, me);
+    }
+}
 
 /// The outbound command channel.
 #[derive(Resource)]
@@ -692,6 +716,13 @@ impl Objects<'_, '_> {
         self.me.single().ok()
     }
 
+    /// Our own player's descriptor fields, once in the world.
+    pub fn player_object(&self) -> Option<&ObjectFields> {
+        self.player()
+            .and_then(|e| self.stores.get(e).ok())
+            .map(|s| &s.0)
+    }
+
     /// An item object's countdown cells.
     pub(crate) fn countdowns(&self, guid: u64) -> Option<&crate::items::Countdowns> {
         self.index
@@ -761,10 +792,11 @@ pub(crate) fn publish_world_time(
 
 /// The server's unix wall clock (`SMSG_QUERY_TIME_RESPONSE`), advanced monotonically. Descriptor
 /// deadlines are absolute server stamps (a timed quest's is `time(nullptr) + limitTime`, vmangos
-/// `Player::AddQuest`), so a countdown reads this, never the local clock. `answers` counts the
-/// responses, each owing a `QUEST_LOG_UPDATE` (`0x5dff89`).
+/// `Player::AddQuest`), so a countdown reads this, never the local clock.
 #[derive(Resource, Default)]
-pub(crate) struct ServerWallClock(pub(crate) Option<WallClockSample>, pub(crate) u64);
+pub(crate) struct ServerWallClock {
+    sample: Option<WallClockSample>,
+}
 
 /// One `SMSG_QUERY_TIME_RESPONSE` sample and the monotonic instant it arrived.
 #[derive(Debug, Clone, Copy)]
@@ -774,64 +806,48 @@ pub(crate) struct WallClockSample {
     /// The seconds to the daily quest reset at `received`.
     reset_in: u32,
     received: Instant,
-    /// When the next `CMSG_QUERY_TIME` goes out.
-    ask_at: Instant,
 }
 
 impl ServerWallClock {
-    /// Take a fresh sample; it reads about RTT/2 behind, below a countdown's one-second grain. The
-    /// re-ask is armed at the earlier of an hour and the reset (`0x5dff6a`-`0x5dff7e`).
+    /// Take a fresh sample; it reads about RTT/2 behind, below a countdown's one-second grain.
     pub(crate) fn sample(&mut self, unix_time: u32, reset_in: u32) {
-        let received = Instant::now();
-        let wait = RESYNC_AFTER.min(Duration::from_secs(u64::from(reset_in)));
-        self.0 = Some(WallClockSample {
+        self.sample = Some(WallClockSample {
             base_unix: unix_time,
             reset_in,
-            received,
-            ask_at: received + wait,
+            received: Instant::now(),
         });
-        self.1 += 1;
+    }
+
+    /// When the log's rebuild asks the time again after this sample: the earlier of an hour and the reset (`0x5dff6a`-`0x5dff7e`).
+    pub(crate) fn reask_at(&self) -> Option<Instant> {
+        let s = self.sample?;
+        Some(s.received + RESYNC_AFTER.min(Duration::from_secs(u64::from(s.reset_in))))
+    }
+
+    /// Whether an answer has landed.
+    pub(crate) fn is_set(&self) -> bool {
+        self.sample.is_some()
     }
 
     /// The daily quest reset in server unix seconds, as the sample placed it.
     pub(crate) fn quest_reset_unix(&self) -> Option<f64> {
-        self.0
+        self.sample
             .map(|s| f64::from(s.base_unix) + f64::from(s.reset_in))
     }
 
     /// Server unix seconds now, fractional.
     pub(crate) fn now_unix(&self) -> Option<f64> {
-        self.0
+        self.sample
             .map(|s| f64::from(s.base_unix) + s.received.elapsed().as_secs_f64())
-    }
-
-    /// Whether the last answer's re-ask is due (`0x5e6d71`).
-    fn ask_due(&self, now: Instant) -> bool {
-        self.0.is_some_and(|s| now >= s.ask_at)
     }
 }
 
 /// The wall-clock resync interval: the reference re-asks after an hour (armed `now + 0xe10`).
 const RESYNC_AFTER: Duration = Duration::from_secs(3600);
 
-/// Ask for the server's wall clock at each world-enter cascade, then whenever the last answer's
-/// re-ask falls due, which tracks a server re-clocked under us and the daily reset.
-pub(crate) fn send_query_time(
-    mut cascades: MessageReader<WorldEnterCascadeMessage>,
-    commands: Res<NetCommands>,
-    clock: Res<ServerWallClock>,
-    status: Res<NetStatus>,
-    mut seated: Local<bool>,
-    // The answer whose re-ask went out: the send disarms it until the next answer (`0x5e6daa`).
-    mut spent: Local<u64>,
-) {
-    let entering = cascades.read().next().is_some();
-    // `connected` rises at `CMSG_PLAYER_LOGIN`, before the server seats us, so the resync waits
-    // for the first cascade; a logout or a disconnect clears `connected` and so the wait re-arms.
-    *seated = status.connected && (*seated || entering);
-    let due = *seated && *spent != clock.1 && clock.ask_due(Instant::now());
-    if entering || due {
-        *spent = clock.1;
+/// The world entry's quest log part asks for the server's wall clock (`0x5e6fa0` -> `0x5e6fd7`); its re-ask goes out from the log's rebuild (`0x5e6d79`).
+pub(crate) fn send_query_time(world: &mut World) {
+    if let Some(commands) = world.get_resource::<NetCommands>() {
         let _ = commands.0.send(ClientCommand::QueryTime);
     }
 }
@@ -857,14 +873,8 @@ impl Reputations {
 #[derive(Resource, Default)]
 pub(crate) struct HomeBind(pub(crate) Option<u32>);
 
-/// The undelivered `/played` answer (`SMSG_PLAYED_TIME`): total seconds and seconds this level.
-/// One slot: the server sends one reply per request.
-#[derive(Resource, Default)]
-pub(crate) struct PlayedTimeAnswer(pub(crate) Option<(u32, u32)>);
-
 /// The played clock's seed (`0x6cf470`): every `SMSG_PLAYED_TIME`'s total, shown or not, and when
-/// it came, which the refund and trade windows count against. The feed stamps it on the `GetTime`
-/// clock for the VM.
+/// it came, which the refund and trade windows count against, read at the call.
 #[derive(Resource, Default)]
 pub(crate) struct PlayedClock(pub(crate) Option<(u32, Instant)>);
 
@@ -894,6 +904,9 @@ pub(crate) struct GameTime {
     received: Instant,
     /// Game minutes the clock had already run at `received`, at the speeds before this one.
     carried: f64,
+    /// The whole minutes a sync found the clock ahead by, which it holds at until the packet's
+    /// time catches up (`0x76dae7` adds them to the hold the frame tick spends, `0x76d90c`).
+    lead: f64,
     /// The packed date and clock at `received`, the client game clock's seed (`0x7e28e0`).
     base: benilla_ui::script::WowTime,
 }
@@ -910,6 +923,7 @@ impl GameTime {
             timescale: timescale.clamp(Self::MIN_SPEED, Self::MAX_SPEED),
             received: Instant::now(),
             carried: 0.0,
+            lead: 0.0,
             base: benilla_ui::script::WowTime::default(),
         }
     }
@@ -927,19 +941,27 @@ impl GameTime {
     }
 
     /// `SMSG_GAMETIME_UPDATE`'s sync to `next` (`0x76d9a0`, not forced): a clock behind takes its
-    /// time, one ahead takes it run on by the whole minutes it leads, within a day.
+    /// time; one ahead keeps its own and holds there for the whole minutes it leads, within a day,
+    /// until the packet's time has run that far (`0x76da69`-`0x76da6f`, `0x76dae7`).
     pub(crate) fn synced(&self, mut next: GameTime) -> GameTime {
         let now = i64::from(self.base_day) * 1440
             + i64::from(self.base_minute)
             + self.elapsed_minutes().floor() as i64;
         let then = i64::from(next.base_day) * 1440 + i64::from(next.base_minute);
-        next.carried = ((now - then) % 1440).max(0) as f64;
+        next.lead = ((now - then) % 1440).max(0) as f64;
         next
     }
 
-    /// Game minutes run since the seed.
+    /// The whole minutes the last sync found the clock ahead by, 0 when it was not.
+    pub(crate) fn lead_minutes(&self) -> i32 {
+        self.lead as i32
+    }
+
+    /// Game minutes run since the seed; a held clock reads its lead until the run passes it (the
+    /// frame tick spends the hold before it ticks, `0x76d941`-`0x76d954`).
     fn elapsed_minutes(&self) -> f64 {
-        self.carried + self.received.elapsed().as_secs_f64() * f64::from(self.timescale)
+        (self.carried + self.received.elapsed().as_secs_f64() * f64::from(self.timescale))
+            .max(self.lead)
     }
 
     /// Seat the packed date and the zone offset the calendar reads.
@@ -985,8 +1007,8 @@ impl GameTime {
 
 // ── Outbound commands + one-shot inbound events ──────────────────────────────────────────────────
 
-/// One self-movement event, each a `MSG_MOVE_*` opcode: the reference sends each axis transition,
-/// a jump, a standing facing change and a heartbeat while moving.
+/// One self-movement message, each a `MSG_MOVE_*` opcode: a move event's (`0x6ef860`), a step's
+/// edge or a heartbeat while moving.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MoveKind {
     StartForward,
@@ -1013,7 +1035,17 @@ pub(crate) enum MoveKind {
     SetWalkMode,
     SetRunMode,
     SetFacing,
+    /// A pitch set while swimming, flying or always pitching (`0x6e9380`).
+    SetPitch,
+    /// The pitch keys' start and stop (`0x6ef860` events `0xe`, `0xf`, `0x10`).
+    StartPitchUp,
+    StartPitchDown,
+    StopPitch,
     Heartbeat,
+    /// A fall's clock restarted on the ground (`0x6e9270`).
+    FallReset,
+    /// The transport changed under the mover (`0x6eb0b0`).
+    ChangeTransport,
 }
 
 impl MoveKind {
@@ -1040,12 +1072,18 @@ impl MoveKind {
             MoveKind::SetWalkMode => op::MSG_MOVE_SET_WALK_MODE,
             MoveKind::SetRunMode => op::MSG_MOVE_SET_RUN_MODE,
             MoveKind::SetFacing => op::MSG_MOVE_SET_FACING,
+            MoveKind::SetPitch => op::MSG_MOVE_SET_PITCH,
+            MoveKind::StartPitchUp => op::MSG_MOVE_START_PITCH_UP,
+            MoveKind::StartPitchDown => op::MSG_MOVE_START_PITCH_DOWN,
+            MoveKind::StopPitch => op::MSG_MOVE_STOP_PITCH,
             MoveKind::Heartbeat => op::MSG_MOVE_HEARTBEAT,
+            MoveKind::FallReset => op::CMSG_MOVE_FALL_RESET,
+            MoveKind::ChangeTransport => op::CMSG_MOVE_CHNG_TRANSPORT,
         }
     }
 }
 
-/// The `ChatMsg` type an addon broadcast rides: the client's four-lane whitelist.
+/// The `ChatMsg` type an addon message rides: the verb's five lanes (`0x50062b`-`0x500645`).
 pub(crate) fn addon_wire_chat_type(distribution: benilla_ui::script::AddonDistribution) -> u32 {
     use benilla_protocol::messages as m;
     use benilla_ui::script::AddonDistribution as D;
@@ -1054,6 +1092,7 @@ pub(crate) fn addon_wire_chat_type(distribution: benilla_ui::script::AddonDistri
         D::Raid => m::CHAT_TYPE_RAID,
         D::Guild => m::CHAT_TYPE_GUILD,
         D::Battleground => m::CHAT_TYPE_BATTLEGROUND,
+        D::Whisper => m::CHAT_TYPE_WHISPER,
     }
 }
 
@@ -1075,7 +1114,7 @@ pub(crate) enum ChatKind {
     PartyLeader,
     /// `/ra`; needs a raid (`ChatHandler.cpp:514-536`).
     Raid,
-    /// `/rl`, leader only (`ChatHandler.cpp:538-559`).
+    /// `/ra` from the group leader (`0x50d412`).
     RaidLeader,
     /// `/rw`, leader or assistant only (`ChatHandler.cpp:561-576`).
     RaidWarning,
@@ -1085,7 +1124,7 @@ pub(crate) enum ChatKind {
     Officer,
     /// Needs a battleground group (`ChatHandler.cpp:579-593`).
     Battleground,
-    /// Battleground leader only (`ChatHandler.cpp:595-609`).
+    /// A battleground line from the group leader (`0x50d4e9`).
     BattlegroundLeader,
     /// Toggles AFK, the text the auto-reply if any; it clears DND (`ChatHandler.cpp:611-630`).
     Afk,
@@ -1093,6 +1132,11 @@ pub(crate) enum ChatKind {
     Dnd,
     /// A channel line by name, dropped unless we are on it (`ChatHandler.cpp:255-327`).
     Channel,
+    /// The four Battle.net names of `SendChatMessage`'s table (`0x4fbb20`), sent as typed.
+    Bn,
+    BnWhisper,
+    BnWhisperInform,
+    BnConversation,
 }
 
 impl ChatKind {
@@ -1114,7 +1158,12 @@ impl ChatKind {
             Self::Afk => m::CHAT_TYPE_AFK,
             Self::Dnd => m::CHAT_TYPE_DND,
             Self::Channel => m::CHAT_TYPE_CHANNEL,
-            Self::RaidLeader | Self::BattlegroundLeader => return None,
+            Self::RaidLeader => m::CHAT_TYPE_RAID_LEADER,
+            Self::BattlegroundLeader => m::CHAT_TYPE_BATTLEGROUND_LEADER,
+            Self::Bn => m::CHAT_TYPE_BN,
+            Self::BnWhisper => m::CHAT_TYPE_BN_WHISPER,
+            Self::BnWhisperInform => m::CHAT_TYPE_BN_WHISPER_INFORM,
+            Self::BnConversation => m::CHAT_TYPE_BN_CONVERSATION,
         })
     }
 }
@@ -1170,7 +1219,7 @@ pub(crate) enum VehicleCommand {
     Pitch {
         opcode: u16,
         mover: u64,
-        flags: u32,
+        flags: MoveFlags,
         flags2: u16,
         pos: [f32; 3],
         orientation: f32,
@@ -1180,8 +1229,10 @@ pub(crate) enum VehicleCommand {
     /// `CMSG_CHANGE_SEATS_ON_CONTROLLED_VEHICLE`.
     Controlled {
         mover: u64,
-        flags: u32,
+        flags: MoveFlags,
+        flags2: u16,
         pos: [f32; 3],
+        pitch: f32,
         orientation: f32,
         seat: Option<(u64, u8)>,
     },
@@ -1197,26 +1248,38 @@ pub(crate) enum VehicleCommand {
 /// A message to the server through the write thread, carrying any pose it needs.
 #[derive(Debug)]
 pub(crate) enum ClientCommand {
-    /// A self-movement packet. Each tail is written iff its flag is set (`JUMPING`, `SWIMMING`,
+    /// A self-movement packet. Each tail is written iff its flag is set (`FALLING`, `SWIMMING`,
     /// `ON_TRANSPORT`): a flag without its tail desyncs the server's parse.
     Move {
         kind: MoveKind,
-        flags: u32,
+        flags: MoveFlags,
+        /// The mover's second flags word, copied whole (`0x987153`).
+        flags2: u16,
         pos: [f32; 3],
         orientation: f32,
-        /// Swim pitch (radians, up positive).
+        /// The mover's pitch (radians, up positive), written while swimming, flying or under
+        /// `ALWAYS_ALLOW_PITCHING`.
         pitch: f32,
         fall_time: u32,
         jump: Option<JumpInfo>,
         /// The rider's pose in the transport's local frame.
         transport: Option<TransportPose>,
+        /// The time the message carries (`0x71f0c0`): its event's, on the packet clock; `None`
+        /// stamps it as it is written.
+        time: Option<u32>,
     },
     /// `CMSG_MOVE_SPLINE_DONE`: a server spline that drove our player ended. The server holds the
     /// mover spline-pending until it arrives.
     MoveSplineDone {
-        flags: u32,
+        flags: MoveFlags,
+        flags2: u16,
         pos: [f32; 3],
         orientation: f32,
+        pitch: f32,
+        fall_time: u32,
+        jump: Option<JumpInfo>,
+        /// The rider's pose in the transport's local frame.
+        transport: Option<TransportPose>,
         spline_id: u32,
     },
     /// `CMSG_FORCE_*_SPEED_CHANGE_ACK`: echoes guid, counter and exact speed with a live movement
@@ -1226,7 +1289,8 @@ pub(crate) enum ClientCommand {
         guid: u64,
         counter: u32,
         speed: f32,
-        flags: u32,
+        flags: MoveFlags,
+        flags2: u16,
         pos: [f32; 3],
         orientation: f32,
         pitch: f32,
@@ -1247,6 +1311,8 @@ pub(crate) enum ClientCommand {
         counter: u32,
         client_ms: u32,
     },
+    /// `CMSG_WARDEN_DATA`: every Warden reply the world read queued, sealed in order.
+    WardenReplies,
     /// `CMSG_SET_ACTIVE_MOVER`: at our own player's create and on possession; the server drops
     /// `MSG_MOVE_*` for an unconfirmed mover.
     SetActiveMover {
@@ -1255,14 +1321,21 @@ pub(crate) enum ClientCommand {
     /// `CMSG_MOVE_NOT_ACTIVE_MOVER`: the server re-broadcasts a stop from this pose.
     NotActiveMover {
         guid: u64,
-        flags: u32,
+        flags: MoveFlags,
+        flags2: u16,
         pos: [f32; 3],
         orientation: f32,
+        pitch: f32,
         fall_time: u32,
     },
     /// `CMSG_FAR_SIGHT`: `true` on attach, `false` on release; neither names an object.
     FarSight {
         engage: bool,
+    },
+    /// `CMSG_ZONEUPDATE`: the zone id, sent by the no-WMO zone step when its zone, leaf area or
+    /// map id changed (`0x78eeb0` -> `0x78ee30` at `0x78f00f`); zero sends nothing (`0x78ee3b`).
+    ZoneReport {
+        zone_id: u32,
     },
     /// `MSG_MOVE_TELEPORT_ACK`: unacked, the server freezes our movement.
     TeleportAck {
@@ -1283,7 +1356,8 @@ pub(crate) enum ClientCommand {
     Chat {
         kind: ChatKind,
         target: Option<String>,
-        text: String,
+        /// The line's bytes as the verb cut them, which need not end on a UTF-8 boundary.
+        text: Vec<u8>,
         /// The `Languages.dbc` id `SendChatMessage` named; `None` speaks the character's own.
         language: Option<u32>,
     },
@@ -1291,7 +1365,9 @@ pub(crate) enum ClientCommand {
     /// whispered addon message). `text` is `prefix` TAB `message`.
     AddonMessage {
         distribution: benilla_ui::script::AddonDistribution,
-        text: String,
+        /// The whisper's player; `None` on the group lanes.
+        target: Option<String>,
+        text: Vec<u8>,
     },
     /// `CMSG_NAME_QUERY`, sent only by [`crate::names::NameCache`]'s ask-once resolve.
     NameQuery {
@@ -1319,6 +1395,8 @@ pub(crate) enum ClientCommand {
     /// slot. `target` is the same cast-targets block as a cast's (the sender `0x80b351` writes
     /// both).
     UseItem {
+        /// The cast attempt's record `castCount` (`0x8050dc`).
+        count: u8,
         bag_index: u8,
         slot: u8,
         spell_id: u32,
@@ -1380,7 +1458,7 @@ pub(crate) enum ClientCommand {
     DestroyItem {
         bag_index: u8,
         slot: u8,
-        count: u8,
+        count: u32,
     },
     /// `CMSG_EMOTE`: an `Emotes.dbc` animation id.
     Emote {
@@ -1395,22 +1473,30 @@ pub(crate) enum ClientCommand {
     },
     /// `CMSG_CAST_SPELL`; `None` is a self or implicit target.
     CastSpell {
+        /// The cast attempt's record `castCount` (`0x8050dc`).
+        count: u8,
         spell_id: u32,
         target: Option<u64>,
     },
     /// `CMSG_CAST_SPELL` at a corpse: its bit and packed guid, a resurrection on a released player.
     CastSpellCorpse {
+        /// The cast attempt's record `castCount` (`0x8050dc`).
+        count: u8,
         spell_id: u32,
         target: benilla_protocol::messages::CorpseTarget,
         corpse_guid: u64,
     },
     /// `CMSG_CAST_SPELL` with `TARGET_FLAG_DEST_LOCATION`; `dest` in WoW coordinates.
     CastSpellAtDest {
+        /// The cast attempt's record `castCount` (`0x8050dc`).
+        count: u8,
         spell_id: u32,
         dest: benilla_protocol::messages::TargetPoint,
     },
     /// `CMSG_CAST_SPELL` with `TARGET_FLAG_SOURCE_LOCATION` (bit 5); `src` in WoW coordinates.
     CastSpellAtSource {
+        /// The cast attempt's record `castCount` (`0x8050dc`).
+        count: u8,
         spell_id: u32,
         src: benilla_protocol::messages::TargetPoint,
     },
@@ -1451,6 +1537,8 @@ pub(crate) enum ClientCommand {
     /// `CMSG_PET_CAST_SPELL`: a cast with the pet as caster, through the cast ladder; the targets
     /// block is a cast's.
     PetCastSpell {
+        /// The cast attempt's record `castCount` (`0x8050dc`).
+        count: u8,
         pet_guid: u64,
         spell_id: u32,
         target: benilla_protocol::messages::UseItemTarget,
@@ -1458,10 +1546,23 @@ pub(crate) enum ClientCommand {
     /// `CMSG_PET_CAST_SPELL` for a trajectory missile: the flown shot and the mover's pose for its
     /// stop report.
     PetCastTrajectory {
+        /// The cast attempt's record `castCount` (`0x8050dc`).
+        count: u8,
         pet_guid: u64,
         spell_id: u32,
         shot: benilla_protocol::messages::TrajectoryShot,
-        flags: u32,
+        flags: MoveFlags,
+        flags2: u16,
+        pos: [f32; 3],
+        orientation: f32,
+    },
+    /// `CMSG_UPDATE_MISSILE_TRAJECTORY`: a trajectory cast's final aim and the mover's pose for its
+    /// stop report.
+    UpdateMissileTrajectory {
+        caster: u64,
+        spell_id: u32,
+        shot: benilla_protocol::messages::TrajectoryShot,
+        flags: MoveFlags,
         flags2: u16,
         pos: [f32; 3],
         orientation: f32,
@@ -1509,9 +1610,10 @@ pub(crate) enum ClientCommand {
     /// `CMSG_CANCEL_AUTO_REPEAT_SPELL`, sent by every local cancel; harmless when the server
     /// cancelled first.
     CancelAutoRepeat,
-    /// `CMSG_CANCEL_CAST`: from the wand auto-repeat handoff and a local cancel.
+    /// `CMSG_CANCEL_CAST`: the cancelled record's `castCount` (`0x8062de`), or 0 from a refusal's wand repeat cancel (`0x8082ad`), then the spell.
     CancelCast {
         spell_id: u32,
+        count: u8,
     },
     /// `CMSG_CANCEL_CHANNELLING`; the server ignores the spell id the client writes.
     CancelChannelling {
@@ -1722,10 +1824,6 @@ pub(crate) enum ClientCommand {
     },
     /// The world-enter status request: `CMSG_BATTLEFIELD_STATUS`.
     BattlefieldStatusRequest,
-    /// `ConfirmPetUnlearn()`: `CMSG_PET_UNLEARN` with the latched trainer.
-    PetUnlearn {
-        trainer: u64,
-    },
     /// `CMSG_BANKER_ACTIVATE`: a pure banker's direct opener (bit 8 the lowest service bit); a
     /// gossip banker goes through the menu. Answered by `SMSG_SHOW_BANK`.
     BankerActivate {
@@ -1865,20 +1963,28 @@ pub(crate) enum ClientCommand {
     },
     /// `CMSG_CAST_SPELL` at a GameObject: an OPEN_LOCK cast on a lock, vein or herb.
     CastSpellGameObject {
+        /// The cast attempt's record `castCount` (`0x8050dc`).
+        count: u8,
         spell_id: u32,
         go_guid: u64,
     },
     /// An item-targeted cast (`TARGET_FLAG_ITEM` and a packed guid).
     CastSpellItem {
+        /// The cast attempt's record `castCount` (`0x8050dc`).
+        count: u8,
         spell_id: u32,
         item_guid: u64,
     },
     /// A cast at the trade window's not-traded slot (`TARGET_FLAG_TRADE_ITEM`).
     CastSpellTradeItem {
+        /// The cast attempt's record `castCount` (`0x8050dc`).
+        count: u8,
         spell_id: u32,
     },
     /// A glyph-socket cast from the book (`TARGET_FLAG_GLYPH_SLOT`, no payload).
     CastSpellGlyph {
+        /// The cast attempt's record `castCount` (`0x8050dc`).
+        count: u8,
         spell_id: u32,
     },
     /// `CMSG_LOOT` on a unit; the server rejects a GameObject guid, which loots by `GameObjUse`.
@@ -2214,6 +2320,8 @@ pub(crate) enum ClientCommand {
     SetChannelWatch {
         name: String,
     },
+    /// `ClearChannelWatch()` (`0x4ffc50`): empty `CMSG_CLEAR_CHANNEL_WATCH`.
+    ClearChannelWatch,
     /// The channel pane's roster ask: `CMSG_CHANNEL_DISPLAY_LIST`.
     ChannelDisplayList {
         name: String,
@@ -2321,26 +2429,37 @@ pub(crate) enum ClientCommand {
     /// `CMSG_NEXT_CINEMATIC_CAMERA`, for every shot including the first: the send is in the shot
     /// arm, so a single-camera intro sends one.
     NextCinematicCamera,
-    /// Acknowledge a root, water-walk, feather-fall or hover on [`MoveMode::ack_opcode`];
-    /// unacked, the server never applies it. `flags` must carry the mode bit: vmangos kicks a
-    /// root ack without `MOVEFLAG_ROOT` and takes the word as the new flags for the others.
+    /// Acknowledge a root, water-walk, feather-fall or hover on [`MoveMode::ack_opcode`], with our
+    /// live movement status; unacked, the server never applies it. `flags` must carry the mode bit
+    /// (or a mid-fall root's pending bit beside `FALLING`): the server takes the word as the new
+    /// flags.
     MoveModeAck {
         guid: u64,
         counter: u32,
         mode: MoveMode,
         apply: bool,
-        flags: u32,
+        flags: MoveFlags,
+        flags2: u16,
         pos: [f32; 3],
         orientation: f32,
+        pitch: f32,
+        fall_time: u32,
+        jump: Option<JumpInfo>,
+        transport: Option<TransportPose>,
     },
     /// `CMSG_MOVE_SET_COLLISION_HGT_ACK`: the granted `height` echoed after our live pose.
     CollisionHeightAck {
         guid: u64,
         counter: u32,
         height: f32,
-        flags: u32,
+        flags: MoveFlags,
+        flags2: u16,
         pos: [f32; 3],
         orientation: f32,
+        pitch: f32,
+        fall_time: u32,
+        jump: Option<JumpInfo>,
+        transport: Option<TransportPose>,
     },
     /// `CMSG_MOVE_KNOCK_BACK_ACK`, `launch` echoed as the jump tail. Sent on the frame the mover
     /// takes off, never on receipt: the reference applies then sends in one call, so the wire pose
@@ -2349,13 +2468,17 @@ pub(crate) enum ClientCommand {
         guid: u64,
         counter: u32,
         launch: JumpInfo,
-        flags: u32,
+        flags: MoveFlags,
+        flags2: u16,
         pos: [f32; 3],
         orientation: f32,
+        pitch: f32,
         transport: Option<TransportPose>,
     },
-    /// `CMSG_REPOP_REQUEST`: Release Spirit.
-    RepopRequest,
+    /// `CMSG_REPOP_REQUEST`: Release Spirit, or the world entry's own while dead.
+    RepopRequest {
+        automatic: bool,
+    },
     /// `MSG_CORPSE_QUERY`, on becoming a ghost and at each world entry as one.
     CorpseQuery,
     /// `CMSG_WORLD_STATE_UI_TIMER_UPDATE`: ask for the server's UI clock.
@@ -2488,6 +2611,16 @@ pub(crate) enum ClientCommand {
     SetRaidDifficulty {
         difficulty: u32,
     },
+    /// `ChangePlayerDifficulty(difficulty)` (`0x52d8d0`): `CMSG_CHANGEPLAYER_DIFFICULTY` (`0` or `1`).
+    ChangePlayerDifficulty {
+        difficulty: u32,
+    },
+    /// `ReportBug` / `ReportSuggestion` (`0x6b22a0`): `CMSG_BUG`.
+    ReportBug {
+        suggestion: u32,
+        content: String,
+        description: String,
+    },
     // ── Duel ── (a challenge is a `CastSpell` of the duel spell)
     /// `CMSG_DUEL_ACCEPTED`, also the challenger's own auto-accept.
     DuelAccepted {
@@ -2532,12 +2665,19 @@ pub(crate) enum ClientCommand {
     DelMute {
         guid: u64,
     },
-    /// `CMSG_CHAT_IGNORED`: the server still delivers ignored chat, so the client drops it and
-    /// reports, and the sender hears they are ignored.
+    /// `CMSG_CHAT_IGNORED` (`0x500180`): the server still delivers ignored chat, so the client
+    /// drops it and reports, and the sender hears they are ignored; `reason` 0 for an ignored
+    /// sender (`0x50c186`), 1 for a commentator's refused whisper (`0x50c134`).
     ChatIgnored {
         guid: u64,
+        reason: u8,
     },
-    /// `CMSG_WHO`, parsed into wire fields by `ui_social::who_query`.
+    /// `CMSG_CHAT_FILTERED`: a whisper the spam filter dropped, reported with its sender
+    /// (`0x50a6c4`-`0x50a718`).
+    ChatFiltered {
+        guid: u64,
+    },
+    /// `CMSG_WHO`, the `/who` filter parsed into wire fields as `SendWho` builds them.
     Who {
         request: Box<WhoRequest>,
     },
@@ -2548,10 +2688,18 @@ pub(crate) enum ClientCommand {
     SetPvp {
         state: u8,
     },
-    /// `CMSG_TOGGLE_HELM`: nothing changes locally; the answer is `PLAYER_FLAGS`' `HIDE_HELM`.
-    ToggleHelm,
-    /// `CMSG_TOGGLE_CLOAK`, as [`Self::ToggleHelm`].
-    ToggleCloak,
+    /// `CMSG_SHOWING_HELM` with the state asked for; the answer is `PLAYER_FLAGS`' `HIDE_HELM`.
+    ShowingHelm {
+        show: bool,
+    },
+    /// `CMSG_SHOWING_CLOAK`, as [`Self::ShowingHelm`].
+    ShowingCloak {
+        show: bool,
+    },
+    /// `SetAllowLowLevelRaid(allow)` (`0x51d600`): `CMSG_SET_ALLOW_LOW_LEVEL_RAID1` and `2`.
+    SetAllowLowLevelRaid {
+        allow: bool,
+    },
     // ── Guild ──
     // Members by name; rank 0 is the guild master. A change is answered by a fresh
     // `SMSG_GUILD_ROSTER`, never applied at the send; a refusal by `SMSG_GUILD_COMMAND_RESULT`.
@@ -2707,10 +2855,9 @@ pub(crate) enum ClientCommand {
         dest_node: u32,
     },
     /// `CMSG_ACTIVATETAXIEXPRESS`: sent when no direct `TaxiPath` edge joins the two nodes, not by
-    /// hop count; the combined fare and the node chain in order.
+    /// hop count; the node chain in order.
     ActivateTaxiExpress {
         guid: u64,
-        total_cost: u32,
         nodes: Vec<u32>,
     },
 }
@@ -2771,17 +2918,9 @@ pub(crate) struct CharacterLoginFailedMessage {
 /// We entered the world.
 #[derive(Message)]
 pub(crate) struct EnteredWorldMessage {
-    /// Rested billing minutes from `SMSG_AUTH_RESPONSE`, the only time they arrive.
-    pub(crate) billing_time_rested: u32,
     /// The tutorial flags, if `SMSG_TUTORIAL_FLAGS` came during the login handshake.
     pub(crate) tutorial_flags: Option<Vec<u8>>,
 }
-
-/// The reference's world-enter cascade ran: our own player's create, at login and every cross-map
-/// worldport ([`enter_world_on_self_create`]), or a `/reload`. Its sends wait for this, not
-/// [`EnteredWorldMessage`], which fires before the server has seated the player.
-#[derive(Message)]
-pub(crate) struct WorldEnterCascadeMessage;
 
 /// `SMSG_ADDON_INFO`: the addons the server hid from the Lua index space, or `None` if it did
 /// not answer. A resource, since it must exist before the world-entry UI load runs any addon;
@@ -2794,11 +2933,10 @@ pub(crate) struct AddonInfoReply(pub(crate) Option<Vec<String>>);
 #[derive(Resource, Default)]
 pub(crate) struct AccountExpansion(pub(crate) u8);
 
-/// `SMSG_TRIGGER_CINEMATIC`: a `CinematicSequences.dbc` id; [`crate::cinematic`] plays and acks it.
-#[derive(Message)]
-pub(crate) struct CinematicTriggeredMessage {
-    pub(crate) cinematic_id: u32,
-}
+/// The rested billing minutes from `SMSG_AUTH_RESPONSE`, the global `GetBillingTimeRested()` reads
+/// at the call (`0x511c40`).
+#[derive(Resource, Default)]
+pub(crate) struct BillingTimeRested(pub(crate) u32);
 
 /// One `CHAT_MSG_SYSTEM` line, such as a GM command's answer: the only evidence of server state
 /// with no field, like vmangos god mode (`Unit::m_invincibilityHpThreshold`).
@@ -2866,8 +3004,8 @@ pub(crate) struct LoginFailedMessage {
     pub(crate) terminal: bool,
 }
 
-/// A same-map teleport of our player: snap, then ack. Read by the controller in `Input`.
-#[derive(Message, Clone, Copy)]
+/// A same-map teleport of our player: snapped at its receipt, acked as the executor runs its event.
+#[derive(Message, Clone, Copy, PartialEq, Debug)]
 pub(crate) struct TeleportMessage {
     pub(crate) guid: u64,
     pub(crate) counter: u32,
@@ -2876,7 +3014,30 @@ pub(crate) struct TeleportMessage {
     /// `(transport guid, pose in its frame, facing in its frame)`, set when the teleport keeps us
     /// aboard: a transport's own same-map jump moves its passengers this way.
     pub(crate) transport: Option<(u64, [f32; 3], f32)>,
+    /// Its place among the frame's forced-move packets ([`ForcedMoveArrivals`]).
+    pub(crate) arrival: u64,
 }
+
+/// A monster move on the unit we drive, for the mover to build onto its own block at once
+/// (`0x73c8e0`): the packet's start, flags, duration, waypoints, final facing and arc as sent, in
+/// the transport's frame when `transport` names one. `target` is a target facing's position then.
+#[derive(Message, Clone, Debug, PartialEq)]
+pub(crate) struct DrivenMove {
+    pub(crate) transport: Option<u64>,
+    pub(crate) start: [f32; 3],
+    pub(crate) spline_id: u32,
+    pub(crate) stop: bool,
+    pub(crate) flags: u32,
+    pub(crate) duration_ms: u32,
+    pub(crate) waypoints: Vec<[f32; 3]>,
+    pub(crate) facing: benilla_protocol::MonsterMoveFacing,
+    pub(crate) target: Option<[f32; 3]>,
+    pub(crate) arc: Option<(f32, u32)>,
+}
+
+/// The path our own create block carries (`0x6f1240`), for the mover's block.
+#[derive(Message, Clone, Debug)]
+pub(crate) struct DrivenCreate(pub(crate) benilla_protocol::CreateSpline);
 
 /// An inbound `MSG_MOVE_*` for our own mover: always server-authored (vmangos
 /// `MovementInfo::SetAsServerSide`), from GM moves and the anticheat snap-back, with no ack owed.
@@ -2887,7 +3048,9 @@ pub(crate) struct SelfMoveMessage {
     pub(crate) position: [f32; 3],
     pub(crate) orientation: f32,
     /// Merged under [`crate::creature_anim::move_flags::SERVER_AUTHORED`], never assigned.
-    pub(crate) flags: u32,
+    pub(crate) flags: MoveFlags,
+    /// The second flags word, which the status apply puts on our mover whole (`0x6eb904`).
+    pub(crate) flags2: u16,
     pub(crate) pitch: f32,
     pub(crate) fall_time: u32,
     pub(crate) jump: Option<benilla_protocol::JumpInfo>,
@@ -2901,17 +3064,23 @@ pub(crate) struct SelfMoveMessage {
 /// flying at once.
 #[derive(Message, Clone, Copy)]
 pub(crate) struct SelfCreateMover {
-    pub(crate) flags: u32,
+    pub(crate) flags: MoveFlags,
+    /// The create's `ON_TRANSPORT` tail: the deck and our pose in its frame (`0x6f1520`).
+    pub(crate) transport: Option<benilla_protocol::TransportPose>,
+    /// The second flags word, replacing our mover's whole (`0x6eb904`).
+    pub(crate) flags2: u16,
     pub(crate) pitch: f32,
 }
 
-/// `SMSG_CLIENT_CONTROL_UPDATE`, verbatim; the controller decides. `mover` is the unit spoken
-/// about, not the new mover: the server revokes by naming us (`allow_move` false) and grants by
-/// naming another unit.
-#[derive(Message, Clone, Copy)]
-pub(crate) struct ClientControlMessage {
-    pub(crate) mover: u64,
-    pub(crate) allow_move: bool,
+/// The UI's control flag (`0xbcfb8c`) the verbs read: set at a game start (`0x52b8a0`) and by our
+/// own create (`0x513880`), written by the control update for our own unit (`0x520fe0`).
+#[derive(Resource, Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct ControlFlag(pub(crate) bool);
+
+impl Default for ControlFlag {
+    fn default() -> Self {
+        Self(true)
+    }
 }
 
 /// `SMSG_FORCE_*_SPEED_CHANGE` for any unit; the controller answers the one it moves with
@@ -2922,6 +3091,8 @@ pub(crate) struct SpeedChangeMessage {
     pub(crate) kind: SpeedKind,
     pub(crate) counter: u32,
     pub(crate) speed: f32,
+    /// Its place among the frame's forced-move packets ([`ForcedMoveArrivals`]).
+    pub(crate) arrival: u64,
 }
 
 /// An acked mode granted or revoked on a unit: the server's `IsFlagAckOpcode` set. The controller
@@ -2933,6 +3104,21 @@ pub(crate) struct MoveModeMessage {
     pub(crate) counter: u32,
     pub(crate) mode: MoveMode,
     pub(crate) apply: bool,
+    /// Its place among the frame's forced-move packets ([`ForcedMoveArrivals`]).
+    pub(crate) arrival: u64,
+}
+
+/// The wire order of the acked speed and mode packets, which arrive on two message channels: the
+/// reference handles each fully before the next, so each ack carries the state its own packet left.
+#[derive(Resource, Default)]
+pub(crate) struct ForcedMoveArrivals(u64);
+
+impl ForcedMoveArrivals {
+    /// The next packet's place.
+    pub(crate) fn next(&mut self) -> u64 {
+        self.0 += 1;
+        self.0
+    }
 }
 
 /// `SMSG_MOVE_KNOCK_BACK` at our mover; the controller launches and acks.
@@ -2943,7 +3129,15 @@ pub(crate) struct KnockBackMessage {
     pub(crate) counter: u32,
     /// The launch, in the jump tail's convention (`zspeed` down-positive).
     pub(crate) launch: JumpInfo,
+    /// Its place among the frame's forced-move packets ([`ForcedMoveArrivals`]).
+    pub(crate) arrival: u64,
 }
+
+/// `SMSG_TRANSFER_PENDING` as it arrives. The loading screen raises on it, not on
+/// [`PendingTransfer`]: AzerothCore sends `SMSG_NEW_WORLD` right behind it, and the worldport
+/// takes the latch in the same drain, before any reader of the resource runs.
+#[derive(Message, Clone, Copy)]
+pub(crate) struct TransferPendingMessage(pub(crate) PendingTransferInfo);
 
 /// A cross-map worldport: snap, swap the map, ack if required.
 #[derive(Message, Clone, Copy)]
@@ -2973,6 +3167,8 @@ pub(crate) struct PendingTransfer(pub(crate) Option<PendingTransferInfo>);
 pub(crate) struct PendingTransferInfo {
     pub(crate) map_id: u32,
     pub(crate) transport_entry: Option<u32>,
+    /// The map the transport leaves, sent with the entry.
+    pub(crate) transport_map: Option<u32>,
 }
 
 /// `SMSG_PLAY_SOUND`, `PLAY_MUSIC` or `PLAY_OBJECT_SOUND`: a SoundEntries id. An unstreamed
@@ -3077,6 +3273,27 @@ mod tests {
         assert_eq!((next.minute_of_day(), next.base_day), (1, 101));
         let held = GameTime::new(0, 1, 101, GameTime::MIN_SPEED).synced(at(23, 59, 100));
         assert_eq!(held.minute_of_day(), 1);
+    }
+
+    /// A clock a sync finds ahead holds at its time until the packet's time has run the lead, then
+    /// runs on with it (`0x76dae7`, spent by the frame tick at `0x76d941`-`0x76d954`).
+    #[test]
+    fn a_clock_ahead_holds_until_the_packets_time_catches_up() {
+        let clock = GameTime::new(14, 5, 100, GameTime::MIN_SPEED);
+        let mut next = clock.synced(GameTime::new(14, 2, 100, GameTime::MIN_SPEED));
+        assert_eq!(next.lead_minutes(), 3);
+        let after = |next: &mut GameTime, secs: u64| {
+            next.received = Instant::now() - std::time::Duration::from_secs(secs);
+            next.minute_of_day()
+        };
+        // 1/60 of a game minute a second: two minutes in, still held.
+        assert_eq!(after(&mut next, 120), 14 * 60 + 5, "held");
+        assert_eq!(after(&mut next, 181), 14 * 60 + 5, "caught up");
+        assert_eq!(
+            after(&mut next, 241),
+            14 * 60 + 6,
+            "runs on with the packet's time"
+        );
     }
 
     /// A re-create of a live object notifies like a delta.
@@ -3202,14 +3419,14 @@ mod tests {
         let s = vanilla();
         assert_eq!(current_speed(&s, f::FORWARD), 7.0, "plain run");
         assert_eq!(current_speed(&s, f::BACKWARD), 4.5, "the backward min");
-        assert_eq!(current_speed(&s, f::FORWARD | f::WALK_MODE), 2.5, "walk");
+        assert_eq!(current_speed(&s, f::FORWARD | f::WALKING), 2.5, "walk");
         assert_eq!(
-            current_speed(&s, f::BACKWARD | f::WALK_MODE),
+            current_speed(&s, f::BACKWARD | f::WALKING),
             2.5,
             "walking backwards is a WALK, not a run-back: the walk arm is taken first"
         );
         // A strafing walker likewise.
-        assert_eq!(current_speed(&s, f::STRAFE_LEFT | f::WALK_MODE), 2.5);
+        assert_eq!(current_speed(&s, f::STRAFE_LEFT | f::WALKING), 2.5);
     }
 
     /// The swim arm precedes the walk arm.
@@ -3218,11 +3435,11 @@ mod tests {
         use crate::creature_anim::move_flags as f;
         let s = vanilla();
         assert_eq!(
-            current_speed(&s, f::FORWARD | f::SWIMMING | f::WALK_MODE),
+            current_speed(&s, f::FORWARD | f::SWIMMING | f::WALKING),
             s.swim
         );
         assert_eq!(
-            current_speed(&s, f::BACKWARD | f::SWIMMING | f::WALK_MODE),
+            current_speed(&s, f::BACKWARD | f::SWIMMING | f::WALKING),
             2.5,
             "the swim arm's own backward min — reached, and unaffected by the walk bit"
         );
@@ -3242,7 +3459,7 @@ mod tests {
             turn_rate: std::f32::consts::PI,
             ..Default::default()
         };
-        assert_eq!(current_speed(&s, f::FORWARD | f::WALK_MODE), 7.0);
+        assert_eq!(current_speed(&s, f::FORWARD | f::WALKING), 7.0);
         assert_eq!(current_speed(&s, f::BACKWARD), 7.0);
         assert_eq!(current_speed(&s, f::FORWARD | f::SWIMMING), 4.0);
         assert_eq!(current_speed(&s, f::BACKWARD | f::SWIMMING), 4.0);
@@ -3254,20 +3471,16 @@ mod tests {
     fn a_mode_is_not_a_motion_and_a_zero_walk_speed_is_a_zero() {
         use crate::creature_anim::move_flags as f;
         let s = vanilla();
-        assert_eq!(current_speed(&s, 0), 0.0);
-        assert_eq!(
-            current_speed(&s, f::WALK_MODE),
-            0.0,
-            "a mode is not a motion"
-        );
-        assert_eq!(current_speed(&s, f::TURN_LEFT | f::ROOT | f::SWIMMING), 0.0);
+        assert_eq!(current_speed(&s, f::MoveFlags::empty()), 0.0);
+        assert_eq!(current_speed(&s, f::WALKING), 0.0, "a mode is not a motion");
+        assert_eq!(current_speed(&s, f::LEFT | f::ROOT | f::SWIMMING), 0.0);
 
         let unfilled = MoveSpeeds {
             run: 7.0,
             ..Default::default()
         };
         assert_eq!(
-            current_speed(&unfilled, f::FORWARD | f::WALK_MODE),
+            current_speed(&unfilled, f::FORWARD | f::WALKING),
             0.0,
             "no fallback: `min(walk, run)` with walk 0 is 0"
         );
@@ -3277,18 +3490,19 @@ mod tests {
             "…and the run arm is untouched by it"
         );
     }
-    /// The four lanes `SendAddonMessage` sends on (`0x4fbb20`'s numbering).
+    /// The five lanes `SendAddonMessage` sends on (`0x50062b`-`0x500645`).
     #[test]
-    fn addon_distributions_map_to_the_clients_own_four_wire_types() {
+    fn addon_distributions_map_to_the_clients_own_five_wire_types() {
         use benilla_ui::script::AddonDistribution as D;
-        let lanes: Vec<u32> = [D::Party, D::Raid, D::Guild, D::Battleground]
+        let lanes: Vec<u32> = [D::Party, D::Raid, D::Guild, D::Battleground, D::Whisper]
             .into_iter()
             .map(addon_wire_chat_type)
             .collect();
-        assert_eq!(lanes, [0x02, 0x03, 0x04, 0x2C]);
+        assert_eq!(lanes, [0x02, 0x03, 0x04, 0x2C, 0x07]);
     }
 
-    /// The chat bar's lanes: SAY is 1 (`0x50d1d8`), and the party leader's alone of the leader lanes.
+    /// The chat bar's lanes: SAY is 1 (`0x50d1d8`), and the leader lanes the verb picks (`0x50d516`,
+    /// `0x50d412`, `0x50d4e9`).
     #[test]
     fn chat_kinds_take_the_clients_own_wire_type() {
         for (kind, want) in [
@@ -3306,8 +3520,12 @@ mod tests {
             (ChatKind::Dnd, Some(0x18)),
             (ChatKind::RaidWarning, Some(0x28)),
             (ChatKind::Battleground, Some(0x2C)),
-            (ChatKind::RaidLeader, None),
-            (ChatKind::BattlegroundLeader, None),
+            (ChatKind::RaidLeader, Some(0x27)),
+            (ChatKind::BattlegroundLeader, Some(0x2D)),
+            (ChatKind::Bn, Some(0x2F)),
+            (ChatKind::BnWhisper, Some(0x35)),
+            (ChatKind::BnWhisperInform, Some(0x36)),
+            (ChatKind::BnConversation, Some(0x37)),
         ] {
             assert_eq!(kind.chat_type(), want, "{kind:?}");
         }

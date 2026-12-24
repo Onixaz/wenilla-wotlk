@@ -26,17 +26,38 @@ pub struct RefundView {
     pub played_at_purchase: u32,
 }
 
-/// The played clock now (`0x6cf440`): the last total the server said plus the seconds since; 0 before
-/// the first answer.
-pub(super) fn played_now(model: &Model) -> i64 {
-    model.played_time.map_or(0, |(total, at)| {
-        i64::from(total) + (model.now - at).max(0.0) as i64
-    })
+/// The played clock now, read at the call (`0x6cf440`): the last total the server said plus the
+/// seconds since; 0 before the first answer and where no view lends it.
+pub(super) fn played_now(_model: &Model) -> i64 {
+    super::read_live(|l| l.played_now()).flatten().unwrap_or(0)
+}
+
+/// `item`'s refund record read at the call; with no view answering, as an engine-free test runs, the record pushed into the model.
+fn record(model: &Model, item: u64) -> Option<RefundView> {
+    match super::read_live(|l| l.refund_record(item)).flatten() {
+        Some(live) => live,
+        None => model.refund_records.get(&item).cloned(),
+    }
+}
+
+/// A bound item's trade-window stamp read at the call; with no view answering, the stamp pushed into the model.
+fn trade_stamp(model: &Model, item: u64) -> Option<u32> {
+    match super::read_live(|l| l.bound_trade_stamp(item)).flatten() {
+        Some(live) => live,
+        None => model.bound_trade_stamps.get(&item).copied(),
+    }
+}
+
+/// The tooltip's refund block with no record on `item`: the ask, which the view makes only for a refundable purchase none is pending for (`0x62d57d`).
+pub(super) fn ask_if_unrecorded(model: &Model, item: u64) {
+    if record(model, item).is_none() {
+        super::write_live(|l| l.ask_refund_record(item));
+    }
 }
 
 /// The seconds left on `item`'s refund window, `None` with no record or a closed window.
 pub(super) fn seconds_left(model: &Model, item: u64) -> Option<i64> {
-    let record = model.refund_records.get(&item)?;
+    let record = record(model, item)?;
     let left = i64::from(record.played_at_purchase) - played_now(model) + REFUND_WINDOW_SECS;
     (left > 0).then_some(left)
 }
@@ -49,29 +70,30 @@ pub(super) fn bound_trade_open(model: &Model, item: u64) -> bool {
 
 /// The seconds left on a bound item's trade window, `None` when it has none or it closed.
 pub(super) fn bound_trade_left(model: &Model, item: u64) -> Option<i64> {
-    let stamp = *model.bound_trade_stamps.get(&item)?;
+    let stamp = trade_stamp(model, item)?;
     let left = i64::from(stamp) - played_now(model) + REFUND_WINDOW_SECS;
     (left > 0).then_some(left)
 }
 
 /// The item `(bag, slot[, isEquipped])` names: with `isEquipped`, `slot` is an inventory slot.
-fn held_at<'a>(model: &'a Model, bag: i64, slot: u32, equipped: bool) -> Option<Held<'a>> {
+fn held_at(model: &Model, bag: i64, slot: u32, equipped: bool) -> Option<Held> {
     if equipped {
-        let s = model.inventory_slots.get(slot as usize)?.as_ref()?;
-        return Some(Held::Worn(slot, s));
+        let s = model.worn_slot(slot as usize)?;
+        return Some(Held::Worn(slot, Box::new(s)));
     }
-    let s = model.containers.get(&bag)?.slots.get(&slot)?;
-    Some(Held::Bag(bag, slot, s))
+    let s = super::container::index_slot(model, bag, slot)?;
+    Some(Held::Bag(bag, slot, Box::new(s)))
 }
 
 /// The record a purchase verb reads: present, enchant-free and in its window, on an item no open
 /// loot window takes from (`0x5d8d80`).
-fn open_record<'a>(model: &'a Model, held: &Held<'_>) -> Option<(&'a RefundView, i64)> {
-    if socket::has_enchantments(held) || held.guid() == model.loot_source {
+fn open_record(model: &Model, held: &Held) -> Option<(RefundView, i64)> {
+    if socket::has_enchantments(held) || held.guid() == super::loot::source(model) {
         return None;
     }
-    let left = seconds_left(model, held.guid())?;
-    Some((model.refund_records.get(&held.guid())?, left))
+    let r = record(model, held.guid())?;
+    let left = i64::from(r.played_at_purchase) - played_now(model) + REFUND_WINDOW_SECS;
+    (left > 0).then_some((r, left))
 }
 
 fn args(lua: &Lua, bag: Value, slot: Value, usage: &'static str) -> mlua::Result<(i64, u32)> {
@@ -81,7 +103,7 @@ fn args(lua: &Lua, bag: Value, slot: Value, usage: &'static str) -> mlua::Result
 }
 
 impl super::UiScript {
-    /// Push one item's refund record, or drop it with `None`.
+    /// Push one item's refund record, or drop it with `None`: the record a call reads with no view lent.
     pub fn set_refund_record(&mut self, item: u64, record: Option<RefundView>) {
         let differs = self.model_ref().refund_records.get(&item) != record.as_ref();
         if differs {
@@ -93,20 +115,18 @@ impl super::UiScript {
         }
     }
 
-    /// Push the bound-but-tradeable items' create stamps.
+    /// Push the bound-but-tradeable items' create stamps: the stamps a call reads with no view lent.
     pub fn set_bound_trade_stamps(&mut self, stamps: std::collections::HashMap<u64, u32>) {
         set_field!(self, bound_trade_stamps, stamps);
     }
 
-    /// The server's played total, stamped now on the `GetTime` clock.
-    pub fn set_played_time(&mut self, total: u32) {
-        let now = self.model_ref().now;
-        self.model_mut().played_time = Some((total, now));
-    }
-
-    /// Take the `ContainerRefundItemPurchase` sends, item guids.
+    /// The `ContainerRefundItemPurchase` sends made with no host lent, item guids.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn take_refund_sends(&mut self) -> Vec<u64> {
-        drain_field!(self, refund_sends)
+        self.take_calls_where(|c| match c {
+            super::ScriptCall::ItemRefund(item) => Some(*item),
+            _ => None,
+        })
     }
 }
 
@@ -151,7 +171,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                     "Usage: ContainerItemPurchaseItem(bag, slot, itemIndex[, isEquipped])";
                 let (bag, slot) = args(lua, bag, slot, USAGE)?;
                 let index = number_arg(lua, index, USAGE)?;
-                let mut model = crate::script::model_mut_of(lua);
+                let model = crate::script::model_mut_of(lua);
                 let equipped = bool_or_default(Some(&equipped), false);
                 let cost = {
                     let Some(held) = held_at(&model, bag, slot, equipped) else {
@@ -168,20 +188,23 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 let Some((id, count)) = cost else {
                     return Ok(MultiValue::new());
                 };
-                let view = model.item_templates.get(&id).cloned();
-                if view.is_none() {
-                    model.item_stat_asks.insert(id);
-                }
+                // The link's read passes no callback (`0x5d8f70`): a miss asks nothing.
+                let view = crate::script::item_stats::item_record(&model, id);
                 drop(model);
+                // The art is the `Item.dbc` row's, nil with no row (`0x5d8f70`); without a live
+                // view, the cached template's.
+                let texture = crate::script::read_live(|l| l.item_dbc_icon(id))
+                    .flatten()
+                    .unwrap_or_else(|| view.as_ref().and_then(|v| v.icon.clone()));
                 Ok(MultiValue::from_vec(vec![
-                    match view.as_ref().and_then(|v| v.icon.as_deref()) {
+                    match texture.as_deref() {
                         Some(icon) => Value::String(lua.create_string(icon)?),
                         None => Value::Nil,
                     },
                     Value::Integer(i64::from(count)),
                     match &view {
                         Some(v) => {
-                            let level = crate::script::model_mut_of(lua).player_req.level;
+                            let level = crate::script::item_stats::player_level();
                             Value::String(lua.create_string(super::item_stats::item_link(
                                 id, &v.name, v.quality, level,
                             ))?)
@@ -205,10 +228,16 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let equipped = bool_or_default(Some(&equipped), false);
             let item = held_at(&model, bag, slot, equipped)
                 .map(|h| h.guid())
-                .filter(|g| model.refund_records.contains_key(g));
+                .filter(|&g| record(&model, g).is_some());
             match item {
-                Some(guid) if model.merchant.is_some() => model.refund_sends.push(guid),
-                _ => model.ui_errors.push("ERR_INTERNAL_BAG_ERROR"),
+                // The send inside the call (`0x5d92b3`).
+                Some(guid) if super::merchant::merchant_open(&model) => {
+                    model.call(super::ScriptCall::ItemRefund(guid))
+                }
+                _ => {
+                    drop(model);
+                    crate::script::ui_errors::show_now(lua, "ERR_INTERNAL_BAG_ERROR");
+                }
             }
             Ok(())
         })?,
@@ -224,9 +253,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             };
             let mut model = crate::script::model_mut_of(lua);
             match kind as i64 as i32 {
-                1 => model
-                    .enchant_confirms
-                    .push(super::cursor::EnchantConfirm::Bind),
+                1 => model.call(super::ScriptCall::ItemPick(super::ItemPick::Confirm(
+                    super::cursor::EnchantConfirm::Bind,
+                ))),
                 2 => socket::accept(&mut model),
                 _ => {}
             }
@@ -243,16 +272,13 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let kind =
                 super::binding_abi::string_arg(lua, kind, "Usage: EndBoundTradeable(\"type\")")?;
             let mut model = crate::script::model_mut_of(lua);
+            let confirm = |answer| super::ScriptCall::ItemPick(super::ItemPick::Confirm(answer));
             if kind.eq_ignore_ascii_case("itemenchant") {
-                model
-                    .enchant_confirms
-                    .push(super::cursor::EnchantConfirm::Bind);
+                model.call(confirm(super::cursor::EnchantConfirm::Bind));
             } else if kind.eq_ignore_ascii_case("gem") {
                 socket::accept(&mut model);
             } else if kind.eq_ignore_ascii_case("spellenchant") {
-                model
-                    .enchant_confirms
-                    .push(super::cursor::EnchantConfirm::SpellEnchant);
+                model.call(confirm(super::cursor::EnchantConfirm::SpellEnchant));
             }
             Ok(())
         })?,
@@ -304,21 +330,32 @@ mod tests {
     #[test]
     fn purchase_info_reads_the_record_while_the_window_runs() {
         let mut s = script_with_purchase(Vec::new());
-        s.set_played_time(10_600);
-        let info: (i64, i64, i64, i64, i64) =
-            s.eval("return GetContainerItemPurchaseInfo(0, 1)").unwrap();
-        assert_eq!(info, (0, 2000, 0, 1, 6600));
-        let (_, count): (mlua::Value, i64) = s
-            .eval("local t, n = GetContainerItemPurchaseItem(0, 1, 1) return t, n")
-            .unwrap();
-        assert_eq!(count, 3);
-        assert_eq!(
-            s.arity("GetContainerItemPurchaseItem(0, 1, 2)").unwrap(),
-            0,
-            "one cost item"
-        );
-        s.set_played_time(17_200);
-        assert_eq!(s.arity("GetContainerItemPurchaseInfo(0, 1)").unwrap(), 0);
+        let mut view = crate::script::live::TestView {
+            played: Some(10_600),
+            ..Default::default()
+        };
+        s.with_live(&mut view, |s| {
+            let info: (i64, i64, i64, i64, i64) =
+                s.eval("return GetContainerItemPurchaseInfo(0, 1)").unwrap();
+            assert_eq!(info, (0, 2000, 0, 1, 6600));
+            let (_, count): (mlua::Value, i64) = s
+                .eval("local t, n = GetContainerItemPurchaseItem(0, 1, 1) return t, n")
+                .unwrap();
+            assert_eq!(count, 3);
+            assert_eq!(
+                s.arity("GetContainerItemPurchaseItem(0, 1, 2)").unwrap(),
+                0,
+                "one cost item"
+            );
+        });
+        view.played = Some(17_200);
+        s.with_live(&mut view, |s| {
+            assert_eq!(
+                s.arity("GetContainerItemPurchaseInfo(0, 1)").unwrap(),
+                0,
+                "the clock is read at the call"
+            );
+        });
     }
 
     /// The item an open loot window takes from answers nothing (`[0xbfa8d8]`).
@@ -352,7 +389,7 @@ mod tests {
         let mut s = script_with_purchase(Vec::new());
         s.run("ContainerRefundItemPurchase(0, 1)").unwrap();
         assert!(s.take_refund_sends().is_empty());
-        assert_eq!(s.take_ui_errors(), ["ERR_INTERNAL_BAG_ERROR"]);
+        assert_eq!(s.take_shown(), ["ERR_INTERNAL_BAG_ERROR"]);
         s.set_merchant(Some(MerchantState::default()));
         s.run("ContainerRefundItemPurchase(0, 1)").unwrap();
         assert_eq!(s.take_refund_sends(), [ITEM]);

@@ -2,21 +2,21 @@
 //! the movement table, the camera table and the targeting and posture verbs of the main table. A
 //! key and its Lua function share one path: a held command's Start and Stop are the key's press and
 //! release ([`HeldInput`]), a one-shot command fires as its key does ([`FiredInput`]), and the
-//! targeting and attack calls go through the call queue ([`ScriptCall`]), so a macro's
+//! targeting and attack calls act inside their call ([`ScriptCall`]), so a macro's
 //! `TargetNearestEnemy()` then `/cast` casts at the new target.
 //!
 //! Every movement function but the mouselook three opens on the hardware-event gate with tag 0.
 //! Untainted, it passes only inside a real input event, which for a binding body is the binding
 //! executor on the stack; tainted code (a macro, `RunScript`, an addon's own) is refused. So a
-//! key's body moves and a `/script MoveForwardStart()` does not. benilla has no taint model, so
-//! here the gate is "a binding body is running" ([`UiScript::execute_binding`]), which refuses the
-//! same callers, silently where the reference fires `MACRO_ACTION_FORBIDDEN` (431) or
-//! `ADDON_ACTION_FORBIDDEN` (432). The camera table and the main-table verbs have no gate.
+//! key's body moves and a `/script MoveForwardStart()` does not. The taint does not reach this
+//! gate yet (#1227), so here it is "a binding body is running" ([`UiScript::execute_binding`]),
+//! which refuses the same callers, silently where the reference fires `MACRO_ACTION_FORBIDDEN`
+//! (431) or `ADDON_ACTION_FORBIDDEN` (432). The camera table and the main-table verbs have no gate.
 
 use mlua::{Lua, MultiValue, Value};
 
-use super::binding_abi::{bool_or_default, flag, optional_string};
-use super::calls::{NearestMode, ScriptCall};
+use super::binding_abi::{bool_or_default, flag, optional_string, string_arg};
+use super::calls::{HostAnswer, HostAsk, NearestMode, ScriptCall};
 use super::UiScript;
 
 /// A held movement command: one bit of the reference's `[InputControl+4]` word, set by its Start
@@ -55,8 +55,9 @@ pub enum FiredInput {
     Jump,
     /// `ToggleRun()`, the walk toggle.
     ToggleRun,
-    /// `ToggleAutoRun()`, which toggles `0x1000`.
-    ToggleAutoRun,
+    /// `ToggleAutoRun()` (`0x5fc190`): `on` the set of `0x1000`, else its clear, as the bit it
+    /// read chose (`0x5fc198`).
+    ToggleAutoRun { on: bool },
     /// The posture arm of `SitStandOrDescendStart()` (`0x51b1d0`): sit when standing, else stand
     /// (`0x6dcb40(1)` or `(0)` off the stand byte `[+0xd0]+0x110`), skipped while flying.
     SitOrStand,
@@ -82,23 +83,18 @@ pub enum BindingInput {
 /// The VM's half of the binding functions.
 #[derive(Default)]
 pub(crate) struct InputState {
-    /// The calls made since the app last drained them.
-    queue: Vec<BindingInput>,
     /// How many binding bodies are running: the hardware-event gate's.
     binding_depth: u32,
     /// `[InputControl+4] & 1`, the TurnOrAction channel `IsMouselooking` tests, as the app pushed
     /// it or a `MouselookStart`/`Stop` since moved it.
     turn_or_action: bool,
-    /// The `MouselookStart` (`true`) and `MouselookStop` calls since the app last drained them.
-    mouselook: Vec<bool>,
+    /// `[InputControl+4]` as the app pushed it at the input pass ([`UiScript::set_control_word`])
+    /// and the calls since moved it: the set helper's change test (`0x5fa170`) a verb's cast abort
+    /// waits on.
+    control: u32,
 }
 
 impl UiScript {
-    /// Take the binding calls queued since the last call, in call order.
-    pub fn take_binding_input(&mut self) -> Vec<BindingInput> {
-        drain_field!(self, input.queue)
-    }
-
     /// Run a binding body as the binding executor's command run does: the movement functions'
     /// hardware-event gate passes while it runs.
     pub fn run_binding(&self, chunk: &str) -> mlua::Result<()> {
@@ -126,10 +122,12 @@ impl UiScript {
         set_field!(self, input.turn_or_action, held);
     }
 
-    /// Take the `MouselookStart` (`true`) and `MouselookStop` calls made since the last call, in
-    /// call order, for the app's look session.
-    pub fn take_mouselook_calls(&mut self) -> Vec<bool> {
-        drain_field!(self, input.mouselook)
+    /// Push the input control's word (`[InputControl+4]`) the verbs' change tests read: the held
+    /// bits, and autorun's `0x1000`.
+    pub fn set_control_word(&mut self, word: u32) {
+        // The TurnOrAction bit a `MouselookStart` holds with no button ([`Self::set_turn_or_action_held`]).
+        let look = u32::from(self.model_ref().input.turn_or_action);
+        set_field!(self, input.control, word | look);
     }
 }
 
@@ -142,13 +140,72 @@ pub(super) fn in_binding(lua: &Lua) -> bool {
 }
 
 fn push(lua: &Lua, input: BindingInput) {
-    let mut model = crate::script::model_mut_of(lua);
-    model.input.queue.push(input);
+    // The set and clear helpers move the bit inside the call (`0x5fa170`, `0x5fa450`).
+    super::calls::make(lua, super::ScriptCall::Binding(input));
 }
 
 fn push_call(lua: &Lua, call: ScriptCall) {
+    super::calls::make(lua, call);
+}
+
+impl HeldInput {
+    /// The input control bit this command sets and clears.
+    pub fn bit(self) -> u32 {
+        match self {
+            Self::TurnOrAction => 0x1,
+            Self::CameraOrSelectOrMove => 0x2,
+            Self::MoveForward => 0x10,
+            Self::MoveBackward => 0x20,
+            Self::StrafeLeft => 0x40,
+            Self::StrafeRight => 0x80,
+            Self::TurnLeft => 0x100,
+            Self::TurnRight => 0x200,
+            Self::Ascend => 0x2000,
+            Self::Descend => 0x4000,
+        }
+    }
+}
+
+/// Autorun's bit (`0x5fc19b`).
+const AUTORUN: u32 = 0x1000;
+
+/// The set helper (`0x5fa170`) on the mirrored word: whether `bit` was clear, which is when it
+/// returns 1. A forward or backward bit clears autorun (`0x5fa3d1`-`0x5fa3d7`), and so does the
+/// set that first holds both mouse bits (`0x5fa3de`-`0x5fa3ef`).
+fn set_bit(lua: &Lua, bit: u32) -> bool {
     let mut model = crate::script::model_mut_of(lua);
-    model.script_calls.push(call);
+    let word = model.input.control;
+    if word & bit != 0 {
+        return false;
+    }
+    let mut set = word | bit;
+    if bit & 0x30 != 0 || (word & 0x3 != 0x3 && set & 0x3 == 0x3) {
+        set &= !AUTORUN;
+    }
+    model.input.control = set;
+    true
+}
+
+/// The clear helper (`0x5fa450`) on the mirrored word: whether `bit` was set.
+fn clear_bit(lua: &Lua, bit: u32) -> bool {
+    let mut model = crate::script::model_mut_of(lua);
+    let changed = model.input.control & bit != 0;
+    model.input.control &= !bit;
+    changed
+}
+
+/// Whether a Start that set `bit` runs the cast abort (`0x5faa40`): a move bit (`0x5fc22a`,
+/// `0x5fc2ba`, `0x5fc46a`, `0x5fc4fd`), or a mouse bit that leaves both held (`0x5fc652`-`0x5fc65d`,
+/// `0x5fc702`-`0x5fc70d`).
+fn start_cancels(lua: &Lua, bit: u32) -> bool {
+    const MOVES: u32 = 0x10 | 0x20 | 0x40 | 0x80;
+    let word = crate::script::model_mut_of(lua).input.control;
+    bit & MOVES != 0 || (bit & 0x3 != 0 && word & 0x3 == 0x3)
+}
+
+/// The cast abort (`0x5faa40`), inside the verb's call.
+fn cancel_by_movement(lua: &Lua, unless_afloat: bool) {
+    push_call(lua, ScriptCall::CancelByMovement { unless_afloat });
 }
 
 /// A zoom's optional amount: `is-number` (a numeric string passes) then `tonumber`, else the stored
@@ -174,13 +231,6 @@ fn inert(lua: &Lua, names: &[&str]) -> mlua::Result<()> {
 
 /// Register the binding functions: the three tables' and `TargetNearestFriend`, with 3.3.5a's
 /// vertical four in place of 1.12's `Jump` and `SitOrStand`.
-impl super::UiScript {
-    /// Drain the `SetTaxiBenchmarkMode` calls since the last.
-    pub fn take_taxi_benchmark_requests(&mut self) -> Vec<bool> {
-        drain_field!(self, taxi_benchmark_requests)
-    }
-}
-
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     let g = lua.globals();
 
@@ -226,7 +276,14 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             start,
             lua.create_function(move |lua, _: MultiValue| {
                 if in_binding(lua) {
+                    let changed = set_bit(lua, input.bit());
                     push(lua, BindingInput::Start(input));
+                    if changed && start_cancels(lua, input.bit()) {
+                        cancel_by_movement(lua, false);
+                    }
+                    if changed {
+                        push_call(lua, ScriptCall::MoverResync);
+                    }
                 }
                 Ok(())
             })?,
@@ -237,25 +294,82 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 if in_binding(lua) {
                     let sticky = input == HeldInput::CameraOrSelectOrMove
                         && bool_or_default(args.front(), false);
+                    let changed = clear_bit(lua, input.bit());
+                    // One turn bit, whoever set it (`0x5fa450` at `0x5fc6a3`): `IsMouselooking`
+                    // answers the clear at once.
+                    if input == HeldInput::TurnOrAction {
+                        crate::script::model_mut_of(lua).input.turn_or_action = false;
+                    }
                     push(lua, BindingInput::Stop(input, sticky));
+                    if changed {
+                        push_call(lua, ScriptCall::MoverResync);
+                    }
                 }
                 Ok(())
             })?,
         )?;
     }
+    // `MoveAndSteerStart()` (`0x5fc780`) and `MoveAndSteerStop()` (`0x5fc830`): behind the same
+    // hardware-event gate (tag 0), set or clear bit `0x2` (`CameraOrSelectOrMove`) then bit `0x1`
+    // (`TurnOrAction`), cancelling casts when a set leaves both bits held.
+    g.set(
+        "MoveAndSteerStart",
+        lua.create_function(|lua, _: MultiValue| {
+            if in_binding(lua) {
+                for input in [HeldInput::CameraOrSelectOrMove, HeldInput::TurnOrAction] {
+                    let changed = set_bit(lua, input.bit());
+                    push(lua, BindingInput::Start(input));
+                    if changed && start_cancels(lua, input.bit()) {
+                        cancel_by_movement(lua, false);
+                    }
+                }
+            }
+            Ok(())
+        })?,
+    )?;
+    g.set(
+        "MoveAndSteerStop",
+        lua.create_function(|lua, _: MultiValue| {
+            if in_binding(lua) {
+                for input in [HeldInput::CameraOrSelectOrMove, HeldInput::TurnOrAction] {
+                    clear_bit(lua, input.bit());
+                    push(lua, BindingInput::Stop(input, false));
+                }
+            }
+            Ok(())
+        })?,
+    )?;
     // `ToggleRun` and `ToggleAutoRun` open on the same gate; their further refusals (a dead or
     // rooted player) are the engine's, as for the key.
-    let fired: [(&str, FiredInput); 2] = [
-        ("ToggleRun", FiredInput::ToggleRun),
-        ("ToggleAutoRun", FiredInput::ToggleAutoRun),
-    ];
-    for (name, input) in fired {
+    for (name, autorun) in [("ToggleRun", false), ("ToggleAutoRun", true)] {
         g.set(
             name,
             lua.create_function(move |lua, _: MultiValue| {
-                if in_binding(lua) {
-                    push(lua, BindingInput::Fire(input));
+                if !in_binding(lua) {
+                    return Ok(());
                 }
+                if !autorun {
+                    push(lua, BindingInput::Fire(FiredInput::ToggleRun));
+                    return Ok(());
+                }
+                // `ToggleAutoRun` (`0x5fc190`): the set or clear by the bit it read (`0x5fc198`),
+                // the engine taking the same, and the abort on the set alone (`0x5fc1dc`-
+                // `0x5fc1e0`).
+                let held = match super::calls::ask_host(lua, &super::HostAsk::Autorun) {
+                    Some(answer) => answer == super::HostAnswer::Done,
+                    None => crate::script::model_mut_of(lua).input.control & AUTORUN != 0,
+                };
+                let on = !held;
+                if on {
+                    set_bit(lua, AUTORUN);
+                } else {
+                    clear_bit(lua, AUTORUN);
+                }
+                push(lua, BindingInput::Fire(FiredInput::ToggleAutoRun { on }));
+                if on {
+                    cancel_by_movement(lua, false);
+                }
+                push_call(lua, ScriptCall::MoverResync);
                 Ok(())
             })?,
         )?;
@@ -269,7 +383,14 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "JumpOrAscendStart",
         lua.create_function(|lua, _: MultiValue| {
             if in_binding(lua) {
-                push(lua, BindingInput::Start(HeldInput::Ascend));
+                if set_bit(lua, HeldInput::Ascend.bit()) {
+                    push(lua, BindingInput::Start(HeldInput::Ascend));
+                    push_call(lua, ScriptCall::MoverResync);
+                } else {
+                    push(lua, BindingInput::Start(HeldInput::Ascend));
+                }
+                // The abort whether or not the bit moved, skipped afloat (`0x5fbfed` -> `0x5fbffa`).
+                cancel_by_movement(lua, true);
                 push(lua, BindingInput::Fire(FiredInput::Jump));
             }
             Ok(())
@@ -283,7 +404,11 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             name,
             lua.create_function(move |lua, _: MultiValue| {
                 if in_binding(lua) {
+                    let changed = clear_bit(lua, input.bit());
                     push(lua, BindingInput::Stop(input, false));
+                    if changed {
+                        push_call(lua, ScriptCall::MoverResync);
+                    }
                 }
                 Ok(())
             })?,
@@ -302,30 +427,46 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     // `MouselookStart`/`MouselookStop` pass no gate: each disarms the pending world click and sets
     // or clears the TurnOrAction channel (`(1, set, now, 0)`), the bit the held right button
-    // drives. The bit moves at the call, so `IsMouselooking` answers it at once; the app's look
-    // session applies the call.
+    // drives. The bit moves at the call, so `IsMouselooking` answers it at once, and the app's look
+    // session takes the call inside it. A start then files the mouselook overrides, a stop clears them
+    // (`0x5fcc10`, `0x5fc890`); the held right button goes through neither.
     for (name, on) in [("MouselookStart", true), ("MouselookStop", false)] {
         g.set(
             name,
             lua.create_function(move |lua, _: MultiValue| {
-                let mut model = crate::script::model_mut_of(lua);
-                model.input.turn_or_action = on;
-                model.input.mouselook.push(on);
+                // The set or clear (`0x5fa170` at `0x5fcc2a`, `0x5fa450` at `0x5fc8ac`); only a
+                // change goes on (`0x5fcc2f`, `0x5fc8b1`). The set runs the abort when it leaves
+                // both mouse bits held (`0x5fcc3e`), ahead of the sync (`0x5fcc48`).
+                let changed = if on {
+                    set_bit(lua, HeldInput::TurnOrAction.bit())
+                } else {
+                    clear_bit(lua, HeldInput::TurnOrAction.bit())
+                };
+                let cancels = on && changed && start_cancels(lua, HeldInput::TurnOrAction.bit());
+                {
+                    let mut model = crate::script::model_mut_of(lua);
+                    model.input.turn_or_action = on;
+                    if on {
+                        model.override_bindings.start_mouselook();
+                    } else {
+                        model.override_bindings.stop_mouselook();
+                    }
+                }
+                // The look session and the pending click's disarm, inside the call.
+                super::calls::make(lua, ScriptCall::Mouselook(on));
+                if cancels {
+                    cancel_by_movement(lua, false);
+                }
+                // The sync (`0x5fbbc0` at `0x5fcc48`, `0x5fc8ba`).
+                if changed {
+                    push_call(lua, ScriptCall::MoverResync);
+                }
                 Ok(())
             })?,
         )?;
     }
-    // Not built, so these answer and do nothing: the pitch pair (`0x400`/`0x800`), since the
-    // mover has no keyboard pitch axis, so PITCHUP and PITCHDOWN (INSERT, DELETE) do nothing.
-    inert(
-        lua,
-        &[
-            "PitchUpStart",
-            "PitchUpStop",
-            "PitchDownStart",
-            "PitchDownStop",
-        ],
-    )?;
+    // The pitch pair (`0x400`/`0x800`) shares the vehicle aim's four functions
+    // ([`super::vehicle`]).
 
     // ── The camera table ────────────────────────────────────────────────────────
     g.set(
@@ -380,27 +521,113 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
 
     // ── The main table ──────────────────────────────────────────────────────────────────────
-    // The six `TargetNearest*` shims are byte-identical but for the mode: argument 1, read as a
+    // The seven `TargetNearest*` shims are byte-identical but for the mode: argument 1, read as a
     // boolean with default 0, is the reverse flag, then the nearest-target call takes
-    // `(reverse, mode)`.
-    let nearest: [(&str, NearestMode); 6] = [
-        ("TargetNearestEnemy", NearestMode::Enemy),
-        ("TargetNearestEnemyPlayer", NearestMode::EnemyPlayer),
-        ("TargetNearestFriend", NearestMode::Friend),
-        ("TargetNearestFriendPlayer", NearestMode::FriendPlayer),
-        ("TargetNearestPartyMember", NearestMode::PartyMember),
-        ("TargetNearestRaidMember", NearestMode::RaidMember),
+    // `(reverse, mode)`. `TargetNearest` and the enemy/friend four run once per macro (`0x525a90`
+    // to `0x525b90`); the party and raid two have no such check (`0x525bd0`).
+    let nearest: [(&str, NearestMode, bool); 7] = [
+        ("TargetNearest", NearestMode::Any, true),
+        ("TargetNearestEnemy", NearestMode::Enemy, true),
+        ("TargetNearestEnemyPlayer", NearestMode::EnemyPlayer, true),
+        ("TargetNearestFriend", NearestMode::Friend, true),
+        ("TargetNearestFriendPlayer", NearestMode::FriendPlayer, true),
+        ("TargetNearestPartyMember", NearestMode::PartyMember, false),
+        ("TargetNearestRaidMember", NearestMode::RaidMember, false),
     ];
-    for (name, mode) in nearest {
+    for (name, mode, once_per_macro) in nearest {
         g.set(
             name,
             lua.create_function(move |lua, reverse: Option<Value>| {
+                if once_per_macro && !super::binding_commands::take_macro_target_nearest(lua) {
+                    return Ok(());
+                }
                 let reverse = bool_or_default(reverse.as_ref(), false);
                 push_call(lua, ScriptCall::TargetNearest { mode, reverse });
                 Ok(())
             })?,
         )?;
     }
+    // `TargetDirectionEnemy(facing [, cone])` (`0x525c30`) and `TargetDirectionFriend(facing [,
+    // cone])` (`0x525cd0`): require a numeric facing, consume the macro once-per-run nearest bit,
+    // gate on protected-call taint (`0x5252d9`), and run the cone walk (`0x5252d0`).
+    for (name, usage, enemy) in [
+        (
+            "TargetDirectionEnemy",
+            "Usage: TargetDirectionEnemy(facing)",
+            true,
+        ),
+        (
+            "TargetDirectionFriend",
+            "Usage: TargetDirectionFriend(facing)",
+            false,
+        ),
+    ] {
+        g.set(
+            name,
+            lua.create_function(move |lua, args: MultiValue| {
+                let Some(facing) = args
+                    .front()
+                    .and_then(|v| lua.coerce_number(v.clone()).ok().flatten())
+                else {
+                    return Err(mlua::Error::RuntimeError(usage.into()));
+                };
+                if !super::binding_commands::take_macro_target_nearest(lua) {
+                    return Ok(());
+                }
+                let cone = args
+                    .get(1)
+                    .and_then(|v| lua.coerce_number(v.clone()).ok().flatten())
+                    .unwrap_or(0.0) as f32;
+                if !super::taint::secure_only(lua) {
+                    return Ok(());
+                }
+                push_call(
+                    lua,
+                    ScriptCall::TargetDirection {
+                        facing: facing as f32,
+                        cone,
+                        enemy,
+                    },
+                );
+                Ok(())
+            })?,
+        )?;
+    }
+    // `TargetDirectionFinished()` (`0x515560`): zeroes `[0xbd07d8]`, no arguments or taint gate.
+    g.set(
+        "TargetDirectionFinished",
+        lua.create_function(|lua, _: MultiValue| {
+            push_call(lua, ScriptCall::TargetDirectionFinished);
+            Ok(())
+        })?,
+    )?;
+    // `InteractUnit(unitToken[, exactMatch])` (`0x527f00`): usage on non-string arg 1, blocked
+    // action feedback with no return values when tainted (`0x527f81`), otherwise resolves
+    // `"mouseover"` (`[0xbd07a0]`) or the closest object match (`0x520190`, typemask 0x1, mode 0)
+    // and runs the world right-click (`0x5277b0`), returning `1` on success else `nil`.
+    g.set(
+        "InteractUnit",
+        lua.create_function(|lua, args: MultiValue| {
+            let unit = string_arg(
+                lua,
+                args.front().cloned().unwrap_or(Value::Nil),
+                "Usage: InteractUnit(unitToken[, exactMatch])",
+            )?;
+            let exact = bool_or_default(args.get(1), false);
+            if !super::taint::secure_only(lua) {
+                return Ok(MultiValue::new());
+            }
+            let ok = matches!(
+                super::calls::ask_host(lua, &HostAsk::InteractUnit { unit, exact }),
+                Some(HostAnswer::Done)
+            );
+            Ok(MultiValue::from_vec(vec![if ok {
+                Value::Integer(1)
+            } else {
+                Value::Nil
+            }]))
+        })?,
+    )?;
     // `TargetLastTarget()` and `AttackTarget()` read no argument.
     g.set(
         "TargetLastTarget",
@@ -432,6 +659,10 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "StopAttack",
         lua.create_function(|lua, _: MultiValue| {
+            // `0x51d0e6`: refuses without player control (`0xbcfb8c`).
+            if !crate::script::live::has_control() {
+                return Ok(());
+            }
             push_call(lua, ScriptCall::StopAttack);
             Ok(())
         })?,
@@ -450,13 +681,13 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
-    // SetTaxiBenchmarkMode([on]) (`0x517b50`): on by default; the player flag answers.
+    // SetTaxiBenchmarkMode([on]) (`0x517b50`): `CMSG_SET_TAXI_BENCHMARK_MODE` inside the call, on
+    // by default; the player flag answers, and its watcher fires the events.
     g.set(
         "SetTaxiBenchmarkMode",
-        lua.create_function(|lua, on: Option<Value>| {
-            crate::script::model_mut_of(lua)
-                .taxi_benchmark_requests
-                .push(bool_or_default(on.as_ref(), true));
+        lua.create_function(|_, on: Option<Value>| {
+            let on = bool_or_default(on.as_ref(), true);
+            super::live::write_live(|l| l.taxi_benchmark_send(on));
             Ok(())
         })?,
     )?;
@@ -474,8 +705,15 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "SitStandOrDescendStart",
         lua.create_function(|lua, _: MultiValue| {
             if in_binding(lua) {
+                let changed = set_bit(lua, HeldInput::Descend.bit());
                 push(lua, BindingInput::Start(HeldInput::Descend));
+                // Its sync on a change, ahead of the abort (`0x5fc122`).
+                if changed {
+                    push_call(lua, ScriptCall::MoverResync);
+                }
             }
+            // `0x5fc0f0` runs the abort past its gate either way (`0x5fc103` -> `0x5fc128`).
+            cancel_by_movement(lua, false);
             push(lua, BindingInput::Fire(FiredInput::SitOrStand));
             Ok(())
         })?,
@@ -489,6 +727,14 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The binding calls a fixture recorded, nothing being lent to apply them.
+    fn binding_input(s: &mut UiScript) -> Vec<BindingInput> {
+        s.take_calls_where(|c| match c {
+            ScriptCall::Binding(b) => Some(*b),
+            _ => None,
+        })
+    }
 
     /// The binding functions, each a callable global that answers without raising.
     const NAMES: [&str; 50] = [
@@ -557,6 +803,102 @@ mod tests {
         }
     }
 
+    /// `MouselookStart` and `MouselookStop` go on only when their set or clear changed the bit
+    /// (`0x5fcc2f`, `0x5fc8b1`); the start's abort runs ahead of the sync (`0x5fcc3e`, then
+    /// `0x5fbbc0` at `0x5fcc48`), and the stop's sync is at `0x5fc8ba`.
+    #[test]
+    fn mouselook_syncs_only_on_a_change_after_its_abort() {
+        let mut s = UiScript::new().unwrap();
+        let calls = |s: &mut UiScript, chunk: &str| {
+            s.run(chunk).unwrap();
+            s.take_calls_where(|c| match c {
+                ScriptCall::Mouselook(on) => Some(if *on { "look" } else { "unlook" }),
+                ScriptCall::CancelByMovement { .. } => Some("abort"),
+                ScriptCall::MoverResync => Some("sync"),
+                _ => None,
+            })
+        };
+        s.set_control_word(0x2);
+        assert_eq!(calls(&mut s, "MouselookStart()"), ["look", "abort", "sync"]);
+        assert_eq!(calls(&mut s, "MouselookStart()"), ["look"], "held");
+        assert_eq!(calls(&mut s, "MouselookStop()"), ["unlook", "sync"]);
+        assert_eq!(calls(&mut s, "MouselookStop()"), ["unlook"], "clear");
+    }
+
+    /// `ToggleAutoRun` chooses its set or clear from the word as the body's earlier calls left it
+    /// (`0x5fc198`): a backward start clears autorun in its set (`0x5fa3d7`), so the toggle after
+    /// it in one body sets autorun again, with its abort (`0x5fc1e0`), and the engine takes the
+    /// same set.
+    #[test]
+    fn toggle_autorun_reads_the_word_its_body_left() {
+        let mut s = UiScript::new().unwrap();
+        s.set_control_word(0x1000);
+        s.run_binding("MoveBackwardStart() ToggleAutoRun()")
+            .unwrap();
+        let calls = s.take_calls_where(|c| match c {
+            ScriptCall::Binding(BindingInput::Fire(f)) => Some(format!("{f:?}")),
+            ScriptCall::CancelByMovement { .. } => Some("abort".to_string()),
+            _ => None,
+        });
+        assert_eq!(calls, ["abort", "ToggleAutoRun { on: true }", "abort"]);
+    }
+
+    /// The cast aborts one chunk's binding calls made, in call order.
+    fn aborts(s: &mut UiScript, chunk: &str) -> Vec<bool> {
+        s.run_binding(chunk).unwrap();
+        binding_input(s);
+        s.take_calls_where(|c| match c {
+            ScriptCall::CancelByMovement { unless_afloat } => Some(*unless_afloat),
+            _ => None,
+        })
+    }
+
+    /// The move verbs run the cast abort (`0x5faa40`) inside their call when their set moved the
+    /// word (`0x5fa170`): each move start (`0x5fc22a`, `0x5fc2ba`, `0x5fc46a`, `0x5fc4fd`), autorun's
+    /// set but not its clear (`0x5fc1e0`), a mouse start that leaves both buttons held
+    /// (`0x5fc65d`, `0x5fc70d`, `0x5fcc3e`), the jump always and skipped afloat (`0x5fbffa`), the
+    /// sit always (`0x5fc128`); a turn start and every stop run none.
+    #[test]
+    fn the_move_verbs_run_the_cast_abort_in_their_call() {
+        let mut s = UiScript::new().unwrap();
+        s.set_control_word(0);
+        assert_eq!(aborts(&mut s, "MoveForwardStart()"), [false]);
+        assert!(
+            aborts(&mut s, "MoveForwardStart()").is_empty(),
+            "held: no change"
+        );
+        assert!(aborts(&mut s, "MoveForwardStop() TurnLeftStart() TurnLeftStop()").is_empty());
+        assert_eq!(
+            aborts(
+                &mut s,
+                "MoveBackwardStart() StrafeLeftStart() StrafeRightStart()"
+            ),
+            [false, false, false]
+        );
+        s.set_control_word(0);
+        assert_eq!(aborts(&mut s, "ToggleAutoRun()"), [false], "the set");
+        assert!(aborts(&mut s, "ToggleAutoRun()").is_empty(), "the clear");
+        assert!(
+            aborts(&mut s, "TurnOrActionStart()").is_empty(),
+            "one button"
+        );
+        assert_eq!(
+            aborts(&mut s, "CameraOrSelectOrMoveStart()"),
+            [false],
+            "both held"
+        );
+        assert_eq!(aborts(&mut s, "JumpOrAscendStart()"), [true]);
+        assert_eq!(
+            aborts(&mut s, "JumpOrAscendStart()"),
+            [true],
+            "whether or not it moved"
+        );
+        assert_eq!(aborts(&mut s, "SitStandOrDescendStart()"), [false]);
+        // The input pass pushes the word the keys left: a held forward key's start moves nothing.
+        s.set_control_word(HeldInput::MoveForward.bit());
+        assert!(aborts(&mut s, "MoveForwardStart()").is_empty());
+    }
+
     /// `CameraOrSelectOrMoveStop(sticky)` hands its flag through the boolean coercion with default
     /// 0 (`0x5fc757`); every other Stop passes 0, whatever it is given.
     #[test]
@@ -568,7 +910,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            s.take_binding_input(),
+            binding_input(&mut s),
             vec![
                 BindingInput::Stop(HeldInput::CameraOrSelectOrMove, false),
                 BindingInput::Stop(HeldInput::CameraOrSelectOrMove, true),
@@ -578,18 +920,18 @@ mod tests {
         );
     }
 
-    /// The gate: a movement call queues only from inside a binding body, while the camera and
-    /// posture verbs, which have no gate, queue from anywhere.
+    /// The gate: a movement call is made only from inside a binding body, while the camera and
+    /// posture verbs, which have no gate, are made from anywhere.
     #[test]
     fn the_movement_calls_act_only_inside_a_binding_body() {
         let mut s = UiScript::new().unwrap();
         s.run("MoveForwardStart() StrafeLeftStop() JumpOrAscendStart() ToggleRun()")
             .unwrap();
-        assert!(s.take_binding_input().is_empty());
+        assert!(binding_input(&mut s).is_empty());
         s.run_binding("MoveForwardStart() StrafeLeftStop() JumpOrAscendStart() ToggleRun()")
             .unwrap();
         assert_eq!(
-            s.take_binding_input(),
+            binding_input(&mut s),
             vec![
                 BindingInput::Start(HeldInput::MoveForward),
                 BindingInput::Stop(HeldInput::StrafeLeft, false),
@@ -601,11 +943,11 @@ mod tests {
         // The gate closes again after the body, and after a body that raised.
         assert!(s.run_binding("error('boom')").is_err());
         s.run("TurnLeftStart()").unwrap();
-        assert!(s.take_binding_input().is_empty());
+        assert!(binding_input(&mut s).is_empty());
         s.run("SitStandOrDescendStart() ToggleSheath() CameraZoomIn()")
             .unwrap();
         assert_eq!(
-            s.take_binding_input(),
+            binding_input(&mut s),
             vec![
                 BindingInput::Fire(FiredInput::SitOrStand),
                 BindingInput::Fire(FiredInput::ToggleSheath),
@@ -639,11 +981,11 @@ mod tests {
             assert_eq!(s.arity(name).unwrap(), 0, "{name} returns nothing");
         }
         // The arity probe ran each call once; its queued inputs are not the edges under test.
-        s.take_binding_input();
+        binding_input(&mut s);
         let edge = |s: &mut UiScript, body: &str, keystate: &str| {
             s.run_binding(&format!("local keystate = {keystate:?} {body}"))
                 .unwrap();
-            s.take_binding_input()
+            binding_input(s)
         };
         assert_eq!(
             edge(&mut s, JUMP, "down"),
@@ -684,7 +1026,7 @@ mod tests {
         s.run(r#"CameraZoomIn(2.5) CameraZoomOut("4") CameraZoomIn("far") CameraZoomOut(0/0)"#)
             .unwrap();
         assert_eq!(
-            s.take_binding_input(),
+            binding_input(&mut s),
             vec![
                 BindingInput::Fire(FiredInput::CameraZoomIn(2.5)),
                 BindingInput::Fire(FiredInput::CameraZoomOut(4.0)),
@@ -709,14 +1051,14 @@ mod tests {
         );
     }
 
-    /// `MouselookStart`/`Stop` pass no gate, queue for the look session in call order, and move the
+    /// `MouselookStart`/`Stop` pass no gate, make the look session's call in call order, and move the
     /// channel at the call, so `IsMouselooking` answers them at once.
     #[test]
     fn mouselook_start_and_stop_move_the_channel_from_any_caller() {
         let mut s = UiScript::new().unwrap();
         assert_eq!(s.arity("MouselookStart()").unwrap(), 0);
         s.run("MouselookStop()").unwrap();
-        s.take_mouselook_calls();
+        s.take_script_calls();
         let looking = |s: &UiScript| s.eval::<Option<i64>>("return IsMouselooking()").unwrap();
         s.run("MouselookStart()").unwrap();
         assert_eq!(
@@ -727,10 +1069,14 @@ mod tests {
         s.run("MouselookStop() MouselookStart() MouselookStop()")
             .unwrap();
         assert_eq!(looking(&s), None);
-        assert_eq!(s.take_mouselook_calls(), vec![true, false, true, false]);
-        assert!(s.take_mouselook_calls().is_empty(), "drained");
-        assert!(
-            s.take_binding_input().is_empty(),
+        // Nothing is lent, so the calls wait in the queue, in call order, each change's sync
+        // behind it (`0x5fcc48`, `0x5fc8ba`).
+        assert_eq!(
+            s.take_script_calls(),
+            [true, false, true, false]
+                .into_iter()
+                .flat_map(|on| [ScriptCall::Mouselook(on), ScriptCall::MoverResync])
+                .collect::<Vec<_>>(),
             "not a movement-binding call"
         );
         // The app's push is the channel's truth from then on: a right release ended it.
@@ -739,7 +1085,7 @@ mod tests {
         assert_eq!(looking(&s), None);
     }
 
-    /// `TargetLastTarget` and `AttackTarget` join the call queue, in call order with the rest.
+    /// `TargetLastTarget` and `AttackTarget` are recorded in call order with the rest.
     #[test]
     fn the_targeting_calls_join_the_call_queue_in_order() {
         let mut s = UiScript::new().unwrap();
@@ -757,5 +1103,233 @@ mod tests {
                 ScriptCall::ClearTarget,
             ]
         );
+    }
+
+    /// `TargetNearest`, `TargetNearestEnemyPlayer` and `TargetNearestFriendPlayer` (`0x525a90`,
+    /// `0x525b10`, `0x525b90`): modes, reverse flag, once-per-macro gating, and the stock
+    /// `Bindings.xml` bodies (`TARGETNEARESTENEMYPLAYER`, `TARGETPREVIOUSENEMYPLAYER`,
+    /// `TARGETNEARESTFRIENDPLAYER`, `TARGETPREVIOUSFRIENDPLAYER`) and slash commands.
+    #[test]
+    fn target_nearest_and_player_variants_drive_modes_bindings_and_slash_commands() {
+        let mut s = UiScript::new().unwrap();
+        s.run(
+            r#"
+            TargetNearest()
+            TargetNearest(1)
+            TargetNearestEnemyPlayer()
+            TargetNearestEnemyPlayer(1)
+            TargetNearestFriendPlayer()
+            TargetNearestFriendPlayer(1)
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            s.take_script_calls(),
+            vec![
+                ScriptCall::TargetNearest {
+                    mode: NearestMode::Any,
+                    reverse: false,
+                },
+                ScriptCall::TargetNearest {
+                    mode: NearestMode::Any,
+                    reverse: true,
+                },
+                ScriptCall::TargetNearest {
+                    mode: NearestMode::EnemyPlayer,
+                    reverse: false,
+                },
+                ScriptCall::TargetNearest {
+                    mode: NearestMode::EnemyPlayer,
+                    reverse: true,
+                },
+                ScriptCall::TargetNearest {
+                    mode: NearestMode::FriendPlayer,
+                    reverse: false,
+                },
+                ScriptCall::TargetNearest {
+                    mode: NearestMode::FriendPlayer,
+                    reverse: true,
+                },
+            ]
+        );
+
+        // Once per macro (`0x525a9c`): a second nearest call inside the same macro run is skipped.
+        s.run(
+            r#"
+            local f = CreateFrame("Frame")
+            f:RegisterEvent("EXECUTE_CHAT_LINE")
+            f:SetScript("OnEvent", function(_, _, line)
+                if line == "/nearest1" then TargetNearest()
+                elseif line == "/nearest2" then TargetNearestEnemyPlayer()
+                end
+            end)
+            RunMacroText("/nearest1\n/nearest2")
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            s.take_script_calls(),
+            vec![ScriptCall::TargetNearest {
+                mode: NearestMode::Any,
+                reverse: false,
+            }]
+        );
+
+        // Stock `Bindings.xml` bodies and `SecureCmdList` slash command bodies.
+        let xml = r#"<Bindings>
+            <Binding name="TARGETNEARESTENEMYPLAYER">TargetNearestEnemyPlayer();</Binding>
+            <Binding name="TARGETPREVIOUSENEMYPLAYER">TargetNearestEnemyPlayer(1);</Binding>
+            <Binding name="TARGETNEARESTFRIENDPLAYER">TargetNearestFriendPlayer();</Binding>
+            <Binding name="TARGETPREVIOUSFRIENDPLAYER">TargetNearestFriendPlayer(1);</Binding>
+        </Bindings>"#;
+        let parsed = crate::bindings_xml::parse(xml).unwrap();
+        s.register_bindings(&parsed);
+        for cmd in [
+            "TARGETNEARESTENEMYPLAYER",
+            "TARGETPREVIOUSENEMYPLAYER",
+            "TARGETNEARESTFRIENDPLAYER",
+            "TARGETPREVIOUSFRIENDPLAYER",
+        ] {
+            s.execute_binding(cmd, true).unwrap();
+        }
+        assert_eq!(
+            s.take_script_calls(),
+            vec![
+                ScriptCall::TargetNearest {
+                    mode: NearestMode::EnemyPlayer,
+                    reverse: false,
+                },
+                ScriptCall::TargetNearest {
+                    mode: NearestMode::EnemyPlayer,
+                    reverse: true,
+                },
+                ScriptCall::TargetNearest {
+                    mode: NearestMode::FriendPlayer,
+                    reverse: false,
+                },
+                ScriptCall::TargetNearest {
+                    mode: NearestMode::FriendPlayer,
+                    reverse: true,
+                },
+            ]
+        );
+    }
+
+    /// `TargetDirectionEnemy`, `TargetDirectionFriend` and `TargetDirectionFinished` (`0x525c30`,
+    /// `0x525cd0`, `0x515560`): usage errors, optional cone, taint gate (`0x5252d9`), and
+    /// once-per-macro gating.
+    #[test]
+    fn target_direction_verbs_validate_args_taint_and_calls() {
+        let mut s = UiScript::new().unwrap();
+        assert!(s
+            .run("TargetDirectionEnemy()")
+            .unwrap_err()
+            .to_string()
+            .contains("Usage: TargetDirectionEnemy(facing)"));
+        assert!(s
+            .run("TargetDirectionFriend('nope')")
+            .unwrap_err()
+            .to_string()
+            .contains("Usage: TargetDirectionFriend(facing)"));
+
+        s.run(
+            r#"
+            TargetDirectionEnemy(1.5)
+            TargetDirectionFriend(0.5, 0.75)
+            TargetDirectionFinished()
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            s.take_script_calls(),
+            vec![
+                ScriptCall::TargetDirection {
+                    facing: 1.5,
+                    cone: 0.0,
+                    enemy: true,
+                },
+                ScriptCall::TargetDirection {
+                    facing: 0.5,
+                    cone: 0.75,
+                    enemy: false,
+                },
+                ScriptCall::TargetDirectionFinished,
+            ]
+        );
+
+        // Tainted caller (`0x5252d9`): fires `ADDON_ACTION_FORBIDDEN` and pushes no call;
+        // `TargetDirectionFinished` (`0x515560`) has no taint check.
+        s.run(
+            r#"
+            FORBIDDEN = {}
+            local f = CreateFrame("Frame")
+            f:RegisterEvent("ADDON_ACTION_FORBIDDEN")
+            f:SetScript("OnEvent", function(_, _, addon, fnName)
+                FORBIDDEN[#FORBIDDEN + 1] = tostring(addon) .. "|" .. tostring(fnName)
+            end)
+            "#,
+        )
+        .unwrap();
+        s.with_addon_owner("DirAddon", || {
+            s.run("TargetDirectionEnemy(0) TargetDirectionFriend(0) TargetDirectionFinished()")
+        })
+        .unwrap();
+        assert_eq!(
+            s.take_script_calls(),
+            vec![ScriptCall::TargetDirectionFinished]
+        );
+        let forbidden: Vec<String> = s.eval("return FORBIDDEN").unwrap();
+        assert_eq!(
+            forbidden,
+            vec![
+                "DirAddon|TargetDirectionEnemy()",
+                "DirAddon|TargetDirectionFriend()",
+            ]
+        );
+    }
+
+    /// `InteractUnit` (`0x527f00`): usage on non-string arg 1, taint refusal with zero return
+    /// values (`0x527f81`), and `1` vs `nil` from the host's answer.
+    #[test]
+    fn interact_unit_validates_usage_taint_and_return_values() {
+        let s = UiScript::new().unwrap();
+        assert!(s
+            .run("InteractUnit()")
+            .unwrap_err()
+            .to_string()
+            .contains("Usage: InteractUnit(unitToken[, exactMatch])"));
+        assert!(s
+            .run("InteractUnit(true)")
+            .unwrap_err()
+            .to_string()
+            .contains("Usage: InteractUnit(unitToken[, exactMatch])"));
+
+        // Without a host answerer lent, untainted `InteractUnit` pushes 1 value (`nil`).
+        let (n, val): (i64, Value) = s
+            .eval(r##"return select("#", InteractUnit("target")), InteractUnit("target")"##)
+            .unwrap();
+        assert_eq!(n, 1);
+        assert!(val.is_nil());
+
+        // Tainted caller (`0x527f81`): fires `ADDON_ACTION_FORBIDDEN` and pushes 0 return values.
+        s.run(
+            r#"
+            FORBIDDEN = {}
+            local f = CreateFrame("Frame")
+            f:RegisterEvent("ADDON_ACTION_FORBIDDEN")
+            f:SetScript("OnEvent", function(_, _, addon, fnName)
+                FORBIDDEN[#FORBIDDEN + 1] = tostring(addon) .. "|" .. tostring(fnName)
+            end)
+            "#,
+        )
+        .unwrap();
+        let tainted_n: i64 = s
+            .with_addon_owner("BadAddon", || {
+                s.eval(r##"return select("#", InteractUnit("target"))"##)
+            })
+            .unwrap();
+        assert_eq!(tainted_n, 0);
+        let forbidden: Vec<String> = s.eval("return FORBIDDEN").unwrap();
+        assert_eq!(forbidden, vec!["BadAddon|InteractUnit()"]);
     }
 }

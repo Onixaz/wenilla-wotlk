@@ -165,11 +165,21 @@ impl Plugin for CameraShakePlugin {
             // Capture-gated with the applier (in `crate::player`), which is what retires
             // records: an emitter running without it would leak a record per footfall.
             .add_systems(
-                Update,
-                (fire_shakes, fire_kit_shakes)
-                    .in_set(WorldStage::Present)
-                    // A missile's targeting kit shakes from the visuals set.
-                    .after(crate::entities::EntityVisualsSet)
+                PostUpdate,
+                (
+                    // The kit play appends its shakes (`0x73b140` at `0x73b4f7`) in the scene,
+                    // after its models and ahead of its keys (`0x81c9c0` at `0x79ac08`), so a tie
+                    // keeps the kit's.
+                    fire_kit_shakes
+                        .in_set(benilla_world::schedule::WorldWork::Scene)
+                        .after(benilla_world::schedule::SceneModels)
+                        .before(crate::go_anim::AnimKeyFire),
+                    // The footfalls' and thuds' shakes, off the keys the scene fired, read where
+                    // they fired, ahead of the emitters' pump that moves its own sounds.
+                    fire_shakes
+                        .in_set(WorldStage::Present)
+                        .before(crate::sound::EmitterPump),
+                )
                     .run_if(not(resource_exists::<crate::run_mode::CaptureMode>)),
             );
     }
@@ -273,7 +283,7 @@ fn fire_shakes(
         }
         // The footstep gates in the reference's order: hover, stealth, ghost, then 50 yd from the
         // camera, outside the `showfootprints` gate.
-        if movement.is_some_and(|m| m.flags & move_flags::HOVER != 0) {
+        if movement.is_some_and(|m| m.flags.intersects(move_flags::HOVER)) {
             continue;
         }
         if let Some(store) = store {
@@ -324,7 +334,8 @@ fn on_camera_shake(
 fn fire_kit_shakes(
     mut events: MessageReader<SpellKitShake>,
     time: Res<Time>,
-    transforms: Query<&GlobalTransform>,
+    // Ahead of the scene's propagation: the unit's place this frame.
+    transforms: crate::pass_now::PlacedNow,
     shakes: Option<Res<Shakes>>,
     mut live: ResMut<CameraShakes>,
 ) {
@@ -336,7 +347,7 @@ fn fire_kit_shakes(
     for ev in events.read() {
         let (group, at) = match *ev {
             SpellKitShake::Play { entity, group } => {
-                let Ok(t) = transforms.get(entity) else {
+                let Some(t) = transforms.global(entity) else {
                     continue; // the unit went away between the kit play and this drain
                 };
                 (group, t.translation())
@@ -361,7 +372,8 @@ type FollowedUnit = (
 /// live, not-done spline (`[[unit+0x118]+0xa4]`) carrying `0x200`, the shared fly-or-swim bit. A
 /// ground spline such as Charge does not suspend.
 fn suspended(mv: Option<&MovementState>, spline: Option<&Spline>) -> bool {
-    mv.is_some_and(|m| m.flags & move_flags::SWIMMING != 0) || spline.is_some_and(|s| !s.grounded)
+    mv.is_some_and(|m| m.flags.intersects(move_flags::SWIMMING))
+        || spline.is_some_and(|s| !s.grounded)
 }
 
 /// Add this frame's shake to the seated eye.
@@ -696,6 +708,7 @@ mod tests {
             deck: None,
             arc: None,
             facing_fixed: false,
+            fall_from: None,
             points: vec![[0.0; 3], [1.0, 0.0, 0.0]],
             start: bevy::platform::time::Instant::now(),
             duration: std::time::Duration::from_secs(1),
@@ -703,7 +716,6 @@ mod tests {
             grounded,
             catmull_rom: !grounded,
             end_facing: benilla_protocol::MonsterMoveFacing::None,
-            run_mode: true,
             cycle: None,
         };
 

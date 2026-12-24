@@ -6,9 +6,9 @@
 
 use bevy::prelude::*;
 
-use benilla_ui::script::{ActionSlot, ScriptValue, UiScript, UnitState};
+use benilla_ui::script::UiScript;
 
-use crate::ui_unit::UnitFeed;
+use crate::net::NetHandlerApp;
 use benilla_world::schedule::WorldStage;
 
 /// The addon folder: discovery, manifests, the enable file and the load walk.
@@ -23,10 +23,28 @@ pub(crate) mod glue;
 pub(crate) mod glue_mgr;
 pub(crate) mod glue_scene;
 mod input;
+pub(crate) mod live;
+#[cfg(test)]
+pub(crate) mod live_tests;
+pub(crate) mod safe_world;
+// The press pass orders against it, and the press-frame tests run it as a system of their own.
+#[cfg(test)]
+pub(crate) use input::init_ui_half;
+pub(crate) use input::{
+    mouse_mode_normal, mouse_mode_relative, Filtered, UiInputParams, UiLocals, UiWalk,
+};
+#[cfg(test)]
+mod characterization_tests;
+#[cfg(test)]
+mod feed_census_tests;
 #[cfg(test)]
 mod layer_tests;
 mod load_log;
 mod manifest;
+#[cfg(test)]
+mod raise_step_census_tests;
+#[cfg(test)]
+mod request_census_tests;
 /// The server alert's fetch and `LaunchURL`'s browser, for the stock glue screens.
 pub(crate) mod server_alert;
 #[cfg(test)]
@@ -38,29 +56,25 @@ mod reference_ui;
 /// What the host remembers per VM, so a seed or change-memo never outlives the VM it was for.
 mod session;
 
-/// The feed gate: a UI feed's input-side early-out, audited by `WOW_FEED_GATE_CHECK=1`.
-pub(crate) mod gate;
-
 pub(crate) use session::VmMemo;
 
 // Not test-only: the addon harness loads the whole shipped interface under each addon.
 pub(crate) use manifest::default_bindings;
 pub(crate) use manifest::load_default_ui;
-pub(crate) use manifest::load_ingame_ui;
 #[cfg(test)]
 pub(crate) use manifest::{load_stock_bindings, stock_bindings_file};
 
 /// Whether the pointer is over any UI (the egui dev overlay or a player-UI frame), combined by
-/// [`arbitrate_pointer_over_ui`]; gameplay reads it, so it is not the dev plugin's.
+/// the input pass's head ([`UiWalk::begin`]); gameplay reads it, so it is not the dev plugin's.
 #[derive(Resource, Default)]
 pub(crate) struct PointerOverUi(pub(crate) bool);
 
 /// A synthetic pointer owns the mouse this frame (the drag probe's gesture), so
-/// [`input::feed_ui_input`] skips its mouse half and never feeds the real cursor.
+/// the input pass's UI half ([`UiWalk`]) skips its mouse half and never feeds the real cursor.
 #[derive(Resource, Default)]
 pub(crate) struct SyntheticPointer(pub(crate) bool);
 
-/// A capture never reads the OS pointer: set for a whole `$WOW_CAPTURE`/`$WOW_CAPTURE_UI` run, so
+/// A capture never reads the OS pointer: set for a whole `$WOW_CAPTURE` run, so
 /// its pixels never depend on where the real cursor rests.
 #[derive(Resource, Default)]
 pub(crate) struct CapturePointerPinned(pub(crate) bool);
@@ -109,17 +123,14 @@ pub(crate) struct UiCostWanted(pub(crate) bool);
 #[derive(Resource, Default)]
 pub(crate) struct PlayerUiHover(pub(crate) Option<u32>);
 
-/// Who owns this frame's keys (the client's key-owner gate), written in [`UiInput`] and
-/// read after it: a focused EditBox takes every key, a shown keyboard-enabled frame only the key it
-/// ate. Neither releases a held key: only the window deactivate and the world-enter cascade clear
-/// the direction bits, so W keeps running while you type.
+/// Whether a focused EditBox owns the keys (the client's key-owner gate), written in [`UiPress`]
+/// as each key message is taken and read by its binding. It releases no held key: only the window
+/// deactivate and the world-enter cascade clear the direction bits, so W keeps running while you
+/// type. A keyboard frame eating one key is that message's own answer ([`UiWalk::take`]).
 #[derive(Resource, Default)]
 pub(crate) struct UiKeyboardCapture {
     /// A focused EditBox eats every key.
     pub(crate) typing: bool,
-    /// Keys a shown keyboard-enabled frame consumed this frame (the existence gate), per key so the
-    /// map eating `M` suppresses no other binding; raw codes, as read.
-    pub(crate) consumed: Vec<bevy::input::keyboard::KeyCode>,
     /// The arrows fall through: the focused box is in alt-arrow mode and ALT is up, so the
     /// reference declines them and the world frame runs their bindings.
     pub(crate) arrows_fall_through: bool,
@@ -128,11 +139,6 @@ pub(crate) struct UiKeyboardCapture {
 /// A left press claimed for a payload drop: it settles as a [`crate::target::WorldDropClick`].
 #[derive(Resource, Default)]
 pub(crate) struct PlayerUiClickConsumed(pub(crate) bool);
-
-/// Whether the cursor carries a payload, a `Send` mirror. A click on sky with one held never
-/// deselects: the reference gates its nothing-leg `SetSelection(0,0)` on no payload.
-#[derive(Resource, Default)]
-pub(crate) struct CursorPayloadHeld(pub(crate) bool);
 
 /// The host log's script-error tally: a distinct error is logged once, traceback and all, and its
 /// repeats are counted, a line at each power of ten. 3.3.5a's ScriptErrorsFrame keys on message
@@ -213,6 +219,36 @@ mod script_error_tally_tests {
     }
 }
 
+/// The window raster one tick's layout, the paint's quads and the model frames are all produced
+/// against: logical px, physical px and the scale factor between them, read once in
+/// [`extract::tick_script`] so a window change mid-frame cannot mix two rasters.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FrameRaster {
+    pub(crate) logical: Vec2,
+    pub(crate) physical: UVec2,
+    pub(crate) scale_factor: f32,
+}
+
+/// The raster a window has right now.
+pub(crate) fn frame_raster_of(window: &Window) -> FrameRaster {
+    FrameRaster {
+        logical: Vec2::new(window.width(), window.height()),
+        physical: UVec2::new(window.physical_width(), window.physical_height()),
+        scale_factor: window.scale_factor(),
+    }
+}
+
+/// The frame's raster: the tick's snapshot while the pass is live, else the window read now (a
+/// harness that runs only part of the pass).
+pub(crate) fn frame_raster(
+    pass: Option<&UiPassState>,
+    window: Option<&Window>,
+) -> Option<FrameRaster> {
+    pass.filter(|p| p.live)
+        .and_then(|p| p.raster)
+        .or_else(|| window.map(frame_raster_of))
+}
+
 /// What [`extract::tick_script`] hands [`extract::paint_script`]; with `live` false (no VM or
 /// window) the paint does nothing.
 #[derive(Resource, Default)]
@@ -221,6 +257,8 @@ pub(crate) struct UiPassState {
     /// The 768-virtual seam scale this frame was ticked under.
     pub(crate) seam: f32,
     pub(crate) dpi: f32,
+    /// The window raster this tick's layout and screen size were produced against.
+    pub(crate) raster: Option<FrameRaster>,
     /// The meter's first three phases, so one `[ui-cost]` row still describes one frame.
     pub(crate) us_tick: u128,
     pub(crate) us_resolve: u128,
@@ -232,50 +270,51 @@ pub(crate) struct UiPassState {
     pub(crate) epoch_tick: u64,
 }
 
-/// UI chrome under the pointer: [`PointerOverUi`] minus the nameplates, which take the mouse but
-/// not the wheel. The reference has no such bit: a wheel notch walks the strata and falls through
-/// any frame without `OnMouseWheel` to the world frame.
+/// UI chrome under the pointer, the wheel's gate. A nameplate takes no mouse (`0x98ffb9`), so
+/// this is [`PointerOverUi`]. The reference has no such bit: a wheel notch walks the strata and
+/// falls through any frame without `OnMouseWheel` to the world frame.
 #[derive(Resource, Default)]
 pub(crate) struct PointerOverUiPanel(pub(crate) bool);
 
-/// The player-UI feed phase, after [`WorldStage::Net`] and ungated (`UnitFeed` is the gated
-/// sub-phase): every push this frame's tick must see, as in the reference's frame, where packet
-/// dispatch precedes every script event signal and both precede `OnUpdate`. Every VM holder in
-/// `Update` is in this set or `.after(UiInput)`, as `game_plugins::schedule_tests` checks.
+/// The player-UI press pass, in the input pass ahead of the frame's packets (`0x480410` at
+/// `0x47f12d`): the pointer and key feed (hit-testing the rects the last tick resolved, the ones
+/// on screen), the binding dispatch and the script calls they make, so a press is sent and its GCD
+/// published in its own frame.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct UiPress;
+
+/// [`PointerOverUi`]'s arbiter, the input pass's head ([`UiWalk::begin`]), in [`UiPress`].
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PointerArbiter;
+
+/// The player-UI feed phase, in the poll after the packet stream and ungated (`UnitFeed` is the
+/// gated sub-phase): every push this frame's tick must see, as the packet handlers precede
+/// `OnUpdate`. Every VM holder in `Update` is in this set, in [`UiPress`] or [`UiDrain`], as
+/// `game_plugins::schedule_tests` checks.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct UiFeed;
 
-/// The player-UI paint pass, after the camera so world-anchored widgets use this frame's view.
+/// The VM's holders in the paint's render, each in its [`crate::game_loop::RenderStep`].
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct UiPaint;
 
-/// The player-UI input pass (tick, hit-test, handlers), before [`WorldStage::Input`] so its
-/// [`PlayerUiHover`] reaches `PointerOverUi` before `player::control` reads it.
+/// The VM's tick (`OnUpdate`, the layout, the cooldown widgets' update), the layer update
+/// (`0x495810` -> `0x495320`); what the press and the tick queued drains in [`UiDrain`].
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct UiInput;
 
-/// The frame's atomic (`Instant`, `GetTime`) pair, the one base for mapping a store `Instant` onto
-/// `GetTime`: `anchor`'s steps are the VM clock's deltas, so a mapped start is stable frame to
-/// frame. Neither leg restarts with the VM: the reference's `GetTime` is `GetTickCount`, and stock
-/// `Cooldown.lua:3` gates on `start > 0`, so a reset would hide every running cooldown's sweep.
-#[derive(Resource)]
-pub(crate) struct UiClock {
-    /// `Time<Real>::last_update()` at the tick that produced [`Self::ui_now`].
-    /// `bevy::platform::time::Instant`, not std's: that is what `Time<Real>` hands back, and on
-    /// wasm32 the two are different types (`web_time::Instant` there).
-    pub(crate) anchor: bevy::platform::time::Instant,
-    /// The VM clock after that tick, in seconds since this process started.
-    pub(crate) ui_now: f64,
-}
+/// The drains of what the press and the tick queued, after [`UiInput`] in the layer update and
+/// before the world update (`0x4fb080` -> `0x4fa5f0`), which reads what the calls asked.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct UiDrain;
 
-/// The pre-boot pair, replaced by [`lifecycle::seed_vm_clock`] at the first VM.
-impl Default for UiClock {
-    fn default() -> Self {
-        Self {
-            anchor: bevy::platform::time::Instant::now(),
-            ui_now: 0.0,
-        }
-    }
+/// The frame's `GetTime`, which does not restart with the VM: the reference's `GetTime` is
+/// `GetTickCount`, and stock `Cooldown.lua:3` gates on `start > 0`, so a reset would hide every
+/// running cooldown's sweep.
+#[derive(Resource, Default)]
+pub(crate) struct UiClock {
+    /// The VM clock after the frame's tick, in seconds since this process started.
+    pub(crate) ui_now: f64,
 }
 
 /// The FrameXML digest this process loads, which the corpus harness stamps on each report.
@@ -396,13 +435,11 @@ pub(crate) fn on_cvar(ev: On<crate::cvars::CvarChanged>, mut setting: ResMut<UiS
 
 /// `/console reloadUI`: the same deferred rebuild `ReloadUI()` and `/reload` queue.
 fn console_reload_ui(world: &mut World, _args: &str) -> Vec<String> {
-    match world.get_non_send_resource_mut::<UiScript>() {
-        Some(mut script) => {
-            script.queue_session_request(benilla_ui::script::SessionRequest::ReloadUi);
-            Vec::new()
-        }
-        None => vec!["reloadUI: no interface to reload".to_string()],
+    if world.get_non_send_resource::<UiScript>().is_none() {
+        return vec!["reloadUI: no interface to reload".to_string()];
     }
+    crate::ui_logout::run_request(world, benilla_ui::script::SessionRequest::ReloadUi);
+    Vec::new()
 }
 
 impl Plugin for UiScriptPlugin {
@@ -421,22 +458,20 @@ impl Plugin for UiScriptPlugin {
             // first, so a resize or a row write reaches this frame's seam.
             .add_systems(Startup, resolve_ui_scale.after(crate::cvars::CvarLoad))
             .add_systems(PreUpdate, resolve_ui_scale)
-            .init_resource::<glue_mgr::GlueMgr>()
+            .insert_resource(glue_mgr::GlueMgr::for_client())
             .init_resource::<UiFrameCost>()
             .init_resource::<crate::bindings::WheelNotches>()
             .init_resource::<UiCostWanted>()
             .init_resource::<PointerOverUi>()
             .init_resource::<SyntheticPointer>()
             .insert_resource(CapturePointerPinned(
-                std::env::var_os("WOW_CAPTURE").is_some()
-                    || std::env::var_os("WOW_CAPTURE_UI").is_some(),
+                std::env::var_os("WOW_CAPTURE").is_some(),
             ))
             .init_resource::<EguiPointerOver>()
             .init_resource::<InspectMode>()
             .init_resource::<PlayerUiHover>()
             .init_resource::<UiKeyboardCapture>()
             .init_resource::<PlayerUiClickConsumed>()
-            .init_resource::<CursorPayloadHeld>()
             .init_resource::<UiClock>()
             .init_resource::<AddOnIdentity>()
             // After `AssetSet::Open`: the VM's first load is the chain's `GlobalStrings.lua`.
@@ -444,6 +479,7 @@ impl Plugin for UiScriptPlugin {
                 Startup,
                 setup_script
                     .after(benilla_assets::AssetSet::Open)
+                    .after(crate::cvars::CvarLoad)
                     .after(resolve_ui_scale),
             )
             // The in-game UI loads on world entry, as the reference's does, once the loading cover
@@ -460,332 +496,116 @@ impl Plugin for UiScriptPlugin {
             // `init_` here and in `UiUnitPlugin`: either plugin may be built alone in a test.
             .init_resource::<LeavingWorldArmed>()
             .add_message::<WorldLeaveSweepMessage>()
-            .add_systems(Update, lifecycle::arm_leaving_world_on_self_create)
-            // A queued `ReloadUI()` runs in `PreUpdate`, a frame after its drain (the reference's
-            // deferral) and before every `Update` seed or feed.
-            .init_resource::<ReloadUiPending>()
-            // Both are exclusive edges on the VM and must not interleave.
             .add_systems(
-                PreUpdate,
-                (run_pending_reload, lifecycle::run_pending_entry_load).chain(),
+                Update,
+                // Our player's create, in the poll's packet.
+                lifecycle::arm_leaving_world_on_self_create
+                    .in_set(crate::game_loop::NetStep::Handlers),
             )
-            // The three UI phases in order: feeds after the net drain, the tick, then the paint.
+            // A queued `ReloadUI()` runs in the UI idle (`0x52b03e`): the frame's, when the call came
+            // ahead of it, else the next.
+            .init_resource::<ReloadUiPending>()
+            .init_resource::<ReloadEntry>()
+            // The glue idle (`0x4dab40`), after the frame's packets: the alert, the native
+            // login's news and the screen state's arm, each raise with the `World` lent; the
+            // status poll's screen move (`0x4dacd1`, `0x4dacf6`); then its world-entry leg, the login the last frame's load owes (`0x4db95a`), or the game
+            // init with the UI load (`0x4db8f5`), one per call. Exclusive edges on the VM.
+            // The world-entry load runs a slice a frame, so the loading screen repaints over it.
+            .init_resource::<lifecycle::EntryLoadSlice>()
+            .add_systems(
+                crate::game_loop::IdleWork(crate::game_loop::IdleHandler::Glue),
+                (
+                    glue_mgr::drive_glue_mgr,
+                    crate::login::to_select_on_auth,
+                    lifecycle::send_owed_login,
+                    lifecycle::run_pending_entry_load,
+                )
+                    .chain(),
+            )
+            // The feeds read what the poll's packets wrote; the drains follow the tick and end
+            // before the target update, in the layer update ahead of the world's (`0x495823`, `0x49582c`).
             .configure_sets(
                 Update,
                 (
                     UiFeed.after(WorldStage::Net),
-                    UiInput.before(WorldStage::Input),
-                    UiPaint,
-                )
-                    .chain(),
+                    UiDrain.after(UiInput).before(crate::target::TargetUpdate),
+                ),
             )
-            // In the feed phase, so an `OnUpdate` reads this frame's `GetFramerate()`.
-            .add_systems(Update, feed_framerate.in_set(UiFeed))
-            // The input pass hit-tests the rects the tick just resolved, and runs in-world only or
-            // on the stock glue screens.
-            .init_resource::<UiPassState>()
-            .init_resource::<PointerOverUiPanel>()
+            .init_resource::<live::UiEvents>()
+            // 12340 runs the layer update's Lua (`0x495823`) and stores the frame time at the head of
+            // the world's update its render reaches (`0x49582c` -> `0x4fb031` -> `0x4faadf` ->
+            // `0x7831bc`), so the frame's Lua reads the ring without it.
+            .init_resource::<FrameTimeRing>()
             .add_systems(
                 Update,
-                (extract::tick_script, input::feed_ui_input)
-                    .chain()
-                    .in_set(UiInput)
-                    // So a key a focused box consumed never also fires a binding.
-                    .before(crate::bindings::BindingSet),
+                record_frame_time.in_set(crate::game_loop::StreamStep::FrameTime),
             )
+            // The UI idle (`0x52af40`): the reload, then the watch timers and the frame's unique
+            // signals after every handler and feed (`0x52b229`, `0x52b247` -> `0x614760`); a signal
+            // queued before the interface is up waits for it.
+            .init_non_send_resource::<live::UniqueSignals>()
+            .net_handler(
+                benilla_protocol::SessionEventKind::Disconnected,
+                live::clear_unique_signals,
+            )
+            .add_systems(
+                crate::game_loop::IdleWork(crate::game_loop::IdleHandler::Ui),
+                (
+                    run_pending_reload.in_set(crate::game_loop::UiIdleStep::Reload),
+                    live::flush_unique_signals
+                        .run_if(ingame_ui_up)
+                        .in_set(crate::game_loop::UiIdleStep::Rest),
+                ),
+            )
+            // A `/reload`'s load after its first call, in the idle it holds.
+            .add_systems(
+                Update,
+                lifecycle::continue_reload_load
+                    .in_set(crate::game_loop::IdleStep::Held)
+                    .run_if(crate::game_loop::idle_held),
+            )
+            // The press hit-tests the rects the last tick resolved, the ones on screen, in-world
+            // or on the stock glue screens.
+            .init_resource::<UiPassState>()
+            .init_resource::<PointerOverUiPanel>()
+            .add_systems(Update, extract::tick_script.in_set(UiInput))
             // After the plate driver seats this frame's nameplates, and before the append lane
             // fills the widget slot this pass parks.
             .add_systems(
-                Update,
+                PostUpdate,
                 extract::paint_script
                     .in_set(UiPaint)
-                    .after(crate::vplates::VPlateSet)
-                    .before(crate::ui_pass::UiQuadAppend),
-            )
-            // After the hover is known and before gameplay reads `PointerOverUi`.
-            .add_systems(
-                Update,
-                arbitrate_pointer_over_ui
-                    .after(UiInput)
-                    .before(WorldStage::Input),
+                    .in_set(crate::game_loop::RenderStep::UiBatches)
+                    .after(crate::vplates::VPlateSet),
             );
-
-        // A UI capture's synthetic unit snapshots, after the real feed so they win.
-        app.add_systems(
-            Update,
-            demo_unit_feed
-                .in_set(UiFeed)
-                .after(UnitFeed)
-                .run_if(capture_ui_active),
-        );
     }
-}
-
-/// Whether a capture includes the player UI: world baselines stay UI-free unless
-/// [`crate::run_mode::capture_ui_opted_in`], which the UI load and window size also read.
-fn capture_ui_active(capture: Option<Res<crate::run_mode::CaptureMode>>) -> bool {
-    capture.is_some() && crate::run_mode::capture_ui_opted_in()
-}
-
-/// `PointerOverUi = egui dev overlay ∨ player-UI hover`; the dev half is optional.
-fn arbitrate_pointer_over_ui(
-    egui: Option<Res<EguiPointerOver>>,
-    hover: Res<PlayerUiHover>,
-    plate_hover: Res<crate::vplates::PlateHover>,
-    mut over: ResMut<PointerOverUi>,
-    mut panel: ResMut<PointerOverUiPanel>,
-) {
-    // No cinematic term: the hit test finds the full-screen, mouse-enabled `CinematicFrame`.
-    over.0 = egui.is_some_and(|e| e.0) || hover.0.is_some();
-    // Chrome excludes the plates; the plate hover is last frame's, as the plate driver runs later.
-    panel.0 = over.0 && plate_hover.0.is_none();
 }
 
 /// The session lifecycle: the VM's birth, identity, death and reload.
 mod lifecycle;
 pub(crate) use lifecycle::{
-    end_ui_session, fire_armed_player_login, ingame_ui_up, run_pending_reload, setup_script,
-    strings_vm, AddOnIdentity, LeaveWorldSweep, LeavingWorldArmed, PendingEntryUiLoad,
-    ReloadUiPending, WorldLeaveSweepMessage,
+    destroy_game_head, end_ui_session, fire_armed_player_login, ingame_ui_up, ingame_ui_up_in,
+    run_leave_world_sweep, run_pending_reload, setup_script, strings_vm, with_vm_out,
+    AddOnIdentity, LeavingWorldArmed, LoginOwed, PendingEntryUiLoad, ReloadEntry, ReloadUiPending,
+    UiLoadProgress, WorldLeaveSweepMessage,
 };
 // Test-only: other modules' tests consume these, and a plain re-export would warn unused.
-#[cfg(test)]
-pub(crate) use lifecycle::load_ingame_ui_on_world_entry;
 pub(crate) use lifecycle::shutdown_on_exit;
 #[cfg(test)]
 pub(crate) use lifecycle::{
-    finish_ui_load, install_boot_vm, is_emote_token_line, seat_from_roster, shutdown_ui_state,
+    finish_ui_load, initialize_game, install_boot_vm, is_emote_token_line, seat_from_roster,
+    shutdown_ui_state,
 };
+#[cfg(test)]
+pub(crate) use lifecycle::{load_ingame_ui_on_world_entry, run_pending_entry_load};
 
-/// `GetFramerate()`'s host half: FPS on `Time<Real>`, smoothed by a one-second pole; how the
-/// reference averages it is untraced.
-fn feed_framerate(
-    script: Option<NonSendMut<UiScript>>,
-    time: Res<Time<bevy::time::Real>>,
-    mut smoothed: Local<f64>,
-) {
-    let Some(mut script) = script else {
-        return;
-    };
-    let dt = time.delta_secs_f64();
-    if dt <= 0.0 {
-        return; // the first frame, or a paused one
-    }
-    let instant = 1.0 / dt;
-    // One-pole IIR with a 1 s time constant, frame-rate independent.
-    let alpha = (dt / 1.0).min(1.0);
-    *smoothed = if *smoothed <= 0.0 {
-        instant
-    } else {
-        *smoothed + alpha * (instant - *smoothed)
-    };
-    script.set_framerate(*smoothed);
-}
+/// The world update's frame-time ring (`0x7831a0`), which `GetFramerate` reads at the call.
+#[derive(Resource, Default)]
+pub(crate) struct FrameTimeRing(pub(crate) benilla_ui::script::FrameTimes);
 
-/// Synthetic player and target snapshots for a server-less UI capture, and its first events once.
-fn demo_unit_feed(script: Option<NonSendMut<UiScript>>, mut fired: Local<VmMemo<bool>>) {
-    /// The synthetic target's guid: a creature high part; only its distinctness matters.
-    const DEMO_TARGET_GUID: u64 = 0xF130_0000_0000_0001;
-
-    let Some(mut script) = script else {
-        return;
-    };
-    // Session-keyed: a fresh VM needs the one-shot events and bar seeds again.
-    let fired = fired.get(&script);
-    // Debug (`WOW_CAPTURE_REHOVER=1`): re-fire the world hover every frame, a flapping raycast.
-    if std::env::var("WOW_CAPTURE_REHOVER").as_deref() == Ok("1") {
-        script.world_tooltip_unit("mouseover");
-    }
-    script.set_unit(
-        "player",
-        Some(UnitState {
-            exists: true,
-            name: Some("Benilla".into()),
-            health: 72,
-            max_health: 100,
-            level: 12,
-            power_type: 0, // mana
-            power: 45,
-            max_power: 80,
-            dead: false,
-            reaction: 0, // own avatar: no reaction to itself
-            // Race/class so the ui-char capture's level line reads "Level 12 Night Elf Warrior".
-            race: Some("Night Elf".into()),
-            race_file: Some("NightElf".into()),
-            class: Some("Warrior".into()),
-            class_file: Some("WARRIOR".into()),
-            sex: 2,
-            is_player: true,
-            player_controlled: true,
-            ..Default::default()
-        }),
-    );
-    script.set_unit(
-        "target",
-        Some(UnitState {
-            exists: true,
-            name: Some("Young Wolf".into()),
-            health: 30,
-            max_health: 50,
-            level: 3,
-            // A powerless beast (maxPower 0): exercises the power-bar-hide path in the capture.
-            power_type: 0,
-            power: 0,
-            max_power: 0,
-            dead: false,
-            reaction: 4, // neutral: yellow (UnitReactionColor[4])
-            // A beast: no race/class tokens (UnitRace/UnitClass report the absent shape).
-            race: None,
-            race_file: None,
-            class: None,
-            class_file: None,
-            sex: 0,
-            // The tooltip's level line reads "Level 3 Beast".
-            creature_type_name: Some("Beast".into()),
-            // `GetComboPoints` reports only points banked on the current target's guid.
-            guid: DEMO_TARGET_GUID,
-            ..Default::default()
-        }),
-    );
-    // The combo dots need a rogue and banked points, seeded only for `ui-combopoints`.
-    if std::env::var("WOW_CAPTURE").as_deref() == Ok("ui-combopoints") {
-        script.set_player_req_state(benilla_ui::script::PlayerReqState {
-            level: 12,
-            class_id: 4, // rogue
-            ..Default::default()
-        });
-        script.set_combo_points(4, DEMO_TARGET_GUID);
-        script.fire_event(
-            "UNIT_COMBO_POINTS",
-            vec![benilla_ui::script::ScriptValue::Str("player".into())],
-        );
-    }
-    if !*fired {
-        // Battle-stance page slots (actions 73..); slot 80 is a consumable stack of 5, since stock
-        // `ActionButton_UpdateCount` shows only a consumable's count (`ActionButton.lua:287`).
-        script.set_bonus_bar_offset(1);
-        // A macro on button 4; a capture has no character for `ui_macro::load_macros` to read.
-        script.set_macros(benilla_ui::script::MacroState {
-            account: vec![benilla_ui::script::MacroView {
-                name: "spawn".into(),
-                texture: Some("Interface\\Icons\\Ability_Racial_Cannibalize".into()),
-                body: ".spawn 16032".into(),
-            }],
-            character: Vec::new(),
-        });
-        for (action, icon, kind, id, count) in [
-            (
-                73,
-                "Interface\\Icons\\Ability_SteelMelee",
-                0x00u8,
-                100u32,
-                0u32,
-            ),
-            (74, "Interface\\Icons\\Ability_Rogue_Ambush", 0x00, 101, 0),
-            (
-                75,
-                "Interface\\Icons\\Ability_Warrior_BattleShout",
-                0x00,
-                102,
-                0,
-            ),
-            (
-                76,
-                "Interface\\Icons\\Ability_Racial_Cannibalize",
-                0x40,
-                1,
-                0,
-            ),
-            (80, "Interface\\Icons\\INV_Misc_Food_16", 0x80, 117, 5),
-            (84, "Interface\\Icons\\Spell_Holy_SealOfMight", 0x00, 103, 0),
-            // BottomLeft is actions 61..72, BottomRight 49..60; an empty multibar well hides.
-            (
-                61,
-                "Interface\\Icons\\Spell_Nature_Regenerate",
-                0x00,
-                104,
-                0,
-            ),
-            (62, "Interface\\Icons\\Spell_Shadow_Curse", 0x00, 105, 0),
-            (
-                72,
-                "Interface\\Icons\\Spell_Frost_FrostBolt02",
-                0x00,
-                106,
-                0,
-            ),
-            (49, "Interface\\Icons\\Spell_Fire_FlameBolt", 0x00, 107, 0),
-            (60, "Interface\\Icons\\Spell_Holy_Heal", 0x00, 108, 0),
-        ] {
-            script.set_action(
-                action,
-                Some(ActionSlot {
-                    texture: Some(icon.into()),
-                    kind,
-                    action: id,
-                    count,
-                    // The seed's only item slot is the food stack, which is consumable.
-                    consumable: kind == 0x80,
-                    stackable: false,
-                    pet_spell: None,
-                }),
-            );
-            // Server-less a slot has no usable state; a live bar's resting state is usable.
-            script.set_action_state(
-                action,
-                Some(benilla_ui::script::ActionState {
-                    usable: true,
-                    ..Default::default()
-                }),
-            );
-        }
-        // The stance bar: battle active (bonus offset 1), defensive uncastable, berserker cooling.
-        script.set_shapeshift_forms(vec![
-            benilla_ui::script::ShapeshiftFormView {
-                spell_id: 2457,
-                texture: Some("Interface\\Icons\\Ability_Warrior_OffensiveStance".into()),
-                name: "Battle Stance".into(),
-                active: true,
-                castable: true,
-                cooldown: None,
-            },
-            benilla_ui::script::ShapeshiftFormView {
-                spell_id: 71,
-                texture: Some("Interface\\Icons\\Ability_Warrior_DefensiveStance".into()),
-                name: "Defensive Stance".into(),
-                active: false,
-                castable: false,
-                cooldown: None,
-            },
-            benilla_ui::script::ShapeshiftFormView {
-                spell_id: 2458,
-                texture: Some("Interface\\Icons\\Ability_Racial_Avatar".into()),
-                name: "Berserker Stance".into(),
-                active: false,
-                castable: true,
-                cooldown: Some((900, 1500, true)),
-            },
-        ]);
-        script.fire_event("UPDATE_SHAPESHIFT_FORMS", vec![]);
-        // 70% XP, set before `PLAYER_ENTERING_WORLD` so the bar's first update reads it.
-        script.set_player_xp(4200, 6000);
-        script.fire_event("PLAYER_ENTERING_WORLD", vec![]);
-        // The bottom multibars ship off and a capture has no toggle byte, so raise them as the
-        // Options rows do; `WOW_DEMO_BOTTOM_BARS=0` leaves them down for the stance shelf art,
-        // which `ShapeshiftBar_UpdatePosition` hides under the bottom-left bar.
-        if std::env::var("WOW_DEMO_BOTTOM_BARS").as_deref() != Ok("0") {
-            let _ = script.run(
-                "SHOW_MULTI_ACTIONBAR_1 = 1 SHOW_MULTI_ACTIONBAR_2 = 1 \
-                 if MultiActionBar_Update then MultiActionBar_Update() end",
-            );
-        }
-        script.fire_event("PLAYER_XP_UPDATE", vec![]);
-        for token in ["player", "target"] {
-            script.fire_event("UNIT_HEALTH", vec![ScriptValue::Str(token.into())]);
-        }
-        script.fire_event("PLAYER_TARGET_CHANGED", vec![]);
-        *fired = true;
-    }
+/// The world update's store of the frame's tick time into the ring (`0x7831ac`-`0x7831cf`).
+fn record_frame_time(time: Res<Time<bevy::time::Real>>, mut ring: ResMut<FrameTimeRing>) {
+    ring.0.push(time.delta_secs());
 }
 
 /// A test font engine: every character `.0` wide, 12 tall per line, greedily wrapped.
@@ -1035,13 +855,17 @@ mod instance_tests;
 mod static_popup_tests;
 
 #[cfg(test)]
-mod binder_tests;
-
+mod calendar_characterization_tests;
+#[cfg(test)]
+mod inspect_characterization_tests;
+#[cfg(test)]
+mod npc_characterization_tests;
+#[cfg(test)]
+mod social_characterization_tests;
 #[cfg(test)]
 mod summon_tests;
-
 #[cfg(test)]
-mod talent_wipe_tests;
+pub(crate) mod test_live;
 
 #[cfg(test)]
 mod death_tests;
@@ -1058,9 +882,49 @@ mod enchant_confirm_tests;
 #[cfg(test)]
 mod friends_tests;
 
+#[cfg(test)]
+mod chat_characterization_tests;
+#[cfg(test)]
+mod follow_characterization_tests;
+#[cfg(test)]
+mod frame_order_characterization_tests;
+#[cfg(test)]
+mod guild_characterization_tests;
 /// The four guild windows, over a Lua stand-in for the guild engine API.
 #[cfg(test)]
 mod guild_tests;
+#[cfg(test)]
+mod input_characterization_tests;
+#[cfg(test)]
+mod late_writer_characterization_tests;
+#[cfg(test)]
+mod lfg_characterization_tests;
+#[cfg(test)]
+mod line_cursor_death_characterization_tests;
+#[cfg(test)]
+mod media_characterization_tests;
+#[cfg(test)]
+mod model_booth_characterization_tests;
+#[cfg(test)]
+mod pet_aura_set_characterization_tests;
+#[cfg(test)]
+mod pet_doll_characterization_tests;
+#[cfg(test)]
+mod player_characterization_tests;
+#[cfg(test)]
+mod pvp_characterization_tests;
+#[cfg(test)]
+mod quest_characterization_tests;
+#[cfg(test)]
+mod session_characterization_tests;
+#[cfg(test)]
+mod trade_bank_socket_characterization_tests;
+#[cfg(test)]
+mod unit_characterization_tests;
+#[cfg(test)]
+mod vehicle_characterization_tests;
+#[cfg(test)]
+mod zone_map_characterization_tests;
 
 /// The GM help window and its ticket toast, over a pushed `GMTicketCategory.dbc` catalog.
 #[cfg(test)]
@@ -1200,20 +1064,23 @@ mod video_panel_tests;
 #[cfg(test)]
 mod bottom_hud_tests;
 
+/// A session's VM with corpus addons loaded through the client's own walk.
+#[cfg(test)]
+mod corpus_seat;
+
 #[cfg(test)]
 mod bagnon_render_tests;
 
-/// A hunter's Quiver addon publishes its global functions, end to end.
+/// TellMeWhen, DragonUI, Bartender4 and QuestHelper from the 3.3.5a corpus, driven as a player
+/// drives them.
 #[cfg(test)]
-mod quiver_tests;
+mod corpus_addon_tests;
 
 /// Teardown at the character screen and a genuine second load at the next login.
 #[cfg(test)]
 mod world_entry_tests;
 
 /// The guild tabard designer: the stock `TabardFrame.xml` off the chain.
-#[cfg(test)]
-mod tabard_tests;
 /// The stock world map: its POI pool, unit blips, player arrow and full-screen quads.
 #[cfg(test)]
 mod world_map_tests;
@@ -1234,76 +1101,16 @@ mod seam_scale_tests {
 
 #[cfg(test)]
 mod pointer_arbiter_tests {
-    use super::*;
+    use super::input::over_ui;
 
-    /// A world to run the arbiter in: its inputs and its two outputs, nothing else.
-    fn app() -> App {
-        let mut app = App::new();
-        app.init_resource::<PlayerUiHover>()
-            .init_resource::<crate::vplates::PlateHover>()
-            .init_resource::<PointerOverUi>()
-            .init_resource::<PointerOverUiPanel>()
-            .add_systems(Update, arbitrate_pointer_over_ui);
-        app
+    #[test]
+    fn a_hovered_panel_is_over_the_ui() {
+        assert!(over_ui(false, Some(7)));
     }
 
     #[test]
-    fn a_hovered_plate_is_ui_but_not_chrome() {
-        let mut app = app();
-        let plate = app.world_mut().spawn_empty().id();
-        app.world_mut().resource_mut::<PlayerUiHover>().0 = Some(7);
-        app.world_mut()
-            .resource_mut::<crate::vplates::PlateHover>()
-            .0 = Some(plate);
-        app.update();
-        assert!(
-            app.world().resource::<PointerOverUi>().0,
-            "the plate takes the pointer"
-        );
-        assert!(
-            !app.world().resource::<PointerOverUiPanel>().0,
-            "…and the WHEEL looks straight through it"
-        );
-    }
-
-    /// The camera reads the raw flag (the reference's mouse dispatch gives a mouse-down to exactly
-    /// one frame, the plate); the wheel reads chrome, walking past a frame that only takes the
-    /// mouse.
-    #[test]
-    fn the_camera_yields_to_a_plate_and_the_wheel_does_not() {
-        let mut app = app();
-        let plate = app.world_mut().spawn_empty().id();
-        app.world_mut().resource_mut::<PlayerUiHover>().0 = Some(7);
-        app.world_mut()
-            .resource_mut::<crate::vplates::PlateHover>()
-            .0 = Some(plate);
-        app.update();
-        // `latch_world_mouse` reads this one: the press is not the world's, so no look starts.
-        assert!(
-            app.world().resource::<PointerOverUi>().0,
-            "the camera must yield the press to the plate"
-        );
-        // …and `bindings`' wheel branch reads this one.
-        assert!(
-            !app.world().resource::<PointerOverUiPanel>().0,
-            "the wheel must still reach the world over a plate"
-        );
-    }
-
-    #[test]
-    fn a_hovered_panel_is_both() {
-        let mut app = app();
-        app.world_mut().resource_mut::<PlayerUiHover>().0 = Some(7);
-        app.update();
-        assert!(app.world().resource::<PointerOverUi>().0);
-        assert!(app.world().resource::<PointerOverUiPanel>().0);
-    }
-
-    #[test]
-    fn no_hover_is_neither() {
-        let mut app = app();
-        app.update();
-        assert!(!app.world().resource::<PointerOverUi>().0);
-        assert!(!app.world().resource::<PointerOverUiPanel>().0);
+    fn no_hover_and_no_overlay_is_not() {
+        assert!(!over_ui(false, None));
+        assert!(over_ui(true, None));
     }
 }

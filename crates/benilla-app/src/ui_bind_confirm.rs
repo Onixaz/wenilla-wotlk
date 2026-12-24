@@ -10,7 +10,7 @@
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
-use benilla_ui::script::{ScriptValue, UiScript};
+use benilla_ui::script::ScriptValue;
 
 use crate::items::{Enchants, Items};
 use crate::net::Objects;
@@ -63,6 +63,11 @@ impl PendingEquips {
         u32::try_from(idx).unwrap_or(u32::MAX)
     }
 
+    /// The record at `index`, left filed: the answer reads it at each step and zeroes it last (`0x6e02e2`).
+    pub(crate) fn get(&self, index: u32) -> Option<PendingEquip> {
+        *self.slots.get(index as usize)?
+    }
+
     /// Frees the element. An index nobody filed does nothing, as the reference bounds-checks the
     /// index.
     pub(crate) fn take(&mut self, index: u32) -> Option<PendingEquip> {
@@ -89,22 +94,38 @@ pub(crate) type PendingUse = crate::ui_items::ItemUse;
 /// The deferral's resources in one system parameter. [`Items`] is not in it: every caller already
 /// holds it, and a second `ResMut<Items>` in one system conflicts.
 #[derive(SystemParam)]
-pub(crate) struct BindGate<'w> {
+pub(crate) struct BindGate<'w, 's> {
     pub(crate) equips: ResMut<'w, PendingEquips>,
     pub(crate) on_use: ResMut<'w, PendingBindOnUse>,
     /// An enchant can soulbind its item, and the reference walks all seven enchant slots; without
     /// client data only the instance flag counts.
     pub(crate) enchants: Option<Res<'w, Enchants>>,
+    /// The can-use test's reads (`0x6dc3f0`), off the `World` the caller holds: the gate runs inside
+    /// a verb's applier, where the lent `World` is already borrowed and the VM's view cannot read it.
+    reqs: crate::ui_items::feed::UseReqs<'w, 's>,
+    /// The trade window, whose offered-item test (`0x5864d0`) refuses an auto-equip (`0x6dff3b`).
+    trade: Option<Res<'w, crate::ui_trade::TradeSession>>,
 }
 
-impl BindGate<'_> {
+impl BindGate<'_, '_> {
+    /// Whether `guid` sits in our trade offer (`0x5864d0`): no with no trade partner.
+    pub(crate) fn offered(&self, guid: u64) -> bool {
+        self.trade.as_deref().is_some_and(|t| t.offers(guid))
+    }
+
+    /// The client's item-usable predicate (`0x6dc3f0`) on item `entry`: an item the player cannot
+    /// use is never asked about. A record not yet cached and an unpushed player read usable.
+    pub(crate) fn usable(&self, entry: u32) -> bool {
+        use crate::ui_items::UseRefusal;
+        self.reqs.refusal(entry).is_none()
+    }
+
     /// Whether this equip must ask first: not already bound, `bonding == 2` and equippable.
     /// `item_guid` is the item that would bind (a swap's non-equip side, an auto-equip's clicked
     /// slot); an unknown item or uncached template fails open, as the reference's cache-hit
     /// conjunct does.
     pub(crate) fn equip_binds(
         &self,
-        script: &UiScript,
         objects: &Objects,
         items: &Items,
         commands: &crate::net::NetCommands,
@@ -122,7 +143,7 @@ impl BindGate<'_> {
         let Some(t) = items.template(entry, item_guid, commands) else {
             return false;
         };
-        t.bonding == BIND_WHEN_EQUIPPED && script.item_usable(entry)
+        t.bonding == BIND_WHEN_EQUIPPED && self.usable(entry)
     }
 
     /// The use arm's predicate: the reference's item use holds exactly three branches to the cast,
@@ -151,28 +172,65 @@ impl BindGate<'_> {
 
     /// Files a deferred equip and raises its dialog. The two equip arms differ only in the event
     /// (`UIParent.lua:324-339`, where each hides the other's dialog first).
-    pub(crate) fn defer_equip(&mut self, script: &mut UiScript, rec: PendingEquip) {
+    pub(crate) fn defer_equip(
+        &mut self,
+        sink: &mut dyn crate::ui_action::signals::SignalSink,
+        rec: PendingEquip,
+    ) {
         let index = self.equips.add(rec);
         let event = match rec {
             PendingEquip::Swap { .. } | PendingEquip::Slot { .. } => "EQUIP_BIND_CONFIRM",
             PendingEquip::AutoEquip { .. } => "AUTOEQUIP_BIND_CONFIRM",
         };
         debug!("ui_bind_confirm: {event} index {index} for {rec:?}");
-        // Queued, not fired: the triggering action has already queued its `CURSOR_UPDATE`, which
-        // hides both equip dialogs (`UIParent.lua:357-361`). Fired now, the question would come
-        // first and be cancelled on the next tick.
-        script.queue_event(event, vec![ScriptValue::Int(i64::from(index))]);
+        // Signalled where it is filed (`0x6dfb3d`, `0x6dfe31`).
+        sink.fire(event, vec![ScriptValue::Int(i64::from(index))]);
     }
 
     /// Files the deferred use and raises `USE_BIND`, with no argument: a second deferred use
     /// replaces the first.
-    pub(crate) fn defer_use(&mut self, script: &mut UiScript, pending: PendingUse) {
+    pub(crate) fn defer_use(
+        &mut self,
+        sink: &mut dyn crate::ui_action::signals::SignalSink,
+        pending: PendingUse,
+    ) {
         debug!(
             "ui_bind_confirm: USE_BIND_CONFIRM for wire {}/{}",
             pending.bag_index, pending.slot
         );
         self.on_use.0 = Some(pending);
-        // Queued like the equip arms, though `CURSOR_UPDATE` does not hide `USE_BIND`.
-        script.queue_event("USE_BIND_CONFIRM", vec![]);
+        // Signalled where it is filed (`0x709387`).
+        sink.fire("USE_BIND_CONFIRM", vec![]);
     }
+}
+
+/// A swap's bind question filed inside the verb that asked (`0x6dface`): its index, which the verb signals `EQUIP_BIND_CONFIRM` with (`0x6dfb3d`).
+pub(crate) fn file_swap(
+    In(mv): In<benilla_ui::script::ContainerMove>,
+    mut equips: ResMut<PendingEquips>,
+) -> u32 {
+    equips.add(PendingEquip::Swap {
+        src_bag: mv.src_bag,
+        src_slot: mv.src_slot,
+        dst_bag: mv.dst_bag,
+        dst_slot: mv.dst_slot,
+    })
+}
+
+/// `AutoEquipCursorItem`'s bind question filed inside the verb (`0x6dfdc8`): its index, which the verb signals `AUTOEQUIP_BIND_CONFIRM` with (`0x6dfe31`); `None` when the slot holds no item object.
+pub(crate) fn file_auto_equip(
+    In((bag, slot)): In<(i64, u32)>,
+    mut equips: ResMut<PendingEquips>,
+    objects: Objects,
+    self_q: Query<&crate::net::ObjectStore, With<crate::net::SelfPlayer>>,
+) -> Option<u32> {
+    let (bag_index, wire_slot) = crate::ui_items::wire_pos(bag, slot)?;
+    let slot0 = u8::try_from(slot.checked_sub(1)?).ok()?;
+    let store = self_q.iter().next()?;
+    let guid = crate::ui_items::slot_guid(&store.0, bag, slot0, &objects)?;
+    Some(equips.add(PendingEquip::AutoEquip {
+        bag_index,
+        slot: wire_slot,
+        guid,
+    }))
 }

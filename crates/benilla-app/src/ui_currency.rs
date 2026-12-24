@@ -1,37 +1,29 @@
-//! The currency feed: `CurrencyTypes.dbc` and `CurrencyCategory.dbc`, and the player's known
-//! currencies, token slots, point balances and currency item names into the VM. 12340 rebuilds the
-//! list and fires `CURRENCY_DISPLAY_UPDATE` at world entry, on a token slot change and when a
-//! currency item's record lands (the currency table's world entry, `0x5b0660`), and
-//! `KNOWN_CURRENCY_TYPES_UPDATE` on the known-currencies watch (`0x5b0640`).
+//! The currency tables, `CurrencyTypes.dbc` and `CurrencyCategory.dbc`, our currencies as the verbs read them at the call, and 12340's triggers: each rebuilds the display list, then fires `CURRENCY_DISPLAY_UPDATE` (`0x5b0660`) at world entry (`0x528299`), on a class 10 item's count (`0x707832`), on a watched slot (`0x5d991f`) and when a listed row's record lands (`0x5b01d7`, `0x5b0260`), or `KNOWN_CURRENCY_TYPES_UPDATE` (`0x5b0640`) on the known-currencies watch (`0x6e5401`).
 
-use std::collections::HashMap;
-
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
 use benilla_assets::{AssetSet, LockRecover, WorldAssets};
 use benilla_formats::CurrencyTables;
-use benilla_protocol::field::{FIELD_PLAYER_CURRENCY_TOKEN_SLOT_1, FIELD_PLAYER_KNOWN_CURRENCIES};
-use benilla_protocol::messages::CURRENCY_TOKEN_SLOTS;
+use benilla_protocol::messages::{ObjectFields, CURRENCY_TOKEN_SLOTS};
 use benilla_ui::script::{
     CurrencyCatalogView, CurrencyCategoryView, CurrencyHoldings, CurrencyTypeView, UiScript,
 };
 
 use crate::entities::ItemDisplays;
 use crate::items::Items;
-use crate::net::{FieldChanged, NetCommands, ObjectStore, Objects, SelfPlayer};
-use crate::ui_script::VmMemo;
-use crate::ui_unit::UnitFeed;
+use crate::net::NetCommands;
+use crate::ui_script::live::UiEvents;
 
-/// The currency tables, absent when the client data failed to load.
+/// The currency tables as the verbs read them, absent when the client data failed to load.
 #[derive(Resource)]
-pub(crate) struct Currencies(pub(crate) CurrencyTables);
+pub(crate) struct Currencies(pub(crate) CurrencyCatalogView);
 
 pub(crate) struct UiCurrencyPlugin;
 
 impl Plugin for UiCurrencyPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, load_currencies.after(AssetSet::Open))
-            .add_systems(Update, feed_currencies.in_set(UnitFeed));
+        app.add_systems(Startup, load_currencies.after(AssetSet::Open));
     }
 }
 
@@ -42,7 +34,7 @@ fn load_currencies(mut commands: Commands, assets: Option<Res<WorldAssets>>) {
         benilla_formats::load_currency_tables(&mut chain)
     };
     match loaded {
-        Ok(t) => commands.insert_resource(Currencies(t)),
+        Ok(t) => commands.insert_resource(Currencies(catalog_view(&t))),
         Err(e) => warn!("ui_currency: CurrencyTypes.dbc failed to load — no currencies: {e:#}"),
     }
 }
@@ -70,127 +62,167 @@ fn catalog_view(t: &CurrencyTables) -> CurrencyCatalogView {
     }
 }
 
-/// The player's side; asks for an uncached currency item's record on the way.
-fn holdings(
-    store: &ObjectStore,
-    objects: &Objects,
-    tables: &CurrencyTables,
-    items: &Items,
-    icons: Option<&ItemDisplays>,
-    commands: &NetCommands,
-) -> CurrencyHoldings {
-    let f = &store.0;
-    let tokens = (0..CURRENCY_TOKEN_SLOTS)
-        .filter_map(|i| f.player_currency_token_slot(i).filter(|&g| g != 0))
-        .filter_map(|g| objects.object(g))
-        .filter_map(|o| Some((o.object_entry()?, o.item_stack_count().unwrap_or(1))))
-        .collect();
-    let known = f.player_known_currencies();
-    // Only a known row is listed, and only its record is asked for (`0x5b0030`).
-    let currency_items: HashMap<u32, (Option<String>, Option<String>)> = tables
-        .types
-        .iter()
-        .filter(|t| (1..=64).contains(&t.bit_index) && known & (1 << (t.bit_index - 1)) != 0)
-        .map(|t| {
-            let rec = items.template(t.item_id, 0, commands);
-            let name = rec.map(|r| r.name.clone());
-            let icon = rec
-                .and_then(|r| icons.and_then(|i| i.catalog.get(r.display_info_id)))
-                .and_then(|d| d.icon.clone());
-            (t.item_id, (name, icon))
-        })
-        .collect();
-    CurrencyHoldings {
-        known,
-        tokens,
-        honor: f.player_honor_currency().unwrap_or(0),
-        arena: f.player_arena_currency().unwrap_or(0),
-        items: currency_items,
-    }
+/// What the currency verbs read live: the tables, the item cache and the bag icons, and the wire for a build's record asks.
+#[derive(SystemParam)]
+pub(crate) struct CurrencyLive<'w> {
+    tables: Option<Res<'w, Currencies>>,
+    items: Option<Res<'w, Items>>,
+    icons: Option<Res<'w, ItemDisplays>>,
+    commands: Option<Res<'w, NetCommands>>,
 }
 
-/// Whether a field edge is the known-currencies u64 or a token slot.
-fn edge_kind(index: u16) -> (bool, bool) {
-    let known = (FIELD_PLAYER_KNOWN_CURRENCIES..FIELD_PLAYER_KNOWN_CURRENCIES + 2).contains(&index);
-    let token = (FIELD_PLAYER_CURRENCY_TOKEN_SLOT_1
-        ..FIELD_PLAYER_CURRENCY_TOKEN_SLOT_1 + 2 * u16::from(CURRENCY_TOKEN_SLOTS))
-        .contains(&index);
-    (known, token)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn feed_currencies(
-    script: Option<NonSendMut<UiScript>>,
-    tables: Option<Res<Currencies>>,
-    items: Res<Items>,
-    icons: Option<Res<ItemDisplays>>,
-    commands: Res<NetCommands>,
-    objects: Objects,
-    self_q: Query<(Entity, &ObjectStore), With<SelfPlayer>>,
-    changed_self: Query<(), (With<SelfPlayer>, Changed<ObjectStore>)>,
-    mut edges: MessageReader<FieldChanged>,
-    mut entered: MessageReader<crate::net::WorldEnterCascadeMessage>,
-    mut memory: Local<VmMemo<u64>>,
-) {
-    let entered = entered.read().count() > 0;
-    let (Some(mut script), Some(tables)) = (script, tables) else {
-        edges.clear();
-        return;
-    };
-    let (epoch, vm_reset) = memory.get_reset(&script);
-    if vm_reset || tables.is_changed() {
-        script.set_currency_catalog(catalog_view(&tables.0));
+impl CurrencyLive<'_> {
+    /// The tables, `None` before they load.
+    pub(crate) fn catalog(&self) -> Option<&CurrencyCatalogView> {
+        self.tables.as_deref().map(|t| &t.0)
     }
-    let Some((me, store)) = self_q.iter().next() else {
-        edges.clear();
-        script.set_currency_holdings(None);
-        return;
-    };
-    let (mut known_moved, mut tokens_moved, mut any_edge) = (false, false, false);
-    for edge in edges.read() {
-        // A token's stack count rides its own item object.
-        any_edge = true;
-        if edge.entity == me {
-            let (k, t) = edge_kind(edge.index);
-            known_moved |= k;
-            tokens_moved |= t;
+
+    /// Our currencies at the call, read off our fields, the token slots' items and the item cache; `object` finds a held object's fields by guid.
+    pub(crate) fn holdings<'a>(
+        &self,
+        me: &ObjectFields,
+        object: impl Fn(u64) -> Option<&'a ObjectFields>,
+    ) -> CurrencyHoldings {
+        let tokens = (0..CURRENCY_TOKEN_SLOTS)
+            .filter_map(|i| me.player_currency_token_slot(i).filter(|&g| g != 0))
+            .filter_map(object)
+            .filter_map(|o| Some((o.object_entry()?, o.item_stack_count().unwrap_or(1))))
+            .collect();
+        let known = me.player_known_currencies();
+        let items = self
+            .catalog()
+            .map(|c| {
+                c.types
+                    .iter()
+                    .filter(|t| {
+                        (1..=64).contains(&t.bit_index) && known & (1 << (t.bit_index - 1)) != 0
+                    })
+                    .map(|t| {
+                        let rec = self
+                            .items
+                            .as_deref()
+                            .and_then(|i| i.template_cached(t.item_id));
+                        let name = rec.map(|r| r.name.clone());
+                        let icon = rec.and_then(|r| {
+                            crate::ui_items::item_icon(self.icons.as_deref(), r.display_info_id)
+                        });
+                        (t.item_id, (name, icon))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        CurrencyHoldings {
+            known,
+            tokens,
+            honor: me.player_honor_currency().unwrap_or(0),
+            arena: me.player_arena_currency().unwrap_or(0),
+            items,
         }
     }
-    // A landed currency record repaints the list, as the cache callback does (`0x5b01d7`).
-    let template_epoch = items.template_epoch();
-    let records_landed = std::mem::replace(epoch, template_epoch) != template_epoch;
-    if vm_reset || entered || records_landed || any_edge || !changed_self.is_empty() {
-        script.set_currency_holdings(Some(holdings(
-            store,
-            &objects,
-            &tables.0,
-            &items,
-            icons.as_deref(),
-            &commands,
-        )));
+
+    /// Ask for an uncached record, once per entry as the cache does.
+    pub(crate) fn ask(&self, id: u32) {
+        if let (Some(items), Some(commands)) = (self.items.as_deref(), self.commands.as_deref()) {
+            items.template(id, 0, commands);
+        }
     }
-    if known_moved {
-        script.fire_event("KNOWN_CURRENCY_TYPES_UPDATE", vec![]);
-    }
-    if entered || tokens_moved || records_landed {
+}
+
+/// The item class the currency list holds.
+const CURRENCY_CLASS: u32 = 10;
+
+/// The rebuild, then `CURRENCY_DISPLAY_UPDATE` (`0x5b0660`), in turn with the handler's events.
+pub(crate) fn display_update(ui: &mut UiEvents) {
+    ui.write(|script: &mut UiScript| {
+        script.rebuild_currency_list();
         script.fire_event("CURRENCY_DISPLAY_UPDATE", vec![]);
+    });
+}
+
+/// The UI's world entry (`0x528299`): the rebuild and `CURRENCY_DISPLAY_UPDATE`, past the stable's (`0x528244`).
+pub(crate) fn enter_world(world: &mut World) {
+    if let Some(mut ui) = world.get_resource_mut::<UiEvents>() {
+        display_update(&mut ui);
     }
+}
+
+/// The known-currencies watch (`0x6e5401`): the rebuild, then `KNOWN_CURRENCY_TYPES_UPDATE` (`0x5b0640`).
+pub(crate) fn known_update(ui: &mut UiEvents) {
+    ui.write(|script: &mut UiScript| {
+        script.rebuild_currency_list();
+        script.fire_event("KNOWN_CURRENCY_TYPES_UPDATE", vec![]);
+    });
+}
+
+/// Whether a player slot's change reaches the currency list: the backpack, keyring and token slots carry its handler (`0x5d9c5b`, `0x5d9cb9`, `0x5d9ce8`).
+pub(crate) fn watched_slot(slot: u8) -> bool {
+    matches!(slot, 23..=38 | 86..=149)
+}
+
+/// The slot handler's currency leg (`0x5d98ee`-`0x5d991f`): the old or the new item is class 10 by its object's class (`0x5d98f2`, `0x5d9905`), or the slot is a token slot (`0x5d9915`).
+pub(crate) fn slot_fires(
+    slot: u8,
+    old: u64,
+    new: u64,
+    class_of: impl Fn(u64) -> Option<u32>,
+) -> bool {
+    let class_10 = |guid: u64| guid != 0 && class_of(guid) == Some(CURRENCY_CLASS);
+    class_10(old) || class_10(new) || (118..=149).contains(&slot)
+}
+
+/// An item's stack count moved (`0x707720`): our own item whose cached record is class 10 fires (`0x70782c` -> `0x707832`); an uncached record is read without an ask.
+pub(crate) fn item_count_fires(
+    owner: Option<u64>,
+    me: Option<u64>,
+    record_class: Option<u32>,
+) -> bool {
+    owner.is_some() && owner == me && record_class == Some(CURRENCY_CLASS)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const BADGE: u64 = 0x100;
+    const CLOTH: u64 = 0x101;
+
+    fn class(guid: u64) -> Option<u32> {
+        match guid {
+            BADGE => Some(10),
+            CLOTH => Some(7),
+            _ => None,
+        }
+    }
+
+    /// A class 10 item into or out of a backpack or keyring slot fires; a non-token there does not; any change in a token slot fires whatever the item.
     #[test]
-    fn the_watched_edges_are_the_known_word_pair_and_the_token_slots() {
-        assert_eq!(edge_kind(FIELD_PLAYER_KNOWN_CURRENCIES + 1), (true, false));
-        assert_eq!(
-            edge_kind(FIELD_PLAYER_CURRENCY_TOKEN_SLOT_1 + 63),
-            (false, true)
+    fn the_slot_leg_fires_on_a_token_either_way_or_a_token_slot() {
+        assert!(slot_fires(23, 0, BADGE, class));
+        assert!(slot_fires(23, BADGE, 0, class), "the old item counts");
+        assert!(slot_fires(100, 0, BADGE, class), "the keyring is watched");
+        assert!(!slot_fires(23, 0, CLOTH, class));
+        assert!(
+            slot_fires(149, 0, CLOTH, class),
+            "a token slot fires for any item"
         );
-        assert_eq!(
-            edge_kind(FIELD_PLAYER_CURRENCY_TOKEN_SLOT_1 + 64),
-            (false, false)
+        assert!(slot_fires(118, CLOTH, 0, class));
+        assert!(
+            !slot_fires(23, 0, 0x999, class),
+            "an unheld object has no class"
         );
+        assert!(watched_slot(23) && watched_slot(149) && !watched_slot(39) && !watched_slot(22));
+    }
+
+    /// Our class 10 item's count fires; a non-token's, someone else's or an uncached record's not.
+    #[test]
+    fn a_token_count_change_fires_and_a_non_token_one_does_not() {
+        assert!(item_count_fires(Some(1), Some(1), Some(10)));
+        assert!(!item_count_fires(Some(1), Some(1), Some(7)));
+        assert!(!item_count_fires(Some(2), Some(1), Some(10)));
+        assert!(
+            !item_count_fires(Some(1), Some(1), None),
+            "read without an ask"
+        );
+        assert!(!item_count_fires(None, None, Some(10)));
     }
 }

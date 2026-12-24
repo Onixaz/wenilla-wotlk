@@ -5,7 +5,7 @@
 
 use std::io;
 
-use crate::messages::{MonsterMoveFacing, ServerPacket, SplineArc, SplineCycle};
+use crate::messages::{MonsterMoveFacing, ServerPacket, SplineAnimation, SplineArc, SplineCycle};
 use crate::wire::{
     capacity_hint, packed_to_vector3d, read_f32_le, read_i32_le, read_packed_guid, read_u32_le,
     read_u64_le, read_u8, Vector3d,
@@ -48,6 +48,7 @@ fn read_monster_move_spline(r: &mut &[u8], catmull_rom: bool) -> io::Result<Vec<
 
 /// 3.3.5a's `MoveSplineFlag` bits (AzerothCore `MoveSplineFlag.h`).
 mod wotlk_spline {
+    pub const FALLING: u32 = 0x200;
     pub const PARABOLIC: u32 = 0x800;
     pub const WALKMODE: u32 = 0x1000;
     pub const FLYING: u32 = 0x2000;
@@ -101,14 +102,22 @@ pub(super) fn read_monster_move_wotlk(
             run_mode: true,
             arc: None,
             facing_fixed: false,
+            falling: false,
+            animation: None,
             cycle: None,
+            spline_flags: 0,
+            waypoints: Vec::new(),
         });
     }
     let spline_flags = read_u32_le(r)?;
-    if spline_flags & wotlk_spline::ANIMATION != 0 {
-        let _animation_id = read_u8(r)?;
-        let _effect_start_time = read_u32_le(r)?;
-    }
+    let animation = if spline_flags & wotlk_spline::ANIMATION != 0 {
+        Some(SplineAnimation {
+            tier: read_u8(r)?,
+            effect_start_ms: read_u32_le(r)?,
+        })
+    } else {
+        None
+    };
     let duration_ms = read_u32_le(r)?;
     let arc = if spline_flags & wotlk_spline::PARABOLIC != 0 {
         Some(SplineArc {
@@ -120,8 +129,10 @@ pub(super) fn read_monster_move_wotlk(
     };
     let smooth = spline_flags & (wotlk_spline::FLYING | wotlk_spline::CATMULLROM) != 0;
     let cyclic = spline_flags & wotlk_spline::CYCLIC != 0;
+    let mut waypoints = Vec::new();
     let tail = if smooth {
         let mut points = read_monster_move_spline(r, true)?;
+        waypoints.clone_from(&points);
         if cyclic {
             // A ground path's fake point is a trailing zero (`WriteCatmullRomCyclicPath`).
             if spline_flags & wotlk_spline::FLYING == 0 {
@@ -138,7 +149,9 @@ pub(super) fn read_monster_move_wotlk(
         }
         points
     } else {
-        read_linear_path_wotlk(r, start)?
+        let points = read_linear_path_wotlk(r, start)?;
+        waypoints.clone_from(&points);
+        points
     };
     let cycle = cyclic.then(|| SplineCycle {
         enter: spline_flags & wotlk_spline::ENTER_CYCLE != 0,
@@ -163,7 +176,11 @@ pub(super) fn read_monster_move_wotlk(
         run_mode: spline_flags & wotlk_spline::WALKMODE == 0,
         arc,
         facing_fixed: spline_flags & wotlk_spline::ORIENTATION_FIXED != 0,
+        falling: spline_flags & wotlk_spline::FALLING != 0,
+        animation,
         cycle,
+        spline_flags,
+        waypoints,
     })
 }
 
@@ -296,6 +313,7 @@ mod tests {
             run_mode,
             arc,
             facing_fixed,
+            animation,
             ..
         } = parse_wotlk(opcode::SMSG_MONSTER_MOVE_TRANSPORT, &b)
         else {
@@ -311,6 +329,13 @@ mod tests {
             Some(SplineArc {
                 vertical_acceleration: 19.29,
                 effect_start_ms: 0
+            })
+        );
+        assert_eq!(
+            animation,
+            Some(SplineAnimation {
+                tier: 3,
+                effect_start_ms: 100
             })
         );
     }
@@ -349,6 +374,31 @@ mod tests {
         );
     }
 
+    /// A corpse's drop to the floor (`MotionMaster::MoveFall`): one point straight down with
+    /// `Falling`, which reads no arc block.
+    #[test]
+    fn a_3_3_5a_fall_reads_its_falling_bit() {
+        let mut b = head_wotlk(0x55, None, [1.0, 2.0, 10.0], 0);
+        b.extend_from_slice(&0x200u32.to_le_bytes());
+        b.extend_from_slice(&570u32.to_le_bytes()); // duration
+        b.extend_from_slice(&1u32.to_le_bytes());
+        for f in [1.0f32, 2.0, 8.5] {
+            b.extend_from_slice(&f.to_le_bytes());
+        }
+        let ServerPacket::MonsterMove {
+            path,
+            flying,
+            arc,
+            falling,
+            ..
+        } = parse_wotlk(opcode::SMSG_MONSTER_MOVE, &b)
+        else {
+            panic!("expected MonsterMove")
+        };
+        assert!(falling && !flying && arc.is_none());
+        assert_eq!((path[1].x, path[1].y, path[1].z), (1.0, 2.0, 8.5));
+    }
+
     #[test]
     fn a_3_3_5a_cyclic_flying_path_drops_its_fake_lead_point_and_runs_through_its_first() {
         let mut b = head_wotlk(0x55, None, [0.0, 0.0, 10.0], 0);
@@ -379,6 +429,32 @@ mod tests {
                 enter: true,
                 tail: Some([10.0, 10.0, 10.0])
             })
+        );
+    }
+
+    #[test]
+    fn a_3_3_5a_monster_move_keeps_its_flags_and_points_as_sent() {
+        let mut b = head_wotlk(0x55, None, [0.0, 0.0, 10.0], 0);
+        b.extend_from_slice(&(0x2000u32 | 0x8_0000).to_le_bytes());
+        b.extend_from_slice(&5_000u32.to_le_bytes());
+        b.extend_from_slice(&3u32.to_le_bytes());
+        for f in [0.0f32, 0.0, 10.0, 10.0, 0.0, 10.0, 10.0, 10.0, 10.0] {
+            b.extend_from_slice(&f.to_le_bytes());
+        }
+        let ServerPacket::MonsterMove {
+            spline_flags,
+            waypoints,
+            ..
+        } = parse_wotlk(opcode::SMSG_MONSTER_MOVE, &b)
+        else {
+            panic!("expected MonsterMove")
+        };
+        assert_eq!(spline_flags, 0x2000 | 0x8_0000);
+        let w: Vec<[f32; 3]> = waypoints.iter().map(|v| [v.x, v.y, v.z]).collect();
+        assert_eq!(
+            w,
+            [[0.0, 0.0, 10.0], [10.0, 0.0, 10.0], [10.0, 10.0, 10.0]],
+            "the lead point a cyclic path repeats is kept"
         );
     }
 

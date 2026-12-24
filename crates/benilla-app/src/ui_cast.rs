@@ -1,8 +1,9 @@
-//! The unit-cast feed: every unit's cast and channel edges, off its packets, become the
-//! `UNIT_SPELLCAST_*` events 3.3.5a's `CastingBarFrame.lua:6-15` registers for, fanned out over the
-//! tokens naming the caster (`0x60bf60`: unit, name, rank, castCount), and the cast state
-//! `UnitCastingInfo` and `UnitChannelInfo` read. The VM's casting flag is pushed each frame. The
-//! own-cast lifecycle it reads is `crate::spell`'s.
+//! Every unit's cast and channel edges, off its packets, the cast send and the local cancel: each
+//! applies to the caster's cast state in the turn of the handler or press that made it and fires
+//! the `UNIT_SPELLCAST_*` events 3.3.5a's `CastingBarFrame.lua:6-15` registers for, fanned out over
+//! the tokens naming the caster (`0x60bf60`: unit, name, rank, castCount). `UnitCastingInfo` and
+//! `UnitChannelInfo` read the state through the live view when called. The own-cast lifecycle it
+//! reads is `crate::spell`'s.
 //!
 //! A cast's end runs one path in the reference (`0x7fecc0`): `SUCCEEDED` for a launch (result
 //! `0xbb`), else `FAILED_QUIET`, `INTERRUPTED` or `FAILED` by reason, then `STOP` when it was the
@@ -10,20 +11,14 @@
 
 use std::collections::HashMap;
 
-// Bevy's `Instant`, not std's: std's panics on wasm32, and every `Instant` this store trades
-// meets `crate::ui_script::UiClock::anchor`.
-use bevy::platform::time::Instant;
-
 use benilla_formats::SpellDisplay;
 use bevy::prelude::*;
 
 use benilla_ui::script::{ScriptValue, UiScript, UnitCast};
 
-use crate::creature_anim::Casting;
 use crate::net::{GuidIndex, NetCommands, ObjectStore, SelfGuid};
-use crate::spell::{inflight, PendingCast, QueuedMeleeSpell};
 use crate::ui_action::Spells;
-use crate::ui_unit::UnitFeed;
+use crate::ui_script::live::UiEvents;
 
 /// One edge of a unit's cast, queued by the spell's packet handlers, the cast send and the
 /// local cancel.
@@ -37,6 +32,8 @@ pub(crate) enum CastBarEdge {
         spell_id: u32,
         cast_count: u8,
         cast_time_ms: u32,
+        /// The cast's target guid (`+0xa70`), read by `UnitCastingInfo` for lock-cast text (`0x611df0`).
+        target: Option<u64>,
         /// The `CAST_FLAG_IMMUNITY` pair, `(school, mechanic)`, kept on the caster until the next.
         immunities: Option<(u32, u32)>,
         /// `castFlags & 1`: the immunities are kept, nothing else runs (`0x80694e`).
@@ -57,9 +54,17 @@ pub(crate) enum CastBarEdge {
         cast_count: u8,
         reason: u8,
     },
-    /// Our own move or Esc cancel (`0x806200`, reason `0x28`): the running cast ends interrupted.
-    Cancelled { caster: u64 },
-    /// `SMSG_SPELL_DELAYED`: pushback moves the running cast's end out by `delay_ms`.
+    /// Our cancel (`0x806200`) by its reason (`0x7fedd0`): quiet for Esc's `0x1b` (`0x809aa8`), interrupted for a move's `0x28` (`0x8066ce`).
+    Cancelled { caster: u64, reason: u8 },
+    /// The targeting cursor's cast cancelled (`0x809a60` -> `0x806200`, reason `0x1b`), its caster `None` for the active player: the end and the finish when the caster resolves (`0x806345`), then the repeat stop (`0x806375`).
+    CursorStop {
+        caster: Option<u64>,
+        /// The stopped record, which the VM's reads and verbs still find at the end's signal (`0x7fee2c`).
+        record: crate::spell::targeting::CursorRecord,
+        /// `false` for a stop of the record whose end is signalling, whose nested end is not signalled again (docs/DEVIATIONS.md).
+        signal: bool,
+    },
+    /// `SMSG_SPELL_DELAYED`: pushback moves the running cast's start and end out by `delay_ms`.
     Delayed { caster: u64, delay_ms: u32 },
     /// `MSG_CHANNEL_START`.
     ChannelStart {
@@ -73,28 +78,366 @@ pub(crate) enum CastBarEdge {
     /// after `total_ms` in all.
     Resume {
         caster: u64,
+        /// The packet's target guid, which `0x72ac50` stores at `+0xa70` as the start does.
+        target: Option<u64>,
         spell_id: u32,
         remaining_ms: u32,
         total_ms: u32,
     },
+    /// The send's GCD start armed (`0x805d70`), after its `SENT`: the spellbook's cooldown
+    /// signals, then the usable update for an on-hold spell (`0x805ec3`, `0x805ed1`).
+    CooldownStart { on_hold: bool },
+    /// Our cast's start visuals or its finish ran the selection update (`0x53b480`).
+    Selection,
+    /// A plain signal a write inside the press raised, such as the auto-repeat spell's.
+    Signal(&'static str),
+    /// A signal with its arguments, raised inside the press.
+    Event(&'static str, Vec<benilla_ui::script::ScriptValue>),
+    /// A held item unlocked inside the press (`0x513770`).
+    ItemUnlocked(u64),
+    /// A looted game object set ready inside the press (`0x70f7d0` at `0x58971c`).
+    GameObjectReady(u64),
+    /// A cancelled cast's item, which the trade's enchanting item is released against, ahead of the cancel's send and end (`0x806258`).
+    CastItemCancelled(u64),
+    /// A refusal's line, shown where it is raised (`0x808200`).
+    Refused(crate::ui_action::CastFail),
+    /// A line the press raised through the message display (`0x5216f0`), such as an attack
+    /// refusal.
+    Line(crate::ui_action::UiError),
+    /// The cast send's rest after its `SENT` (`0x80b573`, `0x80b583`), run at its step.
+    SendTail(crate::spell::SendTail),
+    /// The cast attempt's rungs below the targeting cursor's stop, run after the stop's selection update (`0x80d3ce`, `0x8054f0`).
+    LadderRest(crate::spell::LadderRest),
+    /// The cast attempt's attack pick (`0x80d661`), its rest queued behind its setter's signals.
+    AttackPick(crate::spell::LadderRest),
+    /// The pending send from its form drop on: the drop's aura cancels, the packet and what follows it, after the drop's listeners (`0x80324d`, `0x803458`, `0x80b4ee`).
+    SendCommit(crate::spell::SendCommit),
+    /// The attempt's pending bail: the refusal kit, with `Sound_EnableErrorSpeech` on (`0x80d385`-`0x80d3c1`).
+    PendingBail,
+    /// Our aura cancel's early form drop for this spell (`0x80324d` -> `0x721cf0`).
+    FormCancel(u32),
+    /// Our aura cancel whole: its form drop, then `CMSG_CANCEL_AURA` after the drop's listeners (`0x80324d`, `0x803458`).
+    AuraCancel(u32),
+    /// The item use's rest after its form leave (`0x709338` -> `0x726ce0`): the bind deferral and the cast (`0x70933d`), after the drop's listeners.
+    ItemUseRest(crate::ui_items::ItemUseRest),
+    /// A profession opener's open of the crafting list (`0x80d0ab` -> `0x5de120`), at the press's step.
+    TradeSkillOpen(u32),
+    /// A cancel's repeat stop, its caller passing it on (`0x806375` -> `0x5d9ff0`): a waiting craft repeat cleared with `UPDATE_TRADESKILL_RECAST`.
+    RecastStop,
+    /// The targeting cursor's arm re-walks the mouse focus on the next layer update (`0x80d8e5`).
+    TargetingRepick,
 }
 
-/// The queue of [`CastBarEdge`]s, drained by [`feed_cast_bar`].
-#[derive(Resource, Default)]
-pub(crate) struct CastBarFeed(pub(crate) Vec<CastBarEdge>);
+impl CastBarEdge {
+    /// A press's rest that runs as a step of its own after the listeners before it.
+    #[cfg(test)]
+    pub(crate) fn is_step(&self) -> bool {
+        matches!(
+            self,
+            Self::SendTail(_)
+                | Self::LadderRest(_)
+                | Self::AttackPick(_)
+                | Self::SendCommit(_)
+                | Self::ItemUseRest(_)
+        )
+    }
+}
 
-/// Queue `UNIT_SPELLCAST_SENT` from a cast send, which holds no feed borrow: the reference fires it
-/// beside `CMSG_CAST_SPELL` (`0x80b556`).
-pub(crate) fn queue_sent(ecs: &mut Commands, spell_id: u32, target: Option<u64>) {
-    ecs.queue(move |world: &mut World| {
-        if let Some(mut feed) = world.get_resource_mut::<CastBarFeed>() {
-            feed.0.push(CastBarEdge::Sent { spell_id, target });
+/// The kit the pending bail plays (`0x80d3b2`).
+const PENDING_BAIL_KIT: &str = "igPlayerInviteDecline";
+
+/// A press's signal joins its edges, in order with the send's and the cancel's.
+impl crate::ui_action::signals::SignalSink for PressSignals<'_> {
+    fn signal(&mut self, event: &'static str) {
+        if let Some(edges) = self.edges.as_mut() {
+            edges.0.push(CastBarEdge::Signal(event));
         }
-    });
+    }
+
+    fn fire(&mut self, event: &'static str, args: Vec<benilla_ui::script::ScriptValue>) {
+        if let Some(edges) = self.edges.as_mut() {
+            edges.0.push(CastBarEdge::Event(event, args));
+        }
+    }
+
+    fn unlock_item(&mut self, guid: u64) {
+        if let Some(edges) = self.edges.as_mut() {
+            edges.0.push(CastBarEdge::ItemUnlocked(guid));
+        }
+    }
+
+    fn ready_game_object(&mut self, guid: u64) {
+        if let Some(edges) = self.edges.as_mut() {
+            edges.0.push(CastBarEdge::GameObjectReady(guid));
+        }
+    }
+
+    fn line(&mut self, line: crate::ui_action::UiError) {
+        if let Some(edges) = self.edges.as_mut() {
+            edges.0.push(CastBarEdge::Line(line));
+        }
+    }
 }
 
-/// Each unit's running cast and channel as the feed tracks them: `(spell, castCount)` and the
-/// window on the `GetTime` clock in ms.
+/// A press's refusal joins its edges, in order with its signals.
+impl crate::ui_action::CastRefusals for PressSignals<'_> {
+    fn refuse(&mut self, fail: crate::ui_action::CastFail) {
+        if let Some(edges) = self.edges.as_mut() {
+            edges.0.push(CastBarEdge::Refused(fail));
+        }
+    }
+}
+
+/// The edges presses made and not yet fired, shared by every ladder and cancel.
+#[derive(Resource, Default)]
+pub(crate) struct PressEdges(Vec<CastBarEdge>);
+
+impl PressEdges {
+    /// Run every waiting send's rest and ladder rest in order, as their steps would after the listeners before them: a harness that runs the ladder as a one-shot system and fires nothing.
+    #[cfg(test)]
+    pub(crate) fn run_tails(world: &mut World) {
+        loop {
+            let step = world.get_resource_mut::<PressEdges>().and_then(|mut e| {
+                let at = e.0.iter().position(CastBarEdge::is_step)?;
+                Some(e.0.remove(at))
+            });
+            let Some(step) = step else { return };
+            world.get_resource_or_init::<UiEvents>();
+            match step {
+                CastBarEdge::SendTail(tail) => world
+                    .run_system_cached_with(crate::spell::run_send_tail, tail)
+                    .expect("the tail runs"),
+                CastBarEdge::LadderRest(rest) => world
+                    .run_system_cached_with(crate::spell::run_ladder_rest, rest)
+                    .expect("the ladder's rest runs"),
+                CastBarEdge::AttackPick(rest) => crate::spell::attack_pick_step(world, rest),
+                CastBarEdge::SendCommit(commit) => world
+                    .run_system_cached_with(crate::spell::run_send_commit, commit)
+                    .expect("the send's commit runs"),
+                _ => unreachable!(),
+            }
+            // A step the step queued runs next; its other raises wait on the queue unfired.
+            let steps = world.resource_mut::<UiEvents>().take_press_steps();
+            if let Some(mut edges) = world.get_resource_mut::<PressEdges>() {
+                for (i, step) in steps.into_iter().enumerate() {
+                    edges.0.insert(i, step);
+                }
+            }
+        }
+    }
+
+    /// The edges waiting, in order.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> &[CastBarEdge] {
+        &self.0
+    }
+
+    /// The press steps waiting, taken in order; the other edges stay.
+    #[cfg(test)]
+    pub(crate) fn take_steps(&mut self) -> Vec<CastBarEdge> {
+        let (steps, rest) = std::mem::take(&mut self.0)
+            .into_iter()
+            .partition(CastBarEdge::is_step);
+        self.0 = rest;
+        steps
+    }
+
+    /// The refusals waiting, taken.
+    #[cfg(test)]
+    pub(crate) fn take_refusals(&mut self) -> Vec<crate::ui_action::CastFail> {
+        let mut out = Vec::new();
+        self.0.retain(|e| match e {
+            CastBarEdge::Refused(f) => {
+                out.push(*f);
+                false
+            }
+            _ => true,
+        });
+        out
+    }
+}
+
+/// The edges a press makes (`SENT` `0x80b556`, the cancel's end `0x806200`, a refusal's line `0x808200`), fired in order as the press returns with the `World` lent ([`apply_edge`]); a handler defers them ([`Self::defer`]).
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct PressSignals<'w> {
+    // `Option`: a ladder runs in harnesses without the cast plugin, which signal nothing.
+    edges: Option<ResMut<'w, PressEdges>>,
+}
+
+impl PressSignals<'_> {
+    /// `CMSG_CAST_SPELL` went out at `target`, or none: `UNIT_SPELLCAST_SENT` (`0x80b556`), then
+    /// the start visuals' selection update (`0x80b573`).
+    pub(crate) fn sent(&mut self, spell_id: u32, target: Option<u64>) {
+        if let Some(edges) = self.edges.as_mut() {
+            edges.0.push(CastBarEdge::Sent { spell_id, target });
+            edges.0.push(CastBarEdge::Selection);
+        }
+    }
+
+    /// The send's GCD start armed: its signals after the send's events (`0x805ec3`, `0x805ed1`).
+    pub(crate) fn cooldown_start(&mut self, on_hold: bool) {
+        if let Some(edges) = self.edges.as_mut() {
+            edges.0.push(CastBarEdge::CooldownStart { on_hold });
+        }
+    }
+
+    /// The targeting cursor's arm re-walks the mouse focus (`0x80d8e5`).
+    pub(crate) fn targeting_repick(&mut self) {
+        if let Some(edges) = self.edges.as_mut() {
+            edges.0.push(CastBarEdge::TargetingRepick);
+        }
+    }
+
+    /// The selection update a press runs in place: the targeting cursor's arm (`0x80d806`), or its
+    /// pending cast ended without a send (`0x806366`, `0x8054f0`).
+    pub(crate) fn selection(&mut self) {
+        if let Some(edges) = self.edges.as_mut() {
+            edges.0.push(CastBarEdge::Selection);
+        }
+    }
+
+    /// A cast is being cancelled (`0x806200`): the item that cast it, when one did (`0x80624d`).
+    pub(crate) fn cast_item_cancelled(&mut self, item: Option<u64>) {
+        if let (Some(edges), Some(item)) = (self.edges.as_mut(), item.filter(|&g| g != 0)) {
+            edges.0.push(CastBarEdge::CastItemCancelled(item));
+        }
+    }
+
+    /// The targeting stop's edges ([`crate::spell::SpellTargeting::stop`]), in order with the press's other edges.
+    pub(crate) fn cursor_stop(&mut self, stop: Vec<CastBarEdge>) {
+        if let Some(edges) = self.edges.as_mut() {
+            edges.0.extend(stop);
+        }
+    }
+
+    /// Our running cast cancelled (`0x806200`) by its caller's `reason`: its end, then the selection update (`0x806366`, `0x8054f0`), then the repeat stop when the caller asks it (`0x806375`).
+    pub(crate) fn cancelled(&mut self, caster: u64, reason: u8, stop_recast: bool) {
+        if let Some(edges) = self.edges.as_mut() {
+            edges.0.push(CastBarEdge::Cancelled { caster, reason });
+            edges.0.push(CastBarEdge::Selection);
+            if stop_recast {
+                edges.0.push(CastBarEdge::RecastStop);
+            }
+        }
+    }
+
+    /// A cancel's repeat stop alone (`0x806375`), for a cancelled record with no cast to end.
+    pub(crate) fn recast_stop(&mut self) {
+        if let Some(edges) = self.edges.as_mut() {
+            edges.0.push(CastBarEdge::RecastStop);
+        }
+    }
+
+    /// Our aura cancel of `spell_id` (`0x802f80`): its early form drop at the step, in order with the press's other edges (`0x80324d`).
+    pub(crate) fn form_cancel(&mut self, spell_id: u32) {
+        if let Some(edges) = self.edges.as_mut() {
+            edges.0.push(CastBarEdge::FormCancel(spell_id));
+        }
+    }
+
+    /// Our aura cancel of `spell_id` (`0x802f80`): its form drop, then its send after the drop's listeners (`0x80324d`, `0x803458`).
+    pub(crate) fn aura_cancel(&mut self, spell_id: u32) {
+        if let Some(edges) = self.edges.as_mut() {
+            edges.0.push(CastBarEdge::AuraCancel(spell_id));
+        }
+    }
+
+    /// The item use's rest after its form leave (`0x709338`), run after the drop's listeners.
+    pub(crate) fn item_use_rest(&mut self, rest: crate::ui_items::ItemUseRest) {
+        if let Some(edges) = self.edges.as_mut() {
+            edges.0.push(CastBarEdge::ItemUseRest(rest));
+        }
+    }
+
+    /// The attempt's pending bail (`0x80d385`): its sound at the step.
+    pub(crate) fn pending_bail(&mut self) {
+        if let Some(edges) = self.edges.as_mut() {
+            edges.0.push(CastBarEdge::PendingBail);
+        }
+    }
+
+    /// Whether the edges fire at a step with the `World` lent, so the send's rest can wait for its `SENT` listeners; a harness without the cast plugin runs it in place.
+    pub(crate) fn raises_at_step(&self) -> bool {
+        self.edges.is_some()
+    }
+
+    /// The cast send's rest, run after the `SENT` raised before it (`0x80b556`, `0x80b573`).
+    pub(crate) fn tail(&mut self, tail: crate::spell::SendTail) {
+        if let Some(edges) = self.edges.as_mut() {
+            edges.0.push(CastBarEdge::SendTail(tail));
+        }
+    }
+
+    /// A profession opener's open (`0x80d0ab` -> `0x5de120`), run at the press's step.
+    pub(crate) fn trade_skill_open(&mut self, spell_id: u32) {
+        if let Some(edges) = self.edges.as_mut() {
+            edges.0.push(CastBarEdge::TradeSkillOpen(spell_id));
+        }
+    }
+
+    /// The cast attempt's rungs after the cursor's stop, run after its selection update.
+    pub(crate) fn ladder_rest(&mut self, rest: crate::spell::LadderRest) {
+        if let Some(edges) = self.edges.as_mut() {
+            edges.0.push(CastBarEdge::LadderRest(rest));
+        }
+    }
+
+    /// The cast attempt's attack pick, then its rungs below after the setter's listeners.
+    pub(crate) fn attack_pick(&mut self, rest: crate::spell::LadderRest) {
+        if let Some(edges) = self.edges.as_mut() {
+            edges.0.push(CastBarEdge::AttackPick(rest));
+        }
+    }
+
+    /// The pending send's packet and what follows it, after its form drop's listeners.
+    pub(crate) fn send_commit(&mut self, commit: crate::spell::SendCommit) {
+        if let Some(edges) = self.edges.as_mut() {
+            edges.0.push(CastBarEdge::SendCommit(commit));
+        }
+    }
+
+    fn take(&mut self) -> Vec<CastBarEdge> {
+        self.edges
+            .as_mut()
+            .map(|e| std::mem::take(&mut e.0))
+            .unwrap_or_default()
+    }
+
+    /// Hand the edges to the queue a packet handler fires in its turn.
+    pub(crate) fn defer(&mut self, ui: &mut UiEvents) {
+        for edge in self.take() {
+            ui.cast_edge(edge);
+        }
+    }
+
+    /// Hand the edges to the queue and fire it once the calling system's commands apply: a system
+    /// without the VM.
+    #[cfg(test)]
+    pub(crate) fn flush(&mut self, ecs: &mut Commands) {
+        let edges = self.take();
+        if edges.is_empty() {
+            return;
+        }
+        ecs.queue(move |world: &mut World| {
+            if let Some(mut ui) = world.get_resource_mut::<UiEvents>() {
+                for edge in edges {
+                    ui.cast_edge(edge);
+                }
+            }
+            crate::ui_script::live::fire_handler_events(world);
+        });
+    }
+
+    /// The edges waiting, in order.
+    #[cfg(test)]
+    pub(crate) fn pending(&self) -> &[CastBarEdge] {
+        self.edges.as_ref().map_or(&[], |e| &e.0)
+    }
+}
+
+/// Each unit's running cast and channel as the unit holds them: `(spell, castCount)` and the
+/// window on the `GetTime` clock in ms. Every loan of the live view owns it: the edges and the
+/// aura path write it in turn, and the units' feed re-reads a new target's bit.
 #[derive(Resource, Default)]
 pub(crate) struct UnitCasts {
     casts: HashMap<u64, Running>,
@@ -104,26 +447,50 @@ pub(crate) struct UnitCasts {
     not_interruptible: HashMap<u64, bool>,
     /// Each caster's last cast immunities, `(school, mechanic)` (`+0xa64`, `+0xa68`).
     immunities: HashMap<u64, (u32, u32)>,
-    /// The player's four school masks over its known spells.
-    schools: InterruptSchools,
-    /// The target and focus the bit was last evaluated for.
-    watched: [Option<u64>; 2],
 }
 
 impl UnitCasts {
     /// The reference's not-interruptible test (`0x71ab20`): the unit's bit, and any of the player's
     /// masks, the two specials only against a non-player.
-    fn reads_not_interruptible(&self, caster: u64) -> bool {
+    fn reads_not_interruptible(&self, caster: u64, schools: InterruptSchools) -> bool {
         self.not_interruptible
             .get(&caster)
             .copied()
             .unwrap_or(false)
-            && self.schools.against(is_player(caster)).any()
+            && schools.against(is_player(caster)).any()
+    }
+
+    /// The unit's cast, or with `channel` its channel, as `UnitCastingInfo` and `UnitChannelInfo`
+    /// read it at the call.
+    pub(crate) fn live_cast(
+        &self,
+        guid: u64,
+        channel: bool,
+        spells: Option<&Spells>,
+        schools: InterruptSchools,
+        lock_sources: LockTextSources<'_, '_>,
+    ) -> Option<UnitCast> {
+        let run = *if channel {
+            self.channels.get(&guid)
+        } else {
+            self.casts.get(&guid)
+        }?;
+        Some(unit_cast(
+            spells,
+            run,
+            channel,
+            self.reads_not_interruptible(guid, schools),
+            Some(&lock_sources),
+        ))
     }
 
     /// What the plate's cast setter reads off `guid` (`0x720e50`): its channel first, else its
     /// cast.
-    pub(crate) fn plate_source(&self, guid: u64) -> Option<crate::vplates::CastSource> {
+    pub(crate) fn plate_source(
+        &self,
+        guid: u64,
+        schools: InterruptSchools,
+    ) -> Option<crate::vplates::CastSource> {
         let (run, channel) = match (self.channels.get(&guid), self.casts.get(&guid)) {
             (Some(r), _) => (r, true),
             (None, Some(r)) => (r, false),
@@ -134,7 +501,7 @@ impl UnitCasts {
             channel,
             start_ms: run.start_ms,
             end_ms: run.end_ms,
-            not_interruptible: self.reads_not_interruptible(guid),
+            not_interruptible: self.reads_not_interruptible(guid, schools),
         })
     }
 }
@@ -146,8 +513,8 @@ fn is_player(guid: u64) -> bool {
 
 /// The spell book update's four school masks (`0x53cd48`-`0x53ce75`) over the known spells: an
 /// interrupt (effect 68), a silence (an aura 27), and the `AttributesEx7` specials `0x800` and
-/// `0x1000`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// `0x1000`. The book's handlers rebuild them as the book changes ([`book_updated`]).
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct InterruptSchools {
     interrupt: u32,
     silence: u32,
@@ -260,12 +627,61 @@ fn not_interruptible_bit<'a>(
     !m.any()
 }
 
+/// What `UnitCastingInfo` (`0x611df0`) reads to resolve a lock cast's open/close text off its
+/// target GameObject.
+pub(crate) struct LockTextSources<'a, 's> {
+    pub(crate) index: Option<&'a GuidIndex>,
+    pub(crate) stores: &'a Query<'a, 's, &'static ObjectStore>,
+    pub(crate) go_templates: Option<&'a crate::go_templates::GameObjectTemplates>,
+    pub(crate) locks: Option<&'a crate::go_templates::Locks>,
+}
+
+impl LockTextSources<'_, '_> {
+    /// `UnitCastingInfo` (`0x611df0`): when the cast targets a held GameObject whose `Lock.dbc`
+    /// row has a `LOCK_KEY_SKILL` (2) entry matching an `OPEN_LOCK` (33) effect's misc value,
+    /// returns the GameObject's open text (`0x70ba70`) for action 0 or 1, or close text
+    /// (`0x70ba90`) for action 2, when non-empty.
+    fn lock_text(&self, target_guid: u64, display: &SpellDisplay) -> Option<String> {
+        let entity = *self.index?.0.get(&target_guid)?;
+        let store = self.stores.get(entity).ok()?;
+        if !matches!(
+            store.0.object_type(),
+            Some(benilla_protocol::messages::ObjectType::GameObject)
+        ) {
+            return None;
+        }
+        let tpl = self.go_templates?.get(target_guid)?;
+        if tpl.lock_id == 0 {
+            return None;
+        }
+        let slots = self.locks?.0.slots(tpl.lock_id)?;
+        let mut text = "";
+        for (&effect, &misc) in display.effects.iter().zip(&display.effect_misc_value) {
+            if effect != 0x21 {
+                continue;
+            }
+            for slot in slots {
+                if slot.key_type == benilla_formats::LOCK_KEY_SKILL && misc == slot.index as i32 {
+                    match slot.action {
+                        0 | 1 => text = &tpl.open_text,
+                        2 => text = &tpl.close_text,
+                        _ => {}
+                    }
+                    break;
+                }
+            }
+        }
+        (!text.is_empty()).then(|| text.to_string())
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Running {
     spell_id: u32,
     cast_count: u8,
     start_ms: f64,
     end_ms: f64,
+    target_guid: Option<u64>,
 }
 
 /// Whether a cast or channel raises its events, the gate both the start (`0x80540f`) and the
@@ -307,6 +723,14 @@ fn end_event(reason: u8) -> &'static str {
     }
 }
 
+/// `AttributesEx` bit 2, the channel test the resume handler applies (`0x80215e`).
+const ATTR_EX_CHANNELED_1: u32 = 0x4;
+
+/// A local cancel's end event by the 12340 wire reason its caller passes to `0x806200`.
+fn cancel_event(reason: u8) -> &'static str {
+    end_event(benilla_protocol::messages::wotlk_cast_fail_shared(reason))
+}
+
 /// The spell's `(name, rank)`, `("", "")` for an id with no row.
 fn name_rank(spells: Option<&Spells>, id: u32) -> (String, String) {
     spells
@@ -327,26 +751,30 @@ fn spell_args(spells: Option<&Spells>, id: u32, cast_count: u8) -> Vec<ScriptVal
 
 /// The cast as `UnitCastingInfo`/`UnitChannelInfo` read it. A cast's text is its name, empty under
 /// `AttributesEx3 & 4` (`0x611e81`); a channel's, as the `"player"` token reads it, is its name
-/// only with `AttributesEx` bit 29 (`0x612151`), else the Lua global `CHANNELING`.
+/// only with `AttributesEx` bit 29 (`0x612151`), else the Lua global `CHANNELING`, which the verb
+/// reads.
 fn unit_cast(
-    script: &UiScript,
     spells: Option<&Spells>,
     run: Running,
     channel: bool,
     not_interruptible: bool,
+    lock_sources: Option<&LockTextSources<'_, '_>>,
 ) -> UnitCast {
     let display = spells.and_then(|s| s.catalog.get(run.spell_id));
     let (name, rank) = name_rank(spells, run.spell_id);
-    let text = match display {
-        Some(d) if channel && !d.channel_bar_own_name() => script
-            .lua()
-            .globals()
-            .get::<String>("CHANNELING")
-            .unwrap_or_default(),
+    let mut text = match display {
         Some(d) if !channel && d.no_casting_bar_text() => String::new(),
         _ => name.clone(),
     };
+    if !channel {
+        if let (Some(target), Some(d), Some(sources)) = (run.target_guid, display, lock_sources) {
+            if let Some(lock_text) = sources.lock_text(target, d) {
+                text = lock_text;
+            }
+        }
+    }
     UnitCast {
+        channeling_text: channel && display.is_some_and(|d| !d.channel_bar_own_name()),
         name,
         rank,
         text,
@@ -360,7 +788,7 @@ fn unit_cast(
     }
 }
 
-/// What the feed reads to name `UNIT_SPELLCAST_SENT`'s target.
+/// What names `UNIT_SPELLCAST_SENT`'s target.
 #[derive(bevy::ecs::system::SystemParam)]
 pub(crate) struct SentTarget<'w, 's> {
     names: Res<'w, crate::names::NameCache>,
@@ -368,399 +796,660 @@ pub(crate) struct SentTarget<'w, 's> {
     stores: Query<'w, 's, &'static ObjectStore>,
 }
 
-/// Drain the queue into the `UNIT_SPELLCAST_*` events and the VM's cast state, then push the flag
-/// `SpellStopCasting` answers from: auto-repeat or the in-flight slot, never a channel, taken
-/// after the local cancel. A queued strike counts, so the first Esc stops it and
-/// `ToggleGameMenu` skips `ClearTarget()` (`UIParent.lua:1489-1492`).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn feed_cast_bar(
-    script: Option<NonSendMut<UiScript>>,
-    mut feed: ResMut<CastBarFeed>,
-    mut units: ResMut<UnitCasts>,
-    spells: Option<Res<Spells>>,
-    pending: Res<PendingCast>,
-    queued_melee: Res<QueuedMeleeSpell>,
-    auto_repeat: Res<crate::spell::AutoRepeatActive>,
-    self_guid: Res<SelfGuid>,
-    index: Res<GuidIndex>,
-    casting: Query<&Casting>,
-    sent: SentTarget,
-    shield: ShieldInputs,
-) {
-    let Some(mut script) = script else {
+impl SentTarget<'_, '_> {
+    /// `("player", name, rank, target)`, the target's name or `""` (`0x80b533`).
+    fn args(
+        &self,
+        index: &GuidIndex,
+        spells: Option<&Spells>,
+        spell_id: u32,
+        target: Option<u64>,
+    ) -> Vec<ScriptValue> {
+        let target = target
+            .and_then(|g| {
+                let store = index.0.get(&g).and_then(|&e| self.stores.get(e).ok());
+                self.names.resolve_unit(g, store, &self.commands)
+            })
+            .unwrap_or_default()
+            .to_string();
+        let (name, rank) = name_rank(spells, spell_id);
+        vec![
+            ScriptValue::Str("player".into()),
+            ScriptValue::Str(name),
+            ScriptValue::Str(rank),
+            ScriptValue::Str(target),
+        ]
+    }
+}
+
+/// Apply `edge` to its caster's cast state and queue its `UNIT_SPELLCAST_*` events, with the
+/// `World` lent between the events around it.
+pub(crate) fn apply_edge(world: &mut World, edge: CastBarEdge) {
+    match edge {
+        CastBarEdge::Refused(fail) => {
+            crate::ui_action::show_refusal(world, fail);
+            return;
+        }
+        CastBarEdge::Line(line) => {
+            crate::ui_action::show_line_in_world(world, "ui_cast", line);
+            return;
+        }
+        _ => {}
+    }
+    if let CastBarEdge::ItemUnlocked(guid) = edge {
+        crate::ui_loot::unlock_item_now(world, guid);
         return;
+    }
+    if let CastBarEdge::GameObjectReady(guid) = edge {
+        crate::go_anim::ready_looted_go(world, guid);
+        return;
+    }
+    if let CastBarEdge::TradeSkillOpen(spell_id) = edge {
+        crate::ui_tradeskill::set_trade_skill(world, spell_id);
+        return;
+    }
+    if let CastBarEdge::CursorStop {
+        caster,
+        record,
+        signal,
+    } = edge
+    {
+        cursor_stop(world, caster, record, signal);
+        return;
+    }
+    if let CastBarEdge::RecastStop = edge {
+        if let Some(mut ui) = world.get_resource_mut::<UiEvents>() {
+            ui.world(crate::ui_tradeskill::stop_recast);
+        }
+        return;
+    }
+    if let CastBarEdge::CastItemCancelled(item) = edge {
+        if let Some(mut ui) = world.get_resource_mut::<crate::ui_script::live::UiEvents>() {
+            ui.write(move |script| script.cast_item_cancelled(item));
+        }
+        return;
+    }
+    if let CastBarEdge::SendTail(tail) = edge {
+        let ran = world.run_system_cached_with(crate::spell::run_send_tail, tail);
+        step_ran(ran, "a cast send's tail");
+        return;
+    }
+    if let CastBarEdge::LadderRest(rest) = edge {
+        let ran = world.run_system_cached_with(crate::spell::run_ladder_rest, rest);
+        step_ran(ran, "a cast attempt's rest");
+        return;
+    }
+    if let CastBarEdge::AttackPick(rest) = edge {
+        crate::spell::attack_pick_step(world, rest);
+        return;
+    }
+    if let CastBarEdge::SendCommit(commit) = edge {
+        let ran = world.run_system_cached_with(crate::spell::run_send_commit, commit);
+        step_ran(ran, "a cast send's commit");
+        return;
+    }
+    if let CastBarEdge::FormCancel(spell_id) = edge {
+        crate::ui_shapeshift::preempt_form_cancel(world, spell_id);
+        return;
+    }
+    if let CastBarEdge::AuraCancel(spell_id) = edge {
+        crate::ui_shapeshift::cancel_aura_step(world, spell_id);
+        return;
+    }
+    if let CastBarEdge::ItemUseRest(rest) = edge {
+        let ran = world.run_system_cached_with(crate::ui_items::run_item_use_rest, rest);
+        step_ran(ran, "an item use's rest");
+        return;
+    }
+    if let CastBarEdge::PendingBail = edge {
+        let speech = world
+            .get_resource::<crate::sound::SoundConfig>()
+            .is_none_or(|c| c.error_speech);
+        if speech {
+            crate::sound::ui::play_request(
+                world,
+                benilla_ui::script::SoundRequest::KitName(PENDING_BAIL_KIT.to_string()),
+            );
+        }
+        return;
+    }
+    if let CastBarEdge::CooldownStart { on_hold } = edge {
+        if let Some(mut ui) = world.get_resource_mut::<crate::ui_script::live::UiEvents>() {
+            crate::ui_action::signals::cooldown_site(
+                &mut ui,
+                on_hold,
+                crate::ui_action::signals::Tail::None,
+            );
+        }
+        return;
+    }
+    let focus = focus_of(world);
+    if let Err(e) = world.run_system_cached_with(edge_system, (edge, focus)) {
+        warn!("ui_cast: a cast edge did not apply: {e}");
+    }
+}
+
+/// The targeting cursor's cancel past its send (`0x806327`-`0x806375`): with its caster held, the end's `UNIT_SPELLCAST_FAILED_QUIET` to the caster's tokens with the word still up (`0x806358` -> `0x7fee2c`), the word's clear (`0x7fee85`) and the finish's selection update for our player or our pet (`0x806366` -> `0x8055b5`); then the repeat stop (`0x806375` -> `0x5d9ff0`).
+fn cursor_stop(
+    world: &mut World,
+    caster: Option<u64>,
+    record: crate::spell::targeting::CursorRecord,
+    signal: bool,
+) {
+    let (spell_id, cast_count) = (record.spell_id(), record.count());
+    // Our object, and its pet: `UNIT_FIELD_CHARM`, else `UNIT_FIELD_SUMMON` (`0x7fe8f2`-`0x7fe91e`).
+    let me = world
+        .query_filtered::<(&crate::net::Guid, Option<&crate::net::ObjectStore>), With<crate::net::SelfPlayer>>()
+        .iter(world)
+        .next()
+        .map(|(g, store)| (g.0, store.and_then(crate::ui_arena::pet_of_store)));
+    // The object lookup (`0x80633b`): the active player is our object while it is held.
+    let resolved = match caster {
+        None => me.map(|(g, _)| g),
+        Some(g) => world
+            .get_resource::<GuidIndex>()
+            .is_some_and(|i| i.0.contains_key(&g))
+            .then_some(g),
     };
-    let now = Instant::now();
-    if let (Some(actions), Some(s)) = (shield.actions.as_ref(), spells.as_ref()) {
-        if actions.is_changed() || s.is_changed() {
-            units.schools =
-                InterruptSchools::of(actions.spells.iter().filter_map(|&id| s.catalog.get(id)));
+    let active = world
+        .get_resource::<SelfGuid>()
+        .and_then(|s| s.0)
+        .or(me.map(|(g, _)| g));
+    // The finish's selection gate: the active player (`0x805504`), else our pet with our object held (`0x7fe8d0`).
+    let selects = resolved.is_some_and(|g| {
+        Some(g) == active
+            || me
+                .and_then(|(_, pet)| pet)
+                .is_some_and(|p| p != 0 && p == g)
+    });
+    let args = spell_args(world.get_resource::<Spells>(), spell_id, cast_count);
+    // Deviation: a stop of the record whose end is signalling runs its nested end unsignalled; 12340 signals it again (`0x7fee2c`), whose listener's stop recurses without bound (docs/DEVIATIONS.md).
+    let signal = signal && resolved.is_some();
+    if signal {
+        if let Some(mut t) = world.get_resource_mut::<crate::spell::SpellTargeting>() {
+            t.hold_while_ending(record);
         }
     }
-    let target = shield.selection.as_ref().and_then(|s| s.guid);
-    let focus = Some(script.focus_guid()).filter(|&g| g != 0);
-    let watched = [target, focus];
-    // The auto-repeat key, which the reference reads first, then the in-flight slot the cancel
-    // resolves, so the flag and the cancel agree.
-    let started = self_guid
-        .0
-        .as_ref()
-        .and_then(|g| index.0.get(g))
-        .and_then(|&e| casting.get(e).ok())
-        .map(|c| c.spell_id);
-    script.set_casting(
-        auto_repeat.0.is_some() || inflight(&pending, &queued_melee, started, now).is_some(),
-    );
-    let spells = spells.as_deref();
-    let now_ms = script.now() * 1000.0;
-    let is_self = |guid: u64| self_guid.0 == Some(guid);
-    for edge in feed.0.drain(..) {
-        if *crate::net::CAST_TRACE {
-            info!("cast-trace: UNIT_SPELLCAST edge {edge:?}");
+    let Some(mut ui) = world.get_resource_mut::<UiEvents>() else {
+        if let Some(mut t) = world.get_resource_mut::<crate::spell::SpellTargeting>() {
+            t.end_stopped();
         }
-        match edge {
-            CastBarEdge::Sent { spell_id, target } => {
-                // `("player", name, rank, target)`, the target's name or `""` (`0x80b533`).
-                let target = target
-                    .and_then(|g| {
-                        let store = index.0.get(&g).and_then(|&e| sent.stores.get(e).ok());
-                        sent.names.resolve_unit(g, store, &sent.commands)
-                    })
-                    .unwrap_or_default()
-                    .to_string();
-                let (name, rank) = name_rank(spells, spell_id);
-                script.fire_event(
-                    "UNIT_SPELLCAST_SENT",
-                    vec![
-                        ScriptValue::Str("player".into()),
-                        ScriptValue::Str(name),
-                        ScriptValue::Str(rank),
-                        ScriptValue::Str(target),
-                    ],
-                );
+        return;
+    };
+    // Deviation: with no caster 12340 skips the end (`0x806345` -> `0x80636e`), leaving the word up until a pick's send clears it (`0x80ad1f`-`0x80ad27`) or a press re-arms it (`0x80d7f1`); ours is gone at the stop (docs/DEVIATIONS.md).
+    if resolved.is_some() {
+        // The end's `STOP` needs the unit's running cast (`0x7fee38`), which a cursor's cast never is.
+        if let Some(guid) = resolved.filter(|_| signal) {
+            ui.write(move |script| {
+                script.fire_unit_event(guid, "UNIT_SPELLCAST_FAILED_QUIET", args);
+            });
+            ui.world(|world| {
+                if let Some(mut t) = world.get_resource_mut::<crate::spell::SpellTargeting>() {
+                    t.end_stopped();
+                }
+            });
+        }
+        // The finish for the caster its gate takes: the next-spell chain, then the selection update (`0x8054f0`); the count gate (`0x8055ab`) passes, a record's count never 0 (`0x80cda8`).
+        if selects {
+            ui.world(move |world| crate::spell::net::finish_stopped_cursor(world, spell_id));
+        }
+    }
+    ui.world(crate::ui_tradeskill::stop_recast);
+}
+
+/// A press step that did not run loses the rest of its press (the GCD arm, the send): a hard failure in a debug build.
+pub(crate) fn step_ran<E: std::fmt::Display>(ran: Result<(), E>, what: &str) {
+    if let Err(e) = ran {
+        if cfg!(debug_assertions) {
+            panic!("ui_cast: {what} did not run: {e}");
+        }
+        warn!("ui_cast: {what} did not run: {e}");
+    }
+}
+
+/// The focus guid the VM holds (`FocusUnit` sets it), read off the world between calls into Lua.
+fn focus_of(world: &World) -> Option<u64> {
+    world
+        .get_non_send_resource::<UiScript>()
+        .map(UiScript::focus_guid)
+        .filter(|&g| g != 0)
+}
+
+/// The target and the focus, whom every setter and the aura reader evaluate the bit for
+/// (`0xbd07b0`, `0xbd07d0`).
+fn watched(shield: &ShieldInputs, focus: Option<u64>) -> [Option<u64>; 2] {
+    let target = shield.selection.as_ref().and_then(|s| s.guid);
+    [target, focus]
+}
+
+/// An arena opponent's guid, held in any of the five opponent slots (`0x6cf670`).
+fn arena_opponent(shield: &ShieldInputs, guid: u64) -> bool {
+    shield
+        .arena
+        .as_ref()
+        .is_some_and(|a| a.opponents().contains(&guid))
+}
+
+/// One edge, in the turn of the handler or press that made it.
+#[allow(clippy::too_many_arguments)]
+fn edge_system(
+    In((edge, focus)): In<(CastBarEdge, Option<u64>)>,
+    mut units: ResMut<UnitCasts>,
+    spells: Option<Res<Spells>>,
+    self_guid: Res<SelfGuid>,
+    index: Res<GuidIndex>,
+    sent: SentTarget,
+    shield: ShieldInputs,
+    clock: Res<crate::ui_script::UiClock>,
+    mut ui: ResMut<UiEvents>,
+    last_failure: Option<ResMut<crate::ui_action::LastFailure>>,
+) {
+    if *crate::net::CAST_TRACE {
+        info!("cast-trace: UNIT_SPELLCAST edge {edge:?}");
+    }
+    let spells = spells.as_deref();
+    let now_ms = clock.ui_now * 1000.0;
+    let is_self = |guid: u64| self_guid.0 == Some(guid);
+    let watched = watched(&shield, focus);
+    let have_player = self_guid.0.is_some();
+    let units = &mut *units;
+    match edge {
+        // Run by `apply_edge` before this system.
+        CastBarEdge::CooldownStart { .. }
+        | CastBarEdge::Refused(_)
+        | CastBarEdge::Line(_)
+        | CastBarEdge::CastItemCancelled(_)
+        | CastBarEdge::SendTail(_)
+        | CastBarEdge::LadderRest(_)
+        | CastBarEdge::AttackPick(_)
+        | CastBarEdge::SendCommit(_)
+        | CastBarEdge::FormCancel(_)
+        | CastBarEdge::AuraCancel(_)
+        | CastBarEdge::ItemUseRest(_)
+        | CastBarEdge::ItemUnlocked(_)
+        | CastBarEdge::GameObjectReady(_)
+        | CastBarEdge::TradeSkillOpen(_)
+        | CastBarEdge::CursorStop { .. }
+        | CastBarEdge::RecastStop
+        | CastBarEdge::PendingBail => {}
+        CastBarEdge::TargetingRepick => ui.write(|s| s.request_hover_repick()),
+        CastBarEdge::Selection => crate::ui_action::signals::selection(&mut ui),
+        CastBarEdge::Signal(event) => ui.fire(event, Vec::new()),
+        CastBarEdge::Event(event, args) => ui.fire(event, args),
+        CastBarEdge::Sent { spell_id, target } => {
+            ui.fire(
+                "UNIT_SPELLCAST_SENT",
+                sent.args(&index, spells, spell_id, target),
+            );
+        }
+        CastBarEdge::Start {
+            caster,
+            spell_id,
+            cast_count,
+            cast_time_ms,
+            target,
+            immunities,
+            hidden,
+        } => {
+            // Stored before any gate, and kept until the next start that carries a pair.
+            if let Some(pair) = immunities {
+                units.immunities.insert(caster, pair);
             }
-            CastBarEdge::Start {
-                caster,
+            let raises = spells
+                .and_then(|s| s.catalog.get(spell_id))
+                .is_none_or(|d| raises_events(d, is_self(caster), false));
+            if hidden || cast_time_ms == 0 || !raises {
+                return;
+            }
+            let run = Running {
                 spell_id,
                 cast_count,
-                cast_time_ms,
-                immunities,
-                hidden,
-            } => {
-                // Stored before any gate, and kept until the next start that carries a pair.
-                if let Some(pair) = immunities {
-                    units.immunities.insert(caster, pair);
-                }
-                let raises = spells
-                    .and_then(|s| s.catalog.get(spell_id))
-                    .is_none_or(|d| raises_events(d, is_self(caster), false));
-                if hidden || cast_time_ms == 0 || !raises {
-                    continue;
-                }
-                let run = Running {
-                    spell_id,
-                    cast_count,
-                    start_ms: now_ms,
-                    end_ms: now_ms + f64::from(cast_time_ms),
-                };
-                units.casts.insert(caster, run);
-                // The UI's cast setter evaluates the bit for the target and focus only
-                // (`0x72ac50`).
-                if watched.contains(&Some(caster)) {
-                    shield.evaluate(
-                        &mut units,
-                        spells,
-                        &index,
-                        self_guid.0.is_some(),
-                        caster,
-                        spell_id,
-                    );
-                }
-                let not = units.reads_not_interruptible(caster);
-                let cast = unit_cast(&script, spells, run, false, not);
-                script.set_unit_cast(caster, false, Some(cast));
-                script.fire_unit_event(
-                    caster,
-                    "UNIT_SPELLCAST_START",
-                    spell_args(spells, spell_id, cast_count),
-                );
+                start_ms: now_ms,
+                end_ms: now_ms + f64::from(cast_time_ms),
+                target_guid: target,
+            };
+            // The cast setter (`0x72ab60`) sets the cast, evaluates the bit for the target, the
+            // focus and an arena opponent (`0x72aba5`-`0x72ac0c`), and clears the channel
+            // (`0x72ac1e`-`0x72ac2a`).
+            units.casts.insert(caster, run);
+            units.channels.remove(&caster);
+            if watched.contains(&Some(caster)) || arena_opponent(&shield, caster) {
+                shield.evaluate(units, spells, &index, have_player, caster, spell_id);
             }
-            CastBarEdge::Go {
+            unit_event(
+                &mut ui,
                 caster,
+                "UNIT_SPELLCAST_START",
+                spells,
                 spell_id,
                 cast_count,
-                cast_flags,
-            } => {
-                if cast_flags & 1 != 0 {
-                    continue;
-                }
-                end_cast(
-                    &mut script,
-                    &mut units,
-                    spells,
-                    caster,
-                    spell_id,
-                    cast_count,
-                    "UNIT_SPELLCAST_SUCCEEDED",
-                );
+            );
+        }
+        CastBarEdge::Go {
+            caster,
+            spell_id,
+            cast_count,
+            cast_flags,
+        } => {
+            if cast_flags & 1 != 0 {
+                return;
             }
-            CastBarEdge::Failed {
-                caster,
-                spell_id,
-                cast_count,
-                reason,
-            } => end_cast(
-                &mut script,
-                &mut units,
+            // The failure repeat's kept spell is zeroed before the end (`0x80e759`).
+            if let Some(mut last) = last_failure {
+                last.clear_spell();
+            }
+            end_cast(
+                &mut ui,
+                units,
                 spells,
                 caster,
                 spell_id,
                 cast_count,
-                end_event(reason),
-            ),
-            CastBarEdge::Cancelled { caster } => {
-                let Some(run) = units.casts.get(&caster).copied() else {
-                    continue;
-                };
-                end_cast(
-                    &mut script,
-                    &mut units,
+                "UNIT_SPELLCAST_SUCCEEDED",
+            );
+        }
+        CastBarEdge::Failed {
+            caster,
+            spell_id,
+            cast_count,
+            reason,
+        } => end_cast(
+            &mut ui,
+            units,
+            spells,
+            caster,
+            spell_id,
+            cast_count,
+            end_event(reason),
+        ),
+        CastBarEdge::Cancelled { caster, reason } => {
+            let Some(run) = units.casts.get(&caster).copied() else {
+                return;
+            };
+            end_cast(
+                &mut ui,
+                units,
+                spells,
+                caster,
+                run.spell_id,
+                run.cast_count,
+                cancel_event(reason),
+            );
+        }
+        CastBarEdge::Delayed { caster, delay_ms } => {
+            let Some(run) = units.casts.get_mut(&caster) else {
+                return;
+            };
+            // The delay moves start and end alike and clears the channel (`0x726246`, `0x72624c`, `0x726254`-`0x726260`).
+            run.start_ms += f64::from(delay_ms);
+            run.end_ms += f64::from(delay_ms);
+            let run = *run;
+            units.channels.remove(&caster);
+            unit_event(
+                &mut ui,
+                caster,
+                "UNIT_SPELLCAST_DELAYED",
+                spells,
+                run.spell_id,
+                run.cast_count,
+            );
+        }
+        CastBarEdge::ChannelStart {
+            caster,
+            spell_id,
+            duration_ms,
+        } => {
+            // No `Spell.dbc` row, no event (`0x801ced`).
+            let raises = spells
+                .and_then(|s| s.catalog.get(spell_id))
+                .is_some_and(|d| raises_events(d, is_self(caster), true));
+            if !raises {
+                return;
+            }
+            let run = Running {
+                spell_id,
+                cast_count: 0,
+                start_ms: now_ms,
+                end_ms: now_ms + f64::from(duration_ms),
+                target_guid: None,
+            };
+            // The channel setter (`0x72ad20`) sets the channel, evaluates the bit for the target,
+            // the focus and an arena opponent, and clears the cast.
+            units.channels.insert(caster, run);
+            units.casts.remove(&caster);
+            if watched.contains(&Some(caster)) || arena_opponent(&shield, caster) {
+                shield.evaluate(units, spells, &index, have_player, caster, spell_id);
+            }
+            unit_event(
+                &mut ui,
+                caster,
+                "UNIT_SPELLCAST_CHANNEL_START",
+                spells,
+                spell_id,
+                0,
+            );
+        }
+        // `0x8020c0`: no attribute gate; a channel by AttributesEx `0x4` (`0x80215e`), each direct
+        // setter clearing the other's window and evaluating the bit for the target and the focus
+        // alone (`0x72ac50`, `0x72ae00`), with cast count 0.
+        CastBarEdge::Resume {
+            caster,
+            target,
+            spell_id,
+            remaining_ms,
+            total_ms,
+        } => {
+            let Some(d) = spells.and_then(|s| s.catalog.get(spell_id)) else {
+                return;
+            };
+            // `AttributesEx & 4` alone (`0x80215e`).
+            let channel = d.attributes_ex & ATTR_EX_CHANNELED_1 != 0;
+            let end_ms = now_ms + f64::from(remaining_ms);
+            let run = Running {
+                spell_id,
+                cast_count: 0,
+                start_ms: end_ms - f64::from(total_ms),
+                end_ms,
+                target_guid: target,
+            };
+            let (mine, other) = if channel {
+                (&mut units.channels, &mut units.casts)
+            } else {
+                (&mut units.casts, &mut units.channels)
+            };
+            mine.insert(caster, run);
+            other.remove(&caster);
+            if watched.contains(&Some(caster)) {
+                shield.evaluate(units, spells, &index, have_player, caster, spell_id);
+            }
+            let event = if channel {
+                "UNIT_SPELLCAST_CHANNEL_START"
+            } else {
+                "UNIT_SPELLCAST_START"
+            };
+            unit_event(&mut ui, caster, event, spells, spell_id, 0);
+        }
+        // `0x801e85`: nonzero re-times the channel, zero ends it; either clears the cast (`0x7262ad`-`0x7262b9`).
+        CastBarEdge::ChannelUpdate {
+            caster,
+            remaining_ms,
+        } => {
+            let Some(run) = units.channels.get(&caster).copied() else {
+                return;
+            };
+            units.casts.remove(&caster);
+            if remaining_ms == 0 {
+                units.channels.remove(&caster);
+                unit_event(
+                    &mut ui,
+                    caster,
+                    "UNIT_SPELLCAST_CHANNEL_STOP",
                     spells,
-                    caster,
                     run.spell_id,
-                    run.cast_count,
-                    "UNIT_SPELLCAST_INTERRUPTED",
+                    0,
                 );
-            }
-            CastBarEdge::Delayed { caster, delay_ms } => {
-                let Some(run) = units.casts.get_mut(&caster) else {
-                    continue;
-                };
-                run.end_ms += f64::from(delay_ms);
-                let run = *run;
-                let not = units.reads_not_interruptible(caster);
-                let cast = unit_cast(&script, spells, run, false, not);
-                script.set_unit_cast(caster, false, Some(cast));
-                script.fire_unit_event(
-                    caster,
-                    "UNIT_SPELLCAST_DELAYED",
-                    spell_args(spells, run.spell_id, run.cast_count),
-                );
-            }
-            CastBarEdge::ChannelStart {
-                caster,
-                spell_id,
-                duration_ms,
-            } => {
-                // No `Spell.dbc` row, no event (`0x801ced`).
-                let raises = spells
-                    .and_then(|s| s.catalog.get(spell_id))
-                    .is_some_and(|d| raises_events(d, is_self(caster), true));
-                if !raises {
-                    continue;
-                }
-                let run = Running {
-                    spell_id,
-                    cast_count: 0,
-                    start_ms: now_ms,
-                    end_ms: now_ms + f64::from(duration_ms),
-                };
-                units.channels.insert(caster, run);
-                // The UI's channel setter evaluates the bit for the target and focus only
-                // (`0x72ad20`).
-                if watched.contains(&Some(caster)) {
-                    shield.evaluate(
-                        &mut units,
-                        spells,
-                        &index,
-                        self_guid.0.is_some(),
-                        caster,
-                        spell_id,
-                    );
-                }
-                let not = units.reads_not_interruptible(caster);
-                let cast = unit_cast(&script, spells, run, true, not);
-                script.set_unit_cast(caster, true, Some(cast));
-                script.fire_unit_event(
-                    caster,
-                    "UNIT_SPELLCAST_CHANNEL_START",
-                    spell_args(spells, spell_id, 0),
-                );
-            }
-            // `0x8020c0`: no attribute gate; a channel by AttributesEx `0x4` (`0x80215e`), each
-            // setter clearing the other's window (`0x72ac50`, `0x72ae00`), with cast count 0.
-            CastBarEdge::Resume {
-                caster,
-                spell_id,
-                remaining_ms,
-                total_ms,
-            } => {
-                let Some(d) = spells.and_then(|s| s.catalog.get(spell_id)) else {
-                    continue;
-                };
-                let channel = d.tooltip_channeled();
+            } else {
+                // The update keeps the length: end = now + left, start = end - length (`0x726287`-`0x7262a5`).
                 let end_ms = now_ms + f64::from(remaining_ms);
                 let run = Running {
-                    spell_id,
-                    cast_count: 0,
-                    start_ms: end_ms - f64::from(total_ms),
+                    start_ms: end_ms - (run.end_ms - run.start_ms),
                     end_ms,
+                    ..run
                 };
-                let u = &mut *units;
-                let (mine, other) = if channel {
-                    (&mut u.channels, &mut u.casts)
-                } else {
-                    (&mut u.casts, &mut u.channels)
-                };
-                mine.insert(caster, run);
-                if other.remove(&caster).is_some() {
-                    script.set_unit_cast(caster, !channel, None);
-                }
-                if watched.contains(&Some(caster)) {
-                    shield.evaluate(
-                        &mut units,
-                        spells,
-                        &index,
-                        self_guid.0.is_some(),
-                        caster,
-                        spell_id,
-                    );
-                }
-                let not = units.reads_not_interruptible(caster);
-                let cast = unit_cast(&script, spells, run, channel, not);
-                script.set_unit_cast(caster, channel, Some(cast));
-                script.fire_unit_event(
+                units.channels.insert(caster, run);
+                unit_event(
+                    &mut ui,
                     caster,
-                    if channel {
-                        "UNIT_SPELLCAST_CHANNEL_START"
-                    } else {
-                        "UNIT_SPELLCAST_START"
-                    },
-                    spell_args(spells, spell_id, 0),
+                    "UNIT_SPELLCAST_CHANNEL_UPDATE",
+                    spells,
+                    run.spell_id,
+                    0,
                 );
             }
-            // `0x801e85`: nonzero re-times the channel, zero ends it.
-            CastBarEdge::ChannelUpdate {
-                caster,
-                remaining_ms,
-            } => {
-                let Some(run) = units.channels.get(&caster).copied() else {
-                    continue;
-                };
-                if remaining_ms == 0 {
-                    units.channels.remove(&caster);
-                    script.set_unit_cast(caster, true, None);
-                    script.fire_unit_event(
-                        caster,
-                        "UNIT_SPELLCAST_CHANNEL_STOP",
-                        spell_args(spells, run.spell_id, 0),
-                    );
-                } else {
-                    let run = Running {
-                        end_ms: now_ms + f64::from(remaining_ms),
-                        ..run
-                    };
-                    units.channels.insert(caster, run);
-                    let not = units.reads_not_interruptible(caster);
-                    let cast = unit_cast(&script, spells, run, true, not);
-                    script.set_unit_cast(caster, true, Some(cast));
-                    script.fire_unit_event(
-                        caster,
-                        "UNIT_SPELLCAST_CHANNEL_UPDATE",
-                        spell_args(spells, run.spell_id, 0),
-                    );
-                }
-            }
         }
     }
-    reevaluate_watched(
-        &mut script,
-        &mut units,
-        spells,
-        &index,
-        self_guid.0.is_some(),
-        &shield,
-        watched,
-    );
+    units.bound(watched);
 }
 
-/// The bit's other two evaluations: a new target re-reads it with no event (`0x524dbc`), and an
-/// aura change on the target or focus with a silenceable cast running (`PreventionType` 1)
-/// re-reads it and fires `UNIT_SPELLCAST_(NOT_)INTERRUPTIBLE` on a change (`0x72fd30`).
-fn reevaluate_watched(
-    script: &mut UiScript,
-    units: &mut UnitCasts,
+/// Queue `event` to every token naming `caster`, with the spell's name, rank and `castCount`.
+fn unit_event(
+    ui: &mut UiEvents,
+    caster: u64,
+    event: &'static str,
     spells: Option<&Spells>,
-    index: &GuidIndex,
-    have_player: bool,
-    shield: &ShieldInputs,
-    watched: [Option<u64>; 2],
+    spell_id: u32,
+    cast_count: u8,
 ) {
-    for (slot, guid) in watched.into_iter().enumerate() {
-        let Some(guid) = guid else { continue };
-        let newly = slot == 0 && units.watched[0] != Some(guid);
-        let auras_moved = index
-            .0
-            .get(&guid)
-            .and_then(|&e| shield.auras.get(e).ok())
-            .is_some_and(|a| a.is_changed());
-        if !newly && !auras_moved {
-            continue;
+    let args = spell_args(spells, spell_id, cast_count);
+    ui.write(move |script| script.fire_unit_event(caster, event, args));
+}
+
+impl UnitCasts {
+    /// The bits outlive their casts, as on the unit; bound them by the units still in play.
+    fn bound(&mut self, watched: [Option<u64>; 2]) {
+        if self.not_interruptible.len() <= 256 {
+            return;
         }
-        // The casting spell first, else the channel.
-        let (run, channel) = match (units.casts.get(&guid), units.channels.get(&guid)) {
-            (Some(&r), _) => (r, false),
-            (None, Some(&r)) => (r, true),
-            (None, None) => continue,
-        };
-        let silenceable = spells
-            .and_then(|s| s.catalog.get(run.spell_id))
-            .is_some_and(|d| d.prevention_type == 1);
-        if !newly && !silenceable {
-            continue;
-        }
-        let before = units.reads_not_interruptible(guid);
-        shield.evaluate(units, spells, index, have_player, guid, run.spell_id);
-        let after = units.reads_not_interruptible(guid);
-        let cast = unit_cast(script, spells, run, channel, after);
-        script.set_unit_cast(guid, channel, Some(cast));
-        if !newly && before != after {
-            let event = if after {
-                "UNIT_SPELLCAST_NOT_INTERRUPTIBLE"
-            } else {
-                "UNIT_SPELLCAST_INTERRUPTIBLE"
-            };
-            script.fire_unit_event(guid, event, vec![]);
-        }
-    }
-    units.watched = watched;
-    // The bits outlive their casts, as on the unit; bound them by the units still in play.
-    if units.not_interruptible.len() > 256 {
-        let UnitCasts {
+        let Self {
             casts,
             channels,
             not_interruptible,
             immunities,
-            ..
-        } = units;
+        } = self;
         let keep = |g: &u64| {
             casts.contains_key(g) || channels.contains_key(g) || watched.contains(&Some(*g))
         };
         not_interruptible.retain(|g, _| keep(g));
         immunities.retain(|g, _| keep(g));
     }
+
+    /// The unit's running cast first, else its channel.
+    fn running(&self, guid: u64) -> Option<Running> {
+        self.casts
+            .get(&guid)
+            .or_else(|| self.channels.get(&guid))
+            .copied()
+    }
 }
 
-/// What the not-interruptible bit reads beyond the feed: the known spells the school masks come
-/// from, the target, and the casters' auras.
+/// The aura reader's re-read (`0x72fd30`): a packet that changed an aura of the target or the focus
+/// (`0x72fb6e`, `0x72fbce`-`0x72fbef`), or any packet for an arena opponent (`0x72fbf1`), re-reads
+/// the bit of the unit's cast, else its channel, when no silence prevents it (`PreventionType` 1),
+/// and fires `UNIT_SPELLCAST_(NOT_)INTERRUPTIBLE` on a change (`0x72fdbb`); queued by the aura
+/// handler, after its changes apply.
+pub(crate) fn auras_changed(world: &mut World, guid: u64, changed: bool) {
+    let focus = focus_of(world);
+    if let Err(e) = world.run_system_cached_with(aura_reread, (guid, focus, changed)) {
+        warn!("ui_cast: the aura re-read did not run: {e}");
+    }
+}
+
+fn aura_reread(
+    In((guid, focus, changed)): In<(u64, Option<u64>, bool)>,
+    mut units: ResMut<UnitCasts>,
+    spells: Option<Res<Spells>>,
+    self_guid: Res<SelfGuid>,
+    index: Res<GuidIndex>,
+    shield: ShieldInputs,
+    mut ui: ResMut<UiEvents>,
+) {
+    let watched = changed && watched(&shield, focus).contains(&Some(guid));
+    if !watched && !arena_opponent(&shield, guid) {
+        return;
+    }
+    let spells = spells.as_deref();
+    let Some(run) = units.running(guid) else {
+        return;
+    };
+    let silenceable = spells
+        .and_then(|s| s.catalog.get(run.spell_id))
+        .is_some_and(|d| d.prevention_type == 1);
+    if !silenceable {
+        return;
+    }
+    let schools = shield.schools();
+    let before = units.reads_not_interruptible(guid, schools);
+    shield.evaluate(
+        &mut units,
+        spells,
+        &index,
+        self_guid.0.is_some(),
+        guid,
+        run.spell_id,
+    );
+    let after = units.reads_not_interruptible(guid, schools);
+    if before != after {
+        let event = if after {
+            "UNIT_SPELLCAST_NOT_INTERRUPTIBLE"
+        } else {
+            "UNIT_SPELLCAST_INTERRUPTIBLE"
+        };
+        ui.write(move |script| script.fire_unit_event(guid, event, vec![]));
+    }
+}
+
+/// The new target's re-read (`0x524dbc`): its running cast's bit evaluated again, with no event.
+/// The units' feed runs it beside `PLAYER_TARGET_CHANGED`, which it fires on the change (#1289).
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct TargetReread<'w, 's> {
+    units: ResMut<'w, UnitCasts>,
+    spells: Option<Res<'w, Spells>>,
+    self_guid: Res<'w, SelfGuid>,
+    index: Res<'w, GuidIndex>,
+    shield: ShieldInputs<'w, 's>,
+}
+
+impl TargetReread<'_, '_> {
+    pub(crate) fn reread(&mut self, target: u64) {
+        let Some(run) = self.units.running(target) else {
+            return;
+        };
+        self.shield.evaluate(
+            self.units.as_mut(),
+            self.spells.as_deref(),
+            &self.index,
+            self.self_guid.0.is_some(),
+            target,
+            run.spell_id,
+        );
+    }
+}
+
+/// What the not-interruptible bit reads beyond the cast state: the book's school masks, the
+/// target, and the casters' auras.
 #[derive(bevy::ecs::system::SystemParam)]
 pub(crate) struct ShieldInputs<'w, 's> {
-    actions: Option<Res<'w, crate::ui_action::PlayerActions>>,
+    schools: Option<Res<'w, InterruptSchools>>,
     selection: Option<Res<'w, crate::target::Selection>>,
-    auras: Query<'w, 's, Ref<'static, crate::unit_auras::UnitAuras>>,
+    arena: Option<Res<'w, crate::ui_arena::ArenaOpponents>>,
+    auras: Query<'w, 's, &'static crate::unit_auras::UnitAuras>,
 }
 
 impl ShieldInputs<'_, '_> {
+    fn schools(&self) -> InterruptSchools {
+        self.schools.as_deref().copied().unwrap_or_default()
+    }
+
     /// Run the not-interruptible evaluation for `caster`'s cast of `spell_id` into its bit.
     fn evaluate(
         &self,
@@ -781,7 +1470,7 @@ impl ShieldInputs<'_, '_> {
             .filter_map(|a| spells.catalog.get(a.spell_id));
         let bit = not_interruptible_bit(
             d,
-            units.schools.against(is_player(caster)),
+            self.schools().against(is_player(caster)),
             have_player,
             units.immunities.get(&caster).copied().unwrap_or((0, 0)),
             aura_spells,
@@ -790,47 +1479,83 @@ impl ShieldInputs<'_, '_> {
     }
 }
 
-/// `0x7fecc0`: the ending event for any cast, then `STOP` when it was the unit's running one.
+/// `0x7fecc0`: the ending event for any cast, then, when it was the unit's running one, the unit's
+/// cast cleared and `STOP` (`0x7fee38`-`0x7fee6c`): the ending event's handlers still read it.
 fn end_cast(
-    script: &mut UiScript,
-    units: &mut UnitCasts,
+    ui: &mut UiEvents,
+    units: &UnitCasts,
     spells: Option<&Spells>,
     caster: u64,
     spell_id: u32,
     cast_count: u8,
-    event: &str,
+    event: &'static str,
 ) {
-    script.fire_unit_event(caster, event, spell_args(spells, spell_id, cast_count));
+    unit_event(ui, caster, event, spells, spell_id, cast_count);
     let running = units
         .casts
         .get(&caster)
         .is_some_and(|r| r.spell_id == spell_id && r.cast_count == cast_count);
     if running {
-        units.casts.remove(&caster);
-        script.set_unit_cast(caster, false, None);
-        script.fire_unit_event(
+        ui.world(move |world| {
+            if let Some(mut units) = world.get_resource_mut::<UnitCasts>() {
+                units.casts.remove(&caster);
+            }
+        });
+        unit_event(
+            ui,
             caster,
             "UNIT_SPELLCAST_STOP",
-            spell_args(spells, spell_id, cast_count),
+            spells,
+            spell_id,
+            cast_count,
         );
     }
 }
 
-/// The unit-cast feed, drained before the VM ticks so an edge and its first `OnUpdate` share a
-/// frame, and after the local cancel so a move or Esc ends the bar on the next tick.
+/// The book update's mask rebuild (`0x53cd48`-`0x53ce75`), run by each handler that changes the
+/// known spells.
+pub(crate) fn book_updated(
+    schools: &mut InterruptSchools,
+    known: &std::collections::BTreeSet<u32>,
+    spells: Option<&Spells>,
+) {
+    let Some(spells) = spells else {
+        return;
+    };
+    *schools = InterruptSchools::of(known.iter().filter_map(|&id| spells.catalog.get(id)));
+}
+
+/// The cast state and the masks; nothing runs by frame.
 pub(crate) struct UiCastPlugin;
 
 impl Plugin for UiCastPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<CastBarFeed>()
-            .init_resource::<UnitCasts>()
-            .add_systems(
-                Update,
-                // After the spell's local cancel, whose edges this drains the same frame.
-                feed_cast_bar
-                    .in_set(UnitFeed)
-                    .after(crate::spell::LocalCancel),
-            );
+        app.init_resource::<UnitCasts>()
+            .init_resource::<InterruptSchools>()
+            .init_resource::<PressEdges>()
+            .init_resource::<UiEvents>();
+    }
+}
+
+#[cfg(test)]
+impl UnitCasts {
+    /// A cast of `spell_id` running on `caster` with no end, for a test.
+    pub(crate) fn run_for_test(&mut self, caster: u64, spell_id: u32) {
+        self.casts.insert(
+            caster,
+            Running {
+                spell_id,
+                cast_count: 0,
+                start_ms: 0.0,
+                end_ms: f64::MAX,
+                target_guid: None,
+            },
+        );
+    }
+
+    /// Whether `caster` holds a running cast.
+    pub(crate) fn casting(&self, caster: u64) -> bool {
+        self.casts.contains_key(&caster)
     }
 }
 
@@ -872,11 +1597,10 @@ mod tests {
         let mut app = App::new();
         let (tx, _rx) = crossbeam_channel::unbounded();
         app.insert_resource(NetCommands(tx))
-            .init_resource::<CastBarFeed>()
+            .init_resource::<UiEvents>()
             .init_resource::<UnitCasts>()
-            .init_resource::<PendingCast>()
-            .init_resource::<QueuedMeleeSpell>()
-            .init_resource::<crate::spell::AutoRepeatActive>()
+            .init_resource::<InterruptSchools>()
+            .insert_resource(crate::ui_script::UiClock { ui_now: 100.0 })
             .init_resource::<SelfGuid>()
             .init_resource::<GuidIndex>()
             .init_resource::<crate::names::NameCache>()
@@ -917,13 +1641,23 @@ mod tests {
         app
     }
 
+    /// Apply `edges` as one handler's queue and fire what they raised; what the observer saw.
     fn run(app: &mut App, edges: Vec<CastBarEdge>) -> String {
-        use bevy::ecs::system::RunSystemOnce;
-        app.world_mut().resource_mut::<CastBarFeed>().0 = edges;
-        app.world_mut().run_system_once(feed_cast_bar).unwrap();
+        let mut ui = app.world_mut().resource_mut::<UiEvents>();
+        for edge in edges {
+            ui.cast_edge(edge);
+        }
+        crate::ui_script::live::fire_handler_events(app.world_mut());
         app.world_mut()
             .non_send_resource::<UiScript>()
             .eval::<String>("local s = table.concat(SEEN, ' ') SEEN = {} return s")
+            .unwrap()
+    }
+
+    /// `chunk`'s answer with the `World` lent, as a verb reads it.
+    fn live<R: mlua::FromLuaMulti>(app: &mut App, chunk: &str) -> R {
+        crate::ui_script::live::with_live_world(app.world_mut(), |s| s.eval::<R>(chunk))
+            .expect("a VM")
             .unwrap()
     }
 
@@ -938,18 +1672,17 @@ mod tests {
             spell_id: HEAL,
             cast_count,
             cast_time_ms: 1500,
+            target: None,
             immunities: None,
             hidden: false,
         };
         assert_eq!(run(&mut app, vec![start(7)]), "START:player:Lesser Heal:7");
         assert_eq!(
-            app.world_mut()
-                .non_send_resource::<UiScript>()
-                .eval::<String>(
-                    r#"local n, r, t, i, a, b, ts, id = UnitCastingInfo("player")
-                       return n .. "|" .. r .. "|" .. a .. "|" .. b .. "|" .. id"#
-                )
-                .unwrap(),
+            live::<String>(
+                &mut app,
+                r#"local n, r, t, i, a, b, ts, id = UnitCastingInfo("player")
+                   return n .. "|" .. r .. "|" .. a .. "|" .. b .. "|" .. id"#
+            ),
             "Lesser Heal|Rank 1|100000|101500|7"
         );
         let go = CastBarEdge::Go {
@@ -963,10 +1696,7 @@ mod tests {
             "SUCCEEDED:player:Lesser Heal:7 STOP:player:Lesser Heal:7"
         );
         assert_eq!(
-            app.world_mut()
-                .non_send_resource::<UiScript>()
-                .arity(r#"UnitCastingInfo("player")"#)
-                .unwrap(),
+            live::<i64>(&mut app, "return select('#', UnitCastingInfo('player'))"),
             0
         );
 
@@ -985,13 +1715,18 @@ mod tests {
             "START:player:Lesser Heal:8 INTERRUPTED:player:Lesser Heal:9 \
              INTERRUPTED:player:Lesser Heal:8 STOP:player:Lesser Heal:8"
         );
+        // The movement cancel's `0x28` ends it interrupted (`0x8066ce`, `0x7fedf0`).
+        let cancelled = |reason| CastBarEdge::Cancelled { caster: ME, reason };
         assert_eq!(
-            run(
-                &mut app,
-                vec![start(10), CastBarEdge::Cancelled { caster: ME }]
-            ),
+            run(&mut app, vec![start(10), cancelled(0x28)]),
             "START:player:Lesser Heal:10 INTERRUPTED:player:Lesser Heal:10 \
              STOP:player:Lesser Heal:10"
+        );
+        // Esc's `0x1b` ends it quiet (`0x809aa8`, `0x7fee0f`).
+        assert_eq!(
+            run(&mut app, vec![start(12), cancelled(0x1b)]),
+            "START:player:Lesser Heal:12 FAILED_QUIET:player:Lesser Heal:12 \
+             STOP:player:Lesser Heal:12"
         );
         // An instant opens nothing; its launch only succeeds.
         let instant = CastBarEdge::Start {
@@ -999,6 +1734,7 @@ mod tests {
             spell_id: HEAL,
             cast_count: 11,
             cast_time_ms: 0,
+            target: None,
             immunities: None,
             hidden: false,
         };
@@ -1018,6 +1754,7 @@ mod tests {
             spell_id: HEAL,
             cast_count: 12,
             cast_time_ms: 1500,
+            target: None,
             immunities: Some((1, 2)),
             hidden: true,
         };
@@ -1148,9 +1885,15 @@ mod tests {
                     .collect(),
             );
         }
-        let mut actions = crate::ui_action::PlayerActions::default();
-        actions.spells.insert(KICK);
-        app.insert_resource(actions);
+        let known = std::collections::BTreeSet::from([KICK]);
+        {
+            let spells = app.world().resource::<Spells>().clone();
+            book_updated(
+                &mut app.world_mut().resource_mut::<InterruptSchools>(),
+                &known,
+                Some(&spells),
+            );
+        }
         app.insert_resource(crate::target::Selection {
             guid: Some(MOB),
             ..Default::default()
@@ -1186,23 +1929,159 @@ mod tests {
             spell_id: BOLT,
             cast_count: 0,
             cast_time_ms: 2000,
+            target: None,
             immunities: None,
             hidden: false,
         };
         run(&mut app, vec![start]);
-        let shield = |app: &mut App| {
-            app.world_mut()
-                .non_send_resource::<UiScript>()
-                .eval::<bool>(r#"return select(9, UnitCastingInfo("target"))"#)
-                .unwrap()
-        };
+        let shield =
+            |app: &mut App| live::<bool>(app, r#"return select(9, UnitCastingInfo("target"))"#);
         assert!(shield(&mut app), "the immunity aura shields the cast");
-        // The aura goes; the re-read clears the shield and says so.
+        // The aura goes; the aura handler's re-read clears the shield and says so (`0x72fd30`).
         app.world_mut()
             .entity_mut(mob)
             .insert(crate::unit_auras::UnitAuras::default());
+        app.world_mut()
+            .resource_mut::<UiEvents>()
+            .world(|w| auras_changed(w, MOB, true));
         assert_eq!(run(&mut app, vec![]), "INTERRUPTIBLE:target:nil:nil");
         assert!(!shield(&mut app));
+    }
+
+    /// The aura reader re-reads the target's bit only for a packet that changed an aura
+    /// (`0x72fb6e`), and an arena opponent's for any packet (`0x72fbf1`).
+    #[test]
+    fn the_aura_reread_needs_a_change_on_the_target_and_none_on_an_arena_opponent() {
+        const MOB: u64 = 0xF130_0000_0000_0042;
+        const BOLT: u32 = 9001;
+        const IMMUNE: u32 = 9002;
+        const KICK: u32 = 1766;
+        let mut app = feed_app();
+        let immune = SpellDisplay {
+            effect_apply_aura: [77, 0, 0],
+            effect_misc_value: [26, 0, 0],
+            ..Default::default()
+        };
+        app.world_mut().resource_mut::<Spells>().catalog =
+            benilla_formats::SpellCatalog::from_displays(
+                [(KICK, kick()), (BOLT, bolt()), (IMMUNE, immune)]
+                    .into_iter()
+                    .collect(),
+            );
+        let spells = app.world().resource::<Spells>().clone();
+        book_updated(
+            &mut app.world_mut().resource_mut::<InterruptSchools>(),
+            &std::collections::BTreeSet::from([KICK]),
+            Some(&spells),
+        );
+        let mob = app
+            .world_mut()
+            .spawn(crate::unit_auras::UnitAuras::of(MOB, &[(0, IMMUNE, 1)]))
+            .id();
+        app.world_mut()
+            .resource_mut::<GuidIndex>()
+            .0
+            .insert(MOB, mob);
+        app.world_mut()
+            .non_send_resource_mut::<UiScript>()
+            .run(
+                "local g = CreateFrame('Frame') g:RegisterEvent('UNIT_SPELLCAST_INTERRUPTIBLE')
+                 g:SetScript('OnEvent', function(self, e) table.insert(SEEN, e:sub(16)) end)",
+            )
+            .unwrap();
+        // An arena opponent, not the target: its cast's start sets the bit (`0x72ab60`), and
+        // `arena1` names it for the signal's fan-out.
+        app.insert_resource(crate::ui_arena::ArenaOpponents::with_opponent_for_test(MOB));
+        app.world_mut()
+            .non_send_resource_mut::<UiScript>()
+            .set_arena_unit_guids([MOB, 0, 0, 0, 0], [0; 5], 1);
+        app.insert_resource(crate::target::Selection::default());
+        let start = CastBarEdge::Start {
+            caster: MOB,
+            spell_id: BOLT,
+            cast_count: 0,
+            cast_time_ms: 2000,
+            target: None,
+            immunities: None,
+            hidden: false,
+        };
+        run(&mut app, vec![start]);
+        app.world_mut()
+            .entity_mut(mob)
+            .insert(crate::unit_auras::UnitAuras::default());
+        app.world_mut()
+            .resource_mut::<UiEvents>()
+            .world(|w| auras_changed(w, MOB, false));
+        assert_eq!(
+            run(&mut app, vec![]),
+            "INTERRUPTIBLE",
+            "any packet for an opponent"
+        );
+
+        // The target: an unchanged packet re-reads nothing.
+        app.world_mut()
+            .entity_mut(mob)
+            .insert(crate::unit_auras::UnitAuras::of(MOB, &[(0, IMMUNE, 1)]));
+        app.insert_resource(crate::ui_arena::ArenaOpponents::default());
+        app.insert_resource(crate::target::Selection {
+            guid: Some(MOB),
+            ..Default::default()
+        });
+        app.world_mut()
+            .non_send_resource_mut::<UiScript>()
+            .set_unit_guids(&benilla_ui::script::UnitGuids {
+                player: ME,
+                target: MOB,
+                ..Default::default()
+            });
+        app.world_mut()
+            .resource_mut::<UiEvents>()
+            .world(|w| auras_changed(w, MOB, true));
+        run(&mut app, vec![]);
+        app.world_mut()
+            .entity_mut(mob)
+            .insert(crate::unit_auras::UnitAuras::default());
+        app.world_mut()
+            .resource_mut::<UiEvents>()
+            .world(|w| auras_changed(w, MOB, false));
+        assert_eq!(run(&mut app, vec![]), "", "no aura changed");
+        app.world_mut()
+            .resource_mut::<UiEvents>()
+            .world(|w| auras_changed(w, MOB, true));
+        assert_eq!(run(&mut app, vec![]), "INTERRUPTIBLE");
+    }
+
+    /// Each setter clears the other's window: a cast's start ends the unit's channel window
+    /// (`0x72ac1e`-`0x72ac2a`) and a channel's start ends its cast's (`0x72ad20`).
+    #[test]
+    fn a_cast_and_a_channel_each_clear_the_other() {
+        let mut app = feed_app();
+        let channel = CastBarEdge::ChannelStart {
+            caster: ME,
+            spell_id: HEAL,
+            duration_ms: 5000,
+        };
+        let start = CastBarEdge::Start {
+            caster: ME,
+            spell_id: HEAL,
+            cast_count: 1,
+            cast_time_ms: 1500,
+            target: None,
+            immunities: None,
+            hidden: false,
+        };
+        let held = |app: &mut App| {
+            live::<(i64, i64)>(
+                app,
+                "return select('#', UnitCastingInfo('player')), select('#', UnitChannelInfo('player'))",
+            )
+        };
+        run(&mut app, vec![channel.clone()]);
+        assert_eq!(held(&mut app), (0, 8));
+        run(&mut app, vec![start]);
+        assert_eq!(held(&mut app), (9, 0), "the cast's start ends the channel");
+        run(&mut app, vec![channel]);
+        assert_eq!(held(&mut app), (0, 8), "the channel's start ends the cast");
     }
 
     /// `0x8020c0`: a running cast reopens with its back-dated window and cast count 0; a channel
@@ -1243,17 +2122,16 @@ mod tests {
             .unwrap();
         let resume = |spell_id, remaining_ms, total_ms| CastBarEdge::Resume {
             caster: ME,
+            target: None,
             spell_id,
             remaining_ms,
             total_ms,
         };
         let window = |app: &mut App, verb: &str| {
-            app.world_mut()
-                .non_send_resource::<UiScript>()
-                .eval::<String>(&format!(
-                    "local n, r, t, i, a, b = {verb}('player') return a .. '|' .. b"
-                ))
-                .unwrap()
+            live::<String>(
+                app,
+                &format!("local n, r, t, i, a, b = {verb}('player') return a .. '|' .. b"),
+            )
         };
         assert_eq!(
             run(&mut app, vec![resume(HEAL, 1_000, 1_500)]),
@@ -1266,14 +2144,368 @@ mod tests {
         );
         assert_eq!(window(&mut app, "UnitChannelInfo"), "95000|103000");
         assert_eq!(
-            app.world_mut()
-                .non_send_resource::<UiScript>()
-                .arity("UnitCastingInfo('player')")
-                .unwrap(),
+            live::<i64>(&mut app, "return select('#', UnitCastingInfo('player'))"),
             0,
             "the channel setter clears the cast"
         );
         // No `Spell.dbc` row: nothing.
         assert_eq!(run(&mut app, vec![resume(99, 1_000, 2_000)]), "");
+    }
+
+    /// Resume tests `AttributesEx & 4` alone (`0x80215e`); pushback moves start with end (`0x726246`), a channel update keeps its length (`0x726287`).
+    #[test]
+    fn pushback_and_channel_updates_keep_the_reference_windows() {
+        const DRAIN: u32 = 11;
+        const ARCANE: u32 = 12;
+        let mut app = feed_app();
+        let row = |name: &str, rank: Option<&str>, attributes_ex| SpellDisplay {
+            name: name.into(),
+            rank: rank.map(Into::into),
+            attributes_ex,
+            ..Default::default()
+        };
+        let catalog = benilla_formats::SpellCatalog::from_displays(
+            [
+                (HEAL, row("Lesser Heal", Some("Rank 1"), 0)),
+                (DRAIN, row("Drain", None, 0x4)),
+                (ARCANE, row("Arcane", None, 0x40)),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        app.world_mut().resource_mut::<Spells>().catalog = catalog;
+        app.world_mut()
+            .non_send_resource_mut::<UiScript>()
+            .run(
+                "local f = CreateFrame('Frame')
+                 for _, e in ipairs({'START', 'DELAYED', 'CHANNEL_START', 'CHANNEL_UPDATE'}) do
+                     f:RegisterEvent('UNIT_SPELLCAST_' .. e)
+                 end
+                 f:SetScript('OnEvent', function(self, e, u)
+                     local v = e:find('CHANNEL') and UnitChannelInfo or UnitCastingInfo
+                     local _, _, _, _, a, b = v(u)
+                     table.insert(SEEN, e:sub(16) .. '=' .. tostring(a) .. '|' .. tostring(b)) end)",
+            )
+            .unwrap();
+        let start = CastBarEdge::Start {
+            caster: ME,
+            spell_id: HEAL,
+            cast_count: 2,
+            cast_time_ms: 2_000,
+            target: None,
+            immunities: None,
+            hidden: false,
+        };
+        let delayed = CastBarEdge::Delayed {
+            caster: ME,
+            delay_ms: 500,
+        };
+        assert_eq!(
+            run(&mut app, vec![start, delayed]),
+            "START:player:Lesser Heal:2 START=100000|102000 \
+             DELAYED:player:Lesser Heal:2 DELAYED=100500|102500"
+        );
+        let channel = CastBarEdge::ChannelStart {
+            caster: ME,
+            spell_id: DRAIN,
+            duration_ms: 8_000,
+        };
+        assert_eq!(run(&mut app, vec![channel]), "CHANNEL_START=100000|108000");
+        app.world_mut()
+            .resource_mut::<crate::ui_script::UiClock>()
+            .ui_now = 102.0;
+        let update = CastBarEdge::ChannelUpdate {
+            caster: ME,
+            remaining_ms: 3_000,
+        };
+        assert_eq!(run(&mut app, vec![update]), "CHANNEL_UPDATE=97000|105000");
+        let resume = CastBarEdge::Resume {
+            caster: ME,
+            target: None,
+            spell_id: ARCANE,
+            remaining_ms: 1_000,
+            total_ms: 3_000,
+        };
+        assert_eq!(
+            run(&mut app, vec![resume]),
+            "START:player:Arcane:0 START=100000|103000"
+        );
+    }
+
+    /// A press's cancel fires in its system: Esc's `FAILED_QUIET` with the cast held, then cleared and `STOP` (`0x806200`, `0x7fee0f`).
+    #[test]
+    fn a_press_cancel_fires_inside_the_holding_system() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut app = feed_app();
+        app.init_resource::<PressEdges>();
+        let start = CastBarEdge::Start {
+            caster: ME,
+            spell_id: HEAL,
+            cast_count: 3,
+            cast_time_ms: 1500,
+            target: None,
+            immunities: None,
+            hidden: false,
+        };
+        assert_eq!(run(&mut app, vec![start]), "START:player:Lesser Heal:3");
+        app.world_mut()
+            .non_send_resource_mut::<UiScript>()
+            .run(
+                "HELD = {} local f = CreateFrame('Frame')
+                 f:RegisterEvent('UNIT_SPELLCAST_INTERRUPTED') f:RegisterEvent('UNIT_SPELLCAST_STOP')
+                 f:RegisterEvent('UNIT_SPELLCAST_FAILED_QUIET')
+                 f:SetScript('OnEvent', function(_, e)
+                     HELD[#HELD + 1] = e:sub(16) .. '=' .. tostring((UnitCastingInfo('player'))) end)",
+            )
+            .unwrap();
+        app.world_mut()
+            .run_system_once(|mut press: PressSignals, mut ui: ResMut<UiEvents>| {
+                press.cancelled(ME, 0x1b, false);
+                assert_eq!(
+                    press.pending(),
+                    [
+                        CastBarEdge::Cancelled {
+                            caster: ME,
+                            reason: 0x1b
+                        },
+                        CastBarEdge::Selection
+                    ]
+                );
+                press.defer(&mut ui);
+            })
+            .unwrap();
+        crate::ui_script::live::fire_handler_events(app.world_mut());
+        let after = app
+            .world()
+            .non_send_resource::<UiScript>()
+            .eval::<String>("return table.concat(HELD, ' ')")
+            .unwrap();
+        assert_eq!(after, "FAILED_QUIET=Lesser Heal STOP=nil");
+        assert!(!app.world().resource::<UnitCasts>().casting(ME));
+    }
+
+    /// Records the signals and the error line the next tests fire, in order.
+    const RECORDER: &str = "SPELL_FAILED_ROOTED = 'Rooted' SEEN = {}
+        local f = CreateFrame('Frame')
+        f:RegisterEvent('UI_ERROR_MESSAGE') f:RegisterEvent('SPELLS_CHANGED')
+        f:RegisterEvent('ACTIONBAR_UPDATE_STATE')
+        f:SetScript('OnEvent', function(_, e, t) SEEN[#SEEN + 1] = e .. (t and (':' .. t) or '') end)";
+
+    /// A press's refusal shows in its place among the press's signals as the press returns, inside
+    /// the system holding the VM (`0x808200`): a signal raised before it fires first, one after it
+    /// after.
+    #[test]
+    fn a_press_refusal_shows_between_the_signals_around_it() {
+        use crate::ui_action::signals::SignalSink;
+        use crate::ui_action::CastRefusals;
+        use bevy::ecs::system::RunSystemOnce;
+        let mut app = feed_app();
+        // What the refusal's display reads besides the VM.
+        app.init_resource::<crate::items::Items>()
+            .insert_resource(NetCommands(crossbeam_channel::unbounded().0));
+        app.init_resource::<PressEdges>();
+        app.world_mut()
+            .non_send_resource_mut::<UiScript>()
+            .run(RECORDER)
+            .unwrap();
+        app.world_mut()
+            .run_system_once(|mut press: PressSignals, mut ui: ResMut<UiEvents>| {
+                press.signal("SPELLS_CHANGED");
+                press.push_local(HEAL, 0x5f);
+                press.signal("ACTIONBAR_UPDATE_STATE");
+                press.defer(&mut ui);
+            })
+            .unwrap();
+        crate::ui_script::live::fire_handler_events(app.world_mut());
+        let seen = app
+            .world()
+            .non_send_resource::<UiScript>()
+            .eval::<String>("return table.concat(SEEN, ' ')")
+            .unwrap();
+        assert_eq!(
+            seen,
+            "SPELLS_CHANGED UI_ERROR_MESSAGE:Rooted ACTIONBAR_UPDATE_STATE"
+        );
+    }
+
+    /// A line a press raises shows in its place among the press's signals as the press returns,
+    /// inside the system holding the VM (`0x5216f0`).
+    #[test]
+    fn a_press_line_shows_between_the_signals_around_it() {
+        use crate::ui_action::signals::SignalSink;
+        use bevy::ecs::system::RunSystemOnce;
+        let mut app = feed_app();
+        app.init_resource::<PressEdges>()
+            .init_resource::<crate::ui_chat::ChatLog>();
+        app.world_mut()
+            .non_send_resource_mut::<UiScript>()
+            .run(&format!("ERR_NO_ATTACK_TARGET = 'Nothing' {RECORDER}"))
+            .unwrap();
+        app.world_mut()
+            .run_system_once(|mut press: PressSignals, mut ui: ResMut<UiEvents>| {
+                press.signal("SPELLS_CHANGED");
+                press.line(crate::ui_action::UiError::key("ERR_NO_ATTACK_TARGET"));
+                press.signal("ACTIONBAR_UPDATE_STATE");
+                press.defer(&mut ui);
+            })
+            .unwrap();
+        crate::ui_script::live::fire_handler_events(app.world_mut());
+        let seen = app
+            .world()
+            .non_send_resource::<UiScript>()
+            .eval::<String>("return table.concat(SEEN, ' ')")
+            .unwrap();
+        assert_eq!(
+            seen,
+            "SPELLS_CHANGED UI_ERROR_MESSAGE:Nothing ACTIONBAR_UPDATE_STATE"
+        );
+    }
+
+    /// A handler's refusal shows in its turn, in order with the events it queued around it.
+    #[test]
+    fn a_handler_refusal_shows_in_its_turn_between_its_events() {
+        use crate::ui_action::CastRefusals;
+        let mut app = feed_app();
+        // What the refusal's display reads besides the VM.
+        app.init_resource::<crate::items::Items>()
+            .insert_resource(NetCommands(crossbeam_channel::unbounded().0));
+        app.world_mut()
+            .non_send_resource_mut::<UiScript>()
+            .run(RECORDER)
+            .unwrap();
+        let world = app.world_mut();
+        world.init_resource::<crate::ui_script::live::UiEvents>();
+        {
+            let mut ui = world.resource_mut::<crate::ui_script::live::UiEvents>();
+            ui.fire("SPELLS_CHANGED", Vec::new());
+            ui.push_local(HEAL, 0x5f);
+            ui.fire("ACTIONBAR_UPDATE_STATE", Vec::new());
+        }
+        crate::ui_script::live::fire_handler_events(world);
+        let seen = world
+            .non_send_resource::<UiScript>()
+            .eval::<String>("return table.concat(SEEN, ' ')")
+            .unwrap();
+        assert_eq!(
+            seen,
+            "SPELLS_CHANGED UI_ERROR_MESSAGE:Rooted ACTIONBAR_UPDATE_STATE"
+        );
+    }
+
+    /// `UnitCastingInfo` (`0x611df0`): on a cast at a held GameObject whose `Lock.dbc` row has a
+    /// skill slot (`LOCK_KEY_SKILL` = 2) matching an `OPEN_LOCK` (33) effect's misc value, the
+    /// text return is the GameObject's open text for action 0 or 1 and close text for action 2,
+    /// falling back to the spell's name when empty.
+    #[test]
+    fn unit_casting_info_reads_gameobject_open_and_close_text_for_lock_casts() {
+        use benilla_formats::{LockCatalog, LockSlot, LOCK_KEY_SKILL};
+        use benilla_protocol::messages::{ObjectFields, ObjectType};
+
+        const CHEST: u64 = 0xF110_0000_7B00_0001;
+        const OPEN_SPELL: u32 = 3365;
+        const LOCK_OPEN: u32 = 10;
+        const LOCK_CLOSE: u32 = 11;
+
+        let make_app = |lock_id: u32, open_text: &str, close_text: &str| {
+            let mut app = feed_app();
+            let spell = SpellDisplay {
+                name: "Opening".into(),
+                effects: [0x21, 0, 0],         // OPEN_LOCK
+                effect_misc_value: [13, 0, 0], // LockType 13
+                ..Default::default()
+            };
+            app.insert_resource(Spells {
+                catalog: benilla_formats::SpellCatalog::from_displays(
+                    [(OPEN_SPELL, spell)].into_iter().collect(),
+                ),
+                ..Spells::empty_for_tests()
+            });
+
+            let mut open_slots = [LockSlot::default(); 8];
+            open_slots[0] = LockSlot {
+                key_type: LOCK_KEY_SKILL,
+                index: 13,
+                skill: 0,
+                action: 0,
+            };
+            let mut close_slots = [LockSlot::default(); 8];
+            close_slots[0] = LockSlot {
+                key_type: LOCK_KEY_SKILL,
+                index: 13,
+                skill: 0,
+                action: 2,
+            };
+            app.insert_resource(crate::go_templates::Locks(LockCatalog::from_rows([
+                (LOCK_OPEN, open_slots),
+                (LOCK_CLOSE, close_slots),
+            ])));
+
+            let mut data = [0i32; 24];
+            data[0] = lock_id as i32; // CHEST (type 3) lockId at data[0]
+            let mut templates = crate::go_templates::GameObjectTemplates::default();
+            templates.insert_with_texts(
+                0x7B,
+                3,
+                0,
+                "Chest".into(),
+                open_text.into(),
+                close_text.into(),
+                &data,
+                [0; 6],
+            );
+            app.insert_resource(templates);
+
+            let go_entity = app
+                .world_mut()
+                .spawn(ObjectStore(
+                    ObjectFields::from_pairs(&[(2, 0x21)]).into_created(ObjectType::GameObject),
+                ))
+                .id();
+            app.world_mut()
+                .resource_mut::<GuidIndex>()
+                .0
+                .insert(CHEST, go_entity);
+
+            run(
+                &mut app,
+                vec![CastBarEdge::Start {
+                    caster: ME,
+                    spell_id: OPEN_SPELL,
+                    cast_count: 1,
+                    cast_time_ms: 2000,
+                    target: Some(CHEST),
+                    immunities: None,
+                    hidden: false,
+                }],
+            );
+            app
+        };
+
+        let mut app_open = make_app(LOCK_OPEN, "Unlocking Chest", "Closing Chest");
+        assert_eq!(
+            live::<String>(
+                &mut app_open,
+                r#"return select(3, UnitCastingInfo("player"))"#
+            ),
+            "Unlocking Chest"
+        );
+
+        let mut app_close = make_app(LOCK_CLOSE, "Unlocking Chest", "Closing Chest");
+        assert_eq!(
+            live::<String>(
+                &mut app_close,
+                r#"return select(3, UnitCastingInfo("player"))"#
+            ),
+            "Closing Chest"
+        );
+
+        let mut app_empty = make_app(LOCK_OPEN, "", "");
+        assert_eq!(
+            live::<String>(
+                &mut app_empty,
+                r#"return select(3, UnitCastingInfo("player"))"#
+            ),
+            "Opening"
+        );
     }
 }

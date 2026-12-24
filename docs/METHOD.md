@@ -68,6 +68,12 @@ crate of its own or a fork, and benilla opens a piece of itself to such a crate 
   fails a row that drifts either way.
 - **Our code is MIT OR Apache-2.0**, which is a claim about provenance: no original client
   code, no bundled assets.
+- **The binary is cited by address, never by name.** A function or global in the reference
+  binary is cited by its address alone (`0x7b8c70`), with what it does in plain words. No symbol
+  name from a decompilation, symbol file or community database lands in the tree: not in code,
+  comments, test names, doc comments or commit messages, and not a bare method name either
+  (`Animate`, not only `Class::Method` or `Class__Method`). The 3.3.5a API itself (FrameXML,
+  Lua functions, events, CVars, DBC fields, opcodes) is the surface we track and is named as is.
 
 ## Where things live
 
@@ -95,7 +101,7 @@ crate of its own or a fork, and benilla opens a piece of itself to such a crate 
   without opening with `wow_data_or_skip!` fails here and not on a clone. `CHECK_SCOPED=1`
   narrows it to the changed crates and their dependents. A test that reads data skips where it
   is absent and the check prints the count; where the data is, a skip is a failure
-  (`BENILLA_REQUIRE_DATA=1`). Run it once per round; `tee` the output to a file and grep the
+  (`BENILLA_REQUIRE_DATA=1` for the install, `BENILLA_REQUIRE_CORPUS=1` for the corpus). Run it once per round; `tee` the output to a file and grep the
   file.
 - **The land gates**: `scripts/gates.sh`, the check's chain without the data and the player
   build, for a pull request from an external contributor; CI runs it on every pull request. It
@@ -108,7 +114,12 @@ crate of its own or a fork, and benilla opens a piece of itself to such a crate 
   tags filtered), never a capture: capture mode has no network.
 - **Platform seams**: a `cfg(target_os)`, a `[target.'cfg(…)']` dependency, a `#[link]` or an
   `extern "system"` is invisible to the gates of the platform you are on. Say in the commit
-  which platforms you built.
+  which platforms you built. Platform code stands alone: its own `cfg` module with its own
+  `use` lines, or full paths, never an import shared with code for every platform. An import
+  your compiler calls unused may serve another platform: grep the file for `cfg(target_os`
+  before deleting it. Every platform's frame must also agree on the schedule: an order that
+  holds only through a platform's own system is lost on the others, so order a pair by name,
+  never through one.
 
 ## The local server
 
