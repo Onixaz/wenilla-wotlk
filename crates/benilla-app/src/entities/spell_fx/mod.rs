@@ -12,6 +12,7 @@
 //! completion callback.
 
 mod lifecycle;
+pub(crate) mod web_ahead;
 
 use std::collections::HashMap;
 

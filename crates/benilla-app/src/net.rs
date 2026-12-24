@@ -74,9 +74,10 @@ impl Plugin for NetPlugin {
         if !self.connect {
             app.insert_resource(NetOffline);
         }
-        // The web's write half. It runs ahead of the loop, so a command the app issued last frame is
-        // on the wire by the time this frame's inbound state lands on it, and so the keepalive and
-        // the queue keep going while a UI load holds the loop's poll, as the native thread does.
+        // The web's write half. It runs behind the frame's work, so a command is on the wire in the
+        // frame that issued it, ahead of the render; and ahead of the loop, so the writer a login
+        // hands over is in place first. Neither run waits on the loop's network poll, so the
+        // keepalive and the queue keep going while a UI load holds it, as the native thread does.
         #[cfg(target_arch = "wasm32")]
         app.insert_resource(WebWriter {
             writer: None,
@@ -86,7 +87,8 @@ impl Plugin for NetPlugin {
             next_ping: None,
             warned: 0,
         })
-        .add_systems(PreUpdate, web_writer_pump);
+        .add_systems(PreUpdate, web_writer_pump)
+        .add_systems(Last, web_writer_pump);
         // The clock the packets set (`SMSG_LOGIN_SETTIMESPEED` in its handler), handed to the day
         // and night the paint's world update reads (`0x4f8410` at `0x4fa820`).
         app.add_systems(
@@ -205,7 +207,7 @@ impl Plugin for NetPlugin {
 
 /// The web build's write half: what `io::writer_loop` owns natively, the world writer, the swap
 /// channel, the command queue and the keepalive, since a page has no write thread.
-/// [`web_writer_pump`] runs the native loop's three steps once a frame through the same
+/// [`web_writer_pump`] runs the native loop's three steps twice a frame through the same
 /// `io::apply_swap`, `io::write_command` and `io::send_ping`, so both targets send the same bytes.
 ///
 /// A plain `Resource`: `WorldWriter` is `Send` in a page, its socket in a `SendWrapper` whose
@@ -225,7 +227,7 @@ pub(crate) struct WebWriter {
     warned: u32,
 }
 
-/// The web's `writer_loop`, once a frame: writer swaps, then the frame's commands, then the
+/// The web's `writer_loop`, at each end of the frame: writer swaps, then the queued commands, then the
 /// keepalive.
 #[cfg(target_arch = "wasm32")]
 fn web_writer_pump(mut web: ResMut<WebWriter>, time: Res<Time>, ping: Res<PingShared>) {
