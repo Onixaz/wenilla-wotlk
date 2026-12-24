@@ -120,8 +120,11 @@ fn the_shape_ignores_edge_on_correct_and_degenerate_batches() {
         section: None,
         combiner: None,
         uvs2: Vec::new(),
+        layer_blend: Vec::new(),
         sort: None,
         hit_test: false,
+        hit_skip: false,
+        always_transparent: false,
     };
 
     assert!(

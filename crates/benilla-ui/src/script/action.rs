@@ -8,6 +8,7 @@
 use mlua::{Lua, MultiValue, Value};
 
 use super::binding_abi::flag;
+use super::model::Model;
 
 /// The kind byte, bits 24-31 of the packed slot word (vmangos `Player.h:133`). Must match
 /// `benilla_protocol`'s `ACTION_KIND_*`; this crate has no protocol dependency.
@@ -39,6 +40,14 @@ pub struct ActionSlot {
     pub pet_spell: Option<u32>,
 }
 
+/// An action slot's icon as the app resolves it (`0x5a97f0`): a texture path, or a pet mode's or
+/// order's `PET_%s_TEXTURE` global, which the VM reads (`0x5a9ac4`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActionIcon {
+    Path(String),
+    Global(&'static str),
+}
+
 /// One action's per-frame state, read by `IsUsableAction`, `IsActionInRange`, `GetActionCooldown`
 /// and kin; kept apart from [`ActionSlot`] so its churn never fires `ACTIONBAR_SLOT_CHANGED`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -65,10 +74,31 @@ pub struct ActionState {
 }
 
 /// [`ActionState`] with its cooldown in `GetTime` seconds.
+#[cfg(any(test, feature = "fixtures"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct StoredActionState {
     pub(crate) state: ActionState,
     pub(crate) cooldown: Option<(f64, f64, bool)>,
+}
+
+/// A stand-in's state and its cooldown in `GetTime` seconds.
+type StandIn = (ActionState, Option<(f64, f64, bool)>);
+
+/// The stand-in state a test or fixture pushed for `action`, read with no view lent; none in the player build.
+#[cfg(any(test, feature = "fixtures"))]
+fn stand_in(lua: &Lua, action: u32) -> Option<StandIn> {
+    let model = lua
+        .app_data_ref::<crate::script::ModelCell>()
+        .expect("model app_data");
+    model
+        .action_states
+        .get(&action)
+        .map(|s| (s.state, s.cooldown))
+}
+
+#[cfg(not(any(test, feature = "fixtures")))]
+fn stand_in(_: &Lua, _: u32) -> Option<StandIn> {
+    None
 }
 
 /// One queued `UseAction` press.
@@ -82,15 +112,9 @@ pub struct ActionUse {
 }
 
 impl super::UiScript {
-    /// Push the saved equipment sets as `(id, name)`, which set slots answer by id.
-    pub fn set_equipment_sets(&mut self, sets: Vec<(u32, String)>) {
-        let sets: std::collections::HashMap<u32, String> = sets.into_iter().collect();
-        if self.model_ref().equipment_sets != sets {
-            self.model_mut().equipment_sets = sets;
-        }
-    }
-
-    /// Push (or clear) one action slot, keyed by Lua action id (1..120).
+    /// The stand-in slot (or none) for Lua action id `action` (1..144), which the slot verbs read
+    /// with no view lent.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn set_action(&mut self, action: u32, slot: Option<ActionSlot>) {
         let mut model = self.model_mut();
         match slot {
@@ -103,8 +127,8 @@ impl super::UiScript {
         }
     }
 
-    /// Push (or clear) one action's state; the cooldown start is already on the `GetTime` clock,
-    /// so storing only converts milliseconds to seconds.
+    /// Push (or clear) one action's stand-in state, read with no view lent; the cooldown start is on the `GetTime` clock.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn set_action_state(&mut self, action: u32, state: Option<ActionState>) {
         let mut model = self.model_mut();
         match state {
@@ -126,18 +150,21 @@ impl super::UiScript {
         }
     }
 
-    /// The temporary bar's owners (`CGActionBar::m_tempPageActiveFlags`): any pins
-    /// `GetActionBarPage` to 1 (`0x5a7fd0`), the pet's (`0x1`) hides the pet bar (`0x5d3720`).
+    /// The temporary bar's owners with no view lent: any pins `GetActionBarPage` to 1
+    /// (`0x5a7fd0`), the pet's (`0x1`) hides the pet bar (`0x5d3720`).
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn set_temp_action_bar(&mut self, flags: u32) {
         set_field!(self, temp_action_bar, flags);
     }
 
-    /// Push the current bonus-bar page offset (0 = the plain main bar; warrior stances 1..3).
+    /// The bonus offset with no view lent (0 the plain main bar; warrior stances 1..3).
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn set_bonus_bar_offset(&mut self, offset: u8) {
         set_field!(self, bonus_bar_offset, offset);
     }
 
     /// Take the `UseAction` presses out of the call stream.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn take_action_uses(&mut self) -> Vec<ActionUse> {
         self.take_calls_where(|c| match c {
             super::ScriptCall::UseAction(press) => Some(press.clone()),
@@ -145,16 +172,14 @@ impl super::UiScript {
         })
     }
 
-    /// Drain the `(lua action id, packed)` pairs `PickupAction`/`PlaceAction` queued; the app
-    /// sends each as `CMSG_SET_ACTION_BUTTON` (`packed == 0` clears) and updates its own store.
+    /// The slot writes a fixture recorded as `(lua action id, packed)`, `packed == 0` a
+    /// clear, made with no bar lent; with one, the app's bar stores and sends each inside the call.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn take_action_sets(&mut self) -> Vec<(u32, u32)> {
-        drain_field!(self, action_sets)
-    }
-
-    /// Drain the GlobalStrings keys of engine-side refusals; the app fires `UI_ERROR_MESSAGE` for
-    /// each, where the reference calls its error display inline.
-    pub fn take_ui_errors(&mut self) -> Vec<&'static str> {
-        drain_field!(self, ui_errors)
+        self.take_calls_where(|c| match c {
+            super::ScriptCall::ActionWord { slot, word } => Some((slot.wrapping_add(1), *word)),
+            _ => None,
+        })
     }
 }
 
@@ -170,6 +195,55 @@ pub(super) fn truthy_nonzero(v: &Value) -> bool {
 }
 
 /// Register the action globals.
+/// The temporary bar's owners `[0xc1e5a0]` at the call: the app's, or the stand-in.
+pub(crate) fn temp_action_bar(model: &Model) -> u32 {
+    super::live::read_live(|l| l.temp_action_bar())
+        .flatten()
+        .unwrap_or_else(|| stand_in_pages(model).0)
+}
+
+/// The bonus offset `[0xc1e59c]` at the call (`0x5a7f20`): the app's, or the stand-in.
+pub(crate) fn bonus_bar_offset(model: &Model) -> u8 {
+    super::live::read_live(|l| l.bonus_bar_offset())
+        .flatten()
+        .unwrap_or_else(|| stand_in_pages(model).1)
+}
+
+#[cfg(any(test, feature = "fixtures"))]
+fn stand_in_pages(model: &Model) -> (u32, u8) {
+    (model.temp_action_bar, model.bonus_bar_offset)
+}
+
+#[cfg(not(any(test, feature = "fixtures")))]
+fn stand_in_pages(_: &Model) -> (u32, u8) {
+    (0, 0)
+}
+
+/// Action `action`'s cooldown as `GetActionCooldown` answers it, in `GetTime` seconds.
+pub(super) fn cooldown(lua: &Lua, action: u32) -> (f64, f64, i32) {
+    let now = crate::script::clock::now(lua);
+    let model = lua
+        .app_data_ref::<crate::script::ModelCell>()
+        .expect("model app_data");
+    let (anchor, ui_now) = (model.clock_wall.get(), model.now);
+    let live =
+        super::read_live(|l| l.action_cooldown(action.wrapping_sub(1), anchor, ui_now)).flatten();
+    if let Some((start_ms, duration_ms, enabled)) = live {
+        return (
+            start_ms as f64 / 1000.0,
+            f64::from(duration_ms) / 1000.0,
+            i32::from(enabled),
+        );
+    }
+    drop(model);
+    match stand_in(lua, action).and_then(|(_, cooldown)| cooldown) {
+        Some((start, duration, enabled)) if start + duration > now || !enabled => {
+            (start, duration, i32::from(enabled))
+        }
+        _ => (0.0, 0.0, 1),
+    }
+}
+
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     let g = lua.globals();
 
@@ -179,7 +253,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
-            Ok(flag(model.actions.contains_key(&action)))
+            Ok(flag(super::action_slots::word(&model, action).is_some()))
         })?,
     )?;
 
@@ -200,7 +274,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let resolved = u32::try_from(slot)
                 .ok()
                 .filter(|s| (1..=120).contains(s))
-                .and_then(|s| model.actions.get(&s))
+                .and_then(|s| super::action_slots::word(&model, s))
                 .and_then(|a| match a.kind & 0xf0 {
                     ACTION_KIND_MACRO => model.macros.get(a.action as usize).map(|_| {
                         let b = model
@@ -214,8 +288,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 })
                 .unwrap_or((0, true));
             let autocast = match resolved {
-                (spell, true) => model
-                    .pet_book
+                (spell, true) => super::spellbook::live_pet_book(&model)
                     .slots
                     .iter()
                     .find(|s| s.spell_id & 0xffff == spell)
@@ -234,7 +307,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 let model = lua
                     .app_data_ref::<crate::script::ModelCell>()
                     .expect("model app_data");
-                model.actions.get(&action).and_then(|s| s.texture.clone())
+                super::action_slots::texture(&model, action, &|key| {
+                    lua.globals().get::<Option<String>>(key).ok().flatten()
+                })
             };
             match tex {
                 Some(t) => Ok(Value::String(lua.create_string(&t)?)),
@@ -261,7 +336,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                     .expect("model app_data");
                 u32::try_from(slot)
                     .ok()
-                    .and_then(|s| model.actions.get(&s))
+                    .and_then(|s| super::action_slots::word(&model, s))
                     .filter(|s| s.kind & 0xf0 == ACTION_KIND_MACRO)
                     .and_then(|s| model.macros.get(s.action as usize))
                     .map(|m| m.name.clone())
@@ -286,23 +361,28 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
-            let Some(a) = u32::try_from(slot).ok().and_then(|s| model.actions.get(&s)) else {
+            let a_id = u32::try_from(slot).unwrap_or(0);
+            let Some(a) = super::action_slots::word(&model, a_id).filter(|_| a_id != 0) else {
                 return Ok(MultiValue::new());
             };
             let str = |s: &str| lua.create_string(s).map(Value::String);
             Ok(MultiValue::from_vec(match a.kind & 0xf0 {
                 ACTION_KIND_ITEM => vec![str("item")?, Value::Integer(i64::from(a.action))],
                 ACTION_KIND_MACRO => vec![str("macro")?, Value::Integer(i64::from(a.action))],
-                ACTION_KIND_EQUIPMENT_SET => match model.equipment_sets.get(&a.action) {
-                    Some(name) => vec![str("equipmentset")?, str(name)?],
+                ACTION_KIND_EQUIPMENT_SET => match model
+                    .equipment_manager
+                    .sets
+                    .iter()
+                    .find(|s| s.id == a.action)
+                {
+                    Some(set) => vec![str("equipmentset")?, str(&set.name)?],
                     None => Vec::new(),
                 },
                 // A pet-action slot names the pet bar's spell (`0x5a8f10`'s pet leg): "spell", its
                 // pet book index, "pet", the id; nothing for an order or mode.
-                ACTION_KIND_PET => match a.pet_spell {
+                ACTION_KIND_PET => match super::action_slots::pet_spell(&model, a_id) {
                     Some(spell) => {
-                        let index = model
-                            .pet_book
+                        let index = super::spellbook::live_pet_book(&model)
                             .slots
                             .iter()
                             .position(|s| s.spell_id == spell)
@@ -316,8 +396,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                     }
                     None => Vec::new(),
                 },
-                0x00 if model.companions.find(a.action).is_some() => {
-                    let (ty, at) = model.companions.find(a.action).expect("guarded");
+                0x00 if super::companion::find(a.action).is_some() => {
+                    let (ty, at) = super::companion::find(a.action).expect("guarded");
                     vec![
                         str("companion")?,
                         Value::Integer(at as i64 + 1),
@@ -326,8 +406,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                     ]
                 }
                 0x00 => {
-                    let index = model
-                        .spellbook
+                    let index = super::spellbook::live_book()
+                        .book
                         .slots
                         .iter()
                         .position(|s| s.spell_id == a.action)
@@ -364,13 +444,19 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             };
             let in_binding = super::input_verbs::in_binding(lua);
             let mut model = crate::script::model_mut_of(lua);
-            if super::cursor::use_action_places(&mut model, action, in_binding) {
+            let mut changed = Vec::new();
+            if let Some(refusal) =
+                super::cursor::use_action_places(&mut model, action, in_binding, &mut changed)
+            {
+                drop(model);
+                if let Some(line) = refusal {
+                    crate::script::ui_errors::show_line_now(lua, line);
+                }
+                super::action_slots::signal_all(lua, changed);
                 return Ok(());
             }
             // A set slot wears the set (`0x5abdcc` → the equipment manager's set equip `0x5ae660`).
-            if let Some(set) = model
-                .actions
-                .get(&action)
+            if let Some(set) = super::action_slots::word(&model, action)
                 .filter(|a| a.kind == ACTION_KIND_EQUIPMENT_SET)
                 .map(|a| a.action)
             {
@@ -378,9 +464,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 super::equipment_manager::wear_set(lua, set);
                 return Ok(());
             }
-            model
-                .script_calls
-                .push(super::ScriptCall::UseAction(ActionUse { action, at }));
+            drop(model);
+            super::calls::make(lua, super::ScriptCall::UseAction(ActionUse { action, at }));
             Ok(())
         })?,
     )?;
@@ -391,11 +476,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
-            Ok(model
-                .actions
-                .get(&action)
-                .filter(|s| s.kind == ACTION_KIND_ITEM)
-                .map_or(0, |s| s.count))
+            Ok(super::action_slots::count(&model, action))
         })?,
     )?;
 
@@ -405,7 +486,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
-            Ok(i64::from(model.bonus_bar_offset))
+            Ok(i64::from(bonus_bar_offset(&model)))
         })?,
     )?;
 
@@ -417,7 +498,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
-            if model.temp_action_bar != 0 {
+            if temp_action_bar(&model) != 0 {
                 return Ok(1);
             }
             Ok(i64::from(model.action_bar_page) + 1)
@@ -427,7 +508,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     // ChangeActionBarPage(page) (`0x5a7f60`): the page is `lua_tonumber` truncated, so nil is 0,
     // and outside 1..6 raises (`0x5a7fb5`). A new page is stored and fires `ACTIONBAR_PAGE_CHANGED`
     // synchronously (`0x5a7fa7`); the same page does nothing. The protected-call check
-    // (`0x5191c0`) answers only tainted code, which benilla does not track.
+    // (`0x5191c0`) answers only tainted code and is not asked yet (#1227).
     g.set(
         "ChangeActionBarPage",
         lua.create_function(|lua, page: Value| {
@@ -451,21 +532,40 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
 
     // ── Per-action state ──
-    // 1/nil booleans and `IsActionInRange`'s nil/0/1, which FrameXML tests with a plain `if`.
+    // 1/nil booleans and `IsActionInRange`'s nil/0/1, which FrameXML tests with a plain `if`. Each
+    // reads the bar at the call; with no view lent, the stand-in state a test or fixture pushed.
 
     fn state_flag(lua: &Lua, action: u32, pick: impl Fn(&ActionState) -> bool) -> Value {
-        let model = lua
-            .app_data_ref::<crate::script::ModelCell>()
-            .expect("model app_data");
-        match model.action_states.get(&action) {
-            Some(s) if pick(&s.state) => Value::Integer(1),
+        match stand_in(lua, action) {
+            Some((s, _)) if pick(&s) => Value::Integer(1),
             _ => Value::Nil,
+        }
+    }
+
+    /// A slot flag read live for the 1-based `action`, else off the stand-in state.
+    fn live_flag(
+        lua: &Lua,
+        action: u32,
+        live: impl FnOnce(&dyn super::LiveState, u32) -> Option<bool>,
+        pick: impl Fn(&ActionState) -> bool,
+    ) -> Value {
+        let slot = action.wrapping_sub(1);
+        match super::read_live(|l| live(l, slot)).flatten() {
+            Some(on) => flag(on),
+            None => state_flag(lua, action, pick),
         }
     }
 
     g.set(
         "IsUsableAction",
         lua.create_function(|lua, action: u32| {
+            // The bar's usable cache (`0x5a7e60`), which only its update sites write.
+            if let Some((usable, no_power)) =
+                super::read_live(|l| l.action_usable(action)).flatten()
+            {
+                let flag = |b: bool| if b { Value::Integer(1) } else { Value::Nil };
+                return Ok((flag(usable), flag(no_power)));
+            }
             Ok((
                 state_flag(lua, action, |s| s.usable),
                 state_flag(lua, action, |s| s.not_enough_mana),
@@ -473,53 +573,75 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
+    // IsActionInRange(slot [, unit]) (`0x5a9d50`): a token naming nobody, or none, asks at the
+    // locked target (`0x809610`).
     g.set(
         "IsActionInRange",
-        lua.create_function(|lua, action: u32| {
-            let model = lua
-                .app_data_ref::<crate::script::ModelCell>()
-                .expect("model app_data");
-            Ok(
-                match model
-                    .action_states
-                    .get(&action)
-                    .and_then(|s| s.state.in_range)
-                {
-                    Some(true) => Value::Integer(1),
-                    Some(false) => Value::Integer(0),
-                    None => Value::Nil,
-                },
-            )
+        lua.create_function(|lua, (action, unit): (u32, Value)| {
+            let target = super::spell_info::range_unit(lua, &unit).unwrap_or(0);
+            let slot = action.wrapping_sub(1);
+            if let Some(near) = super::read_live(|l| l.action_in_range(slot, target)).flatten() {
+                return Ok(super::spell_info::range_answer(near));
+            }
+            Ok(super::spell_info::range_answer(
+                stand_in(lua, action).and_then(|(s, _)| s.in_range),
+            ))
         })?,
     )?;
 
     g.set(
         "ActionHasRange",
-        lua.create_function(|lua, action: u32| Ok(state_flag(lua, action, |s| s.has_range)))?,
+        lua.create_function(|lua, action: u32| {
+            Ok(live_flag(
+                lua,
+                action,
+                |l, slot| l.action_has_range(slot),
+                |s| s.has_range,
+            ))
+        })?,
     )?;
     g.set(
         "IsCurrentAction",
-        lua.create_function(|lua, action: u32| Ok(state_flag(lua, action, |s| s.current)))?,
+        lua.create_function(|lua, action: u32| {
+            Ok(live_flag(
+                lua,
+                action,
+                |l, slot| l.action_current(slot),
+                |s| s.current,
+            ))
+        })?,
     )?;
     g.set(
         "IsAutoRepeatAction",
-        lua.create_function(|lua, action: u32| Ok(state_flag(lua, action, |s| s.auto_repeat)))?,
+        lua.create_function(|lua, action: u32| {
+            Ok(live_flag(
+                lua,
+                action,
+                |l, slot| l.action_auto_repeat(slot),
+                |s| s.auto_repeat,
+            ))
+        })?,
     )?;
     g.set(
         "IsAttackAction",
-        lua.create_function(|lua, action: u32| Ok(state_flag(lua, action, |s| s.is_attack)))?,
+        lua.create_function(|lua, action: u32| {
+            Ok(live_flag(
+                lua,
+                action,
+                |l, slot| l.action_attack(slot),
+                |s| s.is_attack,
+            ))
+        })?,
     )?;
-    // From the slot, not the state map: the reference's answer depends only on the item template.
+    // IsConsumableAction(slot) (`0x5a9360`): ammo, thrown or a used-up item, or a player spell that
+    // takes reagents, read at the call.
     g.set(
         "IsConsumableAction",
         lua.create_function(|lua, action: u32| {
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
-            match model.actions.get(&action) {
-                Some(s) if s.consumable => Ok(Value::Integer(1)),
-                _ => Ok(Value::Nil),
-            }
+            Ok(flag(super::action_slots::consumable(&model, action)))
         })?,
     )?;
     // IsStackableAction(slot) (`0x5a8720`): 1 or nil; a non-number raises (`0x5a877d`).
@@ -531,16 +653,20 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
             Ok(flag(
-                u32::try_from(slot)
-                    .ok()
-                    .and_then(|s| model.actions.get(&s))
-                    .is_some_and(|a| a.stackable),
+                u32::try_from(slot).is_ok_and(|s| super::action_slots::stackable(&model, s)),
             ))
         })?,
     )?;
     g.set(
         "IsEquippedAction",
-        lua.create_function(|lua, action: u32| Ok(state_flag(lua, action, |s| s.equipped)))?,
+        lua.create_function(|lua, action: u32| {
+            Ok(live_flag(
+                lua,
+                action,
+                |l, slot| l.action_equipped(slot),
+                |s| s.equipped,
+            ))
+        })?,
     )?;
 
     // GetActionCooldown(action) → start, duration, enable, in `GetTime` seconds. An absent or
@@ -548,20 +674,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     // replay the sweep and its finish flash.
     g.set(
         "GetActionCooldown",
-        lua.create_function(|lua, action: u32| {
-            let now = crate::script::clock::now(lua);
-            let model = lua
-                .app_data_ref::<crate::script::ModelCell>()
-                .expect("model app_data");
-            Ok(
-                match model.action_states.get(&action).and_then(|s| s.cooldown) {
-                    Some((start, duration, enabled)) if start + duration > now || !enabled => {
-                        (start, duration, i32::from(enabled))
-                    }
-                    _ => (0.0, 0.0, 1),
-                },
-            )
-        })?,
+        lua.create_function(|lua, action: u32| Ok(cooldown(lua, action)))?,
     )?;
 
     Ok(())
@@ -577,79 +690,81 @@ mod tests {
     /// book, never for a spell slot of the same id, and always two values.
     #[test]
     fn action_autocast_reads_a_pet_book_macro_only() {
-        use crate::script::{MacroBinding, MacroState, MacroView, PetBookState, SpellSlotView};
-        let mut s = UiScript::new().unwrap();
-        s.set_pet_book(PetBookState {
-            token: Some("PET".into()),
-            slots: vec![SpellSlotView {
-                spell_id: 3009, // Claw
-                autocast: Some((true, false)),
+        crate::script::live::lending(&mut crate::script::live::TestView::default(), || {
+            use crate::script::{MacroBinding, MacroState, MacroView, PetBookState, SpellSlotView};
+            let mut s = UiScript::new().unwrap();
+            let _book = s.set_pet_book(PetBookState {
+                token: Some("PET".into()),
+                slots: vec![SpellSlotView {
+                    spell_id: 3009, // Claw
+                    autocast: Some((true, false)),
+                    ..Default::default()
+                }],
+            });
+            s.set_macros(MacroState {
+                account: vec![
+                    MacroView {
+                        name: "claw".into(),
+                        body: "/cast Claw".into(),
+                        ..Default::default()
+                    },
+                    MacroView {
+                        name: "fb".into(),
+                        body: "/cast Fireball".into(),
+                        ..Default::default()
+                    },
+                ],
+                character: Vec::new(),
+            });
+            s.set_macro_bindings(std::collections::HashMap::from([
+                (
+                    1,
+                    MacroBinding {
+                        spell: 3009,
+                        pet_book: true,
+                    },
+                ),
+                (
+                    2,
+                    MacroBinding {
+                        spell: 133,
+                        pet_book: false,
+                    },
+                ),
+            ]));
+            let slot = |kind, action| ActionSlot {
+                kind,
+                action,
                 ..Default::default()
-            }],
-        });
-        s.set_macros(MacroState {
-            account: vec![
-                MacroView {
-                    name: "claw".into(),
-                    body: "/cast Claw".into(),
-                    ..Default::default()
-                },
-                MacroView {
-                    name: "fb".into(),
-                    body: "/cast Fireball".into(),
-                    ..Default::default()
-                },
-            ],
-            character: Vec::new(),
-        });
-        s.set_macro_bindings(std::collections::HashMap::from([
-            (
-                1,
-                MacroBinding {
-                    spell: 3009,
-                    pet_book: true,
-                },
-            ),
-            (
-                2,
-                MacroBinding {
-                    spell: 133,
-                    pet_book: false,
-                },
-            ),
-        ]));
-        let slot = |kind, action| ActionSlot {
-            kind,
-            action,
-            ..Default::default()
-        };
-        s.set_action(1, Some(slot(super::ACTION_KIND_MACRO, 1)));
-        s.set_action(2, Some(slot(super::ACTION_KIND_MACRO, 2)));
-        s.set_action(3, Some(slot(super::ACTION_KIND_SPELL, 3009)));
-        s.set_action(4, Some(slot(super::ACTION_KIND_MACRO, 9)));
+            };
+            s.set_action(1, Some(slot(super::ACTION_KIND_MACRO, 1)));
+            s.set_action(2, Some(slot(super::ACTION_KIND_MACRO, 2)));
+            s.set_action(3, Some(slot(super::ACTION_KIND_SPELL, 3009)));
+            s.set_action(4, Some(slot(super::ACTION_KIND_MACRO, 9)));
 
-        let ask = |s: &UiScript, n: u32| {
-            s.eval::<(i64, Option<i64>, Option<i64>)>(&format!(
-                "local f = function(...) return arg.n, arg[1], arg[2] end \
+            let ask = |s: &UiScript, n: u32| {
+                s.eval::<(i64, Option<i64>, Option<i64>)>(&format!(
+                    "local f = function(...) return arg.n, arg[1], arg[2] end \
                  return f(GetActionAutocast({n}))"
-            ))
-            .unwrap()
-        };
-        assert_eq!(ask(&s, 1), (2, Some(1), None), "the pet-book macro");
-        for n in [2, 3, 4, 5, 0, 121] {
-            assert_eq!(ask(&s, n), (2, None, None), "slot {n}");
-        }
-        s.set_pet_book(PetBookState {
-            token: Some("PET".into()),
-            slots: vec![SpellSlotView {
-                spell_id: 3009,
-                autocast: Some((true, true)),
-                ..Default::default()
-            }],
+                ))
+                .unwrap()
+            };
+            assert_eq!(ask(&s, 1), (2, Some(1), None), "the pet-book macro");
+            for n in [2, 3, 4, 5, 0, 121] {
+                assert_eq!(ask(&s, n), (2, None, None), "slot {n}");
+            }
+            let _book = s.set_pet_book(PetBookState {
+                token: Some("PET".into()),
+                slots: vec![SpellSlotView {
+                    spell_id: 3009,
+                    autocast: Some((true, true)),
+                    ..Default::default()
+                }],
+            });
+            assert_eq!(ask(&s, 1), (2, Some(1), Some(1)), "autocasting");
+            let err = s.run("GetActionAutocast()").unwrap_err().to_string();
+            assert!(err.contains("Usage: GetActionAutocast(slot)"), "{err}");
         });
-        assert_eq!(ask(&s, 1), (2, Some(1), Some(1)), "autocasting");
-        let err = s.run("GetActionAutocast()").unwrap_err().to_string();
-        assert!(err.contains("Usage: GetActionAutocast(slot)"), "{err}");
     }
 
     fn uses(s: &mut UiScript) -> Vec<(u32, CastAt)> {
@@ -753,21 +868,25 @@ mod tests {
     /// pet bar (`0x5d3720`), as a possessed unit's actions then ride the bonus page.
     #[test]
     fn the_pet_s_temporary_bar_hides_the_pet_bar_and_another_owner_does_not() {
-        let mut s = UiScript::new().unwrap();
-        s.set_pet_actions(true, true, true, Vec::new());
-        s.run("ChangeActionBarPage(3)").unwrap();
-        assert_eq!(s.eval::<i64>("return PetHasActionBar()").unwrap(), 1);
+        crate::script::live::lending(&mut crate::script::live::TestView::default(), || {
+            let mut s = UiScript::new().unwrap();
+            let mut pets_v = crate::script::live::lend_pets(true, true, true, Vec::new());
+            crate::script::live::lending(&mut pets_v, || {
+                s.run("ChangeActionBarPage(3)").unwrap();
+                assert_eq!(s.eval::<i64>("return PetHasActionBar()").unwrap(), 1);
 
-        s.set_temp_action_bar(0x4); // the override bar
-        assert_eq!(s.eval::<i64>("return GetActionBarPage()").unwrap(), 1);
-        assert_eq!(s.eval::<i64>("return PetHasActionBar()").unwrap(), 1);
+                s.set_temp_action_bar(0x4); // the override bar
+                assert_eq!(s.eval::<i64>("return GetActionBarPage()").unwrap(), 1);
+                assert_eq!(s.eval::<i64>("return PetHasActionBar()").unwrap(), 1);
 
-        s.set_temp_action_bar(0x1 | 0x4);
-        assert!(s.eval::<bool>("return PetHasActionBar() == nil").unwrap());
+                s.set_temp_action_bar(0x1 | 0x4);
+                assert!(s.eval::<bool>("return PetHasActionBar() == nil").unwrap());
 
-        s.set_temp_action_bar(0);
-        assert_eq!(s.eval::<i64>("return GetActionBarPage()").unwrap(), 3);
-        assert_eq!(s.eval::<i64>("return PetHasActionBar()").unwrap(), 1);
+                s.set_temp_action_bar(0);
+                assert_eq!(s.eval::<i64>("return GetActionBarPage()").unwrap(), 3);
+                assert_eq!(s.eval::<i64>("return PetHasActionBar()").unwrap(), 1);
+            });
+        });
     }
 
     #[test]
@@ -886,7 +1005,13 @@ mod tests {
         s.set_action(4, Some(slot(super::ACTION_KIND_MACRO, 2)));
         s.set_action(6, Some(slot(super::ACTION_KIND_EQUIPMENT_SET, 3)));
         s.set_action(7, Some(slot(super::ACTION_KIND_EQUIPMENT_SET, 4)));
-        s.set_equipment_sets(vec![(3, "Tank".into())]);
+        s.set_equipment_set_list(vec![crate::script::EquipmentSetView {
+            guid: 1,
+            id: 3,
+            name: "Tank".into(),
+            icon: "INV_Shield_06".into(),
+            items: [0; crate::script::EQUIPMENT_SET_SLOTS],
+        }]);
         let info = |s: &UiScript, n: u32| {
             s.eval::<String>(&format!(
                 "local t = {{GetActionInfo({n})}} \

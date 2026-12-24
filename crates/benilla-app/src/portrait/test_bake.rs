@@ -6,8 +6,8 @@ use benilla_assets::M2Model;
 use bevy::prelude::*;
 
 use super::booth::{spawn_booth_model, BoothInstance, BoothMotion, BoothPart, BoothTwins};
-use super::framing::{body_frame, frame, head_anchor, PortraitAnchors};
-use super::{aim, test_mode, BoothCam, BoothLight, Booths, PaperDollBooth, PAPERDOLL_SLOT, SLOTS};
+use super::framing::{body_frame, frame, PortraitAnchors};
+use super::{aim, test_mode, BoothCams, BoothLight, Booths, PaperDollBooth, PAPERDOLL_SLOT, SLOTS};
 use benilla_assets::m2_url;
 
 /// When `WOW_PORTRAIT_TEST` is set, bake the named model into every slot once it loads.
@@ -21,7 +21,7 @@ pub(super) fn sync_test_portraits(
     mut test_handle: Local<Option<Handle<M2Model>>>,
     mut test_done: Local<bool>,
     mut env_cache: Local<Option<bool>>,
-    mut cams: Query<(&BoothCam, &mut Transform, &mut Projection)>,
+    mut cams: BoothCams,
     anim_data: Option<Res<crate::creature_anim::AnimData>>,
     mut palettes: ResMut<benilla_world::rig_palette::RigPalettes>,
     mut forms: ResMut<benilla_world::model_forms::ModelForms>,
@@ -64,7 +64,7 @@ fn bake_test(
     mats: &mut benilla_world::model_render::M2BatchMaterials,
     booth_light: &BoothLight,
     test_handle: &mut Option<Handle<M2Model>>,
-    cams: &mut Query<(&BoothCam, &mut Transform, &mut Projection)>,
+    cams: &mut BoothCams,
     catalog: Option<&benilla_formats::AnimDataCatalog>,
 ) -> bool {
     let handle = test_handle
@@ -128,12 +128,9 @@ fn bake_test(
         };
     let parts = parts_against(&studio, mats);
     let pane_parts = parts_against(&pane, mats);
-    let (pivot_height, ground_radius) = model
-        .bounds
-        .map(|b| (b.pivot_z.map_or(0.0, |z| z + 0.0972), b.ring_footprint))
-        .unwrap_or((0.0, 0.0));
     let anchors = PortraitAnchors {
         camera: model.portrait_camera,
+        camera_rejected: model.portrait_camera_rejected,
         pane_camera: model.pane_camera,
         bbox_center: model.bounds.map_or(Vec3::ZERO, |b| {
             benilla_assets::coords::wow_to_bevy([
@@ -142,9 +139,7 @@ fn bake_test(
                 (b.bbox_min[2] + b.bbox_max[2]) * 0.5,
             ])
         }),
-        head: head_anchor(&model.skeleton, &model.attachments),
-        pivot_height,
-        ground_radius,
+        stand_sphere: model.idle_seq_bounds.unwrap_or_default(),
     };
     let rig = frame(&anchors);
     match anchors.camera {
@@ -153,8 +148,8 @@ fn bake_test(
             model.submeshes.len(), c.eye, c.target, c.fov, c.near, c.far
         ),
         None => info!(
-            "portrait test bake: {} submeshes, NO authored camera — heuristic head={:?} pivot={pivot_height:.2} foot={ground_radius:.2}",
-            model.submeshes.len(), anchors.head
+            "portrait test bake: {} submeshes, NO authored camera, rejected={} stand_sphere={:?}",
+            model.submeshes.len(), anchors.camera_rejected, anchors.stand_sphere
         ),
     }
     for token in SLOTS {
@@ -217,7 +212,8 @@ fn bake_test(
 }
 
 /// `WOW_BOOTH_DUMP=<token>:<path>:<secs>`: after `secs` of app time, save the named booth's render
-/// target (e.g. `paperdoll`) to `path` as a PNG, once; inert without the env.
+/// target (a round portrait token, e.g. `player`) to `path` as a PNG, once; inert without the env.
+/// A body pane draws in place and has no target of its own: shoot the window instead.
 ///
 /// It must wake the booth first: `Screenshot::image` returns only what renders during the capture
 /// frame (`bevy_render`'s `prepare_screenshots`), and a settled booth's camera is inactive, so a
@@ -254,6 +250,12 @@ pub(super) fn dump_booth_target(
         *phase = DONE;
         return;
     };
+    let super::BoothTarget::Image(image) = &booth.target else {
+        warn!("WOW_BOOTH_DUMP: booth {token:?} draws in place in its pane; shoot the window");
+        *phase = DONE;
+        return;
+    };
+    let image = image.clone();
     // Hold the gate open across the lead and the capture frame.
     booth.wake = booth.wake.max(super::BOOTH_SETTLE_FRAMES);
     if *phase < WAKE_LEAD {
@@ -268,7 +270,7 @@ pub(super) fn dump_booth_target(
     info!("WOW_BOOTH_DUMP: shooting booth {token:?} -> {path}");
     let out = std::path::PathBuf::from(path.clone());
     commands
-        .spawn(Screenshot::image(booth.target.clone()))
+        .spawn(Screenshot::image(image))
         .observe(move |shot: On<ScreenshotCaptured>| {
             let Some(img) = encode_target_readback(&shot.image) else {
                 warn!("WOW_BOOTH_DUMP: unexpected target format, nothing saved");

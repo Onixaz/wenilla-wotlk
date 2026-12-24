@@ -9,9 +9,8 @@
 //! keyboard frame in a higher stratum pre-empts it and one in a lower stratum does not. A key no
 //! frame consumes falls through to the editbox routing, focus acquisition included.
 //!
-//! `OnKeyUp` is stored and gates key-downs but never fires: the host feeds no key-up, so the
-//! reference's key-up gate (`OnKeyUp` alone) and its sticky per-code target (`[root+code*4+0x84]`,
-//! the last frame to consume that code's down) are not built.
+//! A key-up goes only to the frame that took that key's press (`0x494490`), which runs `OnKeyUp`
+//! ([`key_up`]).
 
 use mlua::Lua;
 
@@ -28,13 +27,14 @@ enum Channel {
 }
 
 /// The walk order: keyboard-enabled, effectively-visible frames, strata TOOLTIP down to WORLD, then
-/// level descending, ties oldest registration first as the inserter keeps them.
+/// level descending, ties in the key list's registration order (`0x495670` puts each new frame
+/// after its level's others), which a turn-on while shown moves to the tail.
 fn walk_order(model: &Model) -> Vec<FrameHandle> {
-    let mut candidates: Vec<(FrameHandle, u8, u16, u32)> = model
+    let mut candidates: Vec<(FrameHandle, u8, u16, u64)> = model
         .arena
         .iter_frames()
         .filter(|(_, f)| f.effective_visible && f.keyboard_enabled)
-        .map(|(h, f)| (h, f.strata as u8, f.level, f.insertion_seq))
+        .map(|(h, f)| (h, f.strata as u8, f.level, f.key_seq))
         .collect();
     candidates.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)).then(a.3.cmp(&b.3)));
     candidates.into_iter().map(|(h, ..)| h).collect()
@@ -83,6 +83,10 @@ fn walk(lua: &Lua, channel: Channel, arg: &str) -> bool {
                 Channel::KeyDown => super::editbox::key_input(lua, arg),
             };
             if consumed {
+                if channel == Channel::KeyDown {
+                    // The box's own release runs no script (`0x965920`).
+                    capture(lua, arg, None);
+                }
                 return true;
             }
             continue;
@@ -109,6 +113,7 @@ fn walk(lua: &Lua, channel: Channel, arg: &str) -> bool {
             Channel::KeyDown => {
                 let down = has_script(lua, id, "OnKeyDown");
                 if down || has_script(lua, id, "OnKeyUp") {
+                    capture(lua, arg, Some(h));
                     if down {
                         fire(lua, id, "OnKeyDown", arg);
                     }
@@ -118,6 +123,40 @@ fn walk(lua: &Lua, channel: Channel, arg: &str) -> bool {
         }
     }
     false
+}
+
+/// Record the frame a key's press went to, or forget it (`0x4943c0`).
+fn capture(lua: &Lua, key: &str, frame: Option<FrameHandle>) {
+    let mut model = crate::script::model_mut_of(lua);
+    match frame {
+        Some(h) => {
+            model.key_capture.insert(key.to_owned(), h);
+        }
+        None => {
+            model.key_capture.remove(key);
+        }
+    }
+}
+
+/// The key-up channel (`0x494490`): the release goes to the frame its press went to, alone, and
+/// is consumed there; that frame runs `OnKeyUp` while shown (`0x48fbf0`). A key whose press no
+/// frame took is not consumed.
+pub(super) fn key_up(lua: &Lua, key: &str) -> bool {
+    let Some(h) = crate::script::model_mut_of(lua).key_capture.remove(key) else {
+        return false;
+    };
+    let id = {
+        let mut model = crate::script::model_mut_of(lua);
+        let visible = model.arena.glance(h).is_some_and(|g| g.visible);
+        if !visible || model.arena.frame(h).is_none() {
+            return true;
+        }
+        model.frame_id(h)
+    };
+    if has_script(lua, id, "OnKeyUp") {
+        fire(lua, id, "OnKeyUp", key);
+    }
+    true
 }
 
 /// Fire one key handler with its one argument, a string on all three channels; errors are recorded
@@ -176,6 +215,7 @@ pub(super) fn frame_key_input(lua: &Lua, key: &str) -> bool {
         };
         let down = has_script(lua, id, "OnKeyDown");
         if down || has_script(lua, id, "OnKeyUp") {
+            capture(lua, key, Some(h));
             if down {
                 fire(lua, id, "OnKeyDown", key);
             }

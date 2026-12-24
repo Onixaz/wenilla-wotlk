@@ -52,9 +52,6 @@ pub(crate) struct ChatRecords {
     slots: Vec<(ChatRecord, String)>,
     /// The next slot to write.
     next: usize,
-    /// The complaint system's status from `SMSG_FEATURE_SYSTEM_STATUS`, 0 off.
-    pub(crate) complaint_status: u8,
-    pub(crate) complaints: Vec<ChatComplaint>,
 }
 
 /// `SStrCopy` into a `size`-byte buffer: at most `size - 1` bytes, cut on a character boundary.
@@ -155,27 +152,14 @@ fn can_complain(model: &Model, guid: u64) -> bool {
     let Some(me) = model.unit("player").filter(|u| u.exists) else {
         return false;
     };
-    model.chat_records.complaint_status != 0
-        && guid != me.guid
-        && !model.social.friends.iter().any(|f| f.guid == guid)
+    model.complaint_status() != 0 && guid != me.guid && model.friend_of(guid).is_none()
 }
 
 impl super::UiScript {
-    /// Record a chat line as its event fires.
-    pub fn record_chat(&mut self, record: ChatRecord) {
-        let mut model = self.model_mut();
-        let player = model.unit("player").map_or(0, |u| u.guid);
-        model.chat_records.record(record, player);
-    }
-
-    /// Push the complaint system's status.
-    pub fn set_complaint_status(&mut self, status: u8) {
-        set_field!(self, chat_records.complaint_status, status);
-    }
-
-    /// Drain the chat complaints filed since the last call.
-    pub fn take_chat_complaints(&mut self) -> Vec<ChatComplaint> {
-        drain_field!(self, chat_records.complaints)
+    /// Record a chat line as its event fires, with the active player's guid the add passes
+    /// (`0x50a3ad`, read at `0x4fddf2`), 0 with none.
+    pub fn record_chat(&mut self, record: ChatRecord, player: u64) {
+        self.model_mut().chat_records.record(record, player);
     }
 }
 
@@ -235,23 +219,31 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 second,
                 "Usage: ComplainChat(lineID) or ComplainChat(name) or ComplainChat(name, text)",
             )?;
-            let mut model = crate::script::model_mut_of(lua);
-            let Some((r, description)) = model
-                .chat_records
-                .find(name.as_deref(), text.as_deref(), line)
-                .filter(|(r, _)| can_complain(&model, r.sender_guid))
-                .cloned()
-            else {
-                return Ok(());
+            let complaint = {
+                let model = lua
+                    .app_data_ref::<crate::script::ModelCell>()
+                    .expect("model app_data");
+                let Some((r, description)) = model
+                    .chat_records
+                    .find(name.as_deref(), text.as_deref(), line)
+                    .filter(|(r, _)| can_complain(&model, r.sender_guid))
+                    .cloned()
+                else {
+                    return Ok(());
+                };
+                ChatComplaint {
+                    sender: r.sender_guid,
+                    sender_word: r.sender_word,
+                    chat_type: r.chat_type,
+                    zone_channel: r.zone_channel,
+                    time: r.time,
+                    description,
+                }
             };
-            model.chat_records.complaints.push(ChatComplaint {
-                sender: r.sender_guid,
-                sender_word: r.sender_word,
-                chat_type: r.chat_type,
-                zone_channel: r.zone_channel,
-                time: r.time,
-                description,
-            });
+            super::calls::make(
+                lua,
+                super::ScriptCall::Social(super::SocialRequest::ComplainChat(complaint)),
+            );
             Ok(())
         })?,
     )?;
@@ -310,7 +302,7 @@ mod tests {
     #[test]
     fn complaints_need_the_system_on() {
         let mut s = UiScript::new().unwrap();
-        s.record_chat(line(0x01, 7, "Bob", "hi", 1));
+        s.record_chat(line(0x01, 7, "Bob", "hi", 1), 1);
         let can: Option<i32> = s.eval("return CanComplainChat(1)").unwrap();
         assert_eq!(can, None);
         assert!(s.eval::<()>("CanComplainChat()").is_err());

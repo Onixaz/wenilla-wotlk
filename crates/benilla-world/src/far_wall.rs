@@ -192,8 +192,10 @@ fn swap_far_wall_twins(
 pub fn plugin(app: &mut App) {
     app.init_resource::<FarWallTwins>().add_systems(
         PostUpdate,
+        // The render's draw set (`0x4f8ea0`).
         mint_far_wall_twins
-            .after(bevy::camera::visibility::VisibilitySystems::CheckVisibility)
+            .in_set(crate::schedule::WorldWork::Render)
+            .after(crate::scene_draw::ViewFill)
             .after(bevy::asset::AssetEventSystems)
             // It writes the handles read here.
             .after(crate::straddle::sync_straddle_twins),

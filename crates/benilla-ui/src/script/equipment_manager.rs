@@ -10,7 +10,6 @@
 use mlua::{Lua, MultiValue, Table, Value};
 
 use super::container::ContainerSlot;
-use super::cursor::queue_cursor_update;
 use super::CursorPayload;
 
 /// The slots a set records, every equipment slot.
@@ -48,7 +47,7 @@ pub struct EquipmentSetView {
     pub items: [u64; EQUIPMENT_SET_SLOTS],
 }
 
-/// A send the app makes for the equipment manager.
+/// A send the equipment manager makes inside its verb's call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EquipmentSetRequest {
     /// `CMSG_EQUIPMENT_SET_SAVE`.
@@ -70,6 +69,8 @@ pub(crate) struct EquipmentManager {
     pub(crate) ignored: [bool; EQUIPMENT_SET_SLOTS],
     /// A swap is out, refusing another until its result.
     swap_pending: bool,
+    /// The last answer of whether sets can be used (`0xc1e954`).
+    usable: bool,
     pending_set: u32,
 }
 
@@ -100,7 +101,6 @@ impl super::UiScript {
         mgr.sets = sets.into_iter().take(MAX_EQUIPMENT_SETS).collect();
         mgr.awaiting_guid.clear();
         mgr.loaded = true;
-        sync_bar_names(&mut model);
     }
 
     /// `SMSG_EQUIPMENT_SET_SAVED` (`0x5ae760`): a guid names the set; 0 refuses it and the set is
@@ -115,12 +115,13 @@ impl super::UiScript {
             }
         } else {
             mgr.sets.retain(|s| s.id != id);
-            sync_bar_names(&mut model);
         }
     }
 
     /// `SMSG_EQUIPMENT_SET_USE_RESULT` (`0x5af710`): the swap ends; `EQUIPMENT_SWAP_FINISHED`
-    /// carries whether it worked and the set's name, and a result of 4 adds the bags-full error.
+    /// carries whether it worked and the set's name, then a result of 4 fires `UI_ERROR_MESSAGE`
+    /// with the bags-full text itself, not through the message display, so it has no sound
+    /// (`0x5af7a6`, `0x5af7b6`).
     pub fn equipment_set_use_result(&mut self, result: u8) {
         let name = {
             let mut model = self.model_mut();
@@ -128,9 +129,6 @@ impl super::UiScript {
             mgr.swap_pending = false;
             let name = mgr.by_id(mgr.pending_set).map(|s| s.name.clone());
             mgr.pending_set = 0;
-            if result == 4 {
-                model.ui_errors.push("EQUIPMENT_MANAGER_BAGS_FULL");
-            }
             name
         };
         let name = name.map_or(super::ScriptValue::Nil, super::ScriptValue::Str);
@@ -138,6 +136,18 @@ impl super::UiScript {
             "EQUIPMENT_SWAP_FINISHED",
             vec![super::ScriptValue::Bool(result == 0), name],
         );
+        if result == 4 {
+            let text = self
+                .lua()
+                .globals()
+                .get::<Option<String>>("EQUIPMENT_MANAGER_BAGS_FULL")
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            self.fire_event("UI_ERROR_MESSAGE", vec![super::ScriptValue::Str(text)]);
+        }
+        // The swap is over: the bar's usable update closes the handler (`0x5af7be`).
+        self.update_bar_usable();
     }
 
     /// The sets as the client holds them, for the action bar's icons.
@@ -145,20 +155,15 @@ impl super::UiScript {
         self.model_ref().equipment_manager.sets.clone()
     }
 
-    /// Take the queued saves, deletes and swaps, in call order.
+    /// Take the saves, deletes and swaps a fixture recorded where no host state was lent, in call order,
+    /// leaving the rest on the record.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn take_equipment_set_requests(&mut self) -> Vec<EquipmentSetRequest> {
-        drain_field!(self, equipment_set_requests)
+        self.take_calls_where(|c| match c {
+            super::ScriptCall::EquipmentSet(request) => Some(request.clone()),
+            _ => None,
+        })
     }
-}
-
-/// The action bar's id → name map follows the set list.
-fn sync_bar_names(model: &mut super::Model) {
-    model.equipment_sets = model
-        .equipment_manager
-        .sets
-        .iter()
-        .map(|s| (s.id, s.name.clone()))
-        .collect();
 }
 
 /// Where an item is, the player's slots and bags only.
@@ -201,20 +206,20 @@ impl ItemPlace {
     }
 }
 
-/// The equipped item in slot `slot0` (0..18).
-fn equipped(model: &super::Model, slot0: usize) -> Option<&super::InvSlotView> {
-    model.inventory_slots.get(slot0 + 1)?.as_ref()
+/// The equipped item in slot `slot0` (0..18), read at the call.
+fn equipped(model: &super::Model, slot0: usize) -> Option<super::InvSlotView> {
+    model.worn_slot(slot0 + 1)
 }
 
 /// Every held item and its place, in the reference's search order: the equipment, the backpack,
 /// the worn bags, then with a banker open the vault and the bank bags (`0x5ae860`).
-fn held_items(model: &super::Model) -> Vec<(ItemPlace, u64, &ContainerSlot)> {
+fn held_items(model: &super::Model) -> Vec<(ItemPlace, u64, ContainerSlot)> {
     let mut out = Vec::new();
     let mut bag = |cid: i64, place: &dyn Fn(u32) -> ItemPlace| {
-        if let Some(c) = model.containers.get(&cid) {
-            let mut slots: Vec<_> = c.slots.iter().collect();
-            slots.sort_by_key(|(n, _)| **n);
-            for (&n, s) in slots {
+        if let Some(c) = super::container::live_bag(model, cid) {
+            let mut slots: Vec<_> = c.slots.into_iter().collect();
+            slots.sort_by_key(|(n, _)| *n);
+            for (n, s) in slots {
                 if s.guid != 0 {
                     out.push((place(n), s.guid, s));
                 }
@@ -225,7 +230,7 @@ fn held_items(model: &super::Model) -> Vec<(ItemPlace, u64, &ContainerSlot)> {
     for cid in 1..=4 {
         bag(cid, &|n| ItemPlace::Bag(cid, n));
     }
-    if model.bank.is_some() {
+    if super::bank::bank_open() {
         bag(-1, &|n| {
             ItemPlace::Player(BANK_VAULT_FIRST + i64::from(n) - 1)
         });
@@ -256,10 +261,9 @@ fn item_by_guid(model: &super::Model, guid: u64) -> Option<(u32, u32)> {
         .find(|v| v.guid == guid)
         .map(|v| (v.item_id, v.flags))
         .or_else(|| {
-            model
-                .containers
-                .values()
-                .flat_map(|c| c.slots.values())
+            super::container::live_bags(model)
+                .into_iter()
+                .flat_map(|(_, c)| c.slots.into_values())
                 .find(|s| s.guid == guid)
                 .map(|s| (s.item_id, s.flags))
         })
@@ -274,6 +278,32 @@ fn can_use(model: &super::Model) -> bool {
             .is_some_and(|c| super::cvars::sstr_to_int(&c.value) != 0)
 }
 
+/// The walk's own read (`0x5a9fe3` -> `0x5ad6b0` with no update): the answer, kept as the last one.
+pub(super) fn sets_usable_now(model: &mut super::Model) -> bool {
+    let usable = can_use(model);
+    if model.equipment_manager.usable != usable {
+        model.equipment_manager.usable = usable;
+    }
+    usable
+}
+
+/// The answer against the kept one (`0x5ad8ab`, `0x5ada7c`): a change is kept and runs the bar's usable update (`0x5ad8b9`, `0x5ada8a`).
+fn sets_usable_edge(model: &mut super::ModelGuard<'_>) -> bool {
+    let usable = can_use(model);
+    if model.equipment_manager.usable != usable {
+        model.equipment_manager.usable = usable;
+        super::cursor::update_bar_usable(model);
+    }
+    usable
+}
+
+impl super::UiScript {
+    /// Whether equipment sets can be used now (`0x5ad6b0`), for an app site's walk.
+    pub fn can_use_equipment_sets(&self) -> bool {
+        can_use(&self.model_ref())
+    }
+}
+
 /// The locked-item test (`0x5ad940`): an item of the set carries the lock flag. The buyback
 /// exception has no buyback items here to meet.
 fn contains_locked(model: &super::Model, set: &EquipmentSetView) -> bool {
@@ -284,10 +314,10 @@ fn contains_locked(model: &super::Model, set: &EquipmentSetView) -> bool {
 }
 
 /// The set save (`0x5ade50`): the name, the icon and each slot's equipped item, or
-/// [`IGNORED_SLOT`]; a set still waiting for its guid takes nothing. Queues the save and fires
-/// `EQUIPMENT_SETS_CHANGED`.
+/// [`IGNORED_SLOT`]; a set still waiting for its guid takes nothing. The bar's slots naming the set
+/// signal (`0x5adf28`), then the save goes out (`0x5adfe1`) and `EQUIPMENT_SETS_CHANGED` fires (`0x5adfec`).
 fn save_set(lua: &Lua, index: usize, name: &str, icon: &str) {
-    {
+    let saved = {
         let mut model = super::model_mut_of(lua);
         let items: [u64; EQUIPMENT_SET_SLOTS] = std::array::from_fn(|s| {
             if model.equipment_manager.ignored[s] {
@@ -306,13 +336,28 @@ fn save_set(lua: &Lua, index: usize, name: &str, icon: &str) {
         set.name = name.to_owned();
         set.icon = icon.to_owned();
         set.items = items;
-        let saved = set.clone();
-        model
-            .equipment_set_requests
-            .push(EquipmentSetRequest::Save(saved));
-        sync_bar_names(&mut model);
+        set.clone()
+    };
+    for action in set_slots(lua, saved.id) {
+        super::action_slots::signal(lua, action);
     }
+    super::calls::make(
+        lua,
+        super::ScriptCall::EquipmentSet(EquipmentSetRequest::Save(saved)),
+    );
     super::tick::fire_event_into(lua, "EQUIPMENT_SETS_CHANGED", Vec::new());
+}
+
+/// The bar's slots naming set `id`, in slot order.
+fn set_slots(lua: &Lua, id: u32) -> Vec<u32> {
+    let model = super::model_mut_of(lua);
+    (1..=144)
+        .filter(|&a| {
+            super::action_slots::word(&model, a).is_some_and(|w| {
+                w.kind & 0xf0 == super::action::ACTION_KIND_EQUIPMENT_SET && w.action == id
+            })
+        })
+        .collect()
 }
 
 /// `SaveEquipmentSet`'s icon (`0x5afa72`): a positive index names a macro icon, a negative one
@@ -349,21 +394,26 @@ fn scrub_name(name: &str) -> Option<String> {
 
 /// The set use (`0x5ada20`): each slot's item and where it is; in combat only the weapon slots
 /// swap, and the first other slot that would move warns once. A missing item warns once and leaves
-/// its slot. Queues the send and fires `EQUIPMENT_SWAP_PENDING`.
+/// its slot. The swap goes out (`0x5addd0`), then `EQUIPMENT_SWAP_PENDING` fires (`0x5addef`).
 fn use_set(lua: &Lua, set: &EquipmentSetView) -> bool {
-    let warn_s = |model: &mut super::Model, key: &'static str| {
-        model.ui_errors_s.push((key, set.name.clone()));
+    // A warning shows where the walk meets it (`0x5216f0`), the model released around the call.
+    let warn_s = |model: super::ModelGuard<'_>, key: &'static str| {
+        drop(model);
+        crate::script::ui_errors::show_now_s(lua, key, set.name.clone());
+        super::model_mut_of(lua)
     };
     {
         let mut model = super::model_mut_of(lua);
-        if !can_use(&model) {
+        if !sets_usable_edge(&mut model) {
             if !model.equipment_manager.swap_pending {
-                model.ui_errors.push("EQUIPMENT_MANAGER_IS_DISABLED");
+                drop(model);
+                crate::script::ui_errors::show_now(lua, "EQUIPMENT_MANAGER_IS_DISABLED");
             }
             return false;
         }
         if model.cursor.is_some() {
-            model.ui_errors.push("SPELL_FAILED_CANT_DO_THAT_RIGHT_NOW");
+            drop(model);
+            crate::script::ui_errors::show_now(lua, "SPELL_FAILED_CANT_DO_THAT_RIGHT_NOW");
             return false;
         }
         let in_combat = model.unit("player").is_some_and(|u| u.in_combat);
@@ -375,7 +425,7 @@ fn use_set(lua: &Lua, set: &EquipmentSetView) -> bool {
             if (in_combat && !weapon) || guid == IGNORED_SLOT {
                 let worn = equipped(&model, slot).map_or(0, |v| v.guid);
                 if in_combat && !combat_warned && guid != IGNORED_SLOT && guid != worn {
-                    warn_s(&mut model, "EQUIPMENT_MANAGER_COMBAT_SWAP");
+                    model = warn_s(model, "EQUIPMENT_MANAGER_COMBAT_SWAP");
                     combat_warned = true;
                 }
             } else if guid == 0 {
@@ -387,20 +437,25 @@ fn use_set(lua: &Lua, set: &EquipmentSetView) -> bool {
                         *entry = (guid, bag, bag_slot);
                     }
                     None if !missing_warned => {
-                        warn_s(&mut model, "EQUIPMENT_MANAGER_MISSING_ITEM");
+                        model = warn_s(model, "EQUIPMENT_MANAGER_MISSING_ITEM");
                         missing_warned = true;
                     }
                     None => {}
                 }
             }
         }
-        model
-            .equipment_set_requests
-            .push(EquipmentSetRequest::Use(wire));
+        drop(model);
+        super::calls::make(
+            lua,
+            super::ScriptCall::EquipmentSet(EquipmentSetRequest::Use(wire)),
+        );
+        let mut model = super::model_mut_of(lua);
         model.equipment_manager.swap_pending = true;
         model.equipment_manager.pending_set = set.id;
     }
     super::tick::fire_event_into(lua, "EQUIPMENT_SWAP_PENDING", Vec::new());
+    // The swap out blocks every set: the bar's usable update follows its signal (`0x5addf7`).
+    super::cursor::update_bar_usable(&mut super::model_mut_of(lua));
     true
 }
 
@@ -509,8 +564,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // DeleteEquipmentSet(name) (`0x5ae800` → `0x5ae260`): the set and its bar slots go, and
-    // `CMSG_EQUIPMENT_SET_DELETE` names its guid.
+    // DeleteEquipmentSet(name) (`0x5ae800` → `0x5ae260`): the set and its bar slots go,
+    // `CMSG_EQUIPMENT_SET_DELETE` names its guid inside the call (`0x5ae31e`), then
+    // `EQUIPMENT_SETS_CHANGED` fires (`0x5ae329`).
     g.set(
         "DeleteEquipmentSet",
         lua.create_function(|lua, name: Value| {
@@ -518,14 +574,22 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             else {
                 return Ok(());
             };
-            {
-                let mut model = super::model_mut_of(lua);
-                model.equipment_manager.sets.retain(|s| s.id != set.id);
-                model
-                    .equipment_set_requests
-                    .push(EquipmentSetRequest::Delete(set.guid));
-                sync_bar_names(&mut model);
+            // The bar's slots naming the set are removed, each sent and signalled (`0x5ae270`).
+            for action in set_slots(lua, set.id) {
+                let written =
+                    super::action_slots::write(&mut super::model_mut_of(lua), action, None, None);
+                if written {
+                    super::action_slots::signal(lua, action);
+                }
             }
+            super::model_mut_of(lua)
+                .equipment_manager
+                .sets
+                .retain(|s| s.id != set.id);
+            super::calls::make(
+                lua,
+                super::ScriptCall::EquipmentSet(EquipmentSetRequest::Delete(set.guid)),
+            );
             super::tick::fire_event_into(lua, "EQUIPMENT_SETS_CHANGED", Vec::new());
             Ok(())
         })?,
@@ -773,7 +837,10 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     // CanUseEquipmentSets() (`0x5ad880`): 1 with no swap out and `equipmentManager` on, else 0.
     g.set(
         "CanUseEquipmentSets",
-        lua.create_function(|lua, _: MultiValue| Ok(if can_use(&read(lua)) { 1.0 } else { 0.0 }))?,
+        lua.create_function(|lua, _: MultiValue| {
+            let usable = sets_usable_edge(&mut super::model_mut_of(lua));
+            Ok(if usable { 1.0 } else { 0.0 })
+        })?,
     )?;
 
     install_item_verbs(lua)
@@ -781,14 +848,13 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 
 /// The cursor's equipment-set set (`0x520dc0`).
 fn pickup(lua: &Lua, set: &EquipmentSetView) {
-    let mut model = super::model_mut_of(lua);
-    model.cursor = Some(CursorPayload::EquipmentSet(
-        super::cursor::CursorEquipmentSet {
+    super::cursor::set_cursor(
+        &mut super::model_mut_of(lua),
+        CursorPayload::EquipmentSet(super::cursor::CursorEquipmentSet {
             id: set.id,
             texture: (!set.icon.is_empty()).then(|| format!("Interface\\Icons\\{}", set.icon)),
-        },
-    ));
-    queue_cursor_update(&mut model);
+        }),
+    );
 }
 
 /// The paper doll's item verbs 3.3.5a added: ids, gems, durability and the flyout's list.
@@ -811,14 +877,22 @@ fn install_item_verbs(lua: &Lua) -> mlua::Result<()> {
     )?;
 
     // GetInventoryItemGems(slot) (`0x5ea4f0`): the gem item of each socket enchant (slots 2..4),
-    // nil per empty socket; nothing for an empty slot.
+    // nil per empty socket; a non-number or a slot the reader refuses raises (`0x5ea538`), the
+    // ammo slot and an empty slot answer nothing.
     g.set(
         "GetInventoryItemGems",
         lua.create_function(|lua, slot: Value| {
-            let slot =
-                super::binding_abi::number_arg(lua, slot, "Usage: GetInventoryItemGems(slot)")?;
+            const USAGE: &str = "Usage: GetInventoryItemGems(slot)";
+            super::binding_abi::number_arg(lua, slot.clone(), USAGE)?;
+            let Some(slot0) = super::char_stats::inventory_slot_arg(lua, &slot)? else {
+                return Err(mlua::Error::runtime(USAGE));
+            };
             let player = Some("player".to_string());
-            let Some(v) = super::char_stats::player_inv_slot(lua, &player, i64::from(slot)) else {
+            let v = match slot0 {
+                -1 => None,
+                _ => super::char_stats::player_inv_slot(lua, &player, i64::from(slot0) + 1),
+            };
+            let Some(v) = v.filter(|v| v.item_id != 0) else {
                 return Ok(MultiValue::new());
             };
             gems(v.gems)
@@ -862,7 +936,8 @@ fn install_item_verbs(lua: &Lua) -> mlua::Result<()> {
     // GetInventoryItemsForSlot(slot [, table]) (`0x5e95c0`): every held item that fits the
     // 1-based slot, location → entry: the equipment, the backpack and bags, and with a banker the
     // bank. A number outside 1..19 answers nothing; a slot name is its last
-    // `PaperDollItemFrame.dbc` row's number, used 0-based and unbounded (`0x5e967f`).
+    // `PaperDollItemFrame.dbc` row's number less one, unbounded, where 12340 keeps the number and
+    // lists the slot after (`0x5e967f`, docs/DEVIATIONS.md); row 0 is refused (`0x5e9696`).
     g.set(
         "GetInventoryItemsForSlot",
         lua.create_function(|lua, args: MultiValue| {
@@ -881,7 +956,7 @@ fn install_item_verbs(lua: &Lua) -> mlua::Result<()> {
                 (None, Value::String(s)) => {
                     let name = s.to_string_lossy();
                     match super::char_stats::last_slot_id_by_name(&read(lua), &name) {
-                        Some(id) if id != 0 => id,
+                        Some(id) if id != 0 => id - 1,
                         _ => return Err(mlua::Error::runtime(USAGE)),
                     }
                 }
@@ -913,12 +988,9 @@ fn install_item_verbs(lua: &Lua) -> mlua::Result<()> {
 /// A container slot's field, `None` for an empty slot or unknown bag.
 fn container_slot<T>(lua: &Lua, bag: i64, slot: u32, f: impl Fn(&ContainerSlot) -> T) -> Option<T> {
     let model = read(lua);
-    model
-        .containers
-        .get(&bag)
-        .and_then(|c| c.slots.get(&slot))
+    super::container::index_slot(&model, bag, slot)
         .filter(|s| s.item_id != 0 || s.guid != 0)
-        .map(f)
+        .map(|s| f(&s))
 }
 
 /// The three gem returns, nil per empty socket.
@@ -1202,17 +1274,22 @@ mod tests {
         assert_eq!(loc(&s, 16), 0x300000 | (1 << 8) | 3);
         assert_eq!(loc(&s, 17), -1, "the vault needs a banker");
         assert_eq!(loc(&s, 18), -1);
-        s.set_bank(Some(Default::default()));
-        assert_eq!(loc(&s, 17), 0x400000 | 41, "vault slot 2 is player slot 40");
-        let id = |s: &UiScript, i: u32| -> i64 {
-            s.eval(&format!("return GetEquipmentSetItemIDs(\"Mix\")[{i}]"))
-                .unwrap()
+        let mut bank_v = crate::script::live::TestView {
+            banker: Some(0x42),
+            ..Default::default()
         };
-        assert_eq!(
-            (id(&s, 1), id(&s, 2), id(&s, 3), id(&s, 16)),
-            (100, 1, 0, 201)
-        );
-        assert_eq!(id(&s, 18), -1);
+        crate::script::live::lending(&mut bank_v, || {
+            assert_eq!(loc(&s, 17), 0x400000 | 41, "vault slot 2 is player slot 40");
+            let id = |s: &UiScript, i: u32| -> i64 {
+                s.eval(&format!("return GetEquipmentSetItemIDs(\"Mix\")[{i}]"))
+                    .unwrap()
+            };
+            assert_eq!(
+                (id(&s, 1), id(&s, 2), id(&s, 3), id(&s, 16)),
+                (100, 1, 0, 201)
+            );
+            assert_eq!(id(&s, 18), -1);
+        });
     }
 
     /// `UseEquipmentSet`: each slot's item and place on the wire, an empty slot 0, a missing item
@@ -1229,8 +1306,10 @@ mod tests {
         s.set_equipment_set_list(vec![set(2, "Dps", items)]);
         s.run(
             r#"
+            EQUIPMENT_MANAGER_MISSING_ITEM = "Missing from %s."
             seen = {}
             local f = CreateFrame("Frame")
+            f:RegisterEvent("UI_ERROR_MESSAGE")
             f:RegisterEvent("EQUIPMENT_SWAP_PENDING")
             f:RegisterEvent("EQUIPMENT_SWAP_FINISHED")
             f:SetScript("OnEvent", function(_, e, ok, name)
@@ -1258,19 +1337,21 @@ mod tests {
         );
         assert_eq!(wire[16], (IGNORED_SLOT, 0, 0), "missing: left as it is");
         assert_eq!(
-            s.take_ui_errors_s(),
+            s.take_shown_s(),
             vec![("EQUIPMENT_MANAGER_MISSING_ITEM", "Dps".to_string())]
         );
         s.equipment_set_use_result(0);
         assert_eq!(
             s.eval::<String>("return table.concat(seen, \",\")")
                 .unwrap(),
-            "EQUIPMENT_SWAP_PENDING:nil:nil,EQUIPMENT_SWAP_FINISHED:true:Dps"
+            "UI_ERROR_MESSAGE:Missing from Dps.:nil,EQUIPMENT_SWAP_PENDING:nil:nil,\
+             EQUIPMENT_SWAP_FINISHED:true:Dps",
+            "the warning fires where the walk meets the slot, before the use's own event"
         );
         assert_eq!(s.eval::<i64>("return CanUseEquipmentSets()").unwrap(), 1);
         s.set_cvar_host("equipmentManager", "0");
         s.run(r#"UseEquipmentSet("Dps")"#).unwrap();
-        assert_eq!(s.take_ui_errors(), vec!["EQUIPMENT_MANAGER_IS_DISABLED"]);
+        assert_eq!(s.take_shown(), vec!["EQUIPMENT_MANAGER_IS_DISABLED"]);
     }
 
     /// Delete and rename edit the list, and a set on an action slot wears through
@@ -1322,10 +1403,16 @@ mod tests {
             assert(n == 2, n)
             assert(t[0x100010] == 200)
             assert(t[0x300103] == 201)
-            -- A name is its row number read 0-based, so it lists the slot after its own.
-            assert(GetInventoryItemsForSlot("MainHandSlot")[0x100001] == nil)
-            assert(next(GetInventoryItemsForSlot("HeadSlot")) == nil)
-            assert(GetInventoryItemsForSlot("BackSlot")[0x100010] == 200)
+            -- A name lists the slot it names, as its number does (12340 the slot after, 0x5e967f).
+            local function same(a, b)
+                for k, v in pairs(a) do if b[k] ~= v then return false end end
+                for k, v in pairs(b) do if a[k] ~= v then return false end end
+                return true
+            end
+            assert(GetInventoryItemsForSlot("MainHandSlot")[0x100010] == 200)
+            for name, number in pairs({ MainHandSlot = 16, HeadSlot = 1, BackSlot = 15 }) do
+                assert(same(GetInventoryItemsForSlot(name), GetInventoryItemsForSlot(number)), name)
+            end
             assert(not pcall(GetInventoryItemsForSlot, "AmmoSlot"))
             assert(not pcall(GetInventoryItemsForSlot, "NoSuchSlot"))
             assert(GetInventoryItemsForSlot(25) == nil)
@@ -1343,6 +1430,43 @@ mod tests {
 
     /// `GameTooltip:SetEquipmentSet`: the name and count, then equipped, in bags, ignored and a
     /// red line per missing slot.
+    /// `0x5ea4f0`: the slot goes through the inventory reader, which raises off its whitelist; the
+    /// ammo slot and an empty slot answer nothing, a worn item its three sockets.
+    #[test]
+    fn inventory_gems_take_the_slot_reader() {
+        let mut s = script();
+        let mut inv: crate::script::InventorySlots = Default::default();
+        inv[0] = Some(slot(0, 2512, 0));
+        inv[1] = Some(InvSlotView {
+            gems: [40001, 0, 40003],
+            ..slot(HELM, 100, 1)
+        });
+        inv[16] = Some(slot(SWORD, 200, 16));
+        s.set_inventory_slots(inv);
+
+        assert_eq!(
+            s.eval::<(Option<i64>, Option<i64>, Option<i64>)>("return GetInventoryItemGems(1)")
+                .unwrap(),
+            (Some(40001), None, Some(40003)),
+            "a socketed helm"
+        );
+        assert_eq!(s.arity("GetInventoryItemGems(16)").unwrap(), 3);
+        assert_eq!(s.arity("GetInventoryItemGems(2)").unwrap(), 0, "empty");
+        assert_eq!(s.arity("GetInventoryItemGems(0)").unwrap(), 0, "ammo");
+
+        // Backpack, buyback and past the keyring are off the reader's whitelist; so is a name.
+        for refused in ["24", "39", "75", "86", "119", "-1", "'HeadSlot'", "nil"] {
+            let err = s
+                .run(&format!("GetInventoryItemGems({refused})"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("Usage: GetInventoryItemGems(slot)"),
+                "{refused}: {err}"
+            );
+        }
+    }
+
     #[test]
     fn the_set_tooltip_counts_where_the_items_are() {
         let mut s = script();

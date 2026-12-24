@@ -8,7 +8,10 @@ use crate::script::binding_abi::flag;
 use crate::script::region_map::{set_shared, Side};
 use crate::script::ModelCell;
 
-/// Cached over model mutations, so repeated handle checks do not walk the dependency graph.
+/// The protected ids, kept until a write that can change them moves `protection_epoch`, as 12340
+/// keeps each node's protection in flags at `+0x40` and re-derives it only when marked stale
+/// (`0x489bb0`). Under test each answer is checked against a fresh derivation, which catches a
+/// protection input written without moving the epoch.
 #[derive(Default)]
 pub(crate) struct Cache {
     epoch: Option<u64>,
@@ -16,39 +19,56 @@ pub(crate) struct Cache {
 }
 
 impl Cache {
-    fn contains(&mut self, model: &ModelCell, id: u32) -> bool {
-        if self.epoch != Some(model.epoch()) {
-            self.protected.clear();
-            let mut pending: Vec<u32> = model
-                .protected_frames
-                .iter()
-                .filter(|h| model.arena.frame(**h).is_some())
-                .filter_map(|h| model.frame_to_id.get(h).copied())
-                .collect();
-            // `0x489bb0`: a region is protected by a protected child frame (`0x491350`; a region
-            // has none, `0x4899f0`) or a protected dependent (`0x489b50`), one anchored to it. So
-            // protection climbs to the parent and to every anchor target, never region to owner.
-            while let Some(id) = pending.pop() {
-                if !self.protected.insert(id) {
-                    continue;
-                }
-                if let Some(h) = model.id_to_frame.get(&id) {
-                    if let Some(parent) = model.arena.frame(*h).and_then(|f| f.parent) {
-                        pending.extend(model.frame_to_id.get(&parent).copied());
-                    }
-                    if let Some(input) = model.layout_inputs.get(h) {
-                        pending.extend(input.anchors.iter().map(|a| a.relative_to));
-                    }
-                } else if let Some(rh) = model.id_to_region.get(&id) {
-                    if let Some(data) = model.region_data.get(rh) {
-                        pending.extend(data.anchors.iter().map(|a| a.relative_to));
-                    }
-                }
-            }
-            self.epoch = Some(model.epoch());
+    pub(crate) fn contains(&mut self, model: &ModelCell, id: u32) -> bool {
+        if self.epoch != Some(model.protection_epoch) {
+            self.protected = derive(model);
+            self.epoch = Some(model.protection_epoch);
+        } else if cfg!(test) {
+            assert_eq!(
+                self.protected,
+                derive(model),
+                "a protection input moved without `Model::touch_protection`"
+            );
         }
         self.protected.contains(&id)
     }
+
+    /// Whether the set derived at `epoch` is current and leaves `id` out.
+    pub(crate) fn unprotected_at(&self, epoch: u64, id: u32) -> bool {
+        self.epoch == Some(epoch) && !self.protected.contains(&id)
+    }
+}
+
+/// Every protected id: the explicitly protected frames, and what they climb to.
+fn derive(model: &ModelCell) -> HashSet<u32> {
+    let mut protected = HashSet::new();
+    let mut pending: Vec<u32> = model
+        .protected_frames
+        .iter()
+        .filter(|h| model.arena.frame(**h).is_some())
+        .filter_map(|h| model.frame_to_id.get(h).copied())
+        .collect();
+    // `0x489bb0`: a region is protected by a protected child frame (`0x491350`; a region has
+    // none, `0x4899f0`) or a protected dependent (`0x489b50`), one anchored to it. So protection
+    // climbs to the parent and to every anchor target, never region to owner.
+    while let Some(id) = pending.pop() {
+        if !protected.insert(id) {
+            continue;
+        }
+        if let Some(h) = model.id_to_frame.get(&id) {
+            if let Some(parent) = model.arena.frame(*h).and_then(|f| f.parent) {
+                pending.extend(model.frame_to_id.get(&parent).copied());
+            }
+            if let Some(input) = model.layout_inputs.get(h) {
+                pending.extend(input.anchors.iter().map(|a| a.relative_to));
+            }
+        } else if let Some(rh) = model.id_to_region.get(&id) {
+            if let Some(data) = model.region_data.get(rh) {
+                pending.extend(data.anchors.iter().map(|a| a.relative_to));
+            }
+        }
+    }
+    protected
 }
 
 pub(in crate::script) fn install(lua: &Lua, methods: &Table, side: Side) -> mlua::Result<()> {
@@ -77,9 +97,9 @@ pub(in crate::script) fn install(lua: &Lua, methods: &Table, side: Side) -> mlua
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model");
-            let combat = model.unit("player").is_some_and(|u| u.in_combat);
+            let allowed = model.protected_actions_allowed;
             let protected = model.protection_cache.borrow_mut().contains(&model, id);
-            Ok(flag(!combat || !protected))
+            Ok(flag(allowed || !protected))
         },
     )?;
     Ok(())
@@ -87,7 +107,7 @@ pub(in crate::script) fn install(lua: &Lua, methods: &Table, side: Side) -> mlua
 
 #[cfg(test)]
 mod tests {
-    use crate::script::{UiScript, UnitState};
+    use crate::script::UiScript;
 
     fn script() -> UiScript {
         let s = UiScript::new().unwrap();
@@ -152,6 +172,43 @@ mod tests {
         .unwrap();
     }
 
+    /// Moving a node the warm set holds unprotected keeps the set; moving a protected one, explicit
+    /// or by a dependent, re-derives it. Each query between writes runs the test-only check
+    /// against a fresh derivation.
+    #[test]
+    fn a_move_re_derives_protection_only_when_the_moved_node_is_protected() {
+        let s = script();
+        s.run(
+            r#"
+            A = CreateFrame("Frame"); B = CreateFrame("Frame"); C = CreateFrame("Frame")
+            Header = CreateFrame("Frame", nil, nil, "ProtectedTemplate")
+            Header:SetPoint("CENTER", A)
+            assert(A:IsProtected() == 1 and B:IsProtected() == nil)
+            -- Unprotected movers: nothing they leave or reach changes.
+            Plain = CreateFrame("Frame")
+            Plain:SetPoint("CENTER", A); assert(A:IsProtected() == 1)
+            Plain:ClearAllPoints(); Plain:SetPoint("CENTER", B); assert(B:IsProtected() == nil)
+            Plain:SetParent(C); assert(C:IsProtected() == nil)
+            Plain:SetPoint("CENTER", Header); assert(Plain:IsProtected() == nil)
+            -- A node protected by a dependent carries it on when it moves.
+            Middle = CreateFrame("Frame")
+            Header:ClearAllPoints(); Header:SetPoint("CENTER", Middle)
+            assert(Middle:IsProtected() == 1 and A:IsProtected() == nil)
+            Middle:SetPoint("CENTER", B); assert(B:IsProtected() == 1)
+            Middle:ClearAllPoints(); assert(B:IsProtected() == nil)
+            -- And a node protected by a child, when it is reparented.
+            Grand = CreateFrame("Frame"); Other = CreateFrame("Frame")
+            Mid = CreateFrame("Frame", nil, Grand)
+            Kid = CreateFrame("Frame", nil, Mid, "ProtectedTemplate")
+            assert(Grand:IsProtected() == 1 and Other:IsProtected() == nil)
+            Mid:SetParent(Other)
+            assert(Grand:IsProtected() == nil and Other:IsProtected() == 1)
+            Header:ClearAllPoints(); assert(Middle:IsProtected() == nil)
+            "#,
+        )
+        .unwrap();
+    }
+
     #[test]
     fn combat_gates_protected_state_changes_but_not_ordinary_frames() {
         let mut s = script();
@@ -163,14 +220,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        s.set_unit(
-            "player",
-            Some(UnitState {
-                exists: true,
-                in_combat: true,
-                ..Default::default()
-            }),
-        );
+        s.set_regen_enabled(false);
         s.run(
             r#"
             assert(Header:CanChangeProtectedState() == nil)
@@ -178,7 +228,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        s.set_unit("player", None);
+        s.set_regen_enabled(true);
         assert_eq!(
             s.eval::<i64>("return Header:CanChangeProtectedState()")
                 .unwrap(),

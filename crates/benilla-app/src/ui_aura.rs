@@ -1,123 +1,33 @@
-//! The aura feed: every unit's [`UnitAuras`] table, the player's with the rest, as the ordered
-//! [`AuraState`] lists the aura bindings read, and the unit-token resolver's inputs the bindings
-//! reach them through ([`units`]). A list walks its table's display order (`0x72c510`) through the
-//! display filter; a group member or pet with no live object lists its roster record instead.
+//! The aura reads the bindings make at the call (`0x6147c0`): a held unit's [`UnitAuras`] table
+//! in display order (`0x72c510`) through the display filter, or, for a unit the object manager does
+//! not hold, its roster record's block. [`AuraLive`] is the live view's part that walks them.
 
-mod units;
-
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
 use benilla_formats::{SpellCatalog, SpellDisplay, SpellDurationCatalog};
 use benilla_protocol::messages::{
     RecordAura, AURA_UPDATE_FLAG_HARMFUL, AURA_UPDATE_FLAG_SELF_CAST,
 };
-use benilla_ui::script::{AuraState, ScriptValue, UiScript};
+use benilla_ui::script::{AuraFacts, AuraState, UnitAuraSlots};
 
 use crate::char_select::ClientState;
-use crate::net::{
-    ClientCommand, Guid, GuidIndex, NetCommands, ObjectStore, Reputations, SelfPlayer,
-};
-use crate::target::{can_assist, Factions, Selection};
+use crate::net::{ClientCommand, GuidIndex, NetCommands, ObjectStore, Reputations};
+use crate::target::{is_friendly, Factions};
 use crate::ui_action::Spells;
-use crate::ui_script::UiInput;
-use crate::ui_unit::UnitFeed;
 use crate::unit_auras::{UnitAura, UnitAuras};
 
-/// [`feed_auras`] fires `UNIT_AURA` inline, so a feed whose state their
-/// handlers re-read (the stance feed) runs `.before(AuraEvents)` or they read last frame's.
-#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct AuraEvents;
-
-/// Adds the aura feed and the `CancelUnitBuff`/`SetTracking` cancel drain.
+/// Adds the session's tracking reset.
 pub(crate) struct UiAuraPlugin;
 
 impl Plugin for UiAuraPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<AuraFeedMemory>()
-            // Feed before the VM dispatch, drain after it; after the book's own feeds, whose
-            // spells the `RAID` list reads.
-            .add_systems(
-                Update,
-                feed_auras
-                    .in_set(UnitFeed)
-                    .in_set(AuraEvents)
-                    .after(crate::ui_action::SlotIdentityFeed),
-            )
-            .add_systems(Update, drain_aura_cancels.after(UiInput))
-            .add_systems(OnExit(ClientState::InWorld), end_session_aura_state);
+        app.add_systems(OnExit(ClientState::InWorld), end_session_tracking);
     }
 }
 
-/// The feed's edge memory, behind a [`crate::ui_script::VmMemo`], so a `/reload`'s new VM reads it
-/// fresh and `UNIT_AURA` re-fires.
-#[derive(Resource, Default)]
-struct AuraFeedMemory {
-    /// What this VM was last told.
-    vm: crate::ui_script::VmMemo<AuraFeedMemo>,
-    /// When [`trace_timers`] last printed: host state, outliving any one VM.
-    traced_at: f64,
-    /// The book's dispel types ([`dispel_types`]), rebuilt when the book changes.
-    dispel_types: Option<Vec<i32>>,
-}
-
-/// The per-VM `UNIT_AURA` edge keys.
-#[derive(Default)]
-struct AuraFeedMemo {
-    present: bool,
-    /// The player's packets as last read: one more fires `UNIT_AURA` with no slot moved.
-    packets: u64,
-    /// The player's list inputs as last pushed: a refresh moves an expiry, an apply a spell.
-    last: Vec<AuraInput>,
-    /// Every other unit's list, by guid, the resolver's inputs and their pushes.
-    units: units::UnitAuras,
-}
-
-/// The `BENILLA_AURA_TRACE` period in seconds; a set value that is not a positive number means 1 s.
-fn trace_period() -> Option<f64> {
-    static PERIOD: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
-    *PERIOD.get_or_init(|| {
-        let v = std::env::var("BENILLA_AURA_TRACE").ok()?;
-        Some(
-            v.trim()
-                .parse::<f64>()
-                .ok()
-                .filter(|p| *p > 0.0)
-                .unwrap_or(1.0),
-        )
-    })
-}
-
-/// One trace tick: each of the player's listed auras with its time left.
-fn trace_timers(script: &UiScript, list: &[AuraState], bevy_now: f64) {
-    let script_now = script.now();
-    info!(
-        "aura trace: {} aura(s), GetTime()={script_now:.2} app clock={bevy_now:.2} (skew {:+.2})",
-        list.len(),
-        script_now - bevy_now
-    );
-    for (i, a) in list.iter().enumerate() {
-        let left = if a.expiration_time > 0.0 {
-            format!(
-                "{:.1}s of {:.1}s",
-                a.expiration_time - script_now,
-                a.duration
-            )
-        } else {
-            "permanent".to_string()
-        };
-        info!(
-            "  #{:<2} spell {:>5}  {:<26}  {:<6}  left {left}",
-            i + 1,
-            a.spell_id,
-            a.name.as_deref().unwrap_or("<unknown spell>"),
-            if a.helpful { "buff" } else { "debuff" },
-        );
-    }
-}
-
-/// What one aura of a list is built from: a list is a pure function of these, the spell tables
-/// and the clock offset. `expires_at` is on the real clock, so the inputs hold still until the
-/// table moves.
+/// What one listed aura is built from, with the spell tables and the clock offset. `expires_at` is
+/// on the real clock.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct AuraInput {
     spell_id: u32,
@@ -141,7 +51,7 @@ impl From<&UnitAura> for AuraInput {
     }
 }
 
-/// The spell tables a list reads, the viewer its filter reads, and `GetTime()` minus the real
+/// The spell tables a walk reads, the viewer its filter reads, and `GetTime()` minus the real
 /// clock, which rebases an expiry.
 #[derive(Clone, Copy)]
 struct ListCtx<'a> {
@@ -151,6 +61,8 @@ struct ListCtx<'a> {
     clock_offset: f64,
     /// What the `RAID` list reads off the book; `None` lists nothing there.
     raid: Option<RaidBook<'a>>,
+    /// The book's steal mask where we can attack the unit walked, else 0 (`0x53d683`, `0x53d6b5`).
+    steal_mask: u32,
 }
 
 /// The book's side of the finder's second list (`0x72c510`): the player's spells and its pet's,
@@ -164,7 +76,10 @@ struct RaidBook<'a> {
 
 /// The dispel types the book registers at learn (`0x542170`): each `SPELL_EFFECT_DISPEL` (38)
 /// effect not aimed at an enemy (implicit target 6) names its misc value once.
-fn dispel_types(known: &std::collections::BTreeSet<u32>, catalog: &SpellCatalog) -> Vec<i32> {
+pub(crate) fn dispel_types(
+    known: &std::collections::BTreeSet<u32>,
+    catalog: &SpellCatalog,
+) -> Vec<i32> {
     let mut out = Vec::new();
     for d in known.iter().filter_map(|&id| catalog.get(id)) {
         for i in 0..3 {
@@ -175,6 +90,40 @@ fn dispel_types(known: &std::collections::BTreeSet<u32>, catalog: &SpellCatalog)
         }
     }
     out
+}
+
+/// The steal mask a known spell registers at learn (`0x542222`-`0x542270`): its first effect steals
+/// a buff (126) from an enemy (implicit target 6), naming the class mask of its misc value.
+pub(crate) fn steal_mask(
+    known: &std::collections::BTreeSet<u32>,
+    catalog: &SpellCatalog,
+) -> Option<u32> {
+    known
+        .iter()
+        .filter_map(|&id| catalog.get(id))
+        .filter(|d| d.effects[0] == 126 && d.effect_implicit_target_a[0] == 6)
+        .map(|d| catalog.dispel_mask(d.effect_misc_value[0] as u32))
+        .next_back()
+}
+
+/// The area-aura effects (`0x76bed0`'s table): persistent area aura and the area auras.
+const AREA_AURA_EFFECTS: [u32; 7] = [27, 35, 65, 119, 128, 129, 143];
+
+/// `isStealable` (`0x53d680`, from `0x614999`): a buff, on a unit we can attack, with the book's
+/// steal mask naming its dispel class; never a passive (`Attributes & 0x40`), a channeled
+/// (`AttributesEx & 0x44`) or a not-stealable one (`AttributesEx4 & 0x40`), nor one with an area
+/// aura among the effects it holds (the flag's effect bits).
+fn can_steal(mask: u32, d: Option<&SpellDisplay>, flags: u8) -> bool {
+    let Some(d) = d else {
+        return false;
+    };
+    mask != 0
+        && flags & AURA_UPDATE_FLAG_HARMFUL == 0
+        && d.attributes & 0x40 == 0
+        && !(0..3).any(|i| flags & (1 << i) != 0 && AREA_AURA_EFFECTS.contains(&d.effects[i]))
+        && d.attributes_ex & 0x44 == 0
+        && d.attributes_ex4 & 0x40 == 0
+        && 1u32.wrapping_shl(d.dispel) & mask != 0
 }
 
 /// Whether the finder's second list holds this aura (`0x72c510`): a buff whose exact spell the
@@ -255,43 +204,49 @@ fn aura_state(ctx: ListCtx, a: &AuraInput) -> AuraState {
             a.spell_id,
             a.flags & AURA_UPDATE_FLAG_HARMFUL != 0,
         ),
-        // Not built: the steal test (`0x53d680`).
-        ..Default::default()
+        stealable: can_steal(ctx.steal_mask, display, a.flags),
     }
 }
 
-/// The list [`AuraInput`]s make.
-fn aura_list(ctx: ListCtx, inputs: &[AuraInput]) -> Vec<AuraState> {
-    inputs.iter().map(|a| aura_state(ctx, a)).collect()
+/// The facts the finder's filter and name match read off `a` (`0x72ca9e`-`0x72cae3`).
+fn aura_facts<'a>(ctx: ListCtx<'a>, a: &AuraInput) -> AuraFacts<'a> {
+    let display = ctx.catalog.and_then(|cat| cat.get(a.spell_id));
+    let harmful = a.flags & AURA_UPDATE_FLAG_HARMFUL != 0;
+    AuraFacts {
+        spell_id: a.spell_id,
+        helpful: !harmful,
+        cancelable: a.flags & benilla_protocol::messages::AURA_UPDATE_FLAG_CANCELABLE != 0,
+        raid: in_raid_list(ctx.raid, display, a.spell_id, harmful),
+        caster: a.caster,
+        name: display.map(|d| d.name.as_str()),
+        rank: display.and_then(|d| d.rank.as_deref()),
+    }
 }
 
-/// A unit's listed auras through the display filter. `buffs_visible` false drops the helpful
-/// ones, the unit-level gate's nil at every index ([`buffs_visible_on`]).
+/// A unit's listed auras through the display filter.
 fn table_inputs<'a>(
     table: &'a UnitAuras,
     ctx: ListCtx<'a>,
-    buffs_visible: bool,
 ) -> impl Iterator<Item = AuraInput> + 'a {
     table
         .listed()
-        .filter(move |a| buffs_visible || a.is_harmful())
         .filter(move |a| shown_in_aura_ui(ctx, a.spell_id, a.flags, a.caster))
         .map(AuraInput::from)
 }
 
 /// A roster record's aura block as `UnitAura`'s record walk reads it (`0x614a80`-`0x614b9c`):
-/// ascending slot, the display filter alone, no unit gate, and no caster, so a caster-only aura
-/// is never listed. Each aura's own flags byte says harmful (`0x80`) and cancelable (`0x10`);
-/// the stack count is always 1 and nothing is timed (`0x614bab`).
-///
-/// Deviation: 12340 stops at the first empty slot (`0x614a83`), so a hole an expired aura leaves
-/// hides every aura past it; this walks every occupied slot.
+/// slots from 0 up to the first empty one (`0x614a83`), the display filter alone, no unit gate,
+/// and no caster, so a caster-only aura is never listed. Each aura's own flags byte says harmful
+/// (`0x80`) and cancelable (`0x10`); the stack count is always 1 and nothing is timed (`0x614bab`).
 fn record_inputs<'a>(
     auras: impl Iterator<Item = RecordAura> + 'a,
     ctx: ListCtx<'a>,
 ) -> impl Iterator<Item = AuraInput> + 'a {
     auras
-        .filter(move |a| a.spell_id != 0 && shown_in_aura_ui(ctx, a.spell_id, a.flags, 0))
+        .enumerate()
+        .take_while(|(i, a)| usize::from(a.slot) == *i && a.spell_id != 0)
+        .map(|(_, a)| a)
+        .filter(move |a| shown_in_aura_ui(ctx, a.spell_id, a.flags, 0))
         .map(|a| AuraInput {
             spell_id: a.spell_id,
             stacks: 1,
@@ -302,30 +257,36 @@ fn record_inputs<'a>(
         })
 }
 
-/// `UnitBuff`'s unit-level gate, before any slot: a unit's buffs are listed only if it has
-/// `UNIT_FLAG_AURAS_VISIBLE` or the uncharmed player can assist it, else every index is nil;
-/// `UnitDebuff` has no gate. vmangos sets the flag for Detect Magic (`UnitDefines.h:572`) and for a
-/// GM viewer (`Object.cpp:765-766`), so it is read as received.
-fn buffs_visible_on(
-    store: &ObjectStore,
-    self_store: Option<&ObjectStore>,
-    factions: Option<&Factions>,
-    reputations: &Reputations,
-    party: &dyn crate::target::GroupMembers,
-    names: Option<&crate::names::NameCache>,
-) -> bool {
-    if store.0.unit_flags() & UNIT_FLAG_AURAS_VISIBLE != 0 {
-        return true;
-    }
-    // While charmed you assist nobody.
-    if self_store.is_some_and(|s| s.0.unit_charmed_by().is_some()) {
+/// Aura type 295, unnamed and on no 12340 `Spell.dbc` row: the aura-effect mask's byte 36, bit
+/// `0x80` (`unit+0xf20`, built by `0x727e70`), that `UnitAura`'s unit gate tests (`0x6147f3`).
+const AURA_TYPE_HIDES_AURAS: u32 = 295;
+
+/// The aura-effect mask's test for [`AURA_TYPE_HIDES_AURAS`]: a held aura whose `Spell.dbc` row
+/// names it on an effect the aura's flags apply (bit `1 << effect`, `0x727f87`).
+fn hides_its_auras(table: &UnitAuras, catalog: Option<&SpellCatalog>) -> bool {
+    let Some(catalog) = catalog else {
         return false;
-    }
-    can_assist(Some(store), factions, reputations, party, self_store, names)
+    };
+    table.iter().any(|a| {
+        catalog.get(a.spell_id).is_some_and(|d| {
+            (0..3)
+                .any(|e| a.flags & (1 << e) != 0 && d.effect_apply_aura[e] == AURA_TYPE_HIDES_AURAS)
+        })
+    })
 }
 
-/// `UNIT_FIELD_FLAGS` bit 27, `0x08000000`.
-const UNIT_FLAG_AURAS_VISIBLE: u32 = 0x0800_0000;
+/// `UnitAura`, `UnitBuff` and `UnitDebuff`'s unit-level gate (`0x6147f3`-`0x61482a`), and
+/// `GameTooltip:SetUnitAura`'s (`0x625f33`): a unit carrying [`AURA_TYPE_HIDES_AURAS`] that is not
+/// friendly to the player lists nothing at any index. The reference's other unit gate, a disabled
+/// object (model flag `0x10000`) walking the roster record instead, is the unheld unit here.
+fn auras_hidden_on(
+    store: &ObjectStore,
+    table: &UnitAuras,
+    catalog: Option<&SpellCatalog>,
+    friendly: impl FnOnce(&ObjectStore) -> bool,
+) -> bool {
+    hides_its_auras(table, catalog) && !friendly(store)
+}
 
 /// `AttributesEx & 0x4` (vmangos `SpellDefines.h:834`), the cancel gate's DBC arm.
 const SPELL_ATTR_EX_IS_CHANNELED: u32 = 0x4;
@@ -378,254 +339,254 @@ fn shown_in_aura_ui(ctx: ListCtx, spell_id: u32, flags: u8, caster: u64) -> bool
             || u32::from(viewer.vision) & 1u32.wrapping_shl(d.required_aura_vision - 1) != 0)
 }
 
-/// The units the resolver's guid globals name, from `UnitTokens`' own sources.
-#[derive(bevy::ecs::system::SystemParam)]
-struct AuraUnits<'w> {
-    selection: Res<'w, Selection>,
-    pet: Res<'w, crate::ui_pet::PetBar>,
-    // `Option`: a UI-only harness lacks their plugins; without the party's no group token names
-    // anyone.
+/// What a walk reads off the book: the player's known spells and the dispel types the book update
+/// registered, and its pet's guid and spells.
+pub(crate) struct AuraBook<'a> {
+    pub(crate) known: Option<&'a std::collections::BTreeSet<u32>>,
+    pub(crate) dispel_types: &'a [i32],
+    pub(crate) steal_mask: u32,
+    pub(crate) pet: u64,
+    pub(crate) pet_spells: &'a [benilla_protocol::messages::PetActionEntry],
+}
+
+/// The live view's aura reads: the units' tables and the roster records, and what the display
+/// filter and the unit gate read.
+#[derive(SystemParam)]
+pub(crate) struct AuraLive<'w, 's> {
+    index: Option<Res<'w, GuidIndex>>,
+    stores: Query<'w, 's, &'static ObjectStore>,
+    tables: Query<'w, 's, &'static UnitAuras>,
+    me: Option<Res<'w, crate::net::SelfGuid>>,
+    spells: Option<Res<'w, Spells>>,
+    // The gate's reaction, the same the selection ring and nameplates read.
+    factions: Option<Res<'w, Factions>>,
+    reputations: Option<Res<'w, Reputations>>,
     group: Option<Res<'w, crate::ui_party::GroupState>>,
-    hovered: Option<Res<'w, crate::target::Hovered>>,
-    hovered_go: Option<Res<'w, crate::target::HoveredObject>>,
-    interact: Option<Res<'w, crate::ui_session::InteractNpc>>,
-    encounter: Option<Res<'w, crate::ui_instance::EncounterUnits>>,
-    arena: Option<Res<'w, crate::ui_arena::ArenaOpponents>>,
+    names: Option<Res<'w, crate::names::NameCache>>,
+    time: Option<Res<'w, Time<Real>>>,
 }
 
-#[allow(clippy::type_complexity)] // a Bevy system's full input set
-fn feed_auras(
-    script: Option<NonSendMut<UiScript>>,
-    self_q: Query<
-        (
-            &ObjectStore,
-            &Guid,
-            Option<&UnitAuras>,
-            Option<&crate::vehicle::Passenger>,
-        ),
-        With<SelfPlayer>,
-    >,
-    units: AuraUnits,
-    stores: Query<&ObjectStore>,
-    tables: Query<&UnitAuras>,
-    spells: Option<Res<Spells>>,
-    index: Res<GuidIndex>,
-    // The `UnitBuff` gate's inputs, the same reaction the selection ring and nameplates use.
-    factions: Option<Res<Factions>>,
-    reputations: Res<Reputations>,
-    names: Option<Res<crate::names::NameCache>>,
-    time: Res<Time<Real>>,
-    mut mem: ResMut<AuraFeedMemory>,
-    actions: Option<Res<crate::ui_action::PlayerActions>>,
-) {
-    let Some(mut script) = script else {
-        return;
-    };
-    let Ok((store, self_guid, self_table, seated)) = self_q.single() else {
-        // No avatar between a worldport's frames: the lists stand until it streams back.
-        return;
-    };
-
-    let bevy_now = time.elapsed_secs_f64();
-    let pet_guid = units.pet.spells.pet_guid;
-    // A plain borrow, so the dispel list and the trace clock borrow apart.
-    let mem: &mut AuraFeedMemory = &mut mem;
-    if let (Some(actions), Some(sp)) = (actions.as_ref(), spells.as_deref()) {
-        if mem.dispel_types.is_none() || actions.is_changed() {
-            mem.dispel_types = Some(dispel_types(&actions.spells, &sp.catalog));
-        }
-    }
-    let raid =
-        actions
-            .as_deref()
-            .zip(mem.dispel_types.as_deref())
-            .map(|(actions, dispel_types)| RaidBook {
-                known: &actions.spells,
-                pet: &units.pet.spells.spells,
-                dispel_types,
-            });
-    let ctx = ListCtx {
-        catalog: spells.as_ref().map(|s| &s.catalog),
-        durations: spells.as_ref().map(|s| &s.durations),
-        viewer: Viewer {
-            player: self_guid.0,
-            pet: pet_guid,
-            vision: store.0.player_aura_vision().unwrap_or(0),
-        },
-        clock_offset: script.now() - bevy_now,
-        raid,
-    };
-    let catalog = ctx.catalog;
-    let empty = UnitAuras::default();
-    let self_table = self_table.unwrap_or(&empty);
-    // The player's own buffs are never gated.
-    let inputs: Vec<AuraInput> = table_inputs(self_table, ctx, true).collect();
-    let list = aura_list(ctx, &inputs);
-
-    // The minimap's tracking spell follows a known tracking spell's aura on and off the player
-    // (`0x727760` add, `0x722090` removal).
-    let tracking_spell = self_table
-        .listed()
-        .filter(|a| script.is_tracking_spell(a.spell_id))
-        .last()
-        .map_or(0, |a| a.spell_id);
-    if tracking_spell != script.tracking_spell() {
-        script.set_tracking_spell(tracking_spell);
+impl AuraLive<'_, '_> {
+    /// A held unit, the lookup with the unit type mask (`0x6147e1` -> `0x4d4db0`).
+    fn held(&self, guid: u64) -> Option<(Entity, &ObjectStore)> {
+        let &entity = self.index.as_ref()?.0.get(&guid)?;
+        let store = self.stores.get(entity).ok()?;
+        store.is_unit().then_some((entity, store))
     }
 
-    if let Some(period) = trace_period() {
-        if bevy_now - mem.traced_at >= period {
-            mem.traced_at = bevy_now;
-            trace_timers(&script, &list, bevy_now);
-        }
+    /// `GetTime()` minus the real clock the tables stamp expiries on.
+    fn clock_offset(&self, ui_now: f64) -> f64 {
+        ui_now - self.time.as_ref().map_or(0.0, |t| t.elapsed_secs_f64())
     }
 
-    // This VM's keys: a `/reload`'s new VM starts empty, so every edge re-fires.
-    let memo = mem.vm.get(&script);
-
-    // Fire on a discrete change, never on the countdown; a refresh counts.
-    let changed = !memo.present || inputs != memo.last || self_table.packets() != memo.packets;
-    memo.packets = self_table.packets();
-    memo.last = inputs;
-    memo.present = true;
-
-    if changed && std::env::var_os("BENILLA_AURA_DUMP").is_some() {
-        info!(
-            "aura dump: {} aura(s) on the player",
-            self_table.iter().count()
-        );
-        for a in self_table.listed() {
-            let name = catalog
-                .and_then(|cat| cat.get(a.spell_id))
-                .map(|d| d.name.as_str())
-                .unwrap_or("<unknown spell>");
-            info!(
-                "  slot {:>3}  spell {:>5}  {:<26}  {:<6}  flags {:#04x}  caster {:#x}",
-                a.slot,
-                a.spell_id,
-                name,
-                if a.is_harmful() { "debuff" } else { "buff" },
-                a.flags,
-                a.caster,
-            );
-        }
-    }
-
-    let held = |guid: u64| index.0.get(&guid).and_then(|&e| stores.get(e).ok());
-    let table_of = |guid: u64| index.0.get(&guid).and_then(|&e| tables.get(e).ok());
-    // `UnitBuff`'s unit gate on a live unit. `unit` is never `store`, the player's, which is the
-    // gate's second argument. The pet is ungated; the reference gates a pet too, but the assist
-    // check's player-controlled arm (the controlling players' duel and FFA-PvP state) passes for
-    // your own pet, leaving only the charm, selectable and reaction clauses to hide its buffs.
-    let buffs_visible = |guid: u64, unit: &ObjectStore| {
-        guid == pet_guid
-            || buffs_visible_on(
-                unit,
-                Some(store),
-                factions.as_deref(),
-                &reputations,
-                crate::target::party_of(units.group.as_deref()),
-                names.as_deref(),
-            )
-    };
-    let target_guid = units.selection.guid.unwrap_or(0);
-    let focus_guid = script.focus_guid();
-    let catalog_moved = spells.as_ref().is_some_and(|s| s.is_changed());
-    // The encounter's slots, copied out so the feed allocates nothing.
-    let mut boss = [0u64; crate::ui_instance::BOSS_SLOTS];
-    let boss_slots = units.encounter.as_deref().map_or(0, |e| {
-        boss.iter_mut().zip(e.guids()).map(|(b, g)| *b = g).count()
-    });
-    let arena = units.arena.as_deref().map_or(([0; 5], [0; 5], 0), |a| {
-        let pet_of = crate::ui_arena::pet_of(&index, &stores);
-        (a.opponents(), a.pets(&pet_of), a.count())
-    });
-    let unit_changed = memo.units.feed(
-        &mut script,
-        units::Inputs {
-            group: units.group.as_deref(),
-            me: (self_guid.0, changed),
-            pet: pet_guid,
-            target: target_guid,
-            // The world pick, as `UnitTokens` resolves `"mouseover"`.
-            mouseover: units
-                .hovered
-                .as_deref()
-                .and_then(|h| {
-                    h.mouseover(&units.hovered_go.as_deref().copied().unwrap_or_default())
-                })
-                .map_or(0, |(_, guid)| guid),
-            npc: units.interact.as_deref().and_then(|i| i.1).unwrap_or(0),
-            focus: focus_guid,
-            // The player's transport while seated (`0x60ac87`).
-            vehicle: seated
-                .filter(|p| p.state == crate::vehicle::SEATED)
-                .map_or(0, |p| p.vehicle),
-            boss: &boss[..boss_slots],
-            arena,
-            held,
-            table_of,
-            buffs_visible,
-            ctx,
-            catalog_moved,
-        },
-    );
-
-    if unit_changed.contains(&"target") && std::env::var_os("BENILLA_AURA_DUMP").is_some() {
-        let l = if target_guid == self_guid.0 {
-            Some(list.as_slice())
-        } else {
-            memo.units.list(target_guid)
+    /// `UnitAura`'s walk (`0x6147c0`): a held unit's listed auras behind its unit gate, else the
+    /// roster record's block; the first aura `pick` takes is built.
+    pub(crate) fn find(
+        &self,
+        guid: u64,
+        ui_now: f64,
+        raid: bool,
+        book: AuraBook,
+        pick: &mut dyn FnMut(&AuraFacts<'_>) -> bool,
+    ) -> Option<AuraState> {
+        let spells = self.spells.as_deref();
+        let catalog = spells.map(|s| &s.catalog);
+        let me = self.me.as_ref().and_then(|m| m.0).unwrap_or(0);
+        let my_store = self.held(me).map(|(_, s)| s);
+        let empty = std::collections::BTreeSet::new();
+        // No reputation store reads as one with no standings, as a fresh session's.
+        let none = Reputations::default();
+        let reputations = self.reputations.as_deref().unwrap_or(&none);
+        let party = crate::target::party_of(self.group.as_deref());
+        let held = self.held(guid);
+        // The steal test asks for a held unit only, with a mask registered and the unit one we can
+        // attack (`0x53d683`, `0x53d6b5`).
+        let steal_mask = match held {
+            Some((_, store))
+                if book.steal_mask != 0
+                    && crate::target::can_attack(
+                        Some(store),
+                        self.factions.as_deref(),
+                        reputations,
+                        party,
+                        my_store,
+                    ) =>
+            {
+                book.steal_mask
+            }
+            _ => 0,
         };
-        let l = l.unwrap_or_default();
-        info!("aura dump: {} aura(s) on the target rows", l.len());
-        for a in l {
-            info!(
-                "  spell {:>5}  {:<26}  {:<6}  {}",
-                a.spell_id,
-                a.name.as_deref().unwrap_or("<unknown spell>"),
-                if a.helpful { "buff" } else { "debuff" },
-                a.debuff_type.as_deref().unwrap_or("-"),
-            );
+        let ctx = ListCtx {
+            catalog,
+            durations: spells.map(|s| &s.durations),
+            viewer: Viewer {
+                player: me,
+                pet: book.pet,
+                vision: my_store.and_then(|s| s.0.player_aura_vision()).unwrap_or(0),
+            },
+            clock_offset: self.clock_offset(ui_now),
+            raid: raid.then_some(RaidBook {
+                known: book.known.unwrap_or(&empty),
+                pet: book.pet_spells,
+                dispel_types: book.dispel_types,
+            }),
+            steal_mask,
+        };
+        let mut take = |a: &AuraInput| pick(&aura_facts(ctx, a));
+        let found = match held {
+            Some((entity, store)) => {
+                // A unit no aura packet has reached lists nothing.
+                let table = self.tables.get(entity).ok()?;
+                let friendly = |unit: &ObjectStore| {
+                    is_friendly(
+                        unit,
+                        self.factions.as_deref(),
+                        reputations,
+                        party,
+                        my_store,
+                        self.names.as_deref(),
+                    )
+                    .then_some(())
+                };
+                // The gate asks only with an active player (`0x6147fc`).
+                if my_store.is_some()
+                    && auras_hidden_on(store, table, catalog, |u| friendly(u).is_some())
+                {
+                    return None;
+                }
+                table_inputs(table, ctx).find(|a| take(a))
+            }
+            None => {
+                let group = self.group.as_deref()?;
+                record_inputs(group.roster_auras(guid), ctx).find(|a| take(a))
+            }
+        };
+        found.map(|a| aura_state(ctx, &a))
+    }
+
+    /// `guid`'s raw slots: a held unit's every slot (`0x7282a0`), else its roster record; `None`
+    /// for nobody.
+    pub(crate) fn slots(&self, guid: u64, ui_now: f64) -> Option<UnitAuraSlots> {
+        if let Some((entity, _)) = self.held(guid) {
+            let offset = self.clock_offset(ui_now);
+            let slots = self
+                .tables
+                .get(entity)
+                .map(|t| {
+                    t.slot_spells()
+                        .into_iter()
+                        .map(|(spell, end)| (spell, if end > 0.0 { end + offset } else { 0.0 }))
+                        .collect()
+                })
+                .unwrap_or_default();
+            return Some(UnitAuraSlots::Held(slots));
+        }
+        self.group.as_deref()?.roster_aura_slots(guid)
+    }
+}
+
+/// The aura vision bits a spell's aura answers to (`0x7fe3e0`): its required vision's bit, a
+/// 32-bit shift as the display filter's (`0x7fe3f8`), `0x20` for a stealth-detect effect (aura
+/// 17), `0x40` for an invisibility-detect one (aura 19) of misc value 0 or 10.
+fn vision_mask(d: &SpellDisplay) -> u32 {
+    let mut mask = match d.required_aura_vision {
+        0 => 0,
+        v => 1u32.wrapping_shl(v - 1),
+    };
+    for e in 0..3 {
+        match d.effect_apply_aura[e] {
+            17 => mask |= 0x20,
+            19 if matches!(d.effect_misc_value[e], 0 | 10) => mask |= 0x40,
+            _ => {}
         }
     }
-
-    script.set_player_auras(list);
-    if changed {
-        script.fire_event("UNIT_AURA", vec![ScriptValue::Str("player".into())]);
-    }
-    // To every token naming a unit whose list moved; a token naming a new unit fires too, and a
-    // token clearing fires nothing, since the frames react to their own events
-    // (`PLAYER_TARGET_CHANGED`, `UNIT_PET`, `PARTY_MEMBERS_CHANGED`).
-    for token in unit_changed {
-        script.fire_event("UNIT_AURA", vec![ScriptValue::Str(token.into())]);
-    }
+    mask
 }
 
-/// The session's end: drops the lists, so nothing reaches the next character's frames. The
-/// tables die with their units.
-fn end_session_aura_state(script: Option<NonSendMut<UiScript>>) {
-    if let Some(mut script) = script {
-        script.clear_auras();
-        script.set_unit_guids(&Default::default());
-        script.clear_tracking();
-    }
-    // No `AuraFeedMemory` reset: its edge keys die with the VM.
-}
-
-/// A `CMSG_CANCEL_AURA` per queued `CancelUnitBuff` or `SetTracking`, naming the spell, not the
-/// slot.
-fn drain_aura_cancels(script: Option<NonSendMut<UiScript>>, net: Res<NetCommands>) {
-    let Some(mut script) = script else {
+/// Our aura vision moved by `changed` (`0x6da770`): each held unit holding an aura whose vision
+/// bits moved queues `UNIT_AURA` for the frame's flush (`0x727a70`, `0x727bed`).
+pub(crate) fn aura_vision_moved(world: &mut World, changed: u8) {
+    let mut units = world.query::<(&ObjectStore, &UnitAuras)>();
+    let Some(spells) = world.get_resource::<Spells>() else {
         return;
     };
-    for spell_id in script.take_cancel_aura_requests() {
-        let _ = net.0.send(ClientCommand::CancelAura { spell_id });
+    let catalog = &spells.catalog;
+    let moved: Vec<u64> = units
+        .iter(world)
+        .filter(|(store, table)| {
+            store.is_unit()
+                && table.slot_spells().iter().any(|&(spell, _)| {
+                    catalog
+                        .get(spell)
+                        .is_some_and(|d| vision_mask(d) & u32::from(changed) != 0)
+                })
+        })
+        .filter_map(|(store, _)| store.0.object_guid())
+        .collect();
+    for unit in moved {
+        crate::ui_script::live::queue_unit_signal(world, unit, "UNIT_AURA");
     }
-    for slot in script.take_temp_enchant_cancels() {
+}
+
+/// The session's end zeroes the tracking spell, as the next session's start does (`0x58383f`), so
+/// nothing reaches the next character's minimap.
+fn end_session_tracking(tracking: Option<ResMut<crate::unit_auras::TrackingSpell>>) {
+    if let Some(mut tracking) = tracking {
+        tracking.0 = 0;
+    }
+}
+
+/// Our aura cancel on the active player (`0x802f80`), inside the call that asked: nothing with no spell record or while charmed (`0x802fbf`); a slot-5 summon whose creature is out sends `CMSG_DISMISS_CRITTER` at once (`0x80306b`); a spell with no aura effect ends there (`0x803099`); a mount ridden through another spell of its creature cancels that one (`0x803231`); then the early form drop, whose listeners run before `CMSG_CANCEL_AURA` (`0x80324d`, `0x803458`); its other arms are not built (#1734).
+pub(crate) fn cancel_own_aura(world: &mut World, spell_id: u32) {
+    let sends = {
+        let me = world
+            .get_resource::<crate::net::SelfGuid>()
+            .and_then(|g| g.0)
+            .and_then(|guid| world.get_resource::<GuidIndex>()?.0.get(&guid).copied());
+        let Some(me) = me else {
+            return;
+        };
+        let (Some(store), Some(spells)) =
+            (world.get::<ObjectStore>(me), world.get_resource::<Spells>())
+        else {
+            return;
+        };
+        let none = benilla_formats::SummonPropertiesCatalog::default();
+        let summons = world
+            .get_resource::<crate::spell::SummonSlots>()
+            .map_or(&none, |s| &s.0);
+        crate::ui_companion::dismiss(
+            spell_id,
+            &spells.catalog,
+            summons,
+            store,
+            world.get::<UnitAuras>(me),
+        )
+    };
+    for send in sends {
+        match send {
+            ClientCommand::CancelAura { spell_id } => {
+                crate::ui_shapeshift::cancel_aura_step(world, spell_id);
+            }
+            send => {
+                debug!("ui_aura: cancel {spell_id} — {send:?}");
+                if let Some(net) = world.get_resource::<NetCommands>() {
+                    let _ = net.0.send(send);
+                }
+            }
+        }
+    }
+}
+
+/// `CMSG_CANCEL_TEMP_ENCHANTMENT` for an inventory slot, inside `CancelItemTempEnchantment`'s call (`0x6d7120`).
+pub(crate) fn cancel_temp_enchant(world: &mut World, slot: u32) {
+    if let Some(net) = world.get_resource::<NetCommands>() {
         let _ = net.0.send(ClientCommand::CancelTempEnchantment { slot });
     }
 }
+
+#[cfg(test)]
+mod live_tests;
 
 #[cfg(test)]
 mod tests {
@@ -642,11 +603,17 @@ mod tests {
         },
         clock_offset: 0.0,
         raid: None,
+        steal_mask: 0,
     };
 
+    /// The auras `inputs` build, in order.
+    fn aura_list(ctx: ListCtx, inputs: &[AuraInput]) -> Vec<AuraState> {
+        inputs.iter().map(|a| aura_state(ctx, a)).collect()
+    }
+
     /// [`table_inputs`] as the list.
-    fn other_unit_auras(table: &UnitAuras, buffs_visible: bool) -> Vec<AuraState> {
-        let inputs: Vec<AuraInput> = table_inputs(table, NO_SPELLS, buffs_visible).collect();
+    fn other_unit_auras(table: &UnitAuras) -> Vec<AuraState> {
+        let inputs: Vec<AuraInput> = table_inputs(table, NO_SPELLS).collect();
         aura_list(NO_SPELLS, &inputs)
     }
 
@@ -751,7 +718,7 @@ mod tests {
         assert_eq!(
             read,
             [(true, true), (false, false)],
-            "the empty slot is skipped"
+            "the walk ends at the first empty slot"
         );
     }
 
@@ -773,7 +740,7 @@ mod tests {
             catalog: Some(&catalog),
             ..NO_SPELLS
         };
-        let inputs: Vec<AuraInput> = table_inputs(&table, ctx, true).collect();
+        let inputs: Vec<AuraInput> = table_inputs(&table, ctx).collect();
         let listed: Vec<(u32, Option<String>)> = aura_list(ctx, &inputs)
             .into_iter()
             .map(|a| (a.spell_id, a.name))
@@ -798,7 +765,7 @@ mod tests {
         assert_eq!(roster, [6673]);
 
         // No catalog at all: nothing is known to be missing, so both stay.
-        assert_eq!(table_inputs(&table, NO_SPELLS, true).count(), 2);
+        assert_eq!(table_inputs(&table, NO_SPELLS).count(), 2);
     }
 
     /// The aura-show check's viewer legs (`0x53d580`): a caster-only aura lists only when the
@@ -861,112 +828,125 @@ mod tests {
         assert!(shown(ctx, 3, 0, 0x99), "bit 27 hides only a self-cast aura");
     }
 
-    // == `UnitBuff`'s unit-level gate == A stealthed Ridge Stalker carries 5916 helpful and 22766
-    // harmful; the reference draws only 22766, as `UnitBuff` lists no hostile creature's buffs.
-
-    /// `UNIT_FIELD_FLAGS`'s index.
-    const F_FLAGS: u16 = 46;
-    /// `UNIT_FIELD_CHARMEDBY`'s low dword; the high half is the next index.
-    const F_CHARMEDBY: u16 = 10;
-
-    fn ridge_stalker_slots(flags: u32) -> ObjectStore {
-        ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[(
-            F_FLAGS, flags,
-        )]))
-    }
+    // == `UnitAura`'s unit-level gate == A stealthed Ridge Stalker carries 5916 helpful and 22766
+    // harmful; 12340 has no assist gate (`0x6147c0`), so a hostile creature lists both.
 
     fn ridge_stalker_table() -> UnitAuras {
         UnitAuras::of(7, &[(0, 5916, 1), (1, 22766, AURA_UPDATE_FLAG_HARMFUL | 1)])
     }
 
-    /// Denied, `UnitBuff` is nil at every index; `UnitDebuff` is untouched.
+    /// No assist or `UNIT_FLAG_AURAS_VISIBLE` test: a hostile unit's buffs list beside its debuffs.
     #[test]
-    fn the_unit_gate_drops_the_whole_helpful_half_and_never_the_harmful_one() {
+    fn a_hostile_units_buffs_list_beside_its_debuffs() {
         let table = ridge_stalker_table();
-
-        let denied = other_unit_auras(&table, false);
-        assert_eq!(
-            denied.iter().map(|a| a.spell_id).collect::<Vec<_>>(),
-            [22766],
-            "a hostile creature shows its debuffs and NOT its buffs — `UnitBuff`'s unit gate"
+        let unit = ObjectStore::default();
+        assert!(
+            !auras_hidden_on(&unit, &table, None, |_| false),
+            "no aura-type-295 effect: the gate stays open, friendly or not"
         );
-        assert!(denied.iter().all(|a| !a.helpful));
-
-        let allowed = other_unit_auras(&table, true);
         assert_eq!(
-            allowed.iter().map(|a| a.spell_id).collect::<Vec<_>>(),
-            [22766, 5916],
-            "with the gate open both enumerate, in the table's display order"
+            other_unit_auras(&table)
+                .iter()
+                .map(|a| (a.spell_id, a.helpful))
+                .collect::<Vec<_>>(),
+            [(22766, false), (5916, true)],
+            "both halves enumerate, in the table's display order"
         );
     }
 
-    /// vmangos sets `UNIT_FLAG_AURAS_VISIBLE` for a GM viewer too (`Object.cpp:765-766`).
+    /// An applied aura-type-295 effect hides every aura of a unit not friendly to the player, and
+    /// none of a friendly one's; an effect the aura's flags do not apply sets no mask bit.
     #[test]
-    fn detect_magic_or_gm_mode_opens_the_gate_on_the_flag_alone() {
-        let reputations = Reputations::default();
-        // No factions catalog: the reaction is neutral (3), below the `>= 4` bar.
-        let hostile = ridge_stalker_slots(0);
-        assert!(
-            !buffs_visible_on(
-                &hostile,
-                None,
-                None,
-                &reputations,
-                &crate::target::NoGroup,
-                None
-            ),
-            "neutral reaction, not player-controlled, no PvP flag → no buffs"
+    fn an_applied_aura_type_295_effect_hides_an_unfriendly_units_auras() {
+        const HIDER: u32 = 900_001;
+        let catalog = SpellCatalog::from_displays(
+            [(
+                HIDER,
+                benilla_formats::SpellDisplay {
+                    effect_apply_aura: [0, AURA_TYPE_HIDES_AURAS, 0],
+                    ..Default::default()
+                },
+            )]
+            .into(),
         );
-
-        let detected = ridge_stalker_slots(UNIT_FLAG_AURAS_VISIBLE);
+        let unit = ObjectStore::default();
+        // Effect 1 applied: flags bit `1 << 1`.
+        let applied = UnitAuras::of(7, &[(0, 5916, 1), (1, HIDER, 0x2)]);
+        assert!(auras_hidden_on(&unit, &applied, Some(&catalog), |_| false));
         assert!(
-            buffs_visible_on(
-                &detected,
-                None,
-                None,
-                &reputations,
-                &crate::target::NoGroup,
-                None
-            ),
-            "UNIT_FLAG_AURAS_VISIBLE alone opens it, whatever the reaction says"
+            !auras_hidden_on(&unit, &applied, Some(&catalog), |_| true),
+            "a friendly unit keeps its list"
         );
+        // Only effect 0 applied, which names no aura.
+        let unapplied = UnitAuras::of(7, &[(0, 5916, 1), (1, HIDER, 0x1)]);
+        assert!(!auras_hidden_on(&unit, &unapplied, Some(&catalog), |_| {
+            false
+        }));
     }
 
-    /// `NOT_SELECTABLE` is the assist check's; the charm clause is `UnitBuff`'s.
+    /// Spellsteal registers Magic's class mask (`0x542222`), and the steal test (`0x53d680`) passes
+    /// a Magic buff with that mask, never a debuff, nothing with no mask, nor a class the mask lacks.
     #[test]
-    fn not_selectable_and_being_charmed_each_close_the_gate_on_their_own() {
-        let reputations = Reputations::default();
-
-        // AURAS_VISIBLE is tested before the assist check, so it wins over NOT_SELECTABLE.
-        let both = ridge_stalker_slots(UNIT_FLAG_AURAS_VISIBLE | (1 << 25));
+    fn a_magic_buff_is_stealable_with_the_mask_spellsteal_registers() {
+        let Some(spells) = crate::ui_action::real_spells() else {
+            return;
+        };
+        const SPELLSTEAL: u32 = 30449;
+        const ARCANE_INTELLECT: u32 = 42995;
+        let catalog = &spells.catalog;
+        let magic = catalog.dispel_mask(1);
+        let known = [SPELLSTEAL].into_iter().collect();
+        assert_eq!(steal_mask(&known, catalog), Some(magic));
+        assert_eq!(steal_mask(&Default::default(), catalog), None);
+        let stealable = |mask: u32, flags: u8| {
+            aura_state(
+                ListCtx {
+                    catalog: Some(catalog),
+                    steal_mask: mask,
+                    ..NO_SPELLS
+                },
+                &AuraInput {
+                    spell_id: ARCANE_INTELLECT,
+                    stacks: 1,
+                    flags,
+                    caster: 0,
+                    duration_ms: 0,
+                    expires_at: 0.0,
+                },
+            )
+            .stealable
+        };
+        assert!(stealable(magic, 0x1), "a Magic buff");
         assert!(
-            buffs_visible_on(
-                &both,
-                None,
-                None,
-                &reputations,
-                &crate::target::NoGroup,
-                None
-            ),
-            "AURAS_VISIBLE is tested FIRST and short-circuits the assist check entirely"
+            !stealable(magic, 0x1 | AURA_UPDATE_FLAG_HARMFUL),
+            "a debuff"
         );
-
-        // Being charmed closes the gate before the assist check runs.
-        let friendly_pc = ridge_stalker_slots(0x8);
-        let charmed_self = ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[
-            (F_CHARMEDBY, 0x1234),
-            (F_CHARMEDBY + 1, 0),
-        ]));
         assert!(
-            !buffs_visible_on(
-                &friendly_pc,
-                Some(&charmed_self),
-                None,
-                &reputations,
-                &crate::target::NoGroup,
-                None
-            ),
-            "activePlayer.CHARMEDBY != 0 → no buffs on anyone"
+            !stealable(0, 0x1),
+            "no mask: no steal spell, or a unit we cannot attack"
+        );
+        assert!(!stealable(catalog.dispel_mask(2), 0x1), "a Curse mask");
+    }
+
+    /// The vision bits an aura answers to (`0x7fe3e0`): the required vision's bit, then the
+    /// stealth-detect effect's `0x20` and an invisibility-detect effect's `0x40` for misc 0 or 10.
+    #[test]
+    fn the_vision_mask_reads_the_required_vision_and_the_detect_effects() {
+        use benilla_formats::SpellDisplay;
+        let spell = |vision, auras: [u32; 3], misc: [i32; 3]| SpellDisplay {
+            required_aura_vision: vision,
+            effect_apply_aura: auras,
+            effect_misc_value: misc,
+            ..Default::default()
+        };
+        assert_eq!(vision_mask(&spell(0, [0; 3], [0; 3])), 0);
+        assert_eq!(vision_mask(&spell(3, [0; 3], [0; 3])), 0b100);
+        assert_eq!(vision_mask(&spell(0, [0, 17, 0], [0; 3])), 0x20);
+        assert_eq!(vision_mask(&spell(0, [0, 0, 19], [0, 0, 10])), 0x40);
+        assert_eq!(
+            vision_mask(&spell(1, [19, 0, 0], [3, 0, 0])),
+            0b1,
+            "misc 3 is no detect"
         );
     }
 

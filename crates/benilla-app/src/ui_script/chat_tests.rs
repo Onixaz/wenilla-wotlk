@@ -123,7 +123,7 @@ fn input_editbox_enter_drains_the_typed_line() {
     assert_eq!(
         sends
             .iter()
-            .map(|c| (c.text.as_str(), c.chat_type.as_str()))
+            .map(|c| (std::str::from_utf8(&c.text).unwrap(), c.chat_type.as_str()))
             .collect::<Vec<_>>(),
         vec![("hi", "YELL")]
     );
@@ -134,6 +134,30 @@ fn input_editbox_enter_drains_the_typed_line() {
     assert!(s.take_chat_sends().is_empty(), "drained");
 }
 
+/// Our known languages, which the language verbs read at the call (`0x500760`, `0x500810`).
+struct Known(Vec<String>);
+
+impl benilla_ui::script::LiveState for Known {
+    fn unit_flags(&self, _guid: u64) -> Option<u32> {
+        None
+    }
+    fn unit_health(&self, _guid: u64) -> Option<u32> {
+        None
+    }
+    fn active_player(&self) -> Option<u64> {
+        None
+    }
+    fn has_control(&self) -> bool {
+        true
+    }
+    fn far_sight(&self) -> bool {
+        false
+    }
+    fn known_languages(&self) -> Option<Vec<String>> {
+        Some(self.0.clone())
+    }
+}
+
 /// The language list seeds `editBox.language` with the first known language when it holds none
 /// (`LanguageMenu_LoadLanguages`, `ChatFrame.lua:4351-4369`), a pick from the chat menu's list
 /// replaces it (`:4371-4374`), and `ChatEdit_SendText` passes it on every send (`:3686`).
@@ -142,21 +166,29 @@ fn the_edit_box_speaks_the_language_picked_in_the_chat_menu() {
     benilla_formats::wow_data_or_skip!();
     let mut s = chat_frame();
     s.set_language_table(vec![(2, "Darnassian".into()), (7, "Common".into())]);
-    s.set_known_languages(vec!["Darnassian".into(), "Common".into()]);
-    for line in ["/s before", "/s ishnu", "/y alah"] {
-        if line == "/s ishnu" {
-            s.run("ChatFrame1EditBox.language = GetLanguageByIndex(2)")
-                .unwrap();
+    let mut known = Known(vec!["Darnassian".into(), "Common".into()]);
+    s.with_live(&mut known, |s| {
+        // The learn registrar's signal (`0x5420ec`), which loads the language menu.
+        s.fire_event("LANGUAGE_LIST_CHANGED", Vec::new());
+        for line in ["/s before", "/s ishnu", "/y alah"] {
+            if line == "/s ishnu" {
+                s.run("ChatFrame1EditBox.language = GetLanguageByIndex(2)")
+                    .unwrap();
+            }
+            assert!(s.focus_editbox("ChatFrame1EditBox"));
+            s.char_input(line);
+            assert!(s.key_input("ENTER"));
         }
-        assert!(s.focus_editbox("ChatFrame1EditBox"));
-        s.char_input(line);
-        assert!(s.key_input("ENTER"));
-    }
+    });
     let sends = s.take_chat_sends();
     assert_eq!(
         sends
             .iter()
-            .map(|c| (c.text.as_str(), c.chat_type.as_str(), c.language))
+            .map(|c| (
+                std::str::from_utf8(&c.text).unwrap(),
+                c.chat_type.as_str(),
+                c.language
+            ))
             .collect::<Vec<_>>(),
         vec![
             ("before", "SAY", Some(2)),
@@ -207,7 +239,7 @@ fn chat_box_arrows_edit_and_history_recalls() {
     assert_eq!(
         sends
             .iter()
-            .map(|c| (c.text.as_str(), c.chat_type.as_str()))
+            .map(|c| (std::str::from_utf8(&c.text).unwrap(), c.chat_type.as_str()))
             .collect::<Vec<_>>(),
         vec![("hi", "YELL")]
     );
@@ -277,7 +309,7 @@ fn chat_click_dismisses_a_stuck_spell_but_not_an_item() {
     s.run("ToggleSpellBook(BOOKTYPE_SPELL)").unwrap();
     s.resolve();
 
-    // Drag Fireball off its book button (press → past the 4px threshold → the payload is up).
+    // Drag Fireball off its book button (press → past the threshold → the payload is up).
     let (l, r, t, b) = (
         s.eval::<f32>("return SpellButton1:GetLeft()").unwrap(),
         s.eval::<f32>("return SpellButton1:GetRight()").unwrap(),
@@ -424,7 +456,9 @@ fn chat_type_info_matches_the_host_color_table() {
         ("OPENING", K::Opening, 30),
         ("TARGETICONS", K::TargetIcons, 53),
     ];
-    assert_eq!(PAIRS.len(), K::ALL.len(), "every kind is listed");
+    // `0x32` fires no event, and the stock UI has no row for it.
+    let named = K::ALL.iter().filter(|&&k| k != K::ArenaPoints).count();
+    assert_eq!(PAIRS.len(), named, "every kind is listed");
 
     let s = chat_frame();
     for (name, kind, want_id) in PAIRS {
@@ -515,7 +549,8 @@ fn fired_event_names_are_all_chat_type_info_keys() {
     use crate::ui_chat::{event_name, ChatEventKind as K};
 
     let s = chat_frame();
-    for &kind in K::ALL {
+    // A type whose event slot has no name fires nothing (`0x32`).
+    for &kind in K::ALL.iter().filter(|&&k| !event_name(k).is_empty()) {
         let name = event_name(kind);
         let key = name
             .strip_prefix("CHAT_MSG_")
@@ -706,7 +741,7 @@ fn an_idle_dock_stops_rewriting_the_tab_alpha_every_frame() {
 
     let alpha: f64 = s.eval("return ChatFrame1Tab:GetAlpha()").unwrap();
     assert!(
-        (alpha - 0.42).abs() < 1e-6,
+        (alpha - 107.0 / 255.0).abs() < 1e-6,
         "a settled dock must not rewrite its tab alpha — got {alpha}"
     );
 }
@@ -744,6 +779,30 @@ fn hovering_the_dock_still_reveals_the_tabs() {
         s.eval::<bool>("return ChatFrame1Tab:IsVisible()").unwrap() && (alpha - 1.0).abs() < 1e-6,
         "a stationary hover past CHAT_TAB_SHOW_DELAY reveals the selected tab at full alpha — got {alpha}"
     );
+}
+
+/// The tab's HIGHLIGHT layer (`ChatTabTemplate`, `FloatingChatFrame.xml:348`) draws only while the
+/// mouse is on the tab (`0x490938`, `0x4909d5`).
+#[test]
+fn a_chat_tab_draws_its_highlight_only_under_the_mouse() {
+    benilla_formats::wow_data_or_skip!();
+    let mut s = chat_frame();
+    let (x, y): (f32, f32) = s.eval("return ChatFrame1Tab:GetCenter()").unwrap();
+    let mut highlights = |x: f32, y: f32| {
+        s.mouse_move(x, y);
+        s.resolve();
+        s.extract()
+            .iter()
+            .filter(|q| s.quad_owner_name(q.target).as_deref() == Some("ChatFrame1Tab"))
+            .filter(|q| {
+                matches!(&q.content, QuadContent::Texture { path: Some(p), .. }
+                    if p.contains("ChatFrameTab-Highlight"))
+            })
+            .count()
+    };
+    assert_eq!(highlights(1500.0, 850.0), 0, "far from the dock");
+    assert_eq!(highlights(x, y), 3, "on the tab: left, middle and right");
+    assert_eq!(highlights(1500.0, 850.0), 0, "and away again");
 }
 
 /// At the bottom, `ChatFrame_OnUpdate` only hides a lit flash and returns
@@ -1023,7 +1082,10 @@ fn a_windows_plate_fades_in_on_every_hover() {
         });
         assert!(
             over_frame1.is_some_and(|(_, a, c)| {
-                (a - 0.25).abs() < 1e-3 && c.is_some_and(|c| c[0] == 0.0 && c[1] == 0.0 && c[2] == 0.0)
+                // Drawn alpha: the quad's times the tint's, where a texture keeps its own.
+                c.is_some_and(|c| {
+                    (a * c[3] - 0.25).abs() < 1e-3 && c[0] == 0.0 && c[1] == 0.0 && c[2] == 0.0
+                })
             }),
             "hover {round}: the extracted plate quad over ChatFrame1 ({left}, {bottom}) — {plates:?}"
         );
@@ -1100,7 +1162,10 @@ fn the_stock_afk_and_dnd_commands_reach_the_wire() {
         assert!(s.key_input("ENTER"), "the box consumes ENTER");
         let sends = s.take_chat_sends();
         assert_eq!(sends.len(), 1, "{line:?} produced one send");
-        (sends[0].text.clone(), sends[0].chat_type.clone())
+        (
+            String::from_utf8(sends[0].text.clone()).unwrap(),
+            sends[0].chat_type.clone(),
+        )
     };
 
     // Half one: the stock `SlashCmdList` body sends the token.

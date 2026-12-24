@@ -1,6 +1,5 @@
 //! Startup: spawns the world camera and seeds the avatar resources [`super::control`] drives.
 
-use avian3d::prelude::*;
 use bevy::camera::{CameraOutputMode, PerspectiveProjection, Projection};
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::prelude::*;
@@ -12,10 +11,7 @@ use benilla_assets::{RenderConfig, WorldAssets};
 use benilla_world::terrain_stream::SPAWN_XY;
 use benilla_world::view::{WorldCamera, CAM_FAR, CAM_FOVY, NEARCLIP_DEFAULT};
 
-use super::{
-    CameraControl, CollisionArm, FlyCam, MoveSpeed, Player, PlayerCapsule, CAM_DIST_DEFAULT,
-    CAPSULE_HEIGHT, CAPSULE_RADIUS,
-};
+use super::{CameraControl, CollisionArm, FlyCam, MoveSpeed, Player, CAM_DIST_DEFAULT};
 
 /// The stock run speed, `MOVE_RUN` 7.0 yd/s, until the server's speeds stream in.
 const DEFAULT_MOVE_SPEED: f32 = 7.0;
@@ -66,11 +62,6 @@ pub(super) fn setup_player(
         env_override: env_speed.is_some(),
     });
     commands.insert_resource(Player::default());
-    // Avian's capsule length is the segment between the hemisphere centres.
-    commands.insert_resource(PlayerCapsule(Collider::capsule(
-        CAPSULE_RADIUS,
-        CAPSULE_HEIGHT - 2.0 * CAPSULE_RADIUS,
-    )));
     commands.insert_resource(CameraControl {
         distance: CAM_DIST_DEFAULT,
         target_distance: CAM_DIST_DEFAULT,
@@ -86,8 +77,8 @@ pub(super) fn setup_player(
         return;
     };
 
-    // Above the spawn until `control` seats it. The far plane is the horizon (`view::CAM_FAR`); the
-    // detailed world ends at `farclip`, by the wall.
+    // Above the spawn until the camera update seats it. The far plane is the horizon
+    // (`view::CAM_FAR`); the detailed world ends at `farclip`, by the wall.
     let spawn = wow_to_bevy([SPAWN_XY.0, SPAWN_XY.1, 100.0]);
     let cam_far = CAM_FAR;
     let mut world_cam = commands.spawn((
@@ -145,9 +136,9 @@ pub(super) fn gate_world_camera(
 ) {
     let active = (*state.get() == crate::char_select::ClientState::InWorld || loading.covering())
         && !cover.owes_a_present();
-    for mut cam in &mut cams {
-        if cam.is_active != active {
-            cam.is_active = active;
+    for mut camera in &mut cams {
+        if camera.is_active != active {
+            camera.is_active = active;
         }
     }
 }

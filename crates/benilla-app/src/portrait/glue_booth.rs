@@ -8,7 +8,6 @@ use benilla_assets::M2Model;
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::PerspectiveProjection;
 use bevy::prelude::*;
-use bevy::render::render_resource::Extent3d;
 use bevy::window::PrimaryWindow;
 
 use crate::entities::Creatures;
@@ -20,16 +19,14 @@ use super::framing::{
     stock_pane_view, ArtExtent, GLUE_AUTHORED_ASPECT, PORTRAIT_ASPECT,
 };
 use super::{
-    aim, body_frame, new_target_image, spawn_booth_effects, spawn_booth_model, Booth,
-    BoothBillboardSpec, BoothCam, BoothEffects, BoothInstance, BoothLight, BoothMotion, BoothPart,
-    BoothRider, BoothTwins, Booths, PortraitImages, PortraitSource, VariantLane, GLUE_LAYER,
+    aim, body_frame, spawn_booth_effects, spawn_booth_model, Booth, BoothBillboardSpec, BoothCam,
+    BoothCams, BoothEffects, BoothInstance, BoothLight, BoothMotion, BoothPart, BoothRider,
+    BoothTwins, Booths, PortraitImages, PortraitSource, VariantLane, GLUE_LAYER,
 };
 
 /// The glue booth slot token (its key in [`super::PortraitImages`] / [`Booths`]).
 pub(crate) const GLUE_SLOT: &str = "glue";
 // `GLUE_LAYER` lives with the other booth layers in [`super`], so no two booths share one.
-/// The scene-less fallback target size; with a scene up the target follows the window.
-const GLUE_SIZE: u32 = 1024;
 
 /// The create screen's look: race, sex, class and the five appearance dials. The body wears the
 /// (race, class, sex) `CharStartOutfit`, so a class change re-dresses it, as the reference's class
@@ -131,7 +128,7 @@ impl GlueLook {
 }
 
 /// Which glue background scene shows, by its model's token, `UI_<token>`: the login screen's main
-/// menu (`AccountLogin.xml`'s `ModelFFX`) or a race's stage.
+/// menu (`AccountLogin.xml`'s `ModelFFX`), a race's stage, or any other model a pane loads.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum GlueScene {
     /// `UI_MainMenu`, the streaming trial's login scene.
@@ -150,6 +147,9 @@ pub(crate) enum GlueScene {
     DeathKnight,
     /// The trial's select and create stage.
     CharacterSelect,
+    /// A model the stock GlueXML never names, by the path the pane holds: `SetModel` loads
+    /// whatever file it is given (`0x960530`), such as `UI_MainMenu_BurningCrusade`.
+    Other(&'static str),
 }
 
 impl GlueScene {
@@ -168,9 +168,16 @@ impl GlueScene {
         GlueScene::CharacterSelect,
     ];
 
-    /// The model-name token, `Interface\Glues\Models\UI_<token>\UI_<token>.mdx`.
+    /// The model-name token, `Interface\Glues\Models\UI_<token>\UI_<token>.mdx`; another model's
+    /// file stem, less any `UI_`.
     pub(crate) fn token(self) -> &'static str {
         match self {
+            GlueScene::Other(path) => {
+                let stem = file_stem(path);
+                stem.get(..3)
+                    .filter(|p| p.eq_ignore_ascii_case("UI_"))
+                    .map_or(stem, |_| &stem[3..])
+            }
             GlueScene::MainMenu => "MainMenu",
             GlueScene::MainMenuNorthrend => "MainMenu_Northrend",
             GlueScene::Human => "Human",
@@ -201,16 +208,33 @@ impl GlueScene {
         }
     }
 
-    /// The scene a model path names, by its file stem (`UI_<token>`, any case, any extension);
-    /// `None` for a file that is none of the shipped scenes.
+    /// The model file the scene loads.
+    pub(crate) fn model_path(self) -> std::borrow::Cow<'static, str> {
+        match self {
+            GlueScene::Other(path) => path.into(),
+            stock => {
+                let token = stock.token();
+                format!("Interface\\Glues\\Models\\UI_{token}\\UI_{token}.mdx").into()
+            }
+        }
+    }
+
+    /// The scene a model path names: a shipped scene by its file stem (`UI_<token>`, any case, any
+    /// extension), else [`GlueScene::Other`]; `None` for a path with no file name.
     pub(crate) fn from_model_path(path: &str) -> Option<Self> {
-        let file = path.rsplit(['\\', '/']).next()?;
-        let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
-        let token = stem.get(..3).filter(|p| p.eq_ignore_ascii_case("UI_"))?;
-        let token = &stem[token.len()..];
-        Self::ALL
-            .into_iter()
-            .find(|s| s.token().eq_ignore_ascii_case(token))
+        let stem = file_stem(path);
+        if stem.is_empty() {
+            return None;
+        }
+        let shipped = stem
+            .get(..3)
+            .filter(|p| p.eq_ignore_ascii_case("UI_"))
+            .and_then(|_| {
+                Self::ALL
+                    .into_iter()
+                    .find(|s| s.token().eq_ignore_ascii_case(&stem[3..]))
+            });
+        Some(shipped.unwrap_or_else(|| GlueScene::Other(intern_model_path(path))))
     }
 
     /// The fog the stock files give the scene, near 0: the race rows are `GlueParent.lua`'s
@@ -225,7 +249,10 @@ impl GlueScene {
             GlueScene::Scourge => ([0.0, 0.22, 0.22], 26.0),
             GlueScene::Tauren => ([1.0, 0.61, 0.42], 153.0),
             GlueScene::Human | GlueScene::CharacterSelect => ([0.8, 0.65, 0.73], 222.0),
-            GlueScene::BloodElf | GlueScene::Draenei | GlueScene::DeathKnight => return None,
+            GlueScene::BloodElf
+            | GlueScene::Draenei
+            | GlueScene::DeathKnight
+            | GlueScene::Other(_) => return None,
         };
         Some(SceneFog {
             rgb,
@@ -233,6 +260,27 @@ impl GlueScene {
             far,
         })
     }
+}
+
+/// A model path's file name without its extension.
+fn file_stem(path: &str) -> &str {
+    let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    file.rsplit_once('.').map_or(file, |(stem, _)| stem)
+}
+
+/// `path` as a `'static` string, one allocation per distinct path (any case), so [`GlueScene`]
+/// stays `Copy`. The glue screens load a handful of scene files, so the set stays small.
+fn intern_model_path(path: &str) -> &'static str {
+    static PATHS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let mut paths = PATHS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(held) = paths.iter().find(|p| p.eq_ignore_ascii_case(path)) {
+        return held;
+    }
+    let held: &'static str = Box::leak(path.into());
+    paths.push(held);
+    held
 }
 
 /// A scene's fog: the colour and the span the fog fill callback reads off the pane.
@@ -303,7 +351,7 @@ impl GluePreview {
 #[derive(Resource)]
 pub(crate) struct CreateScene {
     root: Entity,
-    token: Option<&'static str>,
+    which: Option<GlueScene>,
     handle: Option<Handle<M2Model>>,
     spawned: bool,
     /// The authored camera 0, captured at spawn.
@@ -358,7 +406,7 @@ impl CreateScene {
     fn empty(root: Entity, pet_root: Entity) -> Self {
         CreateScene {
             root,
-            token: None,
+            which: None,
             handle: None,
             spawned: false,
             cam: None,
@@ -389,8 +437,8 @@ impl CreateScene {
 /// wrong stage; the reference's `SelectCharacter` loads both in one blocking call. The loads start
 /// on the click; only the commit waits.
 struct PendingSwap {
-    /// The requested scene token (`UI_<token>`).
-    token: &'static str,
+    /// The requested scene.
+    which: GlueScene,
     /// Its model, loading since the click.
     handle: Handle<M2Model>,
     /// `Time<Real>` at the click, for [`GLUE_SWAP_HOLD_SECS`].
@@ -579,8 +627,10 @@ pub(crate) struct PreviewPart {
     pub(crate) static_mesh: Handle<Mesh>,
     pub(crate) skinned_mesh: Option<Handle<Mesh>>,
     pub(crate) material: Handle<WowModelMaterial>,
-    /// The batch's animated material alpha: `None` from the character assembly, set for a pet.
-    pub(crate) alpha_anim: Option<std::sync::Arc<benilla_formats::AlphaAnim>>,
+    /// The batch's material loops ([`PreviewLoops`]).
+    pub(crate) loops: PreviewLoops,
+    /// The batch's transparent sort key.
+    pub(crate) sort: Option<benilla_formats::BatchSort>,
     /// Translucency twins ([`BoothTwins`]), drawn when the bake's instance alpha is below 1.
     pub(crate) twins: BoothTwins,
 }
@@ -595,6 +645,23 @@ pub(crate) struct PreviewRider {
     pub(crate) offset: Vec3,
     /// As [`PreviewPart::twins`]; an attached model composes onto its wearer's instance alpha.
     pub(crate) twins: BoothTwins,
+    /// The batch's material loops ([`PreviewLoops`]).
+    pub(crate) loops: PreviewLoops,
+    /// The batch's transparent sort key.
+    pub(crate) sort: Option<benilla_formats::BatchSort>,
+}
+
+/// A booth batch's animated material: its authored alpha (colour alpha × transparency weight), its
+/// time-varying tint and its texture transform, each sampled off its own model's sequence, as in
+/// the world (`0x82f0f0` at `0x82e6fd`).
+#[derive(Clone, Default)]
+pub(crate) struct PreviewLoops {
+    pub(crate) alpha: Option<std::sync::Arc<benilla_formats::AlphaAnim>>,
+    /// The colour track's tint, only when it varies in time; a constant one is already in the
+    /// material.
+    pub(crate) rgb: Option<std::sync::Arc<benilla_formats::RgbAnim>>,
+    /// The texture transform, only when it animates.
+    pub(crate) uv: Option<std::sync::Arc<benilla_world::doodad_anim::UvLoops>>,
 }
 
 /// One camera-facing batch on the preview, the world's billboard card rebuilt for the booth
@@ -609,9 +676,17 @@ pub(crate) struct PreviewBillboard {
     pub(crate) bone: u16,
     /// The card's pivot in that bone's joint frame (Bevy axes).
     pub(crate) offset: Vec3,
+    /// Its model's origin in the same frame ([`super::BoothBillboardSpec::origin`]).
+    pub(crate) origin: Vec3,
     pub(crate) kind: benilla_formats::BillboardKind,
     /// As [`PreviewPart::twins`].
     pub(crate) twins: BoothTwins,
+    /// The batch's material loops ([`PreviewLoops`]).
+    pub(crate) loops: PreviewLoops,
+    /// The batch's transparent sort key.
+    pub(crate) sort: Option<benilla_formats::BatchSort>,
+    /// The card belongs to a worn item or its glow, not the character itself.
+    pub(crate) attached: bool,
 }
 
 /// One effect-bearing model on the preview: its emitters and its seat, a body bone and an offset
@@ -623,6 +698,7 @@ pub(crate) struct PreviewBillboard {
 pub(crate) struct PreviewEffects {
     pub(crate) bone: u16,
     pub(crate) offset: Vec3,
+    pub(crate) scale: f32,
     pub(crate) emitters: Vec<benilla_assets::ModelEmitter>,
 }
 
@@ -679,14 +755,12 @@ pub(crate) struct GluePetBake {
 /// Stand up the glue booth (called from [`super::setup_booths`]).
 pub(super) fn spawn_glue_booth(
     commands: &mut Commands,
-    images: &mut Assets<Image>,
     portraits: &mut PortraitImages,
     booths: &mut Booths,
 ) {
-    let image = images.add(new_target_image(GLUE_SIZE));
     portraits
         .0
-        .insert(GLUE_SLOT.to_string(), PortraitSource::Live(image.clone()));
+        .insert(GLUE_SLOT.to_string(), PortraitSource::Frame);
     let layer = RenderLayers::layer(GLUE_LAYER);
     let root = commands
         .spawn((Transform::IDENTITY, Visibility::Visible, layer.clone()))
@@ -696,21 +770,17 @@ pub(super) fn spawn_glue_booth(
         super::booth_view_shape(),
         Camera {
             order: -100 + GLUE_LAYER as isize,
-            // Transparent: the glue screens composite the scene straight over the page, and
-            // FfxGlow's combine carries the scene alpha through.
-            clear_color: ClearColorConfig::Custom(Color::NONE),
-            // The output clear outside a pillarboxed viewport: black, not Bevy's default global
-            // `ClearColor`, which the world sets to the fog colour.
-            output_mode: bevy::camera::CameraOutputMode::Write {
-                blend_state: None,
-                clear_color: ClearColorConfig::Custom(Color::BLACK),
-            },
+            // The FFX frame clears the screen before its scene (`0x6813b0` at `0x4e61ad`, mask 3):
+            // black about a pillarboxed box, not Bevy's global `ClearColor`, the world's fog.
+            clear_color: ClearColorConfig::Custom(Color::BLACK),
+            // Its combine is the UI pass's ground ([`crate::world_backdrop::SceneBackdrop`]).
+            output_mode: bevy::camera::CameraOutputMode::Skip,
             ..default()
         },
-        bevy::camera::RenderTarget::Image(image.clone().into()),
-        // The reference's glue FFX pass pair around the scene; the GlueXML frames draw over it, so
-        // a ghost selection tints the scene and not the UI.
+        // The reference's glue FFX pass pair around the scene (`0x8c1770`, `0x8c1010`); the
+        // GlueXML frames draw over it, so a ghost selection tints the scene and not the UI.
         benilla_world::ffx_glow::FfxGlow::GLUE_SCENE,
+        crate::world_backdrop::SceneBackdrop,
         // Placeholder: `sync_glue_booth` sets transform and projection on the first bake.
         Projection::from(bevy::camera::PerspectiveProjection {
             fov: super::PORTRAIT_FOV,
@@ -723,27 +793,8 @@ pub(super) fn spawn_glue_booth(
     ));
     booths.0.insert(
         GLUE_SLOT.to_string(),
-        Booth {
-            layer: layer.clone(),
-            root,
-            target: image,
-            baked: None,
-            baked_guid: None,
-            snap: None,
-            shown: false,
-            show_rev: 0,
-            // `gate_booth_cameras` keeps the glue camera live while a scene shows.
-            wake: 0,
-            live: false,
-            pending: Vec::new(),
-            pending_since: None,
-            pipes_settling: false,
-            pipes_since: None,
-            aspect: 1.0,
-            rigged: false,
-            parked: false,
-            turn: super::Turn::default(),
-        },
+        // `gate_booth_cameras` keeps the glue camera live while a scene shows.
+        Booth::new(layer.clone(), root, super::BoothTarget::Ground),
     );
     // The background scene's own root; the character root yaws, this one never does.
     let scene_root = commands
@@ -802,8 +853,8 @@ fn glue_ffx(
     }
 }
 
-/// Drive the background scene ([`CreateScene`]): load and spawn the race's `UI_*` model, size the
-/// target to the window, seat the character, and hold the booth camera on the scene's camera 0.
+/// Drive the background scene ([`CreateScene`]): load and spawn the race's `UI_*` model, seat the
+/// character, and hold the booth camera on the scene's camera 0.
 #[allow(clippy::type_complexity)]
 pub(super) fn sync_glue_scene(
     mut commands: Commands,
@@ -814,9 +865,8 @@ pub(super) fn sync_glue_scene(
     m2s: Res<Assets<M2Model>>,
     booth_light: Res<BoothLight>,
     mut mats: benilla_world::model_render::M2BatchMaterials,
-    mut images: ResMut<Assets<Image>>,
     anim_data: Option<Res<crate::creature_anim::AnimData>>,
-    mut cams: Query<(&BoothCam, &mut Transform, &mut Projection)>,
+    mut cams: BoothCams,
     window: Query<&Window, With<PrimaryWindow>>,
     device: Res<bevy::render::renderer::RenderDevice>,
     queue: Res<bevy::render::renderer::RenderQueue>,
@@ -851,12 +901,12 @@ pub(super) fn sync_glue_scene(
         return;
     };
     let Some(which) = preview.scene else {
-        // Off the glue screens: tear the scene down, free the model, square target back.
-        if scene.token.is_some() {
+        // Off the glue screens: tear the scene down and free the model.
+        if scene.which.is_some() {
             commands.entity(scene.root).despawn_related::<Children>();
             // Strip the rig state (pose buffer, player, palette slot): the root outlives its bakes.
             super::clear_booth_rig(&mut commands, scene.root);
-            scene.token = None;
+            scene.which = None;
             scene.handle = None;
             scene.spawned = false;
             scene.cam = None;
@@ -866,7 +916,6 @@ pub(super) fn sync_glue_scene(
             scene.char_facing = Quat::IDENTITY;
             scene.char_scale = 1.0;
             clear_pet(&mut commands, &mut scene);
-            resize_target(&mut images, &booth.target, GLUE_SIZE, GLUE_SIZE);
         }
         return;
     };
@@ -874,12 +923,6 @@ pub(super) fn sync_glue_scene(
     // The frame box is set from the window alone, before a token resolves, so it neither moves
     // with the race nor flickers during a swap.
     if let Ok(w) = window.single() {
-        resize_target(
-            &mut images,
-            &booth.target,
-            w.physical_width().max(1),
-            w.physical_height().max(1),
-        );
         // A stock pane is its own frame ([`pillarbox_glue_scene`]).
         let box_aspect =
             glue_box_aspect(w.width() / w.height().max(1.0)).filter(|_| preview.pane.is_none());
@@ -895,20 +938,18 @@ pub(super) fn sync_glue_scene(
         preview.look,
         Some(GlueLook::Select(l)) if l.flags & benilla_protocol::CHARACTER_FLAG_GHOST != 0
     );
-    if scene.token == Some(token) {
+    if scene.which == Some(which) {
         // The requested stage is already standing: no swap pends.
         scene.pending = None;
     }
-    if scene.token != Some(token) {
+    if scene.which != Some(which) {
         // The pair swaps together or not at all ([`PendingSwap`]).
         let now = real.elapsed_secs();
         let pending = match scene.pending.take() {
-            Some(p) if p.token == token => p,
+            Some(p) if p.which == which => p,
             _ => PendingSwap {
-                token,
-                handle: asset_server.load(m2_url(&format!(
-                    "Interface\\Glues\\Models\\UI_{token}\\UI_{token}.mdx"
-                ))),
+                which,
+                handle: asset_server.load(m2_url(&which.model_path())),
                 since: now,
             },
         };
@@ -928,7 +969,7 @@ pub(super) fn sync_glue_scene(
                  {art_ready}, body {body_ready}) — the bound is GLUE_SWAP_HOLD_SECS"
             );
         }
-        scene.token = Some(token);
+        scene.which = Some(which);
         scene.handle = Some(pending.handle);
         scene.spawned = false;
         scene.cam = None;
@@ -993,7 +1034,7 @@ pub(super) fn sync_glue_scene(
         // The per-instance tint region: the glue character's modulate colour is read from here.
         tint_mirrors.0.insert("glue_scene", light.clone());
         // The mat-anim delta table: the scene's materials sample `matanim[slot]` from this buffer.
-        // The portrait booths stay off it ([`MatAnimMirrors`]): a bake photographs one instant.
+        // The round portraits stay off it ([`MatAnimMirrors`]): a bake photographs one instant.
         anim_mirrors.0.insert("glue_scene", light.clone());
         blob.write(&queue, &light);
         scene.fog = fog;
@@ -1026,33 +1067,46 @@ pub(super) fn sync_glue_scene(
             // The authored order; the transparent pass ranks the scene's batches by their keys
             // (`benilla_world::model_render::M2BatchSort`).
             let order = u16::try_from(pi + 1).unwrap_or(u16::MAX);
-            let material = mats.off_world(s, s.texture.clone(), order, &light, true);
+            let batch = mats.off_world_variants(s, s.texture.clone(), order, &light, true);
+            let (material, blend, zfill) = (batch.steady, batch.blend, batch.zfill);
             // Texture transforms and M2Color tints run live, as in the reference's per-frame
             // animate kernel. Every glue model's loops are shared, none per-placement, so
-            // `host: None` is exact.
+            // `host: None` is exact. The blend twin is on the same lane, registered with it.
             let loops = benilla_world::doodad_anim::UvLoops::of(s);
             let mut mat_anim = false;
+            // A batch that already blends or multiplies is its own twin: register its id once.
+            let (steady_id, blend_id) = (material.id(), blend.id());
+            let ids = [steady_id, blend_id];
+            let id_count = if steady_id == blend_id { 1 } else { 2 };
             if loops.animates() {
-                benilla_world::doodad_anim::register_entity_uv(
-                    &mut uv_reg,
-                    &mut anim_table,
-                    mats.materials(),
-                    material.id(),
-                    &loops,
-                    None,
-                );
+                for &id in &ids[..id_count] {
+                    benilla_world::doodad_anim::register_entity_uv(
+                        &mut uv_reg,
+                        &mut anim_table,
+                        mats.materials(),
+                        id,
+                        &loops,
+                        None,
+                    );
+                }
                 mat_anim = true;
             }
             if let Some(rgb) = s.rgb_anim.as_ref().filter(|a| a.period > 0.0) {
-                benilla_world::doodad_anim::register_tint(
-                    &mut tint_reg,
-                    &mut anim_table,
-                    mats.materials(),
-                    material.id(),
-                    benilla_world::doodad_anim::TintLoop::Shared(rgb.clone()),
-                );
+                for &id in &ids[..id_count] {
+                    benilla_world::doodad_anim::register_tint(
+                        &mut tint_reg,
+                        &mut anim_table,
+                        mats.materials(),
+                        id,
+                        benilla_world::doodad_anim::TintLoop::Shared(rgb.clone()),
+                    );
+                }
                 mat_anim = true;
             }
+            let twins = BoothTwins {
+                blend: Some(blend),
+                zfill,
+            };
             let static_mesh = stat_forms
                 .get(pi)
                 .map(|(h, _)| h.clone())
@@ -1060,12 +1114,14 @@ pub(super) fn sync_glue_scene(
             if let Some(bb) = &s.geometry.billboard {
                 scene_cards.push(BoothBillboardSpec {
                     sort: s.geometry.sort,
+                    attached: false,
+                    origin: Vec3::ZERO,
                     mesh: static_mesh,
                     material,
                     bone: bb.bone,
                     offset: Vec3::ZERO,
                     kind: bb.kind,
-                    twins: BoothTwins::default(),
+                    twins: twins.clone(),
                     alpha_anim: s.alpha_anim.clone(),
                     mat_anim,
                 });
@@ -1078,7 +1134,7 @@ pub(super) fn sync_glue_scene(
                 material,
                 // The scene's authored per-batch alpha (UI_Tauren's 0.55 corner vignette).
                 alpha_anim: s.alpha_anim.clone(),
-                twins: BoothTwins::default(),
+                twins,
                 mat_anim,
             });
         }
@@ -1124,6 +1180,8 @@ pub(super) fn sync_glue_scene(
             scene.root,
             &booth.layer,
             Some(&light),
+            // One authored clip loops forever, as a doodad's does.
+            benilla_world::particles::EmitClock::Pinned,
             &model.emitters,
         );
         if emitters > 0 {
@@ -1239,7 +1297,7 @@ pub(super) fn pillarbox_glue_scene(
     scene: Res<CreateScene>,
     preview: Res<GluePreview>,
     window: Query<&Window, With<PrimaryWindow>>,
-    mut cams: Query<(&BoothCam, &mut Camera)>,
+    mut cams: BoothCams,
 ) {
     let Ok(w) = window.single() else {
         return;
@@ -1262,9 +1320,15 @@ pub(super) fn pillarbox_glue_scene(
             },
         ),
     };
-    for (booth, mut cam) in cams.iter_mut() {
+    for (booth, _, mut lens, global, mut cam, mut frustum) in &mut cams {
         if booth.0 != GLUE_SLOT {
             continue;
+        }
+        // The box clamped to the target the camera has, as Bevy's camera pass clamps a viewport:
+        // the size it gave the UI camera that grounds on this scene.
+        let mut viewport = viewport.clone();
+        if let (Some(v), Some(size)) = (viewport.as_mut(), cam.physical_target_size()) {
+            v.clamp_to_size(size);
         }
         let same = match (&cam.viewport, &viewport) {
             (None, None) => true,
@@ -1274,26 +1338,12 @@ pub(super) fn pillarbox_glue_scene(
             _ => false,
         };
         if !same {
-            cam.viewport = viewport.clone();
+            cam.viewport = viewport;
+            // The model frame draws in this paint (`0x4a8720`), after Bevy's passes: the lens fits
+            // the new box, and the frustum follows, here.
+            crate::model_frame::fit_view(&mut cam, &mut lens, &global, &mut frustum, None);
         }
     }
-}
-
-/// Resize the booth's render target if it is not already `w`×`h`.
-fn resize_target(images: &mut Assets<Image>, target: &Handle<Image>, w: u32, h: u32) {
-    // Gated: `Assets::get_mut` always marks the image modified, re-uploading the whole target.
-    benilla_assets::write_gated(
-        images,
-        target,
-        |image| image.width() != w || image.height() != h,
-        |image| {
-            image.resize(Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            });
-        },
-    );
 }
 
 /// Re-bake the glue booth when the parts or the scene's rig change, relit onto the scene's rig
@@ -1308,10 +1358,16 @@ pub(super) fn sync_glue_booth(
     mut materials: ResMut<Assets<WowModelMaterial>>,
     creatures: Option<Res<Creatures>>,
     anim_data: Option<Res<crate::creature_anim::AnimData>>,
-    mut cams: Query<(&BoothCam, &mut Transform, &mut Projection)>,
+    mut cams: BoothCams,
     mut palettes: ResMut<benilla_world::rig_palette::RigPalettes>,
     // The ghost's whole-model tint, the reference's `cc+0x184..0x18c`.
     mut tints: ResMut<benilla_world::instance_tint::InstanceTints>,
+    // The scene's UV and tint lane, which a rider's and a card's loops join.
+    (mut uv_reg, mut tint_reg, mut anim_table): (
+        ResMut<benilla_world::doodad_anim::UvAnimMaterials>,
+        ResMut<benilla_world::doodad_anim::TintAnimMaterials>,
+        ResMut<benilla_world::mat_anim_table::MatAnimTable>,
+    ),
     mut last: Local<Option<(u64, f32, u64)>>,
 ) {
     let Some(booth) = booths.0.get_mut(GLUE_SLOT) else {
@@ -1330,9 +1386,7 @@ pub(super) fn sync_glue_booth(
     let (last_rev, last_yaw, last_scene) = last.unwrap_or((u64::MAX, f32::NAN, u64::MAX));
     // `sync_glue_scene` runs first and commits a stage only beside its character, so a standing
     // stage matching the request means this bake may show ([`PendingSwap`]).
-    let staged = scene
-        .as_deref()
-        .is_none_or(|s| s.token == preview.scene.map(GlueScene::token));
+    let staged = scene.as_deref().is_none_or(|s| s.which == preview.scene);
     let rebake = staged && (last_rev != bake.revision || last_scene != scene_rev);
     let reyaw = last_yaw != preview.yaw;
     if !rebake && !reyaw {
@@ -1392,15 +1446,13 @@ pub(super) fn sync_glue_booth(
         let instance = BoothInstance {
             alpha: bake.ghost.map_or(1.0, |g| g.alpha),
         };
-        // Each twin relights onto its steady sibling's buffer.
-        let relight_twins = |t: &BoothTwins,
-                             scene: &mut Option<ResMut<CreateScene>>,
-                             booth_light: &mut BoothLight,
-                             materials: &mut Assets<WowModelMaterial>| {
-            if !instance.feathering() {
-                return BoothTwins::default(); // an opaque bake never reads them
-            }
-            BoothTwins {
+        // Each twin relights onto its steady sibling's buffer; a pane alpha below 1 reads them
+        // even when the bake itself spawned opaque.
+        let relight_twins =
+            |t: &BoothTwins,
+             scene: &mut Option<ResMut<CreateScene>>,
+             booth_light: &mut BoothLight,
+             materials: &mut Assets<WowModelMaterial>| BoothTwins {
                 blend: t
                     .blend
                     .as_ref()
@@ -1409,45 +1461,79 @@ pub(super) fn sync_glue_booth(
                     .zfill
                     .as_ref()
                     .map(|m| relight(m, scene, booth_light, materials)),
+            };
+        // A batch's texture transform and tint run on the scene's lane, as the scene's
+        // own batches do; only on the scene's relit variants, since a studio variant is shared
+        // with the stills.
+        let mut lane = |loops: &PreviewLoops,
+                        material: &Handle<WowModelMaterial>,
+                        twins: &BoothTwins,
+                        materials: &mut Assets<WowModelMaterial>| {
+            if scene_buf.is_none() {
+                return false;
             }
+            register_preview_loops(
+                loops,
+                material,
+                twins,
+                (&mut uv_reg, &mut tint_reg, &mut anim_table),
+                materials,
+            )
         };
-        let mut booth_parts = Vec::with_capacity(bake.parts.len());
-        for p in &bake.parts {
-            booth_parts.push(BoothPart {
-                sort: None,
-                skinned: p.skinned_mesh.clone(),
-                static_mesh: p.static_mesh.clone(),
-                material: relight(&p.material, &mut scene, &mut booth_light, &mut materials),
-                twins: relight_twins(&p.twins, &mut scene, &mut booth_light, &mut materials),
-                // `None`: the character assembly does not carry its alpha loops.
-                alpha_anim: None,
-                mat_anim: false,
-            });
-        }
+        let booth_parts: Vec<BoothPart> = bake
+            .parts
+            .iter()
+            .map(|p| {
+                let material = relight(&p.material, &mut scene, &mut booth_light, &mut materials);
+                let twins = relight_twins(&p.twins, &mut scene, &mut booth_light, &mut materials);
+                BoothPart {
+                    sort: p.sort,
+                    skinned: p.skinned_mesh.clone(),
+                    static_mesh: p.static_mesh.clone(),
+                    mat_anim: lane(&p.loops, &material, &twins, &mut materials),
+                    material,
+                    twins,
+                    alpha_anim: p.loops.alpha.clone(),
+                }
+            })
+            .collect();
         let booth_riders: Vec<BoothRider> = bake
             .riders
             .iter()
-            .map(|r| BoothRider {
-                mesh: r.mesh.clone(),
-                material: relight(&r.material, &mut scene, &mut booth_light, &mut materials),
-                bone: r.bone,
-                offset: r.offset,
-                twins: relight_twins(&r.twins, &mut scene, &mut booth_light, &mut materials),
+            .map(|r| {
+                let material = relight(&r.material, &mut scene, &mut booth_light, &mut materials);
+                let twins = relight_twins(&r.twins, &mut scene, &mut booth_light, &mut materials);
+                BoothRider {
+                    mesh: r.mesh.clone(),
+                    mat_anim: lane(&r.loops, &material, &twins, &mut materials),
+                    material,
+                    bone: r.bone,
+                    offset: r.offset,
+                    twins,
+                    alpha_anim: r.loops.alpha.clone(),
+                    sort: r.sort,
+                }
             })
             .collect();
         let booth_billboards: Vec<BoothBillboardSpec> = bake
             .billboards
             .iter()
-            .map(|b| BoothBillboardSpec {
-                sort: None,
-                mesh: b.mesh.clone(),
-                material: relight(&b.material, &mut scene, &mut booth_light, &mut materials),
-                bone: b.bone,
-                offset: b.offset,
-                kind: b.kind,
-                twins: relight_twins(&b.twins, &mut scene, &mut booth_light, &mut materials),
-                alpha_anim: None,
-                mat_anim: false,
+            .map(|b| {
+                let material = relight(&b.material, &mut scene, &mut booth_light, &mut materials);
+                let twins = relight_twins(&b.twins, &mut scene, &mut booth_light, &mut materials);
+                BoothBillboardSpec {
+                    sort: b.sort,
+                    origin: b.origin,
+                    mesh: b.mesh.clone(),
+                    mat_anim: lane(&b.loops, &material, &twins, &mut materials),
+                    material,
+                    bone: b.bone,
+                    offset: b.offset,
+                    kind: b.kind,
+                    twins,
+                    alpha_anim: b.loops.alpha.clone(),
+                    attached: b.attached,
+                }
             })
             .collect();
         // `WOW_BOOTH_LOG=1`: which display was baked, and whether the look or the scene rig
@@ -1501,6 +1587,7 @@ pub(super) fn sync_glue_booth(
                 .map(|fx| BoothEffects {
                     bone: fx.bone,
                     offset: fx.offset,
+                    scale: fx.scale,
                     emitters: fx.emitters.clone(),
                 })
                 .collect::<Vec<_>>(),
@@ -1555,6 +1642,47 @@ pub(super) fn sync_glue_booth(
     ));
 }
 
+/// Registers a relit batch's texture transform and tint on the UV and tint lane, on its
+/// steady material and its blend twin alike, as the scene's batches are. `true` when the part must
+/// carry the draw gate's marker.
+pub(super) fn register_preview_loops(
+    loops: &PreviewLoops,
+    material: &Handle<WowModelMaterial>,
+    twins: &BoothTwins,
+    (uv_reg, tint_reg, table): (
+        &mut benilla_world::doodad_anim::UvAnimMaterials,
+        &mut benilla_world::doodad_anim::TintAnimMaterials,
+        &mut benilla_world::mat_anim_table::MatAnimTable,
+    ),
+    materials: &mut Assets<WowModelMaterial>,
+) -> bool {
+    // A batch that already blends is its own twin: one id.
+    let steady = material.id();
+    let blend = twins
+        .blend
+        .as_ref()
+        .map(|b| b.id())
+        .filter(|&b| b != steady);
+    let ids = std::iter::once(steady).chain(blend);
+    if let Some(uv) = &loops.uv {
+        for id in ids.clone() {
+            benilla_world::doodad_anim::register_entity_uv(uv_reg, table, materials, id, uv, None);
+        }
+    }
+    if let Some(rgb) = &loops.rgb {
+        for id in ids {
+            benilla_world::doodad_anim::register_tint(
+                tint_reg,
+                table,
+                materials,
+                id,
+                benilla_world::doodad_anim::TintLoop::Shared(rgb.clone()),
+            );
+        }
+    }
+    loops.uv.is_some() || loops.rgb.is_some()
+}
+
 /// Stand the select screen's pet on scene attachment 1 (the reference's secondary model), relit
 /// onto the scene's rig, only while a scene is up. It does not yaw: the reference's facing call
 /// turns the character alone.
@@ -1567,6 +1695,12 @@ pub(super) fn sync_glue_pet(
     creatures: Option<Res<Creatures>>,
     anim_data: Option<Res<crate::creature_anim::AnimData>>,
     mut palettes: ResMut<benilla_world::rig_palette::RigPalettes>,
+    // The scene's UV and tint lane, which the pet's loops join.
+    (mut uv_reg, mut tint_reg, mut anim_table): (
+        ResMut<benilla_world::doodad_anim::UvAnimMaterials>,
+        ResMut<benilla_world::doodad_anim::TintAnimMaterials>,
+        ResMut<benilla_world::mat_anim_table::MatAnimTable>,
+    ),
 ) {
     let Some(scene) = scene.as_deref_mut() else {
         return;
@@ -1594,46 +1728,79 @@ pub(super) fn sync_glue_pet(
     let Some(rig) = creatures.display_rig(pet.display_id) else {
         return;
     };
-    let mut relight = |material: &Handle<WowModelMaterial>,
-                       variants: &mut std::collections::HashMap<
+    let relight = |material: &Handle<WowModelMaterial>,
+                   variants: &mut std::collections::HashMap<
         AssetId<WowModelMaterial>,
         Handle<WowModelMaterial>,
-    >| {
+    >,
+                   materials: &mut Assets<WowModelMaterial>| {
         super::material_variant(
             variants,
             &light,
             material,
-            &mut materials,
+            materials,
             VariantLane::RigUnfogged,
         )
         .unwrap_or_else(|| material.clone())
     };
+    let relight_twins =
+        |t: &BoothTwins,
+         variants: &mut std::collections::HashMap<
+            AssetId<WowModelMaterial>,
+            Handle<WowModelMaterial>,
+        >,
+         materials: &mut Assets<WowModelMaterial>| BoothTwins {
+            blend: t.blend.as_ref().map(|m| relight(m, variants, materials)),
+            zfill: t.zfill.as_ref().map(|m| relight(m, variants, materials)),
+        };
+    let mut lane = |loops: &PreviewLoops,
+                    material: &Handle<WowModelMaterial>,
+                    twins: &BoothTwins,
+                    materials: &mut Assets<WowModelMaterial>| {
+        register_preview_loops(
+            loops,
+            material,
+            twins,
+            (&mut uv_reg, &mut tint_reg, &mut anim_table),
+            materials,
+        )
+    };
     let booth_parts: Vec<BoothPart> = pet
         .parts
         .iter()
-        .map(|p| BoothPart {
-            sort: None,
-            skinned: p.skinned_mesh.clone(),
-            static_mesh: p.static_mesh.clone(),
-            material: relight(&p.material, &mut scene.variants),
-            alpha_anim: p.alpha_anim.clone(),
-            twins: BoothTwins::default(),
-            mat_anim: false,
+        .map(|p| {
+            let material = relight(&p.material, &mut scene.variants, &mut materials);
+            let twins = relight_twins(&p.twins, &mut scene.variants, &mut materials);
+            BoothPart {
+                sort: p.sort,
+                skinned: p.skinned_mesh.clone(),
+                static_mesh: p.static_mesh.clone(),
+                mat_anim: lane(&p.loops, &material, &twins, &mut materials),
+                material,
+                alpha_anim: p.loops.alpha.clone(),
+                twins,
+            }
         })
         .collect();
     let booth_billboards: Vec<BoothBillboardSpec> = pet
         .billboards
         .iter()
-        .map(|b| BoothBillboardSpec {
-            sort: None,
-            mesh: b.mesh.clone(),
-            material: relight(&b.material, &mut scene.variants),
-            bone: b.bone,
-            offset: b.offset,
-            kind: b.kind,
-            twins: BoothTwins::default(),
-            alpha_anim: None,
-            mat_anim: false,
+        .map(|b| {
+            let material = relight(&b.material, &mut scene.variants, &mut materials);
+            let twins = relight_twins(&b.twins, &mut scene.variants, &mut materials);
+            BoothBillboardSpec {
+                sort: b.sort,
+                origin: b.origin,
+                attached: false,
+                mesh: b.mesh.clone(),
+                mat_anim: lane(&b.loops, &material, &twins, &mut materials),
+                material,
+                bone: b.bone,
+                offset: b.offset,
+                kind: b.kind,
+                twins,
+                alpha_anim: b.loops.alpha.clone(),
+            }
         })
         .collect();
     commands
@@ -1663,6 +1830,8 @@ pub(super) fn sync_glue_pet(
         scene.pet_root,
         &booth.layer,
         Some(&light),
+        // One authored clip loops forever, as a doodad's does.
+        benilla_world::particles::EmitClock::Pinned,
         &pet.emitters,
     );
     // `anchor` writes the pose buffer, `finish` commits it.
@@ -1748,13 +1917,16 @@ fn stage_frame(model: &M2Model, bone: u16) -> (Quat, f32) {
     (rot, scale)
 }
 
+/// [`drive_create_test`] shows the scene alone, over the glue UI.
+#[derive(Resource)]
+pub(super) struct CreateTestShow;
+
 /// The create preview instrument:
 /// `WOW_CREATE_TEST="race,sex[,class,skin,face,hairStyle,hairColor,facialHair]"` sets the look
 /// once and shows the bake full-screen. `class` defaults to 1 (Warrior), every dial to 0.
 pub(super) fn drive_create_test(
     mut commands: Commands,
     mut preview: ResMut<GluePreview>,
-    portraits: Res<PortraitImages>,
     mut done: Local<bool>,
 ) {
     if *done {
@@ -1788,19 +1960,24 @@ pub(super) fn drive_create_test(
         look.facial_hair
     );
     preview.show_create(look.race, look);
-    // Show the booth's render target full-screen, so a live shot shows the body.
-    if let Some(PortraitSource::Live(image)) = portraits.0.get(GLUE_SLOT) {
-        commands.spawn((
-            ImageNode::new(image.clone()),
-            Node {
-                position_type: PositionType::Absolute,
-                width: Val::Percent(100.0),
-                height: Val::Percent(100.0),
-                ..default()
-            },
-            GlobalZIndex(2000),
-        ));
+    // Show the scene alone, so a live shot shows the body.
+    commands.insert_resource(CreateTestShow);
+}
+
+/// [`drive_create_test`]'s scene marker over every 12340 layer and under the device cursor: the
+/// scene's clear drops every quad under it ([`crate::ui_pass::ModelSlot::GlueScene`]).
+pub(super) fn show_create_test(
+    show: Option<Res<CreateTestShow>>,
+    mut quads: ResMut<crate::ui_pass::UiQuads>,
+) {
+    if show.is_none() {
+        return;
     }
+    quads.overlays.push(crate::ui_pass::UiQuad {
+        layer: crate::screen_layer::ScreenLayer::CreateTest,
+        model: Some(crate::ui_pass::ModelSlot::GlueScene),
+        ..default()
+    });
 }
 
 #[cfg(test)]
@@ -1873,7 +2050,11 @@ mod tests {
                 ));
                 let cam = app
                     .world_mut()
-                    .spawn((BoothCam(GLUE_SLOT.to_string()), Camera::default()))
+                    .spawn((
+                        BoothCam(GLUE_SLOT.to_string()),
+                        Camera::default(),
+                        Projection::default(),
+                    ))
                     .id();
                 app.update();
                 let vp = app
@@ -1960,14 +2141,34 @@ mod tests {
             GlueScene::from_model_path("interface/glues/models/ui_nightelf/UI_NIGHTELF.M2"),
             Some(GlueScene::NightElf)
         );
-        for odd in [
-            "",
-            "UI_",
-            "UI_Gnome.mdx",
-            "Interface\\Glues\\Models\\Orc.mdx",
-        ] {
-            assert_eq!(GlueScene::from_model_path(odd), None, "{odd}");
-        }
+        assert_eq!(GlueScene::from_model_path(""), None);
+        assert_eq!(
+            GlueScene::from_model_path("Interface\\Glues\\Models\\"),
+            None
+        );
+        // Any other file is a scene of its own, loaded from the path the pane holds.
+        let tbc =
+            "Interface\\Glues\\Models\\UI_MainMenu_BurningCrusade\\UI_MainMenu_BurningCrusade.m2";
+        let other = GlueScene::from_model_path(tbc).expect("a scene");
+        assert_eq!(other, GlueScene::Other(tbc));
+        assert_eq!(other.token(), "MainMenu_BurningCrusade");
+        assert_eq!(other.model_path(), tbc);
+        assert_eq!(
+            GlueScene::from_model_path(&tbc.to_ascii_lowercase()),
+            Some(other),
+            "the same file in another case is the same scene"
+        );
+        let alt =
+            GlueScene::from_model_path("Interface\\Glues\\Models\\UI_Alliance\\UI_Alliance2.m2");
+        assert_eq!(alt.map(GlueScene::token), Some("Alliance2"));
+        assert_eq!(
+            GlueScene::from_model_path("Interface\\Glues\\Models\\Orc.mdx").map(GlueScene::token),
+            Some("Orc")
+        );
+        assert_eq!(
+            GlueScene::Human.model_path(),
+            "Interface\\Glues\\Models\\UI_Human\\UI_Human.mdx"
+        );
         assert_eq!(GlueScene::of_race(8), GlueScene::Orc);
         assert_eq!(GlueScene::of_race(7), GlueScene::Dwarf);
         assert_eq!(GlueScene::of_race(1), GlueScene::Human);
@@ -2036,58 +2237,6 @@ mod tests {
         assert_eq!(create.pet(), None);
     }
 
-    #[test]
-    fn a_same_size_resize_does_not_mark_the_target_modified() {
-        use bevy::asset::AssetEvent;
-        use bevy::image::Image;
-
-        let mut app = App::new();
-        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
-            .init_asset::<Image>();
-        let handle = {
-            let mut images = app.world_mut().resource_mut::<Assets<Image>>();
-            images.add(Image::new_target_texture(
-                64,
-                64,
-                bevy::render::render_resource::TextureFormat::bevy_default(),
-                None,
-            ))
-        };
-        // Drain the Added event from the insert above.
-        app.update();
-        let drain = |app: &mut App| {
-            let world = app.world_mut();
-            let mut events = world.resource_mut::<Messages<AssetEvent<Image>>>();
-            let n = events.drain().count();
-            n
-        };
-        drain(&mut app);
-
-        // Same size, ten frames: silence.
-        for _ in 0..10 {
-            let mut images = app.world_mut().resource_mut::<Assets<Image>>();
-            resize_target(&mut images, &handle, 64, 64);
-        }
-        app.update();
-        assert_eq!(
-            drain(&mut app),
-            0,
-            "a no-op resize must not queue AssetEvent::Modified — every one of those re-uploads \
-             the whole target to the GPU"
-        );
-
-        // A real size change still lands.
-        {
-            let mut images = app.world_mut().resource_mut::<Assets<Image>>();
-            resize_target(&mut images, &handle, 128, 96);
-        }
-        app.update();
-        assert!(drain(&mut app) > 0, "a real resize must still be published");
-        let images = app.world().resource::<Assets<Image>>();
-        let image = images.get(&handle).expect("target still there");
-        assert_eq!((image.width(), image.height()), (128, 96));
-    }
-
     fn light(
         light_type: u16,
         pos: [f32; 3],
@@ -2112,6 +2261,7 @@ mod tests {
                 visibility_off: false,
             },
             bone_pivot: [0.0; 3],
+            anim: None,
         }
     }
 

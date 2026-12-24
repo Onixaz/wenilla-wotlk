@@ -4,23 +4,24 @@
 mod common;
 
 use benilla_protocol::events::{decode, SessionEvent};
+use benilla_protocol::messages::move_flags as mf;
 use benilla_protocol::messages::{self, MovementInfo};
 use benilla_protocol::wire::Vector3d;
 use benilla_protocol::ServerPacket;
 use common::hx;
 
-/// Alliance races learn Common (spell 668), Horde races Orcish (669) in `playercreateinfo_spell`;
-/// `LANG_COMMON = 7`, `LANG_ORCISH = 1` (vmangos `SharedDefines.h:256-261`).
+/// Playable 3.3.5a Alliance races speak Common (7), Horde races Orcish (1) (`ChrRaces.dbc`
+/// `BaseLanguage`).
 #[test]
 fn faction_language_per_race() {
-    for race in [1u8, 3, 4, 7] {
+    for race in [1u8, 3, 4, 7, 11] {
         assert_eq!(
             messages::faction_language(race),
             messages::LANGUAGE_COMMON,
             "alliance race {race}"
         );
     }
-    for race in [2u8, 5, 6, 8] {
+    for race in [2u8, 5, 6, 8, 10] {
         assert_eq!(
             messages::faction_language(race),
             messages::LANGUAGE_ORCISH,
@@ -174,7 +175,7 @@ fn client_bodies_golden() {
         "CMSG_INSPECT body (a raw guid, same shape as full_guid)"
     );
     let mi = MovementInfo {
-        flags: 0x1,
+        flags: mf::FORWARD,
         timestamp: 0x0102_0304,
         position: Vector3d {
             x: -8949.95,
@@ -187,6 +188,7 @@ fn client_bodies_golden() {
         fall_time: 0,
         jump: None,
         flags2: 0,
+        spline_elevation: 0.0,
     };
     assert_eq!(
         messages::movement(0x3e9, &mi),
@@ -479,15 +481,15 @@ fn channel_client_bodies_golden() {
     assert_eq!(messages::opcode::CMSG_CHANNEL_MODERATE, 0x00A8);
 }
 
-/// `CMSG_CHAT_IGNORED` is a raw guid (vmangos `Server/Packets/Misc.cpp:127-130`),
+/// `CMSG_CHAT_IGNORED` is the guid and a `u8` reason (`0x5001d0`, `0x5001dc`),
 /// `CMSG_PLAYED_TIME` is empty, and the `MSG_RANDOM_ROLL` request is `u32` min and max
 /// (`Server/Packets/Group.cpp:39-43`).
 #[test]
 fn chat_ignored_played_time_random_roll_golden() {
     assert_eq!(
-        messages::full_guid(0x1234_5678_9abc_def0),
-        hx("f0debc9a78563412"),
-        "CMSG_CHAT_IGNORED body (a raw guid, same shape as full_guid)"
+        messages::chat_ignored(0x1234_5678_9abc_def0, 1),
+        hx("f0debc9a7856341201"),
+        "CMSG_CHAT_IGNORED body: the guid, then the reason byte"
     );
     assert_eq!(messages::opcode::CMSG_CHAT_IGNORED, 0x0225);
 
@@ -535,9 +537,11 @@ fn name_and_creature_query_roundtrip() {
             race,
             gender,
             class,
+            declensions,
         } => {
             assert_eq!(guid, 7);
             assert_eq!(name, "Benilla");
+            assert_eq!(declensions, None);
             assert_eq!(realm, "");
             assert_eq!((race, gender, class), (1, 0, 1));
         }
@@ -578,13 +582,13 @@ fn name_and_creature_query_roundtrip() {
         "01000000",                 // type = 1 (Beast)
         "01000000",                 // pet_family = 1 (Wolf)
         "02000000",                 // rank = 2 (rare elite)
-        "0000000000000000",         // two kill credits
+        "7b000000c8010000",         // kill credits 123 and 456
         "15020000",                 // display_id = 533, the model a stabled pet is drawn from
         "000000000000000000000000", // display ids 2..4
         "0000803f0000803f",         // health and power modifiers
         "01",                       // racial_leader
-        "000000000000000000000000000000000000000000000000", // six quest items
-        "00000000"                  // movement id
+        "050a00000000000000000000000000000000000000000000", // quest item 2565, five empty
+        "41010000"                  // movement id = 321
     ));
     let (packet, tail) =
         messages::parse_server_with_tail(messages::opcode::SMSG_CREATURE_QUERY_RESPONSE, &body)
@@ -608,6 +612,9 @@ fn name_and_creature_query_roundtrip() {
                     display_id: 533,
                     health_modifier: 1.0,
                     power_modifier: 1.0,
+                    kill_credits: [123, 456],
+                    quest_items: [2565, 0, 0, 0, 0, 0],
+                    movement_id: 321,
                 })
             );
         }
@@ -708,7 +715,10 @@ fn the_addon_info_reply_pairs_its_statuses_back_against_what_we_sent() {
     let (packet, tail) =
         messages::parse_server_with_tail(messages::opcode::SMSG_ADDON_INFO, &capture).unwrap();
     assert_eq!(tail, 0, "the banned count is read, not taken for a record");
-    let ServerPacket::AddonInfo { statuses, banned } = packet else {
+    let ServerPacket::AddonInfo {
+        statuses, banned, ..
+    } = packet
+    else {
         panic!("expected AddonInfo");
     };
     assert_eq!(statuses, vec![2u8; listed]);
@@ -746,7 +756,10 @@ fn the_addon_info_url_is_a_cstring_and_the_banned_list_follows() {
     let (packet, tail) =
         messages::parse_server_with_tail(messages::opcode::SMSG_ADDON_INFO, &body).unwrap();
     assert_eq!(tail, 0);
-    let ServerPacket::AddonInfo { statuses, banned } = packet else {
+    let ServerPacket::AddonInfo {
+        statuses, banned, ..
+    } = packet
+    else {
         panic!("expected AddonInfo");
     };
     assert_eq!(statuses.len(), listed);

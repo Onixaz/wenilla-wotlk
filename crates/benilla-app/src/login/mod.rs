@@ -31,29 +31,22 @@ impl Plugin for LoginPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<LoginIntent>()
             .add_message::<GlueLogin>()
-            .add_message::<crate::ui_script::server_alert::LaunchUrl>()
             .add_systems(
-                Update,
-                // Every state: the reconnect resubmit fires while `InWorld`, and the
-                // authentication edge lands wherever it lands. The glue manager first, after the
-                // tick whose Lua called its verbs, so its asks reach the policy in the same frame.
+                PostUpdate,
                 (
-                    crate::ui_script::glue_mgr::drive_glue_mgr
-                        .after(crate::ui_script::UiInput)
-                        .after(crate::realm_select::RealmSelectSet),
-                    // Off the roster and the screen the manager and the tick just moved.
+                    // The glue pane's scene, read off the VM after the layer update's Lua
+                    // (`0x495823`) where the render draws it (`0x495410`).
                     crate::ui_script::glue_scene::feed_stock_glue_preview
-                        .in_set(crate::portrait::GluePreviewFeed),
-                    crate::ui_script::server_alert::open_launched
-                        // Reads only its message, so no state orders it but the sets.
-                        .after(benilla_world::schedule::WorldStage::Stream),
-                    answer_glue,
-                    drive_policy,
-                    to_select_on_auth,
-                    drive_quit,
+                        .in_set(crate::portrait::GluePreviewFeed)
+                        .in_set(crate::ui_script::UiPaint),
+                    // The login's asks, after the frame's `OnUpdate` as today: 12340 takes them
+                    // in the verbs' calls (#1752). Every state: the reconnect resubmit fires while
+                    // `InWorld`.
+                    (answer_glue, drive_policy)
+                        .chain()
+                        .in_set(crate::game_loop::RenderStep::UiRender),
                 )
-                    .chain()
-                    .after(benilla_world::schedule::WorldStage::Net),
+                    .chain(),
             );
     }
 }
@@ -100,6 +93,15 @@ impl LoginIntent {
     /// decides whether the probe shield applies.
     pub(crate) fn account(&self) -> Option<&str> {
         self.creds.as_ref().map(|(user, _)| user.as_str())
+    }
+
+    /// A session authenticated as `user`, for a test of what reads [`Self::account`].
+    #[cfg(test)]
+    pub(crate) fn as_account(user: &str) -> Self {
+        Self {
+            creds: Some((user.to_string(), String::new())),
+            ..Default::default()
+        }
     }
 }
 
@@ -156,15 +158,14 @@ pub(crate) enum GlueLogin {
 
 /// The glue manager's asks: a submit as the screen's own Login press makes it (the account saving
 /// is the stock Lua's `SetSavedAccountName`), a cancel as the native Cancel, a disconnect as
-/// select's Back, a quit as the native quit with no grace. The screen moves and the quit go
-/// through `Commands`, applied before [`drive_quit`] in this chain.
+/// select's Back, a quit as the native quit with no grace.
 pub(crate) fn answer_glue(
     mut asks: MessageReader<GlueLogin>,
     mut attempt: Attempt,
     pick: Option<Res<crate::net::CharPick>>,
     realm: Option<Res<crate::net::RealmChoice>>,
     state: Res<State<ClientState>>,
-    time: Res<Time>,
+    mut exit: MessageWriter<AppExit>,
     mut commands: Commands,
 ) {
     for ask in asks.read() {
@@ -185,9 +186,11 @@ pub(crate) fn answer_glue(
                     commands.set_state(ClientState::Login);
                 }
             }
+            // The close `QuitGame` posts (`0x4dc050` -> `0x4033c0`), honored at the frame's
+            // tail (`0x47f189`), as Bevy reads `AppExit` after the frame.
             GlueLogin::Quit => {
                 info!("login: QuitGame");
-                commands.insert_resource(QuitArm(Some(time.elapsed_secs())));
+                exit.write(AppExit::Success);
             }
         }
     }
@@ -343,8 +346,9 @@ fn drive_policy(
 
 /// The login's success edge, the world server's authentication (`SMSG_AUTH_RESPONSE`): go to
 /// CharSelect, but only from `Login`, since an unattended reconnect's lands while `InWorld`. The
-/// roster is the stock screen's own ask, and comes once the screen is up.
-fn to_select_on_auth(
+/// roster is the stock screen's own ask, and comes once the screen is up. It runs at the glue
+/// idle's status poll (`0x4dacd1` -> `0x6b1100`, in `0x4dab40`), after the idle's events.
+pub(crate) fn to_select_on_auth(
     mut auths: MessageReader<WorldAuthMessage>,
     mut intent: ResMut<LoginIntent>,
     state: Res<State<ClientState>>,
@@ -379,19 +383,6 @@ fn to_select_on_auth(
         // The page's cover goes up in this frame, the one the glue manager puts the screen up in.
         crate::webprogress::signal_charselect_once();
         next.set(ClientState::CharSelect);
-    }
-}
-
-/// The armed quit, `QuitGame`'s, fired by [`drive_quit`] at the time it holds.
-#[derive(Resource, Default)]
-struct QuitArm(Option<f32>);
-
-/// Fire the armed quit once its time has come.
-fn drive_quit(arm: Option<Res<QuitArm>>, time: Res<Time>, mut exit: MessageWriter<AppExit>) {
-    if let Some(arm) = arm {
-        if arm.0.is_some_and(|t| time.elapsed_secs() >= t) {
-            exit.write(AppExit::Success);
-        }
     }
 }
 
@@ -623,6 +614,23 @@ mod tests {
             requests.try_recv().expect("resubmitted").host,
             "elsewhere.example.org",
         );
+    }
+
+    /// `QuitGame` (`0x4dc050`) posts the close (`0x4033c0`), which the frame honors at its tail
+    /// (`0x47f189`): the frame that takes the ask ends the run, with no grace.
+    #[test]
+    fn a_quit_ask_ends_the_run_at_the_frame_that_takes_it() {
+        let (mut app, _requests) = policy_app();
+        app.add_plugins(bevy::state::app::StatesPlugin)
+            .init_state::<ClientState>()
+            .add_message::<GlueLogin>()
+            .add_systems(Update, answer_glue);
+        let mut cursor = bevy::ecs::message::MessageCursor::<AppExit>::default();
+        app.update();
+        assert!(!exited(&mut app, &mut cursor));
+        app.world_mut().write_message(GlueLogin::Quit);
+        app.update();
+        assert!(exited(&mut app, &mut cursor), "the quit's frame exits");
     }
 
     fn exited(app: &mut App, cursor: &mut bevy::ecs::message::MessageCursor<AppExit>) -> bool {

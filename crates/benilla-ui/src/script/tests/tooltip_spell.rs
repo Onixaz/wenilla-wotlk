@@ -66,36 +66,37 @@ fn spellbook_hover_renders_the_verified_shape() {
 /// hold a different spell at slot 1.
 #[test]
 fn a_pet_book_hover_reads_the_pets_book_not_the_players() {
-    let mut s = script();
-    s.set_screen_size(800.0, 600.0);
-    s.set_spell_tooltip(133, fireball());
-    // The pet book's flag is the builder's unit selector, so its hover reads the pet's view.
-    s.set_pet_spell_tooltip(
-        3110,
-        SpellTooltipView {
-            name: "Firebolt".into(),
-            description: "Hurls a fiery ball.".into(),
+    crate::script::live::lending(&mut crate::script::live::TestView::default(), || {
+        let mut s = script();
+        s.set_screen_size(800.0, 600.0);
+        s.set_spell_tooltip(133, fireball());
+        // The pet book's flag is the builder's unit selector, so its hover reads the pet's view.
+        s.set_pet_spell_tooltip(
+            3110,
+            SpellTooltipView {
+                name: "Firebolt".into(),
+                description: "Hurls a fiery ball.".into(),
+                ..Default::default()
+            },
+        );
+        s.set_spellbook(SpellBookState {
+            tabs: Vec::new(),
+            slots: vec![SpellSlotView {
+                spell_id: 133,
+                name: "Fireball".into(),
+                ..Default::default()
+            }],
             ..Default::default()
-        },
-    );
-    s.set_spellbook(SpellBookState {
-        tabs: Vec::new(),
-        slots: vec![SpellSlotView {
-            spell_id: 133,
-            name: "Fireball".into(),
-            ..Default::default()
-        }],
-        ..Default::default()
-    });
-    s.set_pet_book(PetBookState {
-        token: Some("DEMON".into()),
-        slots: vec![SpellSlotView {
-            spell_id: 3110,
-            name: "Firebolt".into(),
-            ..Default::default()
-        }],
-    });
-    s.run(
+        });
+        let _book = s.set_pet_book(PetBookState {
+            token: Some("DEMON".into()),
+            slots: vec![SpellSlotView {
+                spell_id: 3110,
+                name: "Firebolt".into(),
+                ..Default::default()
+            }],
+        });
+        s.run(
         r#"
         local a = CreateFrame("Button", "SB1"); a:SetPoint("CENTER", 0, 0); a:SetWidth(10); a:SetHeight(10)
         local tt = CreateFrame("GameTooltip", "TT")
@@ -118,7 +119,8 @@ fn a_pet_book_hover_reads_the_pets_book_not_the_players() {
     "#,
     )
     .unwrap();
-    assert!(s.take_errors().is_empty());
+        assert!(s.take_errors().is_empty());
+    });
 }
 
 /// `SetSpellByID` (`0x625b90`), the totem bar's hover: a known spell's tooltip, the rank column on
@@ -400,7 +402,7 @@ fn action_hover_delegates_by_kind() {
         25,
         Some(ActionSlot {
             kind: 0x00,
-            action: 5143, // not in the store: the ask channel fires
+            action: 5143, // no view: a total miss
             ..Default::default()
         }),
     );
@@ -418,7 +420,6 @@ fn action_hover_delegates_by_kind() {
     "#,
     )
     .unwrap();
-    assert_eq!(s.take_spell_tooltip_asks(), vec![5143], "the miss asked");
     assert!(s.take_errors().is_empty());
 }
 
@@ -472,8 +473,8 @@ fn action_hover_is_brief_without_uber_tooltips() {
     assert!(s.take_errors().is_empty());
 }
 
-/// A macro slot's hover is the reference's: one line, the macro's name in the normal colour (the
-/// reference's normal colour is `0xffffffff`, white); a slot whose macro is gone shows no plate.
+/// The hover of a macro slot without `#showtooltip`: one line, the macro's name in the normal
+/// colour (the reference's normal colour is `0xffffffff`, white); a slot whose macro is gone shows no plate.
 #[test]
 fn action_hover_on_a_macro_slot_shows_its_name_in_white() {
     let mut s = script();
@@ -520,6 +521,128 @@ fn action_hover_on_a_macro_slot_shows_its_name_in_white() {
     "#,
     )
     .unwrap();
+    assert!(s.take_errors().is_empty(), "{:?}", s.take_errors());
+}
+
+/// A macro slot's hover by its record (`0x630d20`), as 12340 answers it live: without
+/// `#showtooltip` the name whatever the macro casts, with it the bound spell as a spell slot shows
+/// it, brief by `UberTooltips` and with the running cooldown, the bound item, the name for a macro
+/// that casts nothing, and no plate for a spell that is not known. A cooldown line or a dynamic
+/// macro answers 1, and the name nil.
+#[test]
+fn action_hover_on_a_macro_slot_shows_what_a_showtooltip_macro_casts() {
+    let mut s = script();
+    s.set_screen_size(800.0, 600.0);
+    s.register_cvars([("UberTooltips", "1")]);
+    s.run("ITEM_COOLDOWN_TIME_SEC = 'Cooldown remaining: %d sec'")
+        .unwrap();
+    s.set_spell_tooltip(133, fireball());
+    s.set_item_template(
+        6948,
+        ItemTemplateView {
+            name: "Hearthstone".into(),
+            ..Default::default()
+        },
+    );
+    let shows = |item, spell| MacroTooltip {
+        show_tooltip: true,
+        dynamic: false,
+        item,
+        spell,
+    };
+    let records = [
+        MacroTooltip {
+            show_tooltip: false,
+            ..shows(0, 133)
+        },
+        shows(0, 133),
+        shows(6948, 0),
+        shows(0, 0),
+        shows(0, -1),
+        MacroTooltip {
+            dynamic: true,
+            ..shows(0, 133)
+        },
+        MacroTooltip {
+            dynamic: true,
+            ..shows(0, 0)
+        },
+    ];
+    s.set_macros(MacroState {
+        account: (1..=records.len())
+            .map(|i| MacroView {
+                name: format!("macro{i}"),
+                ..Default::default()
+            })
+            .collect(),
+        character: Vec::new(),
+    });
+    let mut view = crate::script::live::TestView::default();
+    for (index, record) in (1u32..).zip(records) {
+        view.macro_tooltips.insert(index, record);
+        s.set_action(
+            index,
+            Some(ActionSlot {
+                kind: 0x40,
+                action: index,
+                ..Default::default()
+            }),
+        );
+    }
+    let mut hover = |s: &mut UiScript, slot: u32| {
+        crate::script::live::lending(&mut view, || {
+            s.run(&format!(
+                r#"
+                local tt = TT or CreateFrame("GameTooltip", "TT")
+                tt:SetOwner(UIParent or CreateFrame("Frame", "UIParent"), "ANCHOR_CENTER")
+                ANSWER = tt:SetAction({slot})
+            "#
+            ))
+            .unwrap();
+        });
+        let shown: bool = s.eval("return TT:IsShown() and true or false").unwrap();
+        let lines = left_lines(s);
+        assert_eq!(shown, !lines.is_empty());
+        (lines, s.eval::<Option<i64>>("return ANSWER").unwrap())
+    };
+    let name = |i: u32| (vec![format!("macro{i}")], None);
+
+    assert_eq!(hover(&mut s, 1), name(1));
+    let (full, answer) = hover(&mut s, 2);
+    assert_eq!((full[0].as_str(), answer), ("Fireball", None));
+    assert!(full.iter().any(|l| l == "30 Mana"), "{full:?}");
+    assert_eq!(
+        s.eval::<String>("return TTTextRight1:GetText()").unwrap(),
+        "Rank 1"
+    );
+    let (item, answer) = hover(&mut s, 3);
+    assert_eq!((item[0].as_str(), answer), ("Hearthstone", None));
+    assert_eq!(hover(&mut s, 4), name(4));
+    assert_eq!(hover(&mut s, 5), (vec![], None));
+    assert_eq!(hover(&mut s, 6).1, Some(1));
+    assert_eq!(hover(&mut s, 7), name(7));
+
+    // The cooldown line sits above the description, and stays in the brief tooltip.
+    let now: f64 = s.eval("return GetTime()").unwrap();
+    s.set_action_state(
+        2,
+        Some(ActionState {
+            cooldown: Some(((now * 1000.0) as i64 - 10_000, 60_000, true)),
+            ..Default::default()
+        }),
+    );
+    let (full, answer) = hover(&mut s, 2);
+    assert_eq!(answer, Some(1));
+    assert!(
+        full[full.len() - 2].starts_with("Cooldown remaining: "),
+        "{full:?}"
+    );
+    assert!(full[full.len() - 1].starts_with("Hurls"), "{full:?}");
+    s.run("SetCVar('UberTooltips', '0')").unwrap();
+    let (brief, answer) = hover(&mut s, 2);
+    assert_eq!((brief.len(), answer), (2, Some(1)), "{brief:?}");
+    assert_eq!(brief[0], "Fireball");
+    assert!(brief[1].starts_with("Cooldown remaining: "), "{brief:?}");
     assert!(s.take_errors().is_empty(), "{:?}", s.take_errors());
 }
 
@@ -805,7 +928,7 @@ fn quest_reward_spell_getters_and_hovers() {
         "Fireball"
     );
 
-    s.set_quest_log(QuestLogState {
+    s.seed_quest_log(QuestLogState {
         entries: vec![QuestLogEntryView {
             quest_id: 7,
             detail: Some(QuestLogDetail {
@@ -865,6 +988,7 @@ fn enchant_book(recipes: &[(u32, &str)]) -> TradeSkillState {
                 min_made: 1,
                 max_made: 1,
                 cooldown_end: None,
+                cooldown_on_hold: false,
                 description: None,
                 search_text: Vec::new(),
                 reagents: vec![],
@@ -895,157 +1019,87 @@ fn firebolt() -> SpellTooltipView {
     }
 }
 
-/// Pet-bar tokens and recipes that hover their product name no spell, so they are left out.
-#[test]
-fn the_spell_subjects_are_what_the_setters_read_from_the_vm() {
-    let mut s = script();
-    s.set_pet_actions(
-        true,
-        true,
-        true,
-        vec![
-            PetActionView {
-                name: Some("PET_ACTION_ATTACK".into()),
-                is_token: true,
-                ..Default::default()
-            },
-            firebolt_slot(),
-        ],
-    );
-    s.set_pet_book(PetBookState {
-        token: Some("DEMON".into()),
-        slots: vec![SpellSlotView {
-            spell_id: 6307,
-            name: "Blood Pact".into(),
-            ..Default::default()
-        }],
-    });
-    let reward = |spell_id| {
-        Some(QuestRewardSpell {
-            spell_id,
-            ..Default::default()
-        })
-    };
-    s.set_quest(Some(QuestState {
-        panel: QuestPanel::Reward,
-        reward_spell: reward(133),
-        ..QuestState::default()
-    }));
-    s.set_quest_log(QuestLogState {
-        entries: vec![QuestLogEntryView {
-            quest_id: 7,
-            detail: Some(QuestLogDetail {
-                reward_spell: reward(116),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }],
-        ..Default::default()
-    });
-    let mut book = enchant_book(&[(17253, "Bite"), (7421, "Runed Copper Rod")]);
-    book.recipes[1].creates_item = true;
-    book.recipes[1].product_item = 6218;
-    s.set_trade_skill(Some(book));
-    let aura = |spell_id| AuraState {
-        spell_id,
-        ..Default::default()
-    };
-    s.set_player_auras(vec![aura(1459)]);
-    // The pet's, the target-of-target's and party1's lists, by guid.
-    s.set_unit_auras(0xF140_0000_0000_0077, Some(vec![aura(172)]));
-    s.set_unit_auras(0x21, Some(vec![aura(589)]));
-    s.set_unit_auras(0x22, Some(vec![aura(8921)]));
-    s.set_tracking_spells(vec![find_minerals()], 1);
-    s.set_tracking_spell(2580);
-
-    let mut subjects = s.spell_tooltip_subjects();
-    subjects.sort_unstable();
-    assert_eq!(subjects, vec![116, 133, 172, 589, 1459, 2580, 8921, 17253]);
-    // The pet's bar and book are read through the builder's unit selector: the pet's views.
-    let mut pet_subjects = s.pet_spell_tooltip_subjects();
-    pet_subjects.sort_unstable();
-    assert_eq!(pet_subjects, vec![3110, 6307]);
-}
-
 /// The builder's unit selector picks the view built against the pet: `SetPetAction` passes it,
 /// `SetAction` on a pet-action slot, `SetSpell` on the pet book and a pet-learn
 /// `SetTrainerService`; the player's book, a class service and a recipe pass 0.
 #[test]
 fn the_unit_selector_setters_read_the_pet_view() {
-    let mut s = script();
-    s.set_screen_size(800.0, 600.0);
-    let view = |description: &str| SpellTooltipView {
-        name: "Sacrifice".into(),
-        description: description.into(),
-        ..Default::default()
-    };
-    s.set_spell_tooltip(7812, view("absorb 305 damage"));
-    s.set_pet_spell_tooltip(7812, view("absorb 318 damage"));
-    s.set_pet_actions(
-        true,
-        true,
-        true,
-        vec![
-            PetActionView {
-                name: Some("Sacrifice".into()),
-                spell_id: Some(7812),
-                ..Default::default()
-            },
-            PetActionView {
-                name: Some("PET_MODE_PASSIVE".into()),
-                is_token: true,
-                ..Default::default()
-            },
-        ],
-    );
-    let slot = SpellSlotView {
-        spell_id: 7812,
-        name: "Sacrifice".into(),
-        ..Default::default()
-    };
-    s.set_pet_book(PetBookState {
-        token: Some("DEMON".into()),
-        slots: vec![slot.clone()],
-    });
-    s.set_spellbook(SpellBookState {
-        tabs: Vec::new(),
-        slots: vec![slot],
-        ..Default::default()
-    });
-    let service = |alt_caster| {
-        trainer_service(
-            100,
-            "Sacrifice",
-            TrainerTooltip::Spell {
+    crate::script::live::lending(&mut crate::script::live::TestView::default(), || {
+        let mut s = script();
+        s.set_screen_size(800.0, 600.0);
+        let view = |description: &str| SpellTooltipView {
+            name: "Sacrifice".into(),
+            description: description.into(),
+            ..Default::default()
+        };
+        s.set_spell_tooltip(7812, view("absorb 305 damage"));
+        s.set_pet_spell_tooltip(7812, view("absorb 318 damage"));
+        let mut pets_v = crate::script::live::lend_pets(
+            true,
+            true,
+            true,
+            vec![
+                PetActionView {
+                    name: Some("Sacrifice".into()),
+                    spell_id: Some(7812),
+                    ..Default::default()
+                },
+                PetActionView {
+                    name: Some("PET_MODE_PASSIVE".into()),
+                    is_token: true,
+                    ..Default::default()
+                },
+            ],
+        );
+        crate::script::live::lending(&mut pets_v, || {
+            let slot = SpellSlotView {
                 spell_id: 7812,
-                alt_caster,
-            },
-        )
-    };
-    s.set_trainer(Some(TrainerState {
-        services: vec![service(true), service(false)],
-        ..Default::default()
-    }));
-    s.set_trade_skill(Some(enchant_book(&[(7812, "Sacrifice")])));
-    // The pet bar paged onto the main bar: slot 121 holds the pet bar's first action.
-    s.set_action(
-        121,
-        Some(ActionSlot {
-            kind: 0x10,
-            action: 0,
-            pet_spell: Some(7812),
-            ..Default::default()
-        }),
-    );
-    s.set_action(
-        122,
-        Some(ActionSlot {
-            kind: 0x10,
-            action: 1,
-            ..Default::default()
-        }),
-    );
-    s.run(
+                name: "Sacrifice".into(),
+                ..Default::default()
+            };
+            let _book = s.set_pet_book(PetBookState {
+                token: Some("DEMON".into()),
+                slots: vec![slot.clone()],
+            });
+            s.set_spellbook(SpellBookState {
+                tabs: Vec::new(),
+                slots: vec![slot],
+                ..Default::default()
+            });
+            let service = |alt_caster| {
+                trainer_service(
+                    100,
+                    "Sacrifice",
+                    TrainerTooltip::Spell {
+                        spell_id: 7812,
+                        alt_caster,
+                    },
+                )
+            };
+            s.set_trainer(Some(TrainerState {
+                services: vec![service(true), service(false)],
+                ..Default::default()
+            }));
+            s.set_trade_skill(Some(enchant_book(&[(7812, "Sacrifice")])));
+            // The pet bar paged onto the main bar: slot 121 holds the pet bar's first action.
+            s.set_action(
+                121,
+                Some(ActionSlot {
+                    kind: 0x10,
+                    action: 0,
+                    pet_spell: Some(7812),
+                    ..Default::default()
+                }),
+            );
+            s.set_action(
+                122,
+                Some(ActionSlot {
+                    kind: 0x10,
+                    action: 1,
+                    ..Default::default()
+                }),
+            );
+            s.run(
         r#"
         local a = CreateFrame("Button", "PB1"); a:SetPoint("CENTER", 0, 0); a:SetWidth(10); a:SetHeight(10)
         CreateFrame("GameTooltip", "TT")
@@ -1066,118 +1120,75 @@ fn the_unit_selector_setters_read_the_pet_view() {
     "#,
     )
     .unwrap();
-    let got = |name: &str| s.eval::<String>(&format!("return {name}")).unwrap();
-    assert_eq!(got("PET_BAR"), "absorb 318 damage");
-    assert_eq!(got("PET_SLOT"), "absorb 318 damage");
-    assert_eq!(
-        got("MODE_SLOT"),
-        "Passive/1",
-        "a mode slot shows its text alone"
-    );
-    assert_eq!(got("PET_BOOK"), "absorb 318 damage");
-    assert_eq!(got("PET_SERVICE"), "absorb 318 damage");
-    assert_eq!(got("BOOK"), "absorb 305 damage");
-    assert_eq!(got("SERVICE"), "absorb 305 damage");
-    assert_eq!(got("CRAFT"), "absorb 305 damage");
-    assert!(s.take_spell_tooltip_asks().is_empty());
-    assert!(s.take_pet_spell_tooltip_asks().is_empty());
-    assert!(s.take_errors().is_empty());
+            let got = |name: &str| s.eval::<String>(&format!("return {name}")).unwrap();
+            assert_eq!(got("PET_BAR"), "absorb 318 damage");
+            assert_eq!(got("PET_SLOT"), "absorb 318 damage");
+            assert_eq!(
+                got("MODE_SLOT"),
+                "Passive/1",
+                "a mode slot shows its text alone"
+            );
+            assert_eq!(got("PET_BOOK"), "absorb 318 damage");
+            assert_eq!(got("PET_SERVICE"), "absorb 318 damage");
+            assert_eq!(got("BOOK"), "absorb 305 damage");
+            assert_eq!(got("SERVICE"), "absorb 305 damage");
+            assert_eq!(got("CRAFT"), "absorb 305 damage");
+            assert!(s.take_errors().is_empty());
+        });
+    });
 }
 
-/// A pet view's miss asks the pet's store, and only the pet view's answer re-renders it.
+/// The unit selector reads the pet's view alone: with only the player's view of the id, the pet
+/// bar's hover is the slot's name.
 #[test]
-fn a_pet_view_miss_waits_on_the_pet_store() {
-    let mut s = script();
-    s.set_screen_size(800.0, 600.0);
-    s.set_pet_actions(true, true, true, vec![firebolt_slot()]);
-    s.run(
-        r#"
-        local a = CreateFrame("Button", "PB1"); a:SetPoint("CENTER", 0, 0); a:SetWidth(10); a:SetHeight(10)
-        CreateFrame("GameTooltip", "TT")
+fn the_pet_selector_never_reads_the_players_view() {
+    crate::script::live::lending(&mut crate::script::live::TestView::default(), || {
+        let mut s = script();
+        s.set_screen_size(800.0, 600.0);
+        let mut pets_v = crate::script::live::lend_pets(true, true, true, vec![firebolt_slot()]);
+        crate::script::live::lending(&mut pets_v, || {
+            s.set_spell_tooltip(3110, firebolt());
+            let hover = r#"
+        local a = PB1 or CreateFrame("Button", "PB1"); a:SetPoint("CENTER", 0, 0); a:SetWidth(10); a:SetHeight(10)
+        local tt = TT or CreateFrame("GameTooltip", "TT")
         TT:SetOwner(PB1, "ANCHOR_RIGHT")
         TT:SetPetAction(1)
-    "#,
-    )
-    .unwrap();
-    assert!(s.take_spell_tooltip_asks().is_empty());
-    assert_eq!(s.take_pet_spell_tooltip_asks(), vec![3110]);
-    // The player's view of the same id is not the one the selector renders.
-    s.set_spell_tooltip(3110, firebolt());
-    assert_eq!(left_lines(&mut s), vec!["Firebolt"]);
-    s.set_pet_spell_tooltip(3110, firebolt());
-    assert_eq!(
-        left_lines(&mut s),
-        vec![
-            "Firebolt",
-            "10 Mana",
-            "1 sec cast",
-            "Deals 7 to 10 Fire damage to a target."
-        ]
-    );
-    assert!(s.take_errors().is_empty());
+    "#;
+            s.run(hover).unwrap();
+            assert_eq!(left_lines(&mut s), vec!["Firebolt"]);
+            s.set_pet_spell_tooltip(3110, firebolt());
+            s.run(hover).unwrap();
+            assert_eq!(
+                left_lines(&mut s),
+                vec![
+                    "Firebolt",
+                    "10 Mana",
+                    "1 sec cast",
+                    "Deals 7 to 10 Fire damage to a target."
+                ]
+            );
+            assert!(s.take_errors().is_empty());
+        });
+    });
 }
 
-/// No second hover and no second `OnTooltipCleared`: the reference builds the tooltip at the call.
+/// A recipe's spell hover has no fallback name, so its miss is a hidden plate; with the views
+/// there, the same hovers show them.
 #[test]
-fn a_missed_view_re_renders_the_tooltip_when_the_app_answers() {
-    let mut s = script();
-    s.set_screen_size(800.0, 600.0);
-    s.set_pet_actions(true, true, true, vec![firebolt_slot()]);
-    s.run(
-        r#"
-        local a = CreateFrame("Button", "PB1"); a:SetPoint("CENTER", 0, 0); a:SetWidth(10); a:SetHeight(10)
-        CreateFrame("GameTooltip", "TT")
-        TT:SetOwner(PB1, "ANCHOR_RIGHT")
-        CLEARED = 0
-        TT:SetScript("OnTooltipCleared", function() CLEARED = CLEARED + 1 end)
-        TT:SetPetAction(1)
-    "#,
-    )
-    .unwrap();
-    assert_eq!(left_lines(&mut s), vec!["Firebolt"]);
-    assert_eq!(s.take_pet_spell_tooltip_asks(), vec![3110]);
-
-    s.set_pet_spell_tooltip(3110, firebolt());
-    assert_eq!(
-        left_lines(&mut s),
-        vec![
-            "Firebolt",
-            "10 Mana",
-            "1 sec cast",
-            "Deals 7 to 10 Fire damage to a target."
-        ]
-    );
-    assert!(s.eval::<bool>("return TT:IsShown() == 1").unwrap());
-    assert!(
-        s.take_pet_spell_tooltip_asks().is_empty(),
-        "the re-render found the view"
-    );
-    assert_eq!(
-        s.eval::<i64>("return CLEARED").unwrap(),
-        1,
-        "one setter call, one OnTooltipCleared"
-    );
-    assert!(s.take_errors().is_empty());
-}
-
-/// A recipe's spell hover has no fallback name, so its miss is a hidden plate.
-#[test]
-fn a_hidden_miss_shows_and_an_enchant_link_fills_when_answered() {
+fn a_hidden_miss_shows_nothing_and_a_view_fills_the_next_hover() {
     let mut s = script();
     s.set_screen_size(800.0, 600.0);
     s.set_trade_skill(Some(enchant_book(&[(17253, "Bite")])));
-    s.run(
-        r#"
-        local a = CreateFrame("Button", "CI"); a:SetPoint("CENTER", 0, 0); a:SetWidth(10); a:SetHeight(10)
-        CreateFrame("GameTooltip", "TT")
-        CreateFrame("GameTooltip", "REF")
+    let hover = r#"
+        local a = CI or CreateFrame("Button", "CI"); a:SetPoint("CENTER", 0, 0); a:SetWidth(10); a:SetHeight(10)
+        local _ = TT or CreateFrame("GameTooltip", "TT")
+        local _ = REF or CreateFrame("GameTooltip", "REF")
         TT:SetOwner(CI, "ANCHOR_RIGHT")
         TT:SetTradeSkillItem(2)
         REF:SetOwner(CI, "ANCHOR_PRESERVE")
         REF:SetHyperlink("|cffffd000|Henchant:20034|h[Enchant Weapon - Crusader]|h|r")
-    "#,
-    )
-    .unwrap();
+    "#;
+    s.run(hover).unwrap();
     assert_eq!(s.eval::<i64>("return TT:NumLines()").unwrap(), 0);
     assert!(!s.eval::<bool>("return TT:IsShown() == 1").unwrap());
     assert_eq!(
@@ -1203,6 +1214,7 @@ fn a_hidden_miss_shows_and_an_enchant_link_fills_when_answered() {
             ..Default::default()
         },
     );
+    s.run(hover).unwrap();
     assert!(s.eval::<bool>("return TT:IsShown() == 1").unwrap());
     assert_eq!(
         s.eval::<(String, String)>("return TTTextLeft1:GetText(), TTTextLeft2:GetText()")
@@ -1217,56 +1229,16 @@ fn a_hidden_miss_shows_and_an_enchant_link_fills_when_answered() {
     assert!(s.take_errors().is_empty());
 }
 
-/// A new hover, a hide, an added line or a running fade leaves the tooltip as it is.
-#[test]
-fn new_content_or_an_added_line_ends_the_wait() {
-    let mut s = script();
-    s.set_screen_size(800.0, 600.0);
-    s.set_pet_actions(true, true, true, vec![firebolt_slot()]);
-    s.run(
-        r#"
-        local a = CreateFrame("Button", "PB1"); a:SetPoint("CENTER", 0, 0); a:SetWidth(10); a:SetHeight(10)
-        CreateFrame("GameTooltip", "TT")
-        CreateFrame("GameTooltip", "HID")
-        CreateFrame("GameTooltip", "ADD")
-        TT:SetOwner(PB1, "ANCHOR_RIGHT")
-        TT:SetPetAction(1)
-        TT:SetOwner(PB1, "ANCHOR_RIGHT")
-        TT:SetText("Attack")
-        HID:SetOwner(PB1, "ANCHOR_RIGHT")
-        HID:SetPetAction(1)
-        HID:Hide()
-        ADD:SetOwner(PB1, "ANCHOR_RIGHT")
-        ADD:SetPetAction(1)
-        ADD:AddLine("an addon's line")
-        CreateFrame("GameTooltip", "FAD")
-        FAD:SetOwner(PB1, "ANCHOR_RIGHT")
-        FAD:SetPetAction(1)
-        FAD:FadeOut()
-    "#,
-    )
-    .unwrap();
-    s.set_pet_spell_tooltip(3110, firebolt());
-    assert_eq!(left_lines(&mut s), vec!["Attack"]);
-    assert_eq!(s.eval::<i64>("return HID:NumLines()").unwrap(), 0);
-    assert!(!s.eval::<bool>("return HID:IsShown() == 1").unwrap());
-    assert_eq!(
-        s.eval::<(i64, String)>("return ADD:NumLines(), ADDTextLeft2:GetText()")
-            .unwrap(),
-        (2, "an addon's line".to_string())
-    );
-    assert_eq!(s.eval::<i64>("return FAD:NumLines()").unwrap(), 1);
-    assert!(s.take_errors().is_empty());
-}
-
 /// What Lua wrote after the miss is kept: a line rewritten in place, by `AppendText` or a cell's
 /// `SetTextColor`, or new content that reads the same as the miss's line.
 #[test]
 fn a_line_rewritten_in_place_ends_the_wait() {
-    let mut s = script();
-    s.set_screen_size(800.0, 600.0);
-    s.set_pet_actions(true, true, true, vec![firebolt_slot()]);
-    s.run(
+    crate::script::live::lending(&mut crate::script::live::TestView::default(), || {
+        let mut s = script();
+        s.set_screen_size(800.0, 600.0);
+        let mut pets_v = crate::script::live::lend_pets(true, true, true, vec![firebolt_slot()]);
+        crate::script::live::lending(&mut pets_v, || {
+            s.run(
         r#"
         local a = CreateFrame("Button", "PB1"); a:SetPoint("CENTER", 0, 0); a:SetWidth(10); a:SetHeight(10)
         CreateFrame("GameTooltip", "APP")
@@ -1285,56 +1257,23 @@ fn a_line_rewritten_in_place_ends_the_wait() {
     "#,
     )
     .unwrap();
-    s.set_pet_spell_tooltip(3110, firebolt());
-    assert_eq!(
-        s.eval::<(i64, String)>("return APP:NumLines(), APPTextLeft1:GetText()")
-            .unwrap(),
-        (1, "Firebolt (Pet)".to_string())
-    );
-    assert_eq!(
-        s.eval::<(i64, f32, f32)>(
-            "local r, g = COLTextLeft1:GetTextColor(); return COL:NumLines(), r, g"
-        )
-        .unwrap(),
-        (1, 1.0, 0.0)
-    );
-    assert_eq!(s.eval::<i64>("return SAM:NumLines()").unwrap(), 1);
-    assert!(s.take_errors().is_empty());
-}
-
-/// A re-render's `OnShow` can move another waiting tooltip onto a new spell.
-#[test]
-fn a_wait_replaced_by_an_earlier_re_render_is_not_replayed() {
-    let mut s = script();
-    s.set_screen_size(800.0, 600.0);
-    s.set_trade_skill(Some(enchant_book(&[(3110, "Firebolt")])));
-    s.run(
-        r#"
-        local a = CreateFrame("Button", "PB1"); a:SetPoint("CENTER", 0, 0); a:SetWidth(10); a:SetHeight(10)
-        CreateFrame("GameTooltip", "A")
-        CreateFrame("GameTooltip", "B")
-        A:SetOwner(PB1, "ANCHOR_RIGHT")
-        A:SetTradeSkillItem(2)
-        B:SetOwner(PB1, "ANCHOR_RIGHT")
-        B:SetTradeSkillItem(2)
-        A:SetScript("OnShow", function()
-            B:SetOwner(PB1, "ANCHOR_RIGHT")
-            B:SetHyperlink("|cffffd000|Henchant:20034|h[Enchant Weapon - Crusader]|h|r")
-        end)
-    "#,
-    )
-    .unwrap();
-    s.set_spell_tooltip(3110, firebolt());
-    assert_eq!(
-        s.eval::<(i64, String)>("return B:NumLines(), BTextLeft1:GetText()")
-            .unwrap(),
-        (1, "Enchant Weapon - Crusader".to_string())
-    );
-    assert_eq!(
-        s.eval::<String>("return ATextLeft1:GetText()").unwrap(),
-        "Firebolt"
-    );
-    assert!(s.take_errors().is_empty());
+            s.set_pet_spell_tooltip(3110, firebolt());
+            assert_eq!(
+                s.eval::<(i64, String)>("return APP:NumLines(), APPTextLeft1:GetText()")
+                    .unwrap(),
+                (1, "Firebolt (Pet)".to_string())
+            );
+            assert_eq!(
+                s.eval::<(i64, f32, f32)>(
+                    "local r, g = COLTextLeft1:GetTextColor(); return COL:NumLines(), r, g"
+                )
+                .unwrap(),
+                (1, 1.0, 0.0)
+            );
+            assert_eq!(s.eval::<i64>("return SAM:NumLines()").unwrap(), 1);
+            assert!(s.take_errors().is_empty());
+        });
+    });
 }
 
 /// Find Minerals as the book feeds it.

@@ -4,6 +4,8 @@
 
 use bevy::prelude::*;
 
+use crate::ui_action::CastRefusals;
+
 use crate::net::SelfPlayer;
 
 use super::TargetingWants;
@@ -13,6 +15,14 @@ use super::TargetingWants;
 /// through [`SpellTargeting::pending_for`], so a stale guid is inert.
 #[derive(Resource, Default)]
 pub(crate) struct EnchantConfirmItem(Option<u64>);
+
+#[cfg(test)]
+impl EnchantConfirmItem {
+    /// A confirm popup standing over `guid`.
+    pub(crate) fn parked(guid: u64) -> Self {
+        Self(Some(guid))
+    }
+}
 
 /// The clicked item as the reference reads it: template type fields, the rest off the item object.
 #[derive(Clone, Copy, Debug, Default)]
@@ -124,219 +134,272 @@ pub(crate) fn item_bind_verdict(
     ItemBind::Bind
 }
 
-/// The bag and paper-doll click commit: resolve the clicked slot's item, run [`item_bind_verdict`]
-/// and on a pass bind it for the cast send (`CMSG_CAST_SPELL` for an enchant, `CMSG_USE_ITEM` for a
-/// poison bottle). It also takes both popups' answers: `BindEnchant` re-runs confirmed,
-/// `ReplaceEnchant` calls directly. An empty slot (the reference's null-item guard), a refusal or a
-/// confirm keeps the mode.
-pub(crate) fn commit_item_cast_on_pick(
-    script: Option<NonSendMut<benilla_ui::script::UiScript>>,
+/// The item seam's step inside the verb's call that made it, each its own press: the bag and
+/// paper-doll pick resolves the clicked slot's item, runs [`item_bind_verdict`] and on a pass binds
+/// it for the cast send (`CMSG_CAST_SPELL` for an enchant, `CMSG_USE_ITEM` for a poison bottle);
+/// `BindEnchant` re-runs the gate confirmed, `ReplaceEnchant` binds outright, and the trade
+/// window's not-traded slot (`0x5198a0`) raises the replace popup over an enchant, whose Accept
+/// casts (`0x80c5f0`). An empty slot (the reference's null-item guard), a refusal or a confirm keeps
+/// the mode.
+pub(crate) fn commit_item_pick(world: &mut World, pick: benilla_ui::script::ItemPick) {
+    use crate::script_calls::press_step;
+    use benilla_ui::script::{EnchantConfirm, ItemPick};
+    let leg = match pick {
+        ItemPick::TradeSlot { accepted } => PickLeg::TradeSlot(accepted),
+        ItemPick::Slot { bag, slot } => {
+            let Some(guid) = world
+                .run_system_cached_with(pick_guid, (bag, slot))
+                .ok()
+                .flatten()
+            else {
+                return;
+            };
+            PickLeg::Ask(guid, false)
+        }
+        // `0x52345b`: the parked imbue at the parked item.
+        ItemPick::Confirm(EnchantConfirm::SpellEnchant) => PickLeg::SpellEnchant,
+        ItemPick::Confirm(answer) => {
+            let Some(guid) = world.get_resource::<EnchantConfirmItem>().and_then(|p| p.0) else {
+                return;
+            };
+            match answer {
+                EnchantConfirm::Bind => PickLeg::Ask(guid, true),
+                _ => PickLeg::Outright(guid),
+            }
+        }
+    };
+    press_step(world, item_leg, leg);
+}
+
+/// One leg of [`commit_item_pick`], run as its own press.
+#[derive(Clone, Copy, Debug)]
+enum PickLeg {
+    TradeSlot(bool),
+    SpellEnchant,
+    Ask(u64, bool),
+    Outright(u64),
+}
+
+/// The picked slot's item guid; an empty slot keeps the mode.
+fn pick_guid(
+    In((bag, slot)): In<(i64, u32)>,
+    self_q: Query<&crate::net::ObjectStore, With<SelfPlayer>>,
+    objects: crate::net::Objects,
+) -> Option<u64> {
+    let slot0 = u8::try_from(slot.saturating_sub(1)).unwrap_or(0);
+    let guid = self_q
+        .iter()
+        .next()
+        .and_then(|store| crate::ui_items::slot_guid(&store.0, bag, slot0, &objects));
+    if guid.is_none() {
+        debug!("ui_action: item pick on an empty slot (bag {bag} slot {slot}) — mode kept");
+    }
+    guid
+}
+
+#[allow(clippy::too_many_arguments)]
+fn item_leg(
+    In(leg): In<PickLeg>,
+    mut ui: ResMut<crate::ui_script::live::UiEvents>,
+    refunds: Option<NonSend<crate::ui_socket::RefundRecords>>,
     self_q: Query<&crate::net::ObjectStore, With<SelfPlayer>>,
     enchants: Option<Res<crate::items::Enchants>>,
     mut parked: ResMut<EnchantConfirmItem>,
     windows: (
-        Res<crate::ui_socket::RefundRecords>,
         Res<crate::net::PlayedClock>,
         Option<Res<crate::ui_trade::TradeSession>>,
     ),
     mut ladder: crate::spell::CastLadder,
 ) {
-    let (refunds, played, trade) = windows;
+    let (played, trade) = windows;
     let played_now = played.now();
-    let Some(mut script) = script else {
-        return;
-    };
-    // The trade window's not-traded slot (`0x5198a0`): a click over an enchant raises the replace
-    // popup, whose Accept casts (`0x80c5f0`).
-    for accepted in script.take_trade_enchant_targets() {
-        let Some(current) = trade.as_deref().and_then(|t| t.their_enchant_slot()) else {
-            continue;
-        };
-        let Some((spell_id, commit)) = ladder.ground.pending_for(TargetingWants::Item) else {
-            continue;
-        };
-        let replaced = (!accepted && current != 0)
-            .then(|| {
-                let def = ladder.spells.as_deref()?.catalog.get(spell_id)?;
-                let catalog = &enchants.as_deref()?.0;
-                let existing = catalog.name(current)?;
-                (0..3)
-                    .filter(|&i| def.effects[i] == benilla_formats::SPELL_EFFECT_ENCHANT_ITEM)
-                    .find_map(|i| {
-                        let id = u32::try_from(def.effect_misc_value[i]).ok()?;
-                        Some((existing.to_string(), catalog.name(id)?.to_string()))
-                    })
-            })
-            .flatten();
-        match replaced {
-            Some((existing, new)) => script.fire_event(
-                "TRADE_REPLACE_ENCHANT",
-                vec![
-                    benilla_ui::script::ScriptValue::Str(existing),
-                    benilla_ui::script::ScriptValue::Str(new),
-                ],
-            ),
-            None => ladder.commit_targeted(
-                spell_id,
-                commit,
-                crate::spell::cast_send::TargetedBind::TradeItem,
-            ),
-        }
-    }
-    // Fresh clicks, then the bind popup's Yes, go through the gate; the replace popup's Yes does
-    // not.
-    let mut asks: Vec<(u64, bool)> = Vec::new();
-    let mut bind_outright: Vec<u64> = Vec::new();
-    for (bag, slot) in script.take_item_picks() {
-        let slot0 = u8::try_from(slot.saturating_sub(1)).unwrap_or(0);
-        match self_q
-            .iter()
-            .next()
-            .and_then(|store| crate::ui_items::slot_guid(&store.0, bag, slot0, &ladder.objects))
-        {
-            Some(guid) => asks.push((guid, false)),
-            None => {
-                debug!("ui_action: item pick on an empty slot (bag {bag} slot {slot}) — mode kept")
-            }
-        }
-    }
-    // A weapon imbue parked at its trade-window confirm raises it here, where the VM is.
-    if let Some(confirm) = ladder.spell_enchant.as_deref_mut() {
-        if std::mem::take(&mut confirm.raise) {
-            script.fire_event(
-                "END_BOUND_TRADEABLE",
-                vec![benilla_ui::script::ScriptValue::Str("spellenchant".into())],
-            );
-        }
-    }
-    for answer in script.take_enchant_confirms() {
-        if answer == benilla_ui::script::EnchantConfirm::SpellEnchant {
-            // `0x52345b`: the parked imbue cast at the parked item, confirmed; nothing parked,
-            // nothing cast.
-            let parked = ladder
-                .spell_enchant
-                .as_deref_mut()
-                .and_then(|c| c.parked.take());
-            if let Some((spell_id, item)) = parked {
-                debug!("ui_action: imbue {spell_id} confirmed onto {item:#x}");
-                ladder.commit_targeted(
-                    spell_id,
-                    crate::spell::CastCommit::Spell,
-                    crate::spell::cast_send::TargetedBind::Item(item),
-                );
-            }
-            continue;
-        }
-        let Some(guid) = parked.0 else { continue };
-        match answer {
-            benilla_ui::script::EnchantConfirm::Bind => asks.push((guid, true)),
-            benilla_ui::script::EnchantConfirm::Replace => bind_outright.push(guid),
-            benilla_ui::script::EnchantConfirm::SpellEnchant => {}
-        }
-    }
-
-    for (item_guid, confirmed) in asks {
-        let Some((spell_id, commit)) = ladder.ground.pending_for(TargetingWants::Item) else {
-            continue; // a click raced a cancel
-        };
-        // An unresolved template binds ungated and the server judges.
-        let entry = ladder
-            .objects
-            .object(item_guid)
-            .and_then(|o| o.object_entry());
-        let clicked = match entry {
-            Some(entry) => ladder
-                .items
-                .template(entry, item_guid, &ladder.commands)
-                .map(|t| (t.class, t.subclass, t.inventory_type)),
-            None => None,
-        };
-        let def = ladder
-            .spells
-            .as_deref()
-            .and_then(|s| s.catalog.get(spell_id));
-        let (Some(def), Some((class, subclass, inventory_type))) = (def, clicked) else {
-            debug!("ui_action: item pick — cast {spell_id} at item {item_guid:#x} (ungated)");
-            ladder.commit_targeted(
-                spell_id,
-                commit,
-                crate::spell::cast_send::TargetedBind::Item(item_guid),
-            );
-            continue;
-        };
-        let cat = enchants.as_deref();
-        let fields = ladder.objects.object(item_guid);
-        let item = ClickedItem {
-            class,
-            subclass,
-            inventory_type,
-            // The same predicate as the tooltip's Soulbound line.
-            already_bound: fields.is_some_and(|f| crate::items::already_bound(f, cat)),
-            existing_enchant: [0u8, 1]
-                .map(|slot| fields.and_then(|f| crate::items::live_enchant(f, slot, cat))),
-            refund_open: refunds.open(item_guid, played_now),
-            bound_tradeable: fields.is_some_and(|f| {
-                crate::ui_socket::bound_tradeable(
-                    f,
-                    self_q.iter().next().and_then(|s| s.0.object_guid()),
-                    cat,
-                    played_now,
-                )
-            }),
-        };
-        // `EffectMiscValue` is signed; the reference rejects a negative one before the row lookup.
-        let new = u32::try_from(def.effect_misc_value[0])
-            .ok()
-            .filter(|&id| cat.is_some_and(|c| c.0.has_row(id)))
-            .map(|id| NewEnchant {
-                id,
-                binds: crate::items::binds(id, cat),
-            });
-        match item_bind_verdict(def, &item, new, confirmed) {
-            ItemBind::Refuse(reason) => {
-                debug!(
-                    "ui_action: cast {spell_id} refused at the item bind ({reason:#x}) — \
-                     the cursor stays up"
-                );
-                ladder.cast_errors.push_local(spell_id, reason);
-            }
-            ItemBind::ConfirmBind => {
-                debug!("ui_action: item bind confirm for {spell_id} on item {item_guid:#x}");
-                parked.0 = Some(item_guid);
-                script.fire_event("BIND_ENCHANT", vec![]);
-            }
-            ItemBind::ConfirmEndRefund => {
-                debug!("ui_action: end-refund confirm for {spell_id} on item {item_guid:#x}");
-                parked.0 = Some(item_guid);
-                script.fire_event("END_REFUND", vec![benilla_ui::script::ScriptValue::Int(1)]);
-            }
-            ItemBind::ConfirmEndBoundTradeable => {
-                debug!("ui_action: end-bound-tradeable confirm for {spell_id} on {item_guid:#x}");
-                parked.0 = Some(item_guid);
-                script.fire_event(
-                    "END_BOUND_TRADEABLE",
-                    vec![benilla_ui::script::ScriptValue::Str("itemenchant".into())],
-                );
-            }
-            ItemBind::ConfirmReplace { existing, new } => {
-                // Old name first, then new: "Do you want to replace %s with %s?".
-                let name = |id: u32| {
-                    cat.and_then(|c| c.0.name(id))
-                        .unwrap_or_default()
-                        .to_string()
+    'leg: {
+        match leg {
+            PickLeg::TradeSlot(accepted) => {
+                let Some(current) = trade.as_deref().and_then(|t| t.their_enchant_slot()) else {
+                    break 'leg;
                 };
-                debug!("ui_action: replace-enchant confirm {existing} -> {new} on {item_guid:#x}");
-                parked.0 = Some(item_guid);
-                script.fire_event(
-                    "REPLACE_ENCHANT",
-                    vec![
-                        benilla_ui::script::ScriptValue::Str(name(existing)),
-                        benilla_ui::script::ScriptValue::Str(name(new)),
-                    ],
-                );
+                let held = ladder.ground.pending_for(TargetingWants::Item);
+                let Some((spell_id, commit)) = held else {
+                    break 'leg;
+                };
+                let replaced = (!accepted && current != 0)
+                    .then(|| {
+                        let def = ladder.spells.as_deref()?.catalog.get(spell_id)?;
+                        let catalog = &enchants.as_deref()?.0;
+                        let existing = catalog.name(current)?;
+                        (0..3)
+                            .filter(|&i| {
+                                def.effects[i] == benilla_formats::SPELL_EFFECT_ENCHANT_ITEM
+                            })
+                            .find_map(|i| {
+                                let id = u32::try_from(def.effect_misc_value[i]).ok()?;
+                                Some((existing.to_string(), catalog.name(id)?.to_string()))
+                            })
+                    })
+                    .flatten();
+                match replaced {
+                    Some((existing, new)) => ui.fire(
+                        "TRADE_REPLACE_ENCHANT",
+                        vec![
+                            benilla_ui::script::ScriptValue::Str(existing),
+                            benilla_ui::script::ScriptValue::Str(new),
+                        ],
+                    ),
+                    None => ladder.commit_targeted(
+                        spell_id,
+                        commit,
+                        crate::spell::cast_send::TargetedBind::TradeItem,
+                    ),
+                }
             }
-            ItemBind::Bind => {
-                debug!("ui_action: item pick — cast {spell_id} at item {item_guid:#x}");
+            PickLeg::SpellEnchant => {
+                // `0x52345b`: the parked imbue cast at the parked item, confirmed; nothing parked, nothing cast.
+                let parked = ladder
+                    .spell_enchant
+                    .as_deref_mut()
+                    .and_then(|c| c.parked.take());
+                if let Some((spell_id, item)) = parked {
+                    debug!("ui_action: imbue {spell_id} confirmed onto {item:#x}");
+                    ladder.commit_targeted(
+                        spell_id,
+                        crate::spell::CastCommit::Spell,
+                        crate::spell::cast_send::TargetedBind::Item(item),
+                    );
+                }
+            }
+            PickLeg::Ask(item_guid, confirmed) => {
+                let held = ladder.ground.pending_for(TargetingWants::Item);
+                let Some((spell_id, commit)) = held else {
+                    break 'leg; // a click raced a cancel
+                };
+                // An unresolved template binds ungated and the server judges.
+                let entry = ladder
+                    .objects
+                    .object(item_guid)
+                    .and_then(|o| o.object_entry());
+                let clicked = match entry {
+                    Some(entry) => ladder
+                        .items
+                        .template(entry, item_guid, &ladder.commands)
+                        .map(|t| (t.class, t.subclass, t.inventory_type)),
+                    None => None,
+                };
+                let def = ladder
+                    .spells
+                    .as_deref()
+                    .and_then(|s| s.catalog.get(spell_id));
+                let (Some(def), Some((class, subclass, inventory_type))) = (def, clicked) else {
+                    debug!(
+                        "ui_action: item pick — cast {spell_id} at item {item_guid:#x} (ungated)"
+                    );
+                    ladder.commit_targeted(
+                        spell_id,
+                        commit,
+                        crate::spell::cast_send::TargetedBind::Item(item_guid),
+                    );
+                    break 'leg;
+                };
+                let cat = enchants.as_deref();
+                let fields = ladder.objects.object(item_guid);
+                let item = ClickedItem {
+                    class,
+                    subclass,
+                    inventory_type,
+                    // The same predicate as the tooltip's Soulbound line.
+                    already_bound: fields.is_some_and(|f| crate::items::already_bound(f, cat)),
+                    existing_enchant: [0u8, 1]
+                        .map(|slot| fields.and_then(|f| crate::items::live_enchant(f, slot, cat))),
+                    // The record on the item (`item+0x3d4`).
+                    refund_open: refunds
+                        .as_deref()
+                        .is_some_and(|r| r.open(item_guid, played_now)),
+                    bound_tradeable: fields.is_some_and(|f| {
+                        crate::ui_socket::bound_tradeable(
+                            f,
+                            self_q.iter().next().and_then(|s| s.0.object_guid()),
+                            cat,
+                            played_now,
+                        )
+                    }),
+                };
+                // `EffectMiscValue` is signed; the reference rejects a negative one before the row lookup.
+                let new = u32::try_from(def.effect_misc_value[0])
+                    .ok()
+                    .filter(|&id| cat.is_some_and(|c| c.0.has_row(id)))
+                    .map(|id| NewEnchant {
+                        id,
+                        binds: crate::items::binds(id, cat),
+                    });
+                match item_bind_verdict(def, &item, new, confirmed) {
+                    ItemBind::Refuse(reason) => {
+                        debug!(
+                            "ui_action: cast {spell_id} refused at the item bind ({reason:#x}) — \
+                             the cursor stays up"
+                        );
+                        ladder.press.push_local(spell_id, reason);
+                    }
+                    ItemBind::ConfirmBind => {
+                        debug!(
+                            "ui_action: item bind confirm for {spell_id} on item {item_guid:#x}"
+                        );
+                        parked.0 = Some(item_guid);
+                        ui.fire("BIND_ENCHANT", vec![]);
+                    }
+                    ItemBind::ConfirmEndRefund => {
+                        debug!(
+                            "ui_action: end-refund confirm for {spell_id} on item {item_guid:#x}"
+                        );
+                        parked.0 = Some(item_guid);
+                        ui.fire("END_REFUND", vec![benilla_ui::script::ScriptValue::Int(1)]);
+                    }
+                    ItemBind::ConfirmEndBoundTradeable => {
+                        debug!(
+                            "ui_action: end-bound-tradeable confirm for {spell_id} on {item_guid:#x}"
+                        );
+                        parked.0 = Some(item_guid);
+                        ui.fire(
+                            "END_BOUND_TRADEABLE",
+                            vec![benilla_ui::script::ScriptValue::Str("itemenchant".into())],
+                        );
+                    }
+                    ItemBind::ConfirmReplace { existing, new } => {
+                        // Old name first, then new: "Do you want to replace %s with %s?".
+                        let name = |id: u32| {
+                            cat.and_then(|c| c.0.name(id))
+                                .unwrap_or_default()
+                                .to_string()
+                        };
+                        debug!(
+                            "ui_action: replace-enchant confirm {existing} -> {new} on {item_guid:#x}"
+                        );
+                        parked.0 = Some(item_guid);
+                        ui.fire(
+                            "REPLACE_ENCHANT",
+                            vec![
+                                benilla_ui::script::ScriptValue::Str(name(existing)),
+                                benilla_ui::script::ScriptValue::Str(name(new)),
+                            ],
+                        );
+                    }
+                    ItemBind::Bind => {
+                        debug!("ui_action: item pick — cast {spell_id} at item {item_guid:#x}");
+                        ladder.commit_targeted(
+                            spell_id,
+                            commit,
+                            crate::spell::cast_send::TargetedBind::Item(item_guid),
+                        );
+                    }
+                }
+            }
+            PickLeg::Outright(item_guid) => {
+                let held = ladder.ground.pending_for(TargetingWants::Item);
+                let Some((spell_id, commit)) = held else {
+                    break 'leg;
+                };
+                debug!(
+                    "ui_action: replace-enchant accepted — cast {spell_id} at item {item_guid:#x}"
+                );
                 ladder.commit_targeted(
                     spell_id,
                     commit,
@@ -345,19 +408,8 @@ pub(crate) fn commit_item_cast_on_pick(
             }
         }
     }
-
-    // `ReplaceEnchant`: bind the parked guid with no gate re-run.
-    for item_guid in bind_outright {
-        let Some((spell_id, commit)) = ladder.ground.pending_for(TargetingWants::Item) else {
-            continue;
-        };
-        debug!("ui_action: replace-enchant accepted — cast {spell_id} at item {item_guid:#x}");
-        ladder.commit_targeted(
-            spell_id,
-            commit,
-            crate::spell::cast_send::TargetedBind::Item(item_guid),
-        );
-    }
+    // The leg's cast-bar edges, fired at its step (`0x80b556`).
+    ladder.press.defer(&mut ui);
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! `benilla-assets`: the WoW 1.12.1 MPQ patch chain as an `mpq://` Bevy asset source backed by
+//! `benilla-assets`: the WoW 3.3.5a (build 12340) MPQ patch chain as an `mpq://` Bevy asset source backed by
 //! [`benilla_formats::Chain`], and the per-format loaders (BLP, M2, WMO, ADT, WDT) on top of it.
 
 use std::path::Path;
@@ -17,6 +17,7 @@ pub mod column_grid;
 pub mod coords;
 pub mod materials;
 pub mod minimap_grid;
+pub mod movement;
 mod spatial_cache;
 pub mod trace;
 
@@ -33,24 +34,28 @@ pub use model::{
     GlobalBone, GlobalSeqChannel, ModelAnimations, ModelAttachment, ModelJoint, ModelMarker,
     ModelSkeleton, ModelSubmesh, PoseBone, PoseClip, PoseNode, PoseSource, PoseTrack, ResolvedAnim,
     ATTRIBUTE_WOW_FADE_SPHERE, ATTRIBUTE_WOW_JOINT_INDEX, ATTRIBUTE_WOW_JOINT_WEIGHT,
-    ATTRIBUTE_WOW_MERGED_SLOT, RIDER_JOINT_BIT,
+    ATTRIBUTE_WOW_LAYER_BLEND, ATTRIBUTE_WOW_MERGED_SLOT, RIDER_JOINT_BIT,
 };
 mod adt;
 mod terrain;
 mod wdt;
 pub use adt::{
-    chunk_to_mesh, chunks_to_mesh, AdtLoader, AdtTile, ChunkShading, ATTRIBUTE_TERRAIN_MCCV,
+    chunk_to_mesh, chunks_to_mesh, AdtLoader, AdtTile, ChunkShading, PrebuiltCell,
+    ADT_CELLS_PER_TILE, ADT_CELL_SPAN, ATTRIBUTE_TERRAIN_MCCV,
 };
 pub use wdt::{WdtIndex, WdtIndexLoader};
 mod blp;
 pub use blp::{BlpImageLoader, BlpLoaderSettings, BlpVariant};
+mod failed_texture;
+pub use failed_texture::{failed_texture_image, FAILED_TEXTURE_RGBA};
 /// Whether this GPU takes WoW's stored DXT blocks, and the chain form that follows.
 mod gpu_blp;
 pub use gpu_blp::{bc_supported, for_upload, publish_bc_support, BlpGpuSupportPlugin, UploadChain};
 mod tex_filter;
 pub use tex_filter::{
     policy_sampler, publish_tex_filter, tex_filter, tex_filter_generation, TexFilterSetting,
-    TexPolicyPlugin, MAX_ANISOTROPY_CAP, POLICY_SAMPLER_LABEL, TEXTURE_FILTERING_RANGE,
+    TexPolicyPlugin, TexPolicySet, MAX_ANISOTROPY_CAP, POLICY_SAMPLER_LABEL,
+    TEXTURE_FILTERING_RANGE,
 };
 mod m2;
 pub use m2::{
@@ -61,7 +66,8 @@ mod wmo;
 pub use benilla_formats::{WmoPortalInfo, WmoPortalRef};
 pub use wmo::{
     cap96, collision_tri_bounds, collision_tri_grids, floor168, footprint_tri_bounds,
-    footprint_tri_grids, DoodadBase, WmoGroupNav, WmoModel, WmoModelLoader,
+    footprint_tri_grids, union_bounds, DoodadBase, WmoGroupNav, WmoLinkFaces, WmoModel,
+    WmoModelLoader,
 };
 
 /// The asset-source id for MPQ-backed assets: load paths look like `mpq://World/Azeroth/foo.adt`.
@@ -260,16 +266,15 @@ pub fn wmo_url(raw: &str) -> String {
     format!("mpq://{}", raw.to_ascii_lowercase().replace('\\', "/"))
 }
 
-/// A creature skin variation's `mpq://` URL, `<model-dir>/<name>.blp`: the `Monster1/2/3` skins
-/// live beside the model.
-pub fn skin_url(model_dir: &str, name: &str) -> String {
-    let dir = model_dir.replace('\\', "/").to_ascii_lowercase();
-    let name = name.to_ascii_lowercase();
-    if dir.is_empty() {
-        format!("mpq://{name}.blp")
+/// A creature skin variation's `mpq://` URL, `<model-dir>/<name>.blp`, with its texture record's
+/// wrap mode keyed into the path (`0x81f538`–`0x81f549`) as [`texture_url`] does.
+pub fn skin_url(model_dir: &str, name: &str, wrap: (bool, bool)) -> String {
+    let internal = if model_dir.is_empty() {
+        format!("{name}.blp")
     } else {
-        format!("mpq://{dir}/{name}.blp")
-    }
+        format!("{model_dir}/{name}.blp")
+    };
+    texture_url(&internal, wrap)
 }
 
 /// The address mode encoded in an asset path by [`texture_url`]; repeat/repeat when unmarked.
@@ -296,6 +301,7 @@ fn strip_sampler_marker(path: &str) -> Option<String> {
 /// `AssetPlugin` builds (before `DefaultPlugins`), which reads the sources.
 pub fn register_mpq_source(app: &mut App, data_dir: &Path) -> Result<()> {
     let reader = MpqAssetReader::open(data_dir)?;
+    app.insert_resource(SharedChain(reader.chain.clone()));
     match benilla_formats::TerrainLiquid::load(&reader.chain) {
         Ok(liquid) => {
             app.insert_resource(LiquidTables(Arc::new(liquid)));
@@ -309,6 +315,11 @@ pub fn register_mpq_source(app: &mut App, data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The opened MPQ patch chain shared between `mpq://` async loaders and [`WorldAssets`], so
+/// startup parses the archives' hash and block tables once.
+#[derive(Resource, Clone)]
+pub struct SharedChain(pub Arc<benilla_formats::Chain>);
+
 /// The install's `LiquidType`, `LiquidMaterial` and map ids, read with the `mpq://` source: ADT
 /// liquid is meshed with them, and the liquid loops key their sounds off the same rows.
 #[derive(Resource, Clone, Default)]
@@ -321,6 +332,10 @@ pub fn register_asset_loaders(app: &mut App) {
         .get_resource_or_init::<LiquidTables>()
         .0
         .clone();
+    let chain = app
+        .world()
+        .get_resource::<SharedChain>()
+        .map(|c| c.0.clone());
     app.init_asset::<M2Model>();
     app.init_asset::<WmoModel>();
     app.init_asset::<AdtTile>();
@@ -329,9 +344,10 @@ pub fn register_asset_loaders(app: &mut App) {
     app.add_plugins(BlpGpuSupportPlugin);
     app.register_asset_loader(BlpImageLoader);
     app.register_asset_loader(M2ModelLoader);
-    app.register_asset_loader(WmoModelLoader);
-    app.register_asset_loader(AdtLoader::new(liquid));
+    app.register_asset_loader(WmoModelLoader::with_chain(chain.clone()));
+    app.register_asset_loader(AdtLoader::with_chain(liquid, chain));
     app.register_asset_loader(WdtIndexLoader);
+    app.add_systems(Update, failed_texture::failed_textures_draw_green);
     // The materials' WGSL, compiled in; it too needs `AssetPlugin` first.
     materials::register_shaders(app);
 }
@@ -371,6 +387,19 @@ mod tests {
         assert_eq!(strip_sampler_marker("world/foo.blp"), None);
         assert_eq!(strip_sampler_marker("world/foo@bar.blp"), None);
         assert_eq!(sampler_mode_of("world/foo@bar.blp"), (true, true));
+        // Creature skin URLs carry the same sampler-mode markers (`0x81f538`–`0x81f549`).
+        assert_eq!(
+            skin_url("Creature\\Kobold", "KoboldSkin", (true, true)),
+            "mpq://creature/kobold/koboldskin.blp"
+        );
+        assert_eq!(
+            skin_url("Creature\\Kobold", "KoboldSkin", (false, false)),
+            "mpq://creature/kobold/koboldskin@cc.blp"
+        );
+        assert_eq!(
+            skin_url("", "KoboldSkin", (true, false)),
+            "mpq://koboldskin@rc.blp"
+        );
     }
 
     #[test]

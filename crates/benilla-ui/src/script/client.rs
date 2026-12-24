@@ -1,6 +1,6 @@
 //! The client-identity and script verbs: build, locale, realm, bind location and framerate, with
-//! `RunScript` and `FrameXML_Debug`. The realm, bind location and framerate read slots the app
-//! pushes.
+//! `RunScript` and `FrameXML_Debug`. The realm and bind location read slots the app pushes; the
+//! framerate reads the world update's frame-time ring through the live view.
 
 use mlua::{Lua, MultiValue, Value};
 
@@ -10,6 +10,37 @@ pub(super) const BUILD: &str = "12340";
 pub(super) const BUILD_DATE: &str = "Jun 24 2010";
 /// `GetCodeInterfaceVersion()` (`0x5f4c10`), the TOC number the addon gate compares with.
 pub(super) const INTERFACE_VERSION: f64 = 30300.0;
+
+/// The world update's frame-time ring (`0x7831a0`): each frame's tick time in seconds, 30 slots,
+/// `next` the slot the next frame writes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FrameTimes {
+    pub times: [f32; 30],
+    pub next: usize,
+}
+
+impl FrameTimes {
+    /// Store one frame's tick time and step the index, wrapping at 30 (`0x7831bc`-`0x7831cf`).
+    pub fn push(&mut self, seconds: f32) {
+        self.times[self.next % 30] = seconds;
+        self.next = (self.next + 1) % 30;
+    }
+
+    /// `0x77f440`: the 30 slots summed from `next`, times `0.033333335`; at least a millisecond
+    /// gives its reciprocal, anything less 1000.
+    pub fn framerate(&self) -> f64 {
+        let mut total = 0.0_f64;
+        for i in 0..30 {
+            total += f64::from(self.times[(self.next + i) % 30]);
+        }
+        let average = total * f64::from(0.033_333_335_f32);
+        if average >= f64::from(0.001_f32) {
+            1.0 / average
+        } else {
+            1000.0
+        }
+    }
+}
 
 /// Which build of the 12340 client a VM answers as. The two differ in script: `IsMacClient`, the
 /// `platform` a binding file's rows are kept for, and the Mac build's own verbs
@@ -104,23 +135,113 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|_, _: MultiValue| Ok(MultiValue::new()))?,
     )?;
 
-    // `OpeningCinematic()`: sends an empty `CMSG_OPENING_CINEMATIC` (`0xf9`) and returns nothing;
-    // the server may answer with `SMSG_TRIGGER_CINEMATIC`. Arguments are ignored.
+    // `OpeningCinematic()` (`0x5166f0`): sends an empty `CMSG_OPENING_CINEMATIC` (`0xf9`) inside
+    // the call (`0x516727`) and returns nothing; the server may answer with
+    // `SMSG_TRIGGER_CINEMATIC`. Arguments are ignored.
     g.set(
         "OpeningCinematic",
         lua.create_function(|lua, _: MultiValue| {
-            crate::script::model_mut_of(lua).opening_cinematic_asks += 1;
+            super::live::send_in_call(lua, super::VerbSend::OpeningCinematic);
             Ok(())
         })?,
     )?;
 
-    // `GameMovieFinished()` (`0x51d590`): the movie's stop, which sends `CMSG_COMPLETE_MOVIE` while
-    // one is playing (`0x518870`); returns nothing. Arguments are ignored.
+    // `GameMovieFinished()` (`0x51d590`): the movie's stop inside the call, which sends
+    // `CMSG_COMPLETE_MOVIE` while one is playing (`0x518870`); returns nothing. Arguments are
+    // ignored.
     g.set(
         "GameMovieFinished",
         lua.create_function(|lua, _: MultiValue| {
-            crate::script::model_mut_of(lua).game_movie_finished_calls += 1;
+            super::calls::make(lua, super::ScriptCall::GameMovieFinished);
             Ok(())
+        })?,
+    )?;
+
+    // `UploadSettings()` (`0x511f90` -> `0x6b9c60`) and `DownloadSettings()` (`0x511fa0` ->
+    // `0x6b9ca0`): flush pending account-data saves and upload or download every changed or
+    // mismatched slot; zero results.
+    g.set(
+        "UploadSettings",
+        lua.create_function(|lua, _: MultiValue| {
+            super::calls::make(lua, super::ScriptCall::UploadSettings);
+            Ok(())
+        })?,
+    )?;
+    g.set(
+        "DownloadSettings",
+        lua.create_function(|lua, _: MultiValue| {
+            super::calls::make(lua, super::ScriptCall::DownloadSettings);
+            Ok(())
+        })?,
+    )?;
+
+    // `ReportBug("description")` (`0x510930`, suggestion 0) and `ReportSuggestion("description")`
+    // (`0x510980`, suggestion 1): `CMSG_BUG` (`0x6b22a0`), skipped on an empty description, sent
+    // inside the call with the environment text built there.
+    for (name, usage, suggestion) in [
+        ("ReportBug", r#"Usage: ReportBug("description")"#, 0u32),
+        (
+            "ReportSuggestion",
+            r#"Usage: ReportSuggestion("description")"#,
+            1u32,
+        ),
+    ] {
+        g.set(
+            name,
+            lua.create_function(move |lua, desc: Value| {
+                let description = super::binding_abi::string_arg(lua, desc, usage)?;
+                if !description.is_empty() {
+                    let report = bug_report_ui(lua);
+                    super::calls::make(
+                        lua,
+                        super::ScriptCall::ReportBug {
+                            suggestion,
+                            description,
+                            report,
+                        },
+                    );
+                }
+                Ok(())
+            })?,
+        )?;
+    }
+
+    // Name declension (`0x511dd0`, `0x511e80`): outside ruRU the client has no declension sets
+    // (`0x76dd40`, `0x76dd60`), so the count is 0 and `DeclineName` answers five nils. A ruRU
+    // client declines by the Russian rule set behind them, which is unbuilt: it answers the same.
+    g.set(
+        "GetNumDeclensionSets",
+        lua.create_function(|lua, args: MultiValue| {
+            let name = args.front().cloned().unwrap_or(Value::Nil);
+            super::binding_abi::string_arg(
+                lua,
+                name,
+                r#"Usage: GetNumDeclensionSets("name", gender)"#,
+            )?;
+            Ok(0.0_f64)
+        })?,
+    )?;
+    g.set(
+        "DeclineName",
+        lua.create_function(|lua, args: MultiValue| {
+            let name = args.front().cloned().unwrap_or(Value::Nil);
+            let set = args
+                .get(2)
+                .cloned()
+                .and_then(|v| lua.coerce_number(v).ok().flatten());
+            if super::binding_abi::string_arg(
+                lua,
+                name,
+                r#"Usage: DeclineName("name", gender, declensionSet)"#,
+            )
+            .is_err()
+                || set.is_none()
+            {
+                return Err(mlua::Error::runtime(
+                    r#"Usage: DeclineName("name", gender, declensionSet)"#,
+                ));
+            }
+            Ok(MultiValue::from_vec(vec![Value::Nil; 5]))
         })?,
     )?;
 
@@ -196,15 +317,30 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             }
             // The chunk name is the source bytes as given (1).
             let name = String::from_utf8_lossy(&raw).into_owned();
-            if let Err(e) = lua
-                .load(&*raw)
-                .set_name(name)
-                .set_mode(mlua::ChunkMode::Text)
-                .exec()
-            {
-                // Both channels bare: this message names its chunk by its own source.
-                let bare = super::stdlib::lua_message(&e);
-                crate::script::model_mut_of(lua).record_script_error(bare.clone(), bare);
+            // The chunk runs under the macro taint (`[0xac804c]`), the caller's put back after.
+            let compiled = super::taint::as_macro(lua, || {
+                lua.load(&*raw)
+                    .set_name(name)
+                    .set_mode(mlua::ChunkMode::Text)
+                    .into_function()
+            });
+            match compiled {
+                Ok(f) => {
+                    let run = super::taint::as_macro(lua, || {
+                        super::stdlib::protected_call(lua, &f, mlua::MultiValue::new())
+                    });
+                    if let Err(e) = run {
+                        // `protected_call` already dispatched the error handler synchronously; keep
+                        // the bare message on the host channel (this chunk is named by its source).
+                        let bare = super::stdlib::lua_message(&e);
+                        crate::script::model_mut_of(lua).record_host_error(bare);
+                    }
+                }
+                Err(e) => {
+                    // Both channels bare: this message names its chunk by its own source.
+                    let bare = super::stdlib::lua_message(&e);
+                    crate::script::model_mut_of(lua).record_script_error(bare.clone(), bare);
+                }
             }
             Ok(())
         })?,
@@ -248,38 +384,44 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         )?;
     }
 
-    // `RequestTimePlayed()` queues a `CMSG_PLAYED_TIME` and returns nothing; the answer is the
-    // `TIME_PLAYED_MSG(total, level)` the app fires when `SMSG_PLAYED_TIME` lands.
+    // `RequestTimePlayed()` (`0x515880`) sends `CMSG_PLAYED_TIME` in the call (`0x5158c1`) and
+    // returns nothing; the answer's handler signals `TIME_PLAYED_MSG(total, level)`.
     g.set(
         "RequestTimePlayed",
-        lua.create_function(|lua, ()| {
-            crate::script::model_mut_of(lua).played_time_asks += 1;
+        lua.create_function(|_, ()| {
+            let _ = crate::script::write_live(|l| l.send_played_time());
             Ok(())
         })?,
     )?;
 
-    // `GetBindLocation()`: the hearthstone's bind location name, which the instance-boot dialog
-    // formats into its text (`StaticPopup.lua:1742`). `""` until `SMSG_BINDPOINTUPDATE` lands, as
-    // the reference's empty buffer, never nil, since addons concatenate it.
+    // `GetBindLocation()` (`0x516b20`): the bind point's `AreaTable.dbc` name read at the call (`0x516b23`, `0x516b49`), else the `HOME_INN` text (`0x516b64`); the instance-boot dialog formats it (`StaticPopup.lua:1742`).
     g.set(
         "GetBindLocation",
         lua.create_function(|lua, ()| {
-            let model = lua
-                .app_data_ref::<crate::script::ModelCell>()
-                .expect("model app_data");
-            lua.create_string(&model.bind_location)
+            let live = super::read_live(|l| l.bind_location()).flatten();
+            #[cfg(any(test, feature = "fixtures"))]
+            let live = live.or_else(|| {
+                let model = lua
+                    .app_data_ref::<crate::script::ModelCell>()
+                    .expect("model app_data");
+                Some(model.bind_location.clone()).filter(|n| !n.is_empty())
+            });
+            let name = live
+                .or_else(|| crate::strings::global(lua, "HOME_INN"))
+                .unwrap_or_default();
+            lua.create_string(&name)
         })?,
     )?;
 
-    // `GetFramerate()`: frames per second, a smoothed value the app pushes each tick; 0, a number,
-    // before the first push.
+    // `GetFramerate()` (`0x510470`): the frame-time ring's rate at the call (`0x77f440`); with no
+    // view, an empty ring's.
     g.set(
         "GetFramerate",
-        lua.create_function(|lua, ()| {
-            let model = lua
-                .app_data_ref::<crate::script::ModelCell>()
-                .expect("model app_data");
-            Ok(model.framerate.get())
+        lua.create_function(|_, _: MultiValue| {
+            Ok(super::read_live(|l| l.frame_times())
+                .flatten()
+                .unwrap_or_default()
+                .framerate())
         })?,
     )?;
 
@@ -302,29 +444,30 @@ impl super::UiScript {
         self.model_ref().world_ui_visible
     }
 
-    /// Drain the `RequestTimePlayed()` asks, each a `CMSG_PLAYED_TIME`: a count, as the request
-    /// body is empty.
-    pub fn take_played_time_asks(&mut self) -> u32 {
-        drain_field!(self, played_time_asks)
-    }
-
-    /// Drain the `OpeningCinematic()` calls, each an empty `CMSG_OPENING_CINEMATIC`.
+    /// The `OpeningCinematic()` sends a fixture recorded where no view took them.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn take_opening_cinematic_asks(&mut self) -> u32 {
-        drain_field!(self, opening_cinematic_asks)
+        self.take_calls_where(|c| {
+            matches!(
+                c,
+                super::ScriptCall::Send(super::VerbSend::OpeningCinematic)
+            )
+            .then_some(())
+        })
+        .len() as u32
     }
 
-    /// Drain the `GameMovieFinished()` calls.
+    /// The `GameMovieFinished()` calls made with no host state lent to stop the movie.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn take_game_movie_finished_calls(&mut self) -> u32 {
-        drain_field!(self, game_movie_finished_calls)
+        self.take_calls_where(|c| matches!(c, super::ScriptCall::GameMovieFinished).then_some(()))
+            .len() as u32
     }
 
-    /// Push the bind location's name, resolved from `SMSG_BINDPOINTUPDATE`'s AreaTable id through
-    /// the catalog the hearthstone's `$z` uses, so the two agree; empty until the packet lands.
+    /// A test's or a capture fixture's bind point name, read where no view is lent.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn set_bind_location(&mut self, area_name: &str) {
-        let mut model = self.model_mut();
-        if model.bind_location != area_name {
-            model.bind_location = area_name.to_string();
-        }
+        self.model_mut().bind_location = area_name.to_string();
     }
 
     /// Seed the local player record ([`super::PlayerRecord`]) from the char-enum row at Enter
@@ -354,10 +497,47 @@ impl super::UiScript {
             super::cvars::set_from_engine(&mut model, "realmName", realm.to_string());
         }
     }
+}
 
-    /// Push the current framerate, from the app's frame clock each tick; this crate has no clock.
-    pub fn set_framerate(&mut self, fps: f64) {
-        self.model_ref().framerate.set(fps);
+/// The UI's part of `CMSG_BUG`'s environment text (`0x6b22a0`), read at the call: the realm, the
+/// active player's `Character:` line off its descriptor, the zone caches, the held target's name
+/// and the player's auras in slot order, each named off `Spell.dbc` or `UNKNOWN`.
+fn bug_report_ui(lua: &Lua) -> super::BugReportUi {
+    let model = lua
+        .app_data_ref::<crate::script::ModelCell>()
+        .expect("model app_data");
+    let character = model.unit("player").filter(|u| u.has_object).map(|u| {
+        // The sex names table (`0xad6628`) by `UNIT_FIELD_BYTES_0` byte 2, here on `UnitSex`'s scale.
+        let sex = match u.sex {
+            2 => "Male",
+            3 => "Female",
+            _ => "NOSEX",
+        };
+        format!(
+            "{} (level {} {} {} {})",
+            u.name.as_deref().unwrap_or_default(),
+            u.level,
+            u.race.as_deref().unwrap_or("Unknown"),
+            sex,
+            u.class.as_deref().unwrap_or("Unknown"),
+        )
+    });
+    let target = model
+        .unit("target")
+        .filter(|u| u.has_object)
+        .map(|u| u.name.clone().unwrap_or_default());
+    let auras = if character.is_some() {
+        super::aura::held_auras(&model, model.player_guid())
+    } else {
+        Vec::new()
+    };
+    super::BugReportUi {
+        realm: model.realm_name.clone(),
+        character,
+        zone: model.zone.zone.clone(),
+        subzone: model.zone.subzone.clone(),
+        target,
+        auras,
     }
 }
 
@@ -433,21 +613,26 @@ mod tests {
         );
     }
 
+    /// `0x77f440`: an empty ring answers 1000, a full one the reciprocal of its mean.
     #[test]
-    fn get_framerate_is_a_number_before_the_first_push() {
-        let mut s = UiScript::new().unwrap();
-        assert_eq!(s.eval::<f64>("return GetFramerate()").unwrap(), 0.0);
-        assert_eq!(
-            s.eval::<String>("return format(\"%.1f\", GetFramerate())")
-                .unwrap(),
-            "0.0"
+    fn get_framerate_answers_the_frame_time_ring() {
+        let s = UiScript::new().unwrap();
+        assert_eq!(s.eval::<f64>("return GetFramerate()").unwrap(), 1000.0);
+        let mut ring = super::FrameTimes::default();
+        assert_eq!(ring.framerate(), 1000.0, "an empty ring");
+        for _ in 0..29 {
+            ring.push(0.02);
+        }
+        assert!((ring.framerate() - 51.72).abs() < 0.01, "29 of 30 slots");
+        ring.push(0.02);
+        assert!(
+            (ring.framerate() - 50.0).abs() < 1e-3,
+            "{}",
+            ring.framerate()
         );
-        s.set_framerate(59.94);
-        assert_eq!(
-            s.eval::<String>("return format(\"%.1f\", GetFramerate())")
-                .unwrap(),
-            "59.9"
-        );
+        assert_eq!(ring.next, 0, "the index wraps at 30");
+        ring.times = [0.0005; 30];
+        assert_eq!(ring.framerate(), 1000.0, "under a millisecond reads 1000");
     }
 
     /// A failure is recorded, not raised: the reference runs the chunk under

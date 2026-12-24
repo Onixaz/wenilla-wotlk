@@ -158,6 +158,7 @@ fn content_kind(c: &QuadContent) -> &'static str {
         QuadContent::QuestBlobs(_) => "quest-blobs",
         QuadContent::Minimap { .. } => "minimap",
         QuadContent::ModelPane { .. } => "modelpane",
+        QuadContent::Movie { .. } => "movie",
         QuadContent::Texture { .. } => "texture",
         QuadContent::ColorWheel => "colorwheel",
         QuadContent::ColorValue { .. } => "colorvalue",
@@ -166,20 +167,9 @@ fn content_kind(c: &QuadContent) -> &'static str {
     }
 }
 
-/// Which axes run past the texture, the reference's tiling idiom (`SetTexCoord(0, n, 0, 1)`
-/// repeats the art n times), and so sample `Repeat`; a bounded axis on `Repeat` would filter its
-/// edge against the opposite one. Its tolerance must match [`uv_clamp_window`]'s.
-pub(crate) fn tiling_axes(uv: &UvRect) -> (bool, bool) {
-    let past = |axis: usize| {
-        uv.corners
-            .iter()
-            .any(|c| !(-0.001..=1.001).contains(&c[axis]))
-    };
-    (past(0), past(1))
-}
-
 /// The [`UiQuad::uv_clamp`] window of an atlas crop, inset half a texel so a magnified cell does
-/// not filter in its neighbour. A tiling axis is left alone, as
+/// not filter in its neighbour. An axis past `[0, 1]` is left alone, for the sampler's repeat or
+/// edge clamp to decide, as
 /// [`benilla_ui::script::inset_atlas_bleed`] does; a whole-texture axis needs no window.
 fn uv_clamp_window(uv: &UvRect, size: (u32, u32)) -> Option<[f32; 4]> {
     let mut out = [1.0, 1.0, 0.0, 0.0]; // both axes off: `min > max`
@@ -350,10 +340,12 @@ fn span_bounds(spans: &[u32], i: usize) -> (usize, usize) {
 }
 
 /// Whether an entry's conversion writes only quads, or its side channels idempotently: the splice
-/// keeps last frame's link spans, minimap slot, booth panes and tile requests.
+/// keeps last frame's link spans, booth panes and tile requests, and the minimap slot unless the
+/// `<Minimap>` itself changed.
 fn splice_simple(eq: &benilla_ui::script::ExtractedQuad) -> bool {
     match &eq.content {
         QuadContent::Frame
+        | QuadContent::Cooldown(_)
         | QuadContent::QuestBlobs(_)
         | QuadContent::Backdrop { .. }
         // At most one quad and one idempotent tile request.
@@ -371,11 +363,13 @@ fn splice_simple(eq: &benilla_ui::script::ExtractedQuad) -> bool {
     }
 }
 
-/// Re-run the full conversion and log the first quad or span where the spliced list differs; of
-/// the side channels only `booths.panes` is written, and re-adding its tokens is idempotent.
+/// Re-run the full conversion and log the first quad or span where the spliced list differs, or a
+/// parked minimap slot that does; of the side channels only `booths.panes` is written, and
+/// re-adding its tokens is idempotent.
 fn verify_splice(
     prev: &GateInputs,
     quads: &UiQuads,
+    parked: &Option<crate::minimap::MinimapSlot>,
     s: f32,
     w: f32,
     h: f32,
@@ -387,6 +381,7 @@ fn verify_splice(
     text_ui: Option<&benilla_ui::script::EditBoxTextUi>,
     caret_pinned: bool,
     script: &UiScript,
+    movie: Option<&crate::ui_movie::player::MovieShared>,
 ) {
     let mut check: Vec<UiQuad> = Vec::with_capacity(quads.quads.len());
     let mut spans: Vec<u32> = Vec::with_capacity(prev.extracted.len());
@@ -407,8 +402,15 @@ fn verify_splice(
             &mut check,
             &mut links,
             &mut slot,
+            movie,
         );
         spans.push(check.len() as u32);
+    }
+    if slot != *parked {
+        eprintln!(
+            "[ui-splice] VERIFY FAIL: the parked minimap slot differs from the full conversion's"
+        );
+        return;
     }
     if spans != prev.spans {
         let at = spans
@@ -473,7 +475,7 @@ fn quad_summary(q: Option<&UiQuad>) -> String {
 
 /// Hand the VM the host's font engine for `seam`, so `GetStringWidth` right after `SetText`
 /// measures, as the reference answers it inline. Also seated before the manifest loads
-/// ([`super::lifecycle::load_ingame_ui_on_world_entry`]), for every `<OnLoad>`.
+/// (at the in-game UI load's start), for every `<OnLoad>`.
 pub(crate) fn seat_text_measurer(script: &mut UiScript, atlas: &UiFontAtlas, seam: f32) {
     script.set_text_measurer(Box::new(crate::ui_text::AtlasMeasurer::new(
         atlas.engine(),
@@ -481,202 +483,428 @@ pub(crate) fn seat_text_measurer(script: &mut UiScript, atlas: &UiFontAtlas, sea
     )));
 }
 
-/// The UI pass's first half, before `WorldStage::Input` because the camera reads the UI hover:
-/// screen size, `tick`, the measure round-trip, `resolve` and the script errors. The quads are
-/// [`paint_script`]'s, after the camera that places the `WorldFrame` nameplates.
-pub(super) fn tick_script(
-    script: Option<NonSendMut<UiScript>>,
-    window: Query<&Window, With<PrimaryWindow>>,
+/// What [`tick_script`] reads and writes outside its calls into Lua.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct TickInputs<'w, 's> {
+    window: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
     // Real time: the reference's `GetTime` is the OS tick count.
-    time: Res<Time<Real>>,
-    mut ui_clock: ResMut<super::UiClock>,
-    mut font_atlas: Option<ResMut<UiFontAtlas>>,
+    time: Res<'w, Time<Real>>,
     // The booth seam's DPI, and the pane map cleared when the VM or the window is gone.
-    mut booths: crate::portrait::BoothBridge,
-    ui_cost_wanted: Res<super::UiCostWanted>,
+    booths: crate::portrait::BoothBridge<'w>,
+    ui_cost_wanted: Res<'w, super::UiCostWanted>,
+    ui_scale: Option<ResMut<'w, super::UiScaleCvar>>,
+    ui_scale_setting: Option<Res<'w, super::UiScaleSetting>>,
+}
+
+/// [`tick_script`]'s memory across frames.
+#[derive(Default)]
+pub(crate) struct TickLocals {
     // The seam scale the engine's text-metric caches were answered under. Not a `VmMemo`: it is a
     // fact about the raster, and a new VM re-seats on `!has_text_measurer()` below.
-    mut last_seam: Local<f32>,
+    last_seam: f32,
     // The `scale_factor` measures were last answered under; 0 until the first frame.
-    mut last_dpi: Local<f32>,
-    ui_scale: Res<super::UiScaleCvar>,
-    mut ui_cost: ResMut<super::UiFrameCost>,
-    mut pass: ResMut<super::UiPassState>,
-    mut error_tally: Local<super::VmMemo<super::ScriptErrorTally>>,
-) {
-    pass.live = false;
-    let Some(mut script) = script else {
-        // No VM, no UI sampling a booth pane: a stranded pane would keep the paper-doll camera
-        // rendering behind a dead UI.
-        booths.panes.0.clear();
-        return;
-    };
-    let Ok(window) = window.single() else {
-        booths.panes.0.clear();
-        return;
-    };
-    let (w, h) = (window.width(), window.height());
-    // The client's root is 768 units tall at every aspect (`f(screenH) = 768`, the caret's
-    // `H_px/192`). The VM lives in it: quads scale ×s out, and the mouse and the measures ÷s in.
-    let s = super::seam_scale(h);
-    // A moved seam scale or DPI stales every text metric the engine caches: integer-stepped
-    // advances do not rescale, and the size snap moves a string's width by several percent,
-    // enough for the ellipsis to eat fitting text. A monitor hop moves the DPI alone.
-    let dpi = window.scale_factor();
-    // The tile renderer sizes its cells in device pixels off this.
-    booths.tiles.dpi = dpi;
-    let seam_moved = *last_seam != s || *last_dpi != dpi;
-    if seam_moved {
-        if *last_seam != 0.0 {
-            script.invalidate_text_measures();
-        }
-        *last_seam = s;
-        *last_dpi = dpi;
-    }
-    // Re-seat the VM's measurer on the same edge, before the tick so the first update has it.
-    if let Some(atlas) = font_atlas.as_deref() {
-        if seam_moved || !script.has_text_measurer() {
-            seat_text_measurer(&mut script, atlas, s);
-        }
-    }
-    // The phase marks feed the `[ui-cost]` line and the hover recorder (`hover_log`).
-    let printing = ui_cost_enabled();
-    let cost_on = printing || ui_cost_wanted.0;
-    let solves_before = cost_on.then(|| script.layout_solves());
-    let derives_before = cost_on.then(|| script.layout_derivations());
-    // Per frame: both halves' measure passes add to these, and only this zeroes them.
-    ui_cost.measured = 0;
-    ui_cost.measured_texts.clear();
-    let mut t_mark = cost_on.then(bevy::platform::time::Instant::now);
-    // μs since the previous mark, re-armed; nothing with the meter off.
-    let mut lap = move || -> u128 {
-        if !cost_on {
-            return 0;
-        }
-        t_mark
-            .replace(bevy::platform::time::Instant::now())
-            .map_or(0, |t| t.elapsed().as_micros())
-    };
-    script.epoch_trace_phase("tick");
-    {
-        let _span = bevy::log::info_span!("ui_script: tick").entered();
-        let resized = script.set_screen_size(w / s, if h > 0.0 { h / s } else { 768.0 });
-        // The glue lays out on the root alone; only the in-game state has a `UIParent` to scale
-        // and re-runs what the interface computed from the old screen size.
-        if script.vm_kind() == benilla_ui::script::VmKind::InGame {
-            let rescaled = script.set_ui_scale(ui_scale.0);
-            if resized || rescaled {
-                super::manifest::on_screen_resized(&script);
-            }
-        }
-        script.tick(time.delta_secs());
-    }
-    // The VM's clock anchored at `Time<Real>`'s last update, whose deltas it accumulates; every
-    // `Instant` to `GetTime` conversion goes through this pair, never `Instant::now()`.
-    *ui_clock = super::UiClock {
-        // `Time<Real>::last_update()` returns `bevy_platform::time::Instant`, which on wasm32 is
-        // `web_time::Instant` (the `web` Bevy feature default_platform pulls in) — a distinct
-        // type from `bevy::platform::time::Instant` there, unlike on native where they're the same type by
-        // alias. Fall back with Bevy's own `Instant::now` so this compiles on both.
-        anchor: time
-            .last_update()
-            .unwrap_or_else(bevy::platform::time::Instant::now),
-        ui_now: script.now(),
-    };
-    let us_tick = lap();
-    // ── The FontString measure round-trip, before the resolve ────────────────────────────────
-    // A request reads only region data, never a resolved rect, and `resolve` writes no region's
-    // size, so measuring first lets the frame's one resolve see the answers.
-    let mut measured_any = false;
-    if let Some(atlas) = font_atlas.as_deref_mut() {
-        measured_any = measure_fontstrings(&mut script, atlas, s, &mut ui_cost, ui_cost_wanted.0);
-    }
-    {
-        let _span = bevy::log::info_span!("ui_script: resolve").entered();
-        script.resolve();
-    }
-    // Only a frame that measured can have a fresh request the pass above missed.
-    if measured_any {
-        if let Some(atlas) = font_atlas.as_deref_mut() {
-            if measure_fontstrings(&mut script, atlas, s, &mut ui_cost, ui_cost_wanted.0) {
-                script.resolve();
-            }
-        }
-    }
-    let us_resolve = lap();
-    let measure_span = bevy::log::info_span!("ui_script: measure").entered();
-    // Message lines ask for their wrapped row count at the frame's width, so a long line pushes
-    // older ones up; no re-resolve, as rows move only the bands, never the anchors.
-    if let Some(atlas) = font_atlas.as_deref_mut() {
-        let requests = script.message_lines_needing_measure();
-        if !requests.is_empty() {
-            let rows: Vec<(u32, u32, u16, u64)> = requests
-                .iter()
-                .map(|r| {
-                    let n = crate::ui_text::measure_wrapped_rows(
-                        &mut atlas.lock(),
-                        &r.text,
-                        // The resolved width carries the frame scale; the font height does not.
-                        r.wrap_width * s,
-                        crate::ui_text::FontSpec {
-                            path: r.font.as_deref(),
-                            height: crate::ui_text::drawn_px(r.height, None, s * r.scale),
-                            outline: r.outline, // the outline biases the stepped width
-                            alpha_gradient: None,
-                            spacing: 0.0,
-                        },
-                    );
-                    (r.frame, r.index, n, r.key)
-                })
-                .collect();
-            script.set_message_line_rows(&rows);
-        }
-    }
-    drop(measure_span);
-    let us_measure = lap();
-    // Script errors reach the Lua handler (`_ERRORMESSAGE`, `BasicControls.xml:16`) before the
-    // log, so a failing handler lands in this frame's drain.
-    script.dispatch_script_errors_to_handler();
-    let errors = script.take_errors();
-    let tally = error_tally.get(&script);
-    for err in errors {
-        tally.log("ui_script", err);
-    }
-    for w in script.take_warnings() {
-        warn!("ui_script: {w}");
-    }
-    // A runtime `LoadAddOn`'s record, appended to `Logs\FrameXML.log`; the glue has none, but
-    // whatever its VM drains is the glue log's.
-    let writes = script.take_load_log_writes();
-    match script.vm_kind() {
-        benilla_ui::script::VmKind::InGame => super::load_log::write(writes),
-        benilla_ui::script::VmKind::Glue => super::load_log::write_glue(writes),
-    }
+    last_dpi: f32,
+    error_tally: super::VmMemo<super::ScriptErrorTally>,
+    // The "are we created" query [`ui_layer_painted`] asks each frame, built once.
+    me: Option<QueryState<(), With<crate::net::SelfPlayer>>>,
+}
 
-    // ── The handover ────────────────────────────────────────────────────────────────────────
-    *pass = super::UiPassState {
-        live: true,
-        seam: s,
-        dpi,
-        us_tick,
-        us_resolve,
-        us_measure,
-        solves_before: solves_before.unwrap_or(0),
-        derives_before: derives_before.unwrap_or(0),
-        epoch_tick: script.visual_epoch(),
+/// One frame's window and clock reads: width, height, DPI, physical size, delta, anchor, cost
+/// wanted, UI scale.
+type TickRead = (
+    f32,
+    f32,
+    f32,
+    UVec2,
+    f32,
+    bevy::platform::time::Instant,
+    bool,
+    f32,
+);
+
+/// The UI pass's first half, the paint's layer update (`0x495320`): screen size, `tick` (whose walk
+/// runs the world frame's work in its slot, [`crate::game_loop::WorldFrameWork`]), the measure
+/// round-trip, `resolve` and the script errors. The quads are
+/// [`paint_script`]'s, after the camera that places the `WorldFrame` nameplates.
+///
+/// Exclusive: its calls into Lua run with the `World` lent
+/// ([`crate::ui_script::safe_world`]), the font atlas and the frame cost held outside it.
+pub(crate) fn tick_script(
+    world: &mut World,
+    inputs: &mut bevy::ecs::system::SystemState<TickInputs>,
+    mut locals: Local<TickLocals>,
+) {
+    world.resource_mut::<super::UiPassState>().live = false;
+    let has_vm = world.contains_non_send::<UiScript>();
+    let read: Option<TickRead> = {
+        let mut i = inputs.get_mut(world);
+        match (has_vm, i.window.single()) {
+            (true, Ok(window)) => {
+                let dpi = window.scale_factor();
+                let (w, h) = (window.width(), window.height());
+                let physical = UVec2::new(window.physical_width(), window.physical_height());
+                // The scale follows the same window read, so a resolution written earlier in this
+                // `Update` reaches this frame's layout (`0x513240`, `0x51fb80`).
+                let ui_scale = match (i.ui_scale.as_mut(), i.ui_scale_setting.as_deref()) {
+                    (Some(cvar), Some(setting)) => {
+                        let want = setting.resolve(physical.x as f32, physical.y as f32);
+                        if cvar.0 != want {
+                            cvar.0 = want;
+                        }
+                        want
+                    }
+                    (Some(cvar), None) => cvar.0,
+                    (None, _) => 1.0,
+                };
+                let out = (
+                    w,
+                    h,
+                    dpi,
+                    physical,
+                    i.time.delta_secs(),
+                    i.time
+                        .last_update()
+                        .unwrap_or_else(bevy::platform::time::Instant::now),
+                    i.ui_cost_wanted.0,
+                    ui_scale,
+                );
+                // The tile renderer sizes its cells in device pixels off this.
+                i.booths.tiles.dpi = dpi;
+                Some(out)
+            }
+            // No VM, no UI sampling a booth pane: a stranded pane would keep the paper-doll
+            // camera rendering behind a dead UI.
+            _ => {
+                i.booths.panes.0.clear();
+                i.booths.rects.0.clear();
+                i.booths.alphas.0.clear();
+                None
+            }
+        }
     };
-    script.epoch_trace_phase("feeds");
+    inputs.apply(world);
+    let Some(read) = read else {
+        return;
+    };
+    let mut ui_cost = std::mem::take(&mut *world.resource_mut::<super::UiFrameCost>());
+    let locals = &mut *locals;
+    let pass = if world.contains_resource::<UiFontAtlas>() {
+        world.resource_scope(|world, mut atlas: Mut<UiFontAtlas>| {
+            tick_lent(world, Some(&mut atlas), &mut ui_cost, locals, read)
+        })
+    } else {
+        tick_lent(world, None, &mut ui_cost, locals, read)
+    };
+    *world.resource_mut::<super::UiFrameCost>() = ui_cost;
+    if let Some((pass, ui_now)) = pass {
+        *world.resource_mut::<super::UiClock>() = super::UiClock { ui_now };
+        *world.resource_mut::<super::UiPassState>() = pass;
+    }
+}
+
+/// Whether the paint reaches the UI's layer this frame. 12340's loading screen goes up opaque
+/// (`0x40a990` clears its see-through bit) on a layer above the UI's before the in-game UI loads,
+/// and turns see-through only inside our create (`0x6e81c9` -> `0x407ea0`); until then the paint
+/// gives the hidden UI layer no update (`0x4a88b7`), so no `OnUpdate` runs between the UI load and
+/// `PLAYER_LOGIN`, nor while a worldport waits for our create again.
+///
+/// `me` is the caller's across frames: a fresh query matches every archetype in the world.
+pub(crate) fn ui_layer_painted(
+    world: &mut World,
+    me: &mut Option<QueryState<(), With<crate::net::SelfPlayer>>>,
+) -> bool {
+    !crate::ui_script::ingame_ui_up_in(world)
+        || me
+            .get_or_insert_with(|| world.query_filtered())
+            .iter(world)
+            .next()
+            .is_some()
+}
+
+/// [`tick_script`]'s body with the `World` lent to every call into Lua it makes.
+fn tick_lent(
+    world: &mut World,
+    mut font_atlas: Option<&mut UiFontAtlas>,
+    ui_cost: &mut super::UiFrameCost,
+    locals: &mut TickLocals,
+    (w, h, dpi, physical, delta, anchor, cost_wanted, ui_scale): TickRead,
+) -> Option<(super::UiPassState, f64)> {
+    let painted = ui_layer_painted(world, &mut locals.me);
+    crate::ui_script::safe_world::lend(world, |script| {
+        // The client's root is 768 units tall at every aspect (`f(screenH) = 768`, the caret's
+        // `H_px/192`). The VM lives in it: quads scale ×s out, and the mouse and the measures ÷s in.
+        let s = super::seam_scale(h);
+        // A moved seam scale or DPI stales every text metric the engine caches: integer-stepped
+        // advances do not rescale, and the size snap moves a string's width by several percent,
+        // enough for the ellipsis to eat fitting text. A monitor hop moves the DPI alone.
+        let seam_moved = locals.last_seam != s || locals.last_dpi != dpi;
+        if seam_moved {
+            if locals.last_seam != 0.0 {
+                script.invalidate_text_measures();
+            }
+            locals.last_seam = s;
+            locals.last_dpi = dpi;
+        }
+        // Re-seat the VM's measurer on the same edge, before the tick so the first update has it.
+        if let Some(atlas) = font_atlas.as_deref() {
+            if seam_moved || !script.has_text_measurer() {
+                seat_text_measurer(script, atlas, s);
+            }
+        }
+        // The phase marks feed the `[ui-cost]` line and the hover recorder (`hover_log`).
+        let printing = ui_cost_enabled();
+        let cost_on = printing || cost_wanted;
+        let solves_before = cost_on.then(|| script.layout_solves());
+        let derives_before = cost_on.then(|| script.layout_derivations());
+        // Per frame: both halves' measure passes add to these, and only this zeroes them.
+        ui_cost.measured = 0;
+        ui_cost.measured_texts.clear();
+        let mut t_mark = cost_on.then(bevy::platform::time::Instant::now);
+        // μs since the previous mark, re-armed; nothing with the meter off.
+        let mut lap = move || -> u128 {
+            if !cost_on {
+                return 0;
+            }
+            t_mark
+                .replace(bevy::platform::time::Instant::now())
+                .map_or(0, |t| t.elapsed().as_micros())
+        };
+        script.epoch_trace_phase("tick");
+        {
+            let _span = bevy::log::info_span!("ui_script: tick").entered();
+            let resized = script.set_screen_size(w / s, if h > 0.0 { h / s } else { 768.0 });
+            // The glue lays out on the root alone; only the in-game state has a `UIParent` to
+            // scale and re-runs what the interface computed from the old screen size.
+            if script.vm_kind() == benilla_ui::script::VmKind::InGame {
+                let rescaled = script.set_ui_scale(ui_scale);
+                if resized || rescaled {
+                    super::manifest::on_screen_resized(script);
+                }
+            }
+            // The VM's clock anchored at `Time<Real>`'s last update, whose deltas it accumulates;
+            // every `Instant` to `GetTime` conversion goes through this pair, never `Instant::now()`.
+            script.tick_layer(delta, anchor, painted);
+        }
+        let ui_now = script.now();
+        let us_tick = lap();
+        // ── The FontString measure round-trip, before the resolve ────────────────────────────
+        // A request reads only region data, never a resolved rect, and `resolve` writes no
+        // region's size, so measuring first lets the frame's one resolve see the answers.
+        let mut measured_any = false;
+        if let Some(atlas) = font_atlas.as_deref_mut() {
+            measured_any = measure_fontstrings(script, atlas, s, ui_cost, cost_wanted);
+        }
+        {
+            let _span = bevy::log::info_span!("ui_script: resolve").entered();
+            script.resolve();
+        }
+        // Only a frame that measured can have a fresh request the pass above missed.
+        if measured_any {
+            if let Some(atlas) = font_atlas.as_deref_mut() {
+                if measure_fontstrings(script, atlas, s, ui_cost, cost_wanted) {
+                    script.resolve();
+                }
+            }
+        }
+        let us_resolve = lap();
+        let measure_span = bevy::log::info_span!("ui_script: measure").entered();
+        // Message lines ask for their wrapped row count at the frame's width, so a long line
+        // pushes older ones up; no re-resolve, as rows move only the bands, never the anchors.
+        if let Some(atlas) = font_atlas {
+            let requests = script.message_lines_needing_measure();
+            if !requests.is_empty() {
+                let rows: Vec<(u32, u32, u16, u64)> = requests
+                    .iter()
+                    .map(|r| {
+                        let n = crate::ui_text::measure_wrapped_rows(
+                            &mut atlas.lock(),
+                            &r.text,
+                            // The resolved width carries the frame scale; the font height does not.
+                            r.wrap_width * s,
+                            crate::ui_text::FontSpec {
+                                path: r.font.as_deref(),
+                                height: crate::ui_text::drawn_px(r.height, None, s * r.scale),
+                                outline: r.outline, // the outline biases the stepped width
+                                alpha_gradient: None,
+                                spacing: 0.0,
+                                // Each line's string takes the frame font's indent (`0x969fa0`).
+                                wrap: benilla_ui::script::TextWrap {
+                                    indented: r.indented,
+                                    ..benilla_ui::script::TextWrap::default()
+                                },
+                            },
+                        );
+                        (r.frame, r.index, n, r.key)
+                    })
+                    .collect();
+                script.set_message_line_rows(&rows);
+            }
+        }
+        drop(measure_span);
+        let us_measure = lap();
+        // Script errors reach the Lua handler (`_ERRORMESSAGE`, `BasicControls.xml:16`) before
+        // the log, so a failing handler lands in this frame's drain.
+        script.dispatch_script_errors_to_handler();
+        let errors = script.take_errors();
+        let tally = locals.error_tally.get(script);
+        for err in errors {
+            tally.log("ui_script", err);
+        }
+        for w in script.take_warnings() {
+            warn!("ui_script: {w}");
+        }
+        // A runtime `LoadAddOn`'s record, appended to `Logs\FrameXML.log`; the glue has none,
+        // but whatever its VM drains is the glue log's.
+        let writes = script.take_load_log_writes();
+        match script.vm_kind() {
+            benilla_ui::script::VmKind::InGame => super::load_log::write(writes),
+            benilla_ui::script::VmKind::Glue => super::load_log::write_glue(writes),
+        }
+        for ev in script.take_taint_log_events() {
+            crate::client_logs::log_taint_event(&ev);
+        }
+        script.set_taint_log(crate::client_logs::taint_log_enabled());
+        // ── The handover ────────────────────────────────────────────────────────────────────
+        let pass = super::UiPassState {
+            live: true,
+            seam: s,
+            dpi,
+            raster: Some(super::FrameRaster {
+                logical: Vec2::new(w, h),
+                physical,
+                scale_factor: dpi,
+            }),
+            us_tick,
+            us_resolve,
+            us_measure,
+            solves_before: solves_before.unwrap_or(0),
+            derives_before: derives_before.unwrap_or(0),
+            epoch_tick: script.visual_epoch(),
+        };
+        script.epoch_trace_phase("feeds");
+        (pass, ui_now)
+    })
 }
 
 /// The UI pass's second half, after the camera and the plate driver: an incremental measure and
 /// `resolve` for what was written since the tick, the walk, and the conversion into [`UiQuads`].
-pub(super) fn paint_script(
+/// Exclusive: the resolve fires `OnSizeChanged` and the scroll-range handlers, with the `World`
+/// lent. At its head the model files that landed run their panes' load completion
+/// ([`crate::ui_models::land_files`]); the panes' models draw behind the walk
+/// (`crate::ui_models::sync_tiles`).
+pub(crate) fn paint_script(world: &mut World) {
+    crate::ui_models::land_files(world);
+    let Ok(Some(start)) = world.run_system_cached(paint_measure) else {
+        return;
+    };
+    super::safe_world::lend(world, |script| {
+        let _span = bevy::log::info_span!("ui_script: resolve").entered();
+        script.resolve();
+    });
+    if start.measured_any
+        && world
+            .run_system_cached(paint_remeasure)
+            .is_ok_and(|again| again)
+    {
+        super::safe_world::lend(world, UiScript::resolve);
+    }
+    if let Err(e) = world.run_system_cached_with(paint_extract, start) {
+        warn!("ui_script: the paint's extract did not run: {e}");
+    }
+}
+
+/// What the paint's first measure hands its extract: the raster, the cost clock and the epoch.
+struct PaintStart {
+    w: f32,
+    h: f32,
+    s: f32,
+    dpi: f32,
+    epoch_feeds: u64,
+    measured_any: bool,
+    cost_on: bool,
+    printing: bool,
+    t_mark: Option<bevy::platform::time::Instant>,
+}
+
+/// The paint's first measure, of what was written since the tick half; `None` when the pass
+/// stands down.
+fn paint_measure(
+    script: Option<NonSendMut<UiScript>>,
+    window: Query<&Window, With<PrimaryWindow>>,
+    mut font_atlas: Option<ResMut<UiFontAtlas>>,
+    ui_cost_wanted: Res<super::UiCostWanted>,
+    mut ui_cost: ResMut<super::UiFrameCost>,
+    pass: Res<super::UiPassState>,
+) -> Option<PaintStart> {
+    // Stand down with the tick half, which already cleared the booth panes.
+    if !pass.live {
+        return None;
+    }
+    let mut script = script?;
+    let window = window.single().ok()?;
+    // The mutation count after the feeds that ran between the two halves.
+    let epoch_feeds = script.visual_epoch();
+    script.epoch_trace_phase("paint");
+    let printing = ui_cost_enabled();
+    let cost_on = printing || ui_cost_wanted.0;
+    // What was written since the tick half, above all the nameplate anchors from this frame's
+    // camera (`vplates::drive_vplates`); a renamed plate needs its measure too.
+    let mut measured_any = false;
+    if let Some(atlas) = font_atlas.as_deref_mut() {
+        measured_any = measure_fontstrings(
+            &mut script,
+            atlas,
+            pass.seam,
+            &mut ui_cost,
+            ui_cost_wanted.0,
+        );
+    }
+    // The raster the tick laid out against: a window written after the tick still paints this
+    // frame's quads at the tick's width and y-flip.
+    let raster = super::frame_raster(Some(&pass), Some(window))?;
+    Some(PaintStart {
+        w: raster.logical.x,
+        h: raster.logical.y,
+        s: pass.seam,
+        dpi: pass.dpi,
+        epoch_feeds,
+        measured_any,
+        cost_on,
+        printing,
+        t_mark: cost_on.then(bevy::platform::time::Instant::now),
+    })
+}
+
+/// The second measure after a resolve that re-measured: whether it measured again.
+fn paint_remeasure(
+    script: Option<NonSendMut<UiScript>>,
+    mut font_atlas: Option<ResMut<UiFontAtlas>>,
+    ui_cost_wanted: Res<super::UiCostWanted>,
+    mut ui_cost: ResMut<super::UiFrameCost>,
+    pass: Res<super::UiPassState>,
+) -> bool {
+    match (script, font_atlas.as_deref_mut()) {
+        (Some(mut script), Some(atlas)) => measure_fontstrings(
+            &mut script,
+            atlas,
+            pass.seam,
+            &mut ui_cost,
+            ui_cost_wanted.0,
+        ),
+        _ => false,
+    }
+}
+
+/// The paint after its resolve: the walk and the conversion into [`UiQuads`].
+#[allow(clippy::too_many_arguments)] // one Bevy system's full input set
+fn paint_extract(
+    In(start): In<PaintStart>,
     script: Option<NonSendMut<UiScript>>,
     window: Query<&Window, With<PrimaryWindow>>,
     mut quads: ResMut<UiQuads>,
     world_assets: Option<ResMut<WorldAssets>>,
     mut images: ResMut<Assets<Image>>,
-    mut font_atlas: Option<ResMut<UiFontAtlas>>,
+    font_atlas: Option<ResMut<UiFontAtlas>>,
     // The booth seam both ways: the bakes regions sample, and the pane aspects published back.
     mut booths: crate::portrait::BoothBridge,
     // Capture mode (the cursor icon quad) and [`super::UiCostWanted`], tupled to stay inside
@@ -694,29 +922,31 @@ pub(super) fn paint_script(
     mut prev: Local<crate::ui_script::VmMemo<GateInputs>>,
     mut ui_cost: ResMut<super::UiFrameCost>,
     pass: Res<super::UiPassState>,
+    // The playing movie, which a MovieFrame's quad draws.
+    movie: Option<Res<crate::ui_movie::player::MovieShared>>,
 ) {
-    let (capture, ui_cost_wanted) = run;
-    // Stand down with the tick half, which already cleared the booth panes.
-    if !pass.live {
-        return;
-    }
-    let Some(mut script) = script else {
+    let (capture, _) = run;
+    let (Some(mut script), Ok(window)) = (script, window.single()) else {
         return;
     };
     let prev = prev.get(&script);
-    let Ok(window) = window.single() else {
-        return;
-    };
-    // The mutation count after the feeds that ran between the two halves.
-    let epoch_feeds = script.visual_epoch();
-    script.epoch_trace_phase("paint");
-    let (w, h) = (window.width(), window.height());
-    let (s, dpi) = (pass.seam, pass.dpi);
+    // The tile requests are this VM's: a rebuilt VM's first walk publishes over an empty map.
+    booths.tiles.adopt_vm(script.session());
+    let PaintStart {
+        w,
+        h,
+        s,
+        dpi,
+        epoch_feeds,
+        cost_on,
+        printing,
+        t_mark,
+        ..
+    } = start;
+    let mut font_atlas = font_atlas;
     let (us_tick, us_resolve) = (pass.us_tick, pass.us_resolve);
     let (solves_before, derives_before) = (Some(pass.solves_before), Some(pass.derives_before));
-    let printing = ui_cost_enabled();
-    let cost_on = printing || ui_cost_wanted.0;
-    let mut t_mark = cost_on.then(bevy::platform::time::Instant::now);
+    let mut t_mark = t_mark;
     let mut lap = move || -> u128 {
         if !cost_on {
             return 0;
@@ -725,24 +955,6 @@ pub(super) fn paint_script(
             .replace(bevy::platform::time::Instant::now())
             .map_or(0, |t| t.elapsed().as_micros())
     };
-    // ── The second measure and resolve ───────────────────────────────────────────────────────
-    // What was written since the tick half, above all the nameplate anchors from this frame's
-    // camera (`vplates::drive_vplates`); a renamed plate needs its measure too.
-    let mut measured_any = false;
-    if let Some(atlas) = font_atlas.as_deref_mut() {
-        measured_any = measure_fontstrings(&mut script, atlas, s, &mut ui_cost, ui_cost_wanted.0);
-    }
-    {
-        let _span = bevy::log::info_span!("ui_script: resolve").entered();
-        script.resolve();
-    }
-    if measured_any {
-        if let Some(atlas) = font_atlas.as_deref_mut() {
-            if measure_fontstrings(&mut script, atlas, s, &mut ui_cost, ui_cost_wanted.0) {
-                script.resolve();
-            }
-        }
-    }
     // Folded into the tick half's own measure figure: one frame, one row.
     let us_measure = pass.us_measure + lap();
     let epoch_resolve = script.visual_epoch();
@@ -948,12 +1160,28 @@ pub(super) fn paint_script(
         if changed.is_empty() && align.dropped.is_empty() {
             no_splice!("no entry differs (a comparison razor slipped)");
         }
-        // Departing entries too: the splice cannot un-park a departing minimap slot.
+        // The one `<Minimap>` changing in place re-parks its slot, as a turn does every frame; one
+        // coming, going or sharing the list takes the full path, where the list's last one parks.
+        let is_minimap = |eq: &benilla_ui::script::ExtractedQuad| {
+            matches!(eq.content, QuadContent::Minimap { .. })
+        };
+        let minimap_moved = changed.iter().any(|&j| is_minimap(&extracted[j]))
+            || align
+                .dropped
+                .iter()
+                .any(|&i| is_minimap(&prev.extracted[i]));
+        if minimap_moved
+            && (extracted.iter().filter(|eq| is_minimap(eq)).count() != 1
+                || prev.extracted.iter().filter(|eq| is_minimap(eq)).count() != 1)
+        {
+            no_splice!("a minimap entry came or went");
+        }
+        // Departing entries too: the splice keeps what their conversion wrote beside the quads.
         if let Some(eq) = changed
             .iter()
             .map(|&j| &extracted[j])
             .chain(align.dropped.iter().map(|&i| &prev.extracted[i]))
-            .find(|eq| !splice_simple(eq))
+            .find(|eq| !splice_simple(eq) && !is_minimap(eq))
         {
             no_splice!(
                 "a {} entry ({}) is not spliceable",
@@ -983,11 +1211,15 @@ pub(super) fn paint_script(
                 &mut scratch,
                 &mut scratch_links,
                 &mut scratch_slot,
+                movie.as_deref(),
             );
             scratch_ranges.push(at..scratch.len());
         }
-        if !scratch_links.is_empty() || scratch_slot.is_some() {
+        if !scratch_links.is_empty() || (scratch_slot.is_some() && !minimap_moved) {
             no_splice!("a re-converted entry wrote a side channel");
+        }
+        if minimap_moved {
+            parked_minimap.0 = scratch_slot;
         }
         // In place: nothing inserted or removed, and each changed entry keeps its quad count.
         let identity = prev.extracted.len() == extracted.len()
@@ -1078,6 +1310,7 @@ pub(super) fn paint_script(
             verify_splice(
                 prev,
                 &quads,
+                &parked_minimap.0,
                 s,
                 w,
                 h,
@@ -1089,6 +1322,7 @@ pub(super) fn paint_script(
                 text_ui.as_ref(),
                 capture.is_some(),
                 &script,
+                movie.as_deref(),
             );
         }
         drop(extract_span);
@@ -1137,6 +1371,8 @@ pub(super) fn paint_script(
     // Cleared only on the full-conversion path: a settled frame's map is still true, and
     // clearing it would put the body panes' cameras to sleep.
     booths.panes.0.clear();
+    booths.rects.0.clear();
+    booths.alphas.0.clear();
     let mut spans: Vec<u32> = Vec::with_capacity(prev.extracted.len());
     for eq in extracted {
         convert_entry(
@@ -1154,6 +1390,7 @@ pub(super) fn paint_script(
             &mut out,
             &mut link_spans,
             &mut minimap_slot,
+            movie.as_deref(),
         );
         spans.push(out.len() as u32);
     }
@@ -1297,6 +1534,7 @@ fn convert_entry(
         String,
     )>,
     minimap_slot: &mut Option<crate::minimap::MinimapSlot>,
+    movie: Option<&crate::ui_movie::player::MovieShared>,
 ) {
     let Some(r) = eq.rect else { return };
     // WoW UI space is y-up from the bottom-left: scale ×s, then flip through the window height.
@@ -1325,22 +1563,33 @@ fn convert_entry(
         }
         // The `<Minimap>` content hole, parked for the minimap renderer to fill at this `z`.
         QuadContent::Minimap {
-            zoom,
-            inside_zoom,
             player_texture,
+            facing,
         } => {
             *minimap_slot = Some(crate::minimap::MinimapSlot {
                 rect,
                 z: eq.z,
-                zoom,
-                inside_zoom,
                 alpha: eq.alpha,
                 player_texture: Vec2::from(player_texture) * s,
+                facing,
             });
+        }
+        // A playing MovieFrame: the black clear and the movie over the whole window, whatever the
+        // frame's rect.
+        QuadContent::Movie { handle } => {
+            if let Some((draw, shared)) = movie.and_then(|m| Some((m.draw_for(handle)?, m))) {
+                out.extend(crate::ui_movie::player::emit_quads(
+                    draw,
+                    &shared.image,
+                    eq.z,
+                    w,
+                    h,
+                ));
+            }
         }
         // A `<Model>`/`<PlayerModel>` pane draws itself, as the stock files declare a bare pane
         // with no Texture: a glue `ModelFFX` is the glue booth's scene, a file pane is a model
-        // tile, a unit pane samples its window's body bake square
+        // tile, a unit pane is its window's body booth drawn in place
         // ([`crate::portrait::model_pane_booth`]), and an unclaimed pane draws nothing.
         QuadContent::ModelPane {
             handle,
@@ -1357,40 +1606,27 @@ fn convert_entry(
             ffx,
         } => {
             use crate::portrait::PortraitSource;
-            // A `ModelFFX`'s scene draws once, at its own bucket's ARTWORK callback, so every UI
-            // region paints over it. The scene is the glue booth's, which renders the window's view
-            // of the stage the glue VM feeds it (`crate::ui_script::glue_scene`); the pane shows
-            // its part of it.
+            // A `ModelFFX`'s scene draws once, at its own bucket's ARTWORK callback (`0x4e6330`),
+            // so every UI region paints over it. The scene is the glue booth's, which renders the
+            // stage the glue VM feeds it (`crate::ui_script::glue_scene`) as the pass's ground.
             if ffx {
-                let Some(PortraitSource::Live(image)) =
-                    booths.images.0.get(crate::portrait::GLUE_SLOT)
-                else {
-                    return;
-                };
-                if w <= 0.0 || h <= 0.0 {
-                    return;
+                if matches!(
+                    booths.images.0.get(crate::portrait::GLUE_SLOT),
+                    Some(PortraitSource::Frame)
+                ) {
+                    let slot = crate::ui_pass::ModelSlot::GlueScene;
+                    booths.alphas.0.insert(slot, own_alpha);
+                    out.push(UiQuad {
+                        rect,
+                        z_key: eq.z,
+                        model: Some(slot),
+                        ..default()
+                    });
                 }
-                out.push(UiQuad {
-                    rect,
-                    z_key: eq.z,
-                    texture: Some(image.clone()),
-                    uv: UvRect::from_tex_coords([
-                        rect.min.x / w,
-                        rect.max.x / w,
-                        rect.min.y / h,
-                        rect.max.y / h,
-                    ]),
-                    // The scene draws at the widget's own alpha.
-                    color: [1.0, 1.0, 1.0, own_alpha],
-                    // The booth's target is premultiplied.
-                    premultiplied: true,
-                    clip,
-                    ..default()
-                });
                 return;
             }
-            // A file pane publishes an idempotent tile request; `ui_models::compose_tiles` draws
-            // its quad each frame, so a cell packed later needs no re-conversion.
+            // A file pane publishes an idempotent tile request; `ui_models::compose_tiles` places
+            // its model frame each frame, so a tile built later needs no re-conversion.
             if let Some(path) = model.as_deref() {
                 let tiles = &mut booths.tiles;
                 let dpi = tiles.dpi.max(0.01);
@@ -1428,12 +1664,11 @@ fn convert_entry(
                         z_key: eq.z,
                         // The instance draws at the widget's own alpha.
                         alpha: own_alpha,
-                        clip,
                     },
                 );
                 if crate::ui_models::trace_on() {
                     info!(
-                        "tile-trace: composite {path} pane {handle:?} {} rect=({:.1},{:.1})-({:.1},{:.1}) size_px={}x{} z={:?} alpha={own_alpha:.2} cell={:?} atlas={:?}",
+                        "tile-trace: composite {path} pane {handle:?} {} rect=({:.1},{:.1})-({:.1},{:.1}) size_px={}x{} z={:?} alpha={own_alpha:.2} frame={:?}",
                         name.as_deref().unwrap_or("<anonymous>"),
                         rect.min.x,
                         rect.min.y,
@@ -1442,8 +1677,7 @@ fn convert_entry(
                         size_px.x,
                         size_px.y,
                         eq.z,
-                        tiles.cells.get(&handle),
-                        tiles.atlas_size
+                        tiles.cells.get(&handle)
                     );
                 }
                 return;
@@ -1460,6 +1694,19 @@ fn convert_entry(
             }
             // The bake is premultiplied; the 2D stand-in while a model streams is straight alpha.
             let (handle, premultiplied) = match booths.images.0.get(slot) {
+                // A model frame: its scene draws in place here, at the pane's rect (`0x95fc30`).
+                Some(PortraitSource::Frame) => {
+                    let slot = crate::ui_pass::ModelSlot::Booth(slot);
+                    booths.rects.0.insert(slot, rect);
+                    booths.alphas.0.insert(slot, own_alpha);
+                    out.push(UiQuad {
+                        rect,
+                        z_key: eq.z,
+                        model: Some(slot),
+                        ..default()
+                    });
+                    return;
+                }
                 Some(PortraitSource::Live(h)) => (Some(h.clone()), true),
                 Some(PortraitSource::File(p)) => (
                     assets
@@ -1487,6 +1734,7 @@ fn convert_entry(
             color,
             additive,
             tex_coords,
+            wrap,
             circular,
             portrait_unit,
             rotation,
@@ -1508,6 +1756,8 @@ fn convert_entry(
                 // would premultiply the bake twice and erase what it draws over empty space.
                 let (handle, premultiplied) = match booths.images.0.get(token) {
                     Some(PortraitSource::Live(h)) => (Some(h.clone()), true),
+                    // A portrait is a bake; a model frame's slot is never a portrait's token.
+                    Some(PortraitSource::Frame) => (None, false),
                     Some(PortraitSource::File(p)) => (
                         assets
                             .as_mut()
@@ -1550,14 +1800,15 @@ fn convert_entry(
             // draws untextured.
             //
             // `SetTexCoord`'s edges map to raw UV corners, so a mirrored slice (`left > right`)
-            // keeps its flip; resolved before the handle because the wrap mode follows it.
+            // keeps its flip.
             let uv = match tex_coords {
                 Some(TexCoords::Rect(edges)) => UvRect::from_tex_coords(edges),
                 Some(TexCoords::Corners(corners)) => UvRect::from_corners(corners),
                 None => UvRect::FULL,
             };
-            // A slice past the texture tiles (`BonusActionBarFrame.lua:173`), on that axis alone.
-            let wrap = tiling_axes(&uv);
+            // The sampler wrap is the one the file was created with (`0x4859e0`), never the UVs':
+            // an axis past `[0, 1]` without it clamps to the edge texel, as `DrawRouteLine`'s
+            // rotated quads need, and tiles only where the XML or `SetTexture(path, true)` asked.
             let handle = match (path.as_deref(), assets.as_mut()) {
                 (Some(p), Some(a)) => {
                     // Still on its way: the cell stays empty until it lands.
@@ -1706,6 +1957,7 @@ fn convert_entry(
             outline,
             alpha_gradient,
             world_seat,
+            wrap,
         } => {
             // No atlas (no client data, or an unreadable font) draws no text.
             let (Some(atlas), Some(text)) = (font_atlas.as_deref_mut(), text) else {
@@ -1726,6 +1978,7 @@ fn convert_entry(
                     outline,
                     alpha_gradient,
                     world_seat,
+                    wrap,
                 },
                 text::TextHost {
                     z: eq.z,
@@ -1794,10 +2047,10 @@ fn cursor_icon_quad(pos: Vec2, texture: Handle<Image>) -> UiQuad {
     }
 }
 
-/// [`uv_clamp_window`] and [`tiling_axes`] on shapes the stock UI draws.
+/// [`uv_clamp_window`] on shapes the stock UI draws.
 #[cfg(test)]
 mod uv_clamp_tests {
-    use super::{tiling_axes, uv_clamp_window, UvRect};
+    use super::{uv_clamp_window, UvRect};
 
     /// `POIIcons` is 128², and a world-map POI samples its cell (7, 1).
     #[test]
@@ -1814,40 +2067,6 @@ mod uv_clamp_tests {
     #[test]
     fn the_whole_texture_asks_for_no_window() {
         assert!(uv_clamp_window(&UvRect::FULL, (128, 128)).is_none());
-    }
-
-    /// The stance bar's middle strip, `SetTexCoord(0, n-2, 0, 1)` (`BonusActionBarFrame.lua:173`).
-    #[test]
-    fn a_one_axis_strip_wraps_that_axis_only() {
-        assert_eq!(
-            tiling_axes(&UvRect::from_tex_coords([0.0, 2.0, 0.0, 1.0])),
-            (true, false)
-        );
-        assert_eq!(
-            tiling_axes(&UvRect::from_tex_coords([0.0, 1.0, 0.0, 3.0])),
-            (false, true)
-        );
-    }
-
-    #[test]
-    fn a_bounded_mapping_tiles_nothing() {
-        assert_eq!(
-            tiling_axes(&UvRect::from_tex_coords([0.0, 1.0, 0.0, 1.0])),
-            (false, false)
-        );
-        assert_eq!(tiling_axes(&UvRect::FULL), (false, false));
-        assert_eq!(
-            tiling_axes(&UvRect::from_tex_coords([0.453125, 0.875, 0.0, 1.0])),
-            (false, false)
-        );
-    }
-
-    #[test]
-    fn a_two_axis_tile_wraps_both() {
-        assert_eq!(
-            tiling_axes(&UvRect::from_tex_coords([0.0, 4.0, 0.0, 2.5])),
-            (true, true)
-        );
     }
 
     #[test]
@@ -1939,6 +2158,8 @@ mod clip_plumb_tests {
         app.init_resource::<Assets<Image>>();
         app.init_resource::<PortraitImages>();
         app.init_resource::<crate::portrait::BoothPanes>();
+        app.init_resource::<crate::model_frame::ModelFrameRects>();
+        app.init_resource::<crate::model_frame::ModelFrameAlphas>();
         app.init_resource::<crate::ui_models::UiModelTiles>();
         app.init_resource::<crate::minimap::MinimapWidget>();
         app.init_resource::<crate::ui_script::UiFrameCost>();
@@ -2018,6 +2239,76 @@ mod clip_plumb_tests {
         );
     }
 
+    /// A window resolution written in `Update` ahead of the tick (the resize probe's write, after
+    /// `PreUpdate`) reaches the same frame's scale and layout.
+    #[test]
+    fn a_window_resolution_written_before_the_tick_scales_and_lays_out_in_the_same_frame() {
+        let mut app = app_with_scrolled_marker();
+        app.insert_resource(crate::ui_script::UiScaleSetting::default());
+        let script = app.world().non_send_resource::<UiScript>();
+        script
+            .run(r#"CreateFrame("Frame", "UIParent"):SetAllPoints() SF:SetParent(UIParent)"#)
+            .unwrap();
+        app.add_systems(
+            Update,
+            (|mut once: Local<bool>, mut windows: Query<&mut Window, With<PrimaryWindow>>| {
+                if !*once {
+                    *once = true;
+                    windows.single_mut().unwrap().resolution.set(1024.0, 900.0);
+                }
+            })
+            .before(tick_script),
+        );
+        app.update();
+        let scale = app.world().resource::<crate::ui_script::UiScaleCvar>().0;
+        assert!(
+            (scale - 0.9).abs() < 1e-4,
+            "768/900 resolves to 0.9 in the same tick, got {scale}"
+        );
+        let quads = &app.world().resource::<UiQuads>().quads;
+        let marker = quads
+            .iter()
+            .find(|q| q.color[0] == 1.0 && q.color[1] == 0.0 && q.color[2] == 0.0)
+            .expect("the colored marker quad extracted");
+        let s = 900.0 / 768.0;
+        let want = Rect::new(0.0, 90.0 * s, 270.0 * s, 270.0 * s);
+        assert!(
+            (marker.clip.unwrap_or(marker.rect).min.y - want.min.y).abs() < 0.05
+                && (marker.clip.unwrap_or(marker.rect).max.x - want.max.x).abs() < 0.05,
+            "the layout is on the new window and scale this frame: {:?} vs {want:?}",
+            marker.clip.unwrap_or(marker.rect)
+        );
+    }
+
+    /// A window written between the tick and the paint leaves the paint on the tick's raster:
+    /// the quads keep the tick's width, height and scale for the frame they were laid out in.
+    #[test]
+    fn a_window_written_after_the_tick_keeps_the_ticks_raster_for_the_paint() {
+        let mut app = app_with_scrolled_marker();
+        app.add_systems(
+            Update,
+            (|mut once: Local<bool>, mut windows: Query<&mut Window, With<PrimaryWindow>>| {
+                if !*once {
+                    *once = true;
+                    windows.single_mut().unwrap().resolution.set(1024.0, 900.0);
+                }
+            })
+            .after(tick_script)
+            .before(paint_script),
+        );
+        app.update();
+        let quads = &app.world().resource::<UiQuads>().quads;
+        let marker = quads
+            .iter()
+            .find(|q| q.color[0] == 1.0 && q.color[1] == 0.0 && q.color[2] == 0.0)
+            .expect("the colored marker quad extracted");
+        assert_eq!(
+            marker.clip,
+            Some(Rect::new(0.0, 100.0, 300.0, 300.0)),
+            "the paint flips against the tick's 768-tall raster, not the window written since"
+        );
+    }
+
     #[test]
     fn an_unclipped_texture_quad_carries_no_clip() {
         let script = UiScript::new().unwrap();
@@ -2041,6 +2332,8 @@ mod clip_plumb_tests {
         app.init_resource::<Assets<Image>>();
         app.init_resource::<PortraitImages>();
         app.init_resource::<crate::portrait::BoothPanes>();
+        app.init_resource::<crate::model_frame::ModelFrameRects>();
+        app.init_resource::<crate::model_frame::ModelFrameAlphas>();
         app.init_resource::<crate::ui_models::UiModelTiles>();
         app.init_resource::<crate::minimap::MinimapWidget>();
         app.init_resource::<crate::ui_script::UiFrameCost>();
@@ -2240,6 +2533,8 @@ mod extract_gate_tests {
         app.init_resource::<Assets<Image>>();
         app.init_resource::<PortraitImages>();
         app.init_resource::<crate::portrait::BoothPanes>();
+        app.init_resource::<crate::model_frame::ModelFrameRects>();
+        app.init_resource::<crate::model_frame::ModelFrameAlphas>();
         app.init_resource::<crate::ui_models::UiModelTiles>();
         app.init_resource::<crate::minimap::MinimapWidget>();
         app.init_resource::<crate::ui_script::UiFrameCost>();
@@ -2313,11 +2608,10 @@ mod extract_gate_tests {
         );
     }
 
-    /// A glue `ModelFFX` draws the glue booth's image over its own rect, sampling the window's
-    /// part of the booth's view, at its bucket's callback rank, and asks the UI model tiles for
-    /// nothing; a plain `Model` beside it is still a tile.
+    /// A glue `ModelFFX` places the glue scene's marker at its bucket's callback rank (`0x4e6330`)
+    /// and asks the UI model tiles for nothing; a plain `Model` beside it is still a tile.
     #[test]
-    fn a_model_ffx_draws_the_glue_booth_and_asks_for_no_tile() {
+    fn a_model_ffx_places_the_glue_scene_and_asks_for_no_tile() {
         let script = UiScript::new_glue().unwrap();
         script
             .run(
@@ -2346,13 +2640,9 @@ mod extract_gate_tests {
             )
             .unwrap();
         let mut app = app_over(script);
-        let image = app
-            .world_mut()
-            .resource_mut::<Assets<Image>>()
-            .add(Image::default());
         app.world_mut().resource_mut::<PortraitImages>().0.insert(
             crate::portrait::GLUE_SLOT.to_string(),
-            crate::portrait::PortraitSource::Live(image.clone()),
+            crate::portrait::PortraitSource::Frame,
         );
         app.update();
 
@@ -2368,14 +2658,21 @@ mod extract_gate_tests {
         let quads = &app.world().resource::<UiQuads>().quads;
         let scene: Vec<_> = quads
             .iter()
-            .filter(|q| q.texture.as_ref() == Some(&image))
+            .filter(|q| q.model == Some(crate::ui_pass::ModelSlot::GlueScene))
             .collect();
-        assert_eq!(scene.len(), 1, "the pane draws the glue booth's image once");
+        assert_eq!(scene.len(), 1, "the pane places the glue scene once");
+        let alpha = app
+            .world()
+            .resource::<crate::model_frame::ModelFrameAlphas>()
+            .0
+            .get(&crate::ui_pass::ModelSlot::GlueScene)
+            .copied()
+            .expect("the ModelFFX publishes its effective alpha for the model");
+        assert!(
+            (alpha - 101.0 / 255.0).abs() < 1e-6,
+            "the ModelFFX's effective alpha reached the model map, got {alpha}"
+        );
         let q = scene[0];
-        assert!(q.premultiplied);
-        // The widget's own alpha; `SetAlpha` writes the raw value down the subtree with no product,
-        // so the holder's earlier 0.5 is gone.
-        assert!((q.color[3] - 0.8).abs() < 1e-3, "{:?}", q.color);
         // The ARTWORK callback of the pane's own bucket: after its ARTWORK regions, before its
         // OVERLAY ones and every child frame's (layer 2).
         let z_of = |rgb: [f32; 3]| {
@@ -2395,58 +2692,61 @@ mod extract_gate_tests {
             "{art} {} {over} {child}",
             q.z_key
         );
-        assert!(q.rect.width() > 0.0 && q.rect.height() > 0.0);
-        let (w, h) = (1024.0, 768.0);
-        assert!(
-            q.uv == super::UvRect::from_tex_coords([
-                q.rect.min.x / w,
-                q.rect.max.x / w,
-                q.rect.min.y / h,
-                q.rect.max.y / h,
-            ]),
-            "the pane samples its own part of the window's view"
-        );
+        assert!(q.texture.is_none(), "the scene is no textured quad");
     }
 
     /// `PaperDollFrame.xml:204` declares a bare `<PlayerModel name="CharacterModelFrame">`; a pane
     /// no window claims ([`crate::portrait::model_pane_booth`]) must not borrow a bake.
     #[test]
-    fn a_named_model_pane_samples_its_booth_and_an_unclaimed_one_draws_nothing() {
+    fn a_named_model_pane_places_its_booth_and_an_unclaimed_one_draws_nothing() {
         let mut app = app_from_script(
             r#"
             local doll = CreateFrame("PlayerModel", "CharacterModelFrame")
             doll:SetPoint("TOPLEFT", 0, 0)
             doll:SetWidth(233); doll:SetHeight(224)
             doll:SetUnit("player")
+            doll:SetAlpha(0.5)
             local stray = CreateFrame("PlayerModel", "SomeAddonsModelPane")
             stray:SetPoint("TOPLEFT", 300, 0)
             stray:SetWidth(233); stray:SetHeight(224)
             stray:SetUnit("player")
         "#,
         );
-        let bake = app
-            .world_mut()
-            .resource_mut::<Assets<Image>>()
-            .add(Image::default());
         app.world_mut().resource_mut::<PortraitImages>().0.insert(
             "paperdoll".to_string(),
-            crate::portrait::PortraitSource::Live(bake.clone()),
+            crate::portrait::PortraitSource::Frame,
         );
         app.update();
 
+        let slot = crate::ui_pass::ModelSlot::Booth(crate::portrait::PAPERDOLL_SLOT);
         let quads = &app.world().resource::<UiQuads>().quads;
-        let panes: Vec<_> = quads
-            .iter()
-            .filter(|q| q.texture.as_ref() == Some(&bake))
-            .collect();
+        let panes: Vec<_> = quads.iter().filter(|q| q.model == Some(slot)).collect();
         assert_eq!(
             panes.len(),
             1,
-            "exactly the claimed pane draws the paper doll's bake"
+            "exactly the claimed pane places the paper doll's model frame"
         );
+        let rect = app
+            .world()
+            .resource::<crate::model_frame::ModelFrameRects>()
+            .0
+            .get(&slot)
+            .copied()
+            .expect("the pane publishes its rect for the camera");
+        assert_eq!(
+            rect, panes[0].rect,
+            "the camera aims at the pane's own rect"
+        );
+        let alpha = app
+            .world()
+            .resource::<crate::model_frame::ModelFrameAlphas>()
+            .0
+            .get(&slot)
+            .copied()
+            .expect("the pane publishes its effective alpha for the model");
         assert!(
-            panes[0].premultiplied,
-            "a render-target bake carries premultiplied colour"
+            (alpha - 127.0 / 255.0).abs() < 1e-6,
+            "the booth pane's effective alpha reached the model map, got {alpha}"
         );
         let aspect = app
             .world()
@@ -2691,6 +2991,113 @@ mod extract_gate_tests {
         );
     }
 
+    /// The pass's own housekeeping takes the model mutably every frame (the clock, the hover
+    /// re-pick, the resolve, the log switches) and changes nothing drawn: the mutation count
+    /// stands, which is what lets a quiet frame skip the walk and a paint write patch the held list.
+    #[test]
+    fn a_quiet_frame_leaves_the_mutation_count_standing_through_both_halves() {
+        let mut app = app_with_marker();
+        app.update();
+        app.update();
+        let settled = app.world().non_send_resource::<UiScript>().visual_epoch();
+        for _ in 0..3 {
+            app.update();
+        }
+        assert_eq!(
+            app.world().non_send_resource::<UiScript>().visual_epoch(),
+            settled,
+            "a host borrow moved the count on a frame that drew nothing new"
+        );
+    }
+
+    /// A turn moves the `<Minimap>`'s own entry and its player arrow's every frame (`0x57bcc0`):
+    /// they splice, the parked slot follows and the other quads stand, as the full conversion
+    /// leaves them.
+    #[test]
+    fn a_turning_minimap_splices_and_reparks_its_slot() {
+        let lua = r#"
+            local plain = CreateFrame("Frame", "Plain")
+            plain:SetPoint("TOPLEFT", 0, 0)
+            plain:SetWidth(50); plain:SetHeight(50)
+            marker = plain:CreateTexture(nil, "ARTWORK")
+            marker:SetTexture(1, 0, 0)
+            marker:SetAllPoints()
+            local map = CreateFrame("Minimap", "Map")
+            map:SetPoint("TOPRIGHT", 0, 0)
+            map:SetWidth(140); map:SetHeight(140)
+        "#;
+        // The camera follows a subject facing `yaw`, which the minimap's layer update reads.
+        let face = |app: &mut App, yaw: f32| {
+            let entity = app.world_mut().spawn_empty().id();
+            app.insert_resource(crate::player::Player::default());
+            app.insert_resource(crate::player::ViewSubject {
+                remote: Some(crate::player::RemoteView {
+                    entity,
+                    feet: Vec3::ZERO,
+                    pivot_height: 0.0,
+                    facing: yaw,
+                }),
+                ..Default::default()
+            });
+        };
+        let slot_facing = |app: &App| {
+            app.world()
+                .resource::<crate::minimap::MinimapWidget>()
+                .0
+                .as_ref()
+                .map(|slot| slot.facing)
+        };
+        let mut app = app_from_script(lua);
+        app.world_mut()
+            .resource_mut::<crate::ui_script::UiCostWanted>()
+            .0 = true;
+        face(&mut app, 0.5);
+        app.update();
+        app.update();
+        assert_eq!(slot_facing(&app), Some(0.5), "the full conversion parks it");
+        app.world_mut().resource_mut::<UiQuads>().dirty = false;
+
+        face(&mut app, 2.0);
+        app.update();
+        let cost = app.world().resource::<crate::ui_script::UiFrameCost>();
+        assert_eq!(
+            (cost.skipped, cost.spliced),
+            (false, 2),
+            "the turn splices the Minimap's entry and its player arrow's pane"
+        );
+        assert_eq!(slot_facing(&app), Some(2.0), "and re-parks its slot");
+        assert!(
+            !app.world().resource::<UiQuads>().dirty,
+            "no quad moved, so the mesh stands"
+        );
+
+        let mut reference = app_from_script(lua);
+        face(&mut reference, 2.0);
+        reference.update();
+        reference.update();
+        assert!(
+            app.world().resource::<UiQuads>().quads
+                == reference.world().resource::<UiQuads>().quads,
+            "spliced output equals the full conversion of the same model"
+        );
+        assert!(
+            app.world().resource::<crate::minimap::MinimapWidget>().0
+                == reference
+                    .world()
+                    .resource::<crate::minimap::MinimapWidget>()
+                    .0,
+            "and so does the parked slot"
+        );
+
+        // Hidden, its entry leaves the list: the full path un-parks the slot.
+        app.world_mut()
+            .non_send_resource_mut::<UiScript>()
+            .run("Map:Hide()")
+            .unwrap();
+        app.update();
+        assert_eq!(slot_facing(&app), None, "a hidden Minimap parks nothing");
+    }
+
     /// The held quads were rasterized under the old seam, so a resize takes the full path.
     #[test]
     fn a_resize_takes_the_full_path_not_the_splice() {
@@ -2716,6 +3123,35 @@ mod extract_gate_tests {
                 .spliced,
             0,
             "a moved raster environment forbids splicing"
+        );
+    }
+}
+
+#[cfg(test)]
+mod layer_tests {
+    use super::*;
+    use crate::char_select::ClientState;
+
+    /// The glue and a world with our create paint the UI; the in-game UI before our create, behind
+    /// the opaque loading screen, does not.
+    #[test]
+    fn the_ui_layer_is_hidden_from_the_ui_load_until_our_create() {
+        let mut world = World::new();
+        // One query across the frames, as the tick holds it.
+        let mut held = None;
+        world.insert_resource(State::new(ClientState::CharSelect));
+        assert!(ui_layer_painted(&mut world, &mut held), "the glue paints");
+        world.insert_resource(State::new(ClientState::InWorld));
+        assert!(
+            !ui_layer_painted(&mut world, &mut held),
+            "behind the cover, before our create"
+        );
+        let me = world.spawn(crate::net::SelfPlayer).id();
+        assert!(ui_layer_painted(&mut world, &mut held), "our create");
+        world.entity_mut(me).despawn();
+        assert!(
+            !ui_layer_painted(&mut world, &mut held),
+            "a worldport waiting for our create again"
         );
     }
 }

@@ -1,14 +1,11 @@
 //! The per-frame wire→ECS bridge systems: [`apply_net_updates`] drains the inbound
-//! [`SessionEvent`] channel through the handler table, [`tag_self_player`] marks our own
-//! streamed entity, and [`enter_world_on_self_create`] runs what its create starts. Nothing is
-//! applied here: every packet's handler lives with its subsystem.
+//! [`SessionEvent`] channel through the handler table, and [`tag_self_player`] marks our own
+//! streamed entity. Nothing is applied here: every packet's handler lives with its subsystem, and
+//! our create's world entry runs in its step ([`super::enter_world_at_create`]).
 
-use benilla_protocol::SessionEvent;
 use bevy::prelude::*;
 
-use super::{
-    ClientCommand, Guid, NetCommands, NetEvents, SelfGuid, SelfPlayer, WorldEnterCascadeMessage,
-};
+use super::{Guid, NetEvents, SelfGuid, SelfPlayer};
 
 #[cfg(test)]
 mod seam_tests;
@@ -21,50 +18,25 @@ mod world_enter_tests;
 /// handler's commands applied before the next, before anything else in
 /// [`benilla_world::schedule::WorldStage::Net`] runs.
 pub(crate) fn apply_net_updates(world: &mut World) {
-    let events: Vec<SessionEvent> = world.resource::<NetEvents>().0.try_iter().collect();
-    super::handlers::dispatch(world, events);
+    let rx = world.resource::<NetEvents>().0.clone();
+    super::handlers::dispatch_queued(world, &rx);
 }
 
-/// Tags our own streamed entity with [`SelfPlayer`] by matching [`Guid`] against [`SelfGuid`].
+/// Tags our own streamed entity with [`SelfPlayer`] by looking [`SelfGuid`] up in the
+/// [`super::GuidIndex`].
 /// A pass of its own, not at spawn, so either arrival order of our guid and our create block works;
 /// a cross-map worldport re-streams the avatar and it is tagged again.
-pub(super) fn tag_self_player(
+pub(crate) fn tag_self_player(
     mut commands: Commands,
     self_guid: Res<SelfGuid>,
-    untagged: Query<(Entity, &Guid), Without<SelfPlayer>>,
+    index: Res<super::GuidIndex>,
+    untagged: Query<(), (With<Guid>, Without<SelfPlayer>)>,
 ) {
-    let Some(me) = self_guid.0 else {
+    let Some(&entity) = self_guid.0.and_then(|me| index.0.get(&me)) else {
         return;
     };
-    for (entity, guid) in &untagged {
-        if guid.0 == me {
-            // Identity only: `MovementState` belongs to the body we steer (`player::embody`).
-            commands.entity(entity).insert(SelfPlayer);
-        }
-    }
-}
-
-/// Our own player's create, as the reference handles it: the played-time ask, the active-mover
-/// setter (sending `CMSG_SET_ACTIVE_MOVER`), then the world-enter cascade. `SMSG_LOGIN_VERIFY_WORLD` and
-/// `SMSG_NEW_WORLD` purge the streamed world (`session::worldport`), so a login, a reconnect and
-/// every cross-map worldport create us afresh and tag us again; a same-map teleport creates
-/// nothing. The server has seated the player by then, so nothing sent here is dropped.
-pub(crate) fn enter_world_on_self_create(
-    created: Query<&Guid, Added<SelfPlayer>>,
-    net: Res<NetCommands>,
-    mut cascades: MessageWriter<WorldEnterCascadeMessage>,
-) {
-    for guid in &created {
-        if benilla_assets::trace::enabled() {
-            benilla_assets::trace::line(
-                "mvr",
-                &format!("SET_ACTIVE_MOVER guid={:#x} (self create)", guid.0),
-            );
-        }
-        // The player's constructor seeds the played clock with an unshown ask (`0x6e6e27`), ahead
-        // of the mover.
-        let _ = net.0.send(ClientCommand::PlayedTime { show: false });
-        let _ = net.0.send(ClientCommand::SetActiveMover { guid: guid.0 });
-        cascades.write(WorldEnterCascadeMessage);
+    if untagged.contains(entity) {
+        // Identity only: `MovementState` belongs to the body we steer (`player::embody`).
+        commands.entity(entity).insert(SelfPlayer);
     }
 }

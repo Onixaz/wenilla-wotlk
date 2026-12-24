@@ -63,7 +63,10 @@ fi
 
 # Precompressed siblings for wenilla-host's precompressed_br()/gzip(): ~90 MB of wasm goes
 # over the wire as ~15 MB without per-request CPU. brotli -q 5 is the speed/size knee.
-for f in "${DIST}"/*.wasm "${DIST}"/*.js; do
+# Every top-level file the host serves, the page itself included, and the old siblings go first:
+# the host prefers a sibling to the file, so one a build leaves behind is what browsers get.
+for f in "${DIST}"/*.wasm "${DIST}"/*.js "${DIST}"/*.html; do
+  rm -f "$f.br" "$f.gz"
   command -v brotli >/dev/null && brotli -f -q 5 "$f" -o "$f.br"
   command -v gzip >/dev/null && gzip -kf -6 "$f"
 done

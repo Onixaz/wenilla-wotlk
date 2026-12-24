@@ -398,12 +398,18 @@ fn region_alpha_is_its_own_and_multiplies_the_owner_frames() {
     .unwrap();
     s.resolve();
 
+    // The drawn alpha: the quad's (the owner frame's) times the tint's, where a texture keeps its own.
     let quad_alpha = |s: &UiScript| {
-        s.extract()
-            .iter()
+        let q = s
+            .extract()
+            .into_iter()
             .find(|q| matches!(&q.content, QuadContent::Texture { path: Some(_), .. }))
-            .expect("texture quad")
-            .alpha
+            .expect("texture quad");
+        let tint = match &q.content {
+            QuadContent::Texture { color, .. } => color.map_or(1.0, |c| c[3]),
+            _ => unreachable!(),
+        };
+        q.alpha * tint
     };
     assert_eq!(quad_alpha(&s), 1.0);
 
@@ -417,7 +423,11 @@ fn region_alpha_is_its_own_and_multiplies_the_owner_frames() {
         0.5,
         "the frame's SetAlpha leaves the region's own alpha alone"
     );
-    assert_eq!(quad_alpha(&s), 0.25, "0.5 region × 0.5 frame");
+    assert_eq!(
+        quad_alpha(&s),
+        0.5 * (127.0 / 255.0),
+        "0.5 region × the frame's byte"
+    );
 
     s.run("tex:SetAlpha(1); tex:Hide()").unwrap();
     assert!(
@@ -796,35 +806,34 @@ fn the_two_region_leaves_answer_their_own_maps() {
             "{m} is the Region map"
         );
     }
-    // 1.12 has no `GetStringHeight` on any table; `GetHeight` reads the same measurement.
-    assert!(
-        !has(&s, "Str", "GetStringHeight"),
-        "1.12 has no GetStringHeight"
-    );
-    assert!(
-        has(&s, "Str", "GetStringWidth"),
-        "…but it does have GetStringWidth"
-    );
-    assert!(
-        has(&s, "Str", "GetHeight"),
-        "GetHeight is the replacement, via the Region map"
-    );
+    // 3.3.5a's string metrics are FontString-only (`0x48df00`, `0x48de90`).
+    for m in ["GetStringHeight", "GetStringWidth"] {
+        assert!(
+            has(&s, "Str", m) && !has(&s, "Tex", m),
+            "{m} is FontString-only"
+        );
+    }
 
     // The near-miss pair: Texture has SetGradientAlpha, FontString has SetAlphaGradient.
     assert!(has(&s, "Tex", "SetGradientAlpha") && !has(&s, "Str", "SetGradientAlpha"));
     assert!(has(&s, "Str", "SetAlphaGradient") && !has(&s, "Tex", "SetAlphaGradient"));
 }
 
-/// `SetPortraitToTexture` is a 1.12 global, not a Texture method; stock `ContainerFrame.lua:419`
-/// and `MailFrame.lua:174` pass it a texture name.
+/// `SetPortraitToTexture` (`0x516970`) is a global (not a Texture method) that accepts either a
+/// Texture object (as `LFDFrame.lua:601` passes) or a global name resolving to a Texture (as
+/// `ContainerFrame.lua:419` and `MailFrame.lua:174` pass), raising on missing or wrong-typed
+/// targets and ignoring a missing, non-string or empty path (`0x619330`).
 #[test]
-fn set_portrait_to_texture_is_a_global_taking_a_name() {
+fn set_portrait_to_texture_takes_object_or_name_and_matches_reference_errors() {
     let s = crate::script::UiScript::new().unwrap();
     s.run(
         r#"
         PortHost = CreateFrame("Frame", "PortHost")
         Port = PortHost:CreateTexture("PortHostPortrait", "ARTWORK")
+        AnonPort = PortHost:CreateTexture(nil, "ARTWORK")
+        PortLabel = PortHost:CreateFontString("PortHostLabel", "ARTWORK")
         SetPortraitToTexture("PortHostPortrait", "Interface\\ContainerFrame\\KeyRing-Bag-Icon")
+        SetPortraitToTexture(AnonPort, "Interface\\Icons\\inv_misc_coin_02")
         "#,
     )
     .unwrap();
@@ -833,15 +842,62 @@ fn set_portrait_to_texture_is_a_global_taking_a_name() {
         "Interface\\ContainerFrame\\KeyRing-Bag-Icon"
     );
     assert_eq!(
+        s.eval::<String>("return AnonPort:GetTexture()").unwrap(),
+        "Interface\\Icons\\inv_misc_coin_02"
+    );
+    assert_eq!(
         s.eval::<String>("return type(Port.SetPortraitToTexture)")
             .unwrap(),
         "nil",
-        "1.12 has no Texture:SetPortraitToTexture — it is a global"
+        "no Texture:SetPortraitToTexture — it is a global"
     );
-    // An unknown name does not raise here; the reference raises "Couldn't find texture named".
-    s.run(r#"SetPortraitToTexture("NoSuchPortrait", "Interface\\X")"#)
-        .unwrap();
-    assert!(s.errors().is_empty());
+    // Missing, nil, or empty path is a silent no-op and preserves the existing texture (`0x619330`).
+    s.run(
+        r#"
+        SetPortraitToTexture(AnonPort)
+        SetPortraitToTexture(AnonPort, nil)
+        SetPortraitToTexture(AnonPort, "")
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        s.eval::<String>("return AnonPort:GetTexture()").unwrap(),
+        "Interface\\Icons\\inv_misc_coin_02"
+    );
+    // Reference error paths (`0x516970`).
+    for (call, want) in [
+        (
+            r#"SetPortraitToTexture("NoSuchPortrait", "Interface\\X")"#,
+            "SetPortraitToTexture(): Couldn't find texture named 'NoSuchPortrait'",
+        ),
+        (
+            r#"SetPortraitToTexture("PortHost", "Interface\\X")"#,
+            "SetPortraitToTexture(): Couldn't find texture named 'PortHost'",
+        ),
+        (
+            r#"SetPortraitToTexture("PortHostLabel", "Interface\\X")"#,
+            "SetPortraitToTexture(): Couldn't find texture named 'PortHostLabel'",
+        ),
+        (
+            r#"SetPortraitToTexture(nil, "Interface\\X")"#,
+            "SetPortraitToTexture(): Couldn't find texture named '(null)'",
+        ),
+        (
+            r#"SetPortraitToTexture({}, "Interface\\X")"#,
+            "SetPortraitToTexture(): Couldn't find 'this' in texture object",
+        ),
+        (
+            r#"SetPortraitToTexture(PortHost, "Interface\\X")"#,
+            "SetPortraitToTexture(): Wrong object type, expected texture",
+        ),
+        (
+            r#"SetPortraitToTexture(PortLabel, "Interface\\X")"#,
+            "SetPortraitToTexture(): Wrong object type, expected texture",
+        ),
+    ] {
+        let err = s.run(call).unwrap_err().to_string();
+        assert!(err.contains(want), "{call} -> {err} (expected {want})");
+    }
 }
 
 /// `Region:GetWidth`/`GetHeight` call the virtual size getters the rect resolver uses: a
@@ -1417,5 +1473,117 @@ fn a_region_edge_read_resolves_a_pending_size_change() {
         s.eval::<(f32, f32)>("Tex:SetWidth(60) return Tex:GetRight(), select(1, Tex:GetCenter())")
             .unwrap(),
         (64.0, 34.0)
+    );
+}
+
+/// A Texture region's sampler wrap, read off the model by name.
+fn texture_wrap(s: &UiScript, name: &str) -> (bool, bool) {
+    let lua = s.lua();
+    let model = lua
+        .app_data_ref::<crate::script::ModelCell>()
+        .expect("model");
+    let id = *model.region_names.get(name).expect("region name");
+    let h = *model.id_to_region.get(&id).expect("region handle");
+    model.region_data.get(&h).map_or((false, false), |d| d.wrap)
+}
+
+/// The wrap is fixed when the file is created (`0x4859e0`): the Lua binding passes `lua_toboolean`
+/// of its third argument on both axes (`0x48c6f0`), a same-path call keeps the file's (`0x4b53a0`),
+/// and `SetTexCoord` never changes it. So the eight-value form past `[0, 1]` that `DrawRouteLine`
+/// (`TaxiFrame.lua`) writes clamps to the edge texel instead of tiling ghost copies of the flight
+/// line beside it.
+#[test]
+fn a_texture_wraps_as_its_file_was_created_never_as_its_tex_coords_run() {
+    let mut s = script();
+    s.set_screen_size(800.0, 600.0);
+    s.run(
+        r#"
+        local f = CreateFrame("Frame", "WrapOwner")
+        f:SetPoint("BOTTOMLEFT", 0, 0)
+        f:SetWidth(100) f:SetHeight(50)
+        line = f:CreateTexture("WrapLine", "BACKGROUND")
+        line:SetTexture("Interface\\TaxiFrame\\UI-Taxi-Line")
+        line:SetAllPoints()
+        line:SetTexCoord(-0.66, 0.4, 0.1, 1.66, 0.9, -0.66, 1.66, 0.6)
+    "#,
+    )
+    .unwrap();
+    s.resolve();
+    assert_eq!(
+        texture_wrap(&s, "WrapLine"),
+        (false, false),
+        "a rotated quad past [0, 1] clamps: SetTexCoord does not tile"
+    );
+    let quad_wrap = s
+        .extract()
+        .iter()
+        .find_map(|q| match &q.content {
+            QuadContent::Texture {
+                path: Some(p),
+                wrap,
+                ..
+            } if p.contains("UI-Taxi-Line") => Some(*wrap),
+            _ => None,
+        })
+        .expect("the line quad");
+    assert_eq!(
+        quad_wrap,
+        (false, false),
+        "the extract carries the file's wrap"
+    );
+
+    s.run(r#"line:SetTexture("Interface\\TaxiFrame\\UI-Taxi-Line", true)"#)
+        .unwrap();
+    assert_eq!(
+        texture_wrap(&s, "WrapLine"),
+        (false, false),
+        "the same file returns before creating and keeps its wrap"
+    );
+
+    s.run(r#"line:SetTexture("Interface\\Tooltips\\UI-Tooltip-Background", 1)"#)
+        .unwrap();
+    assert_eq!(
+        texture_wrap(&s, "WrapLine"),
+        (true, true),
+        "a new file takes the third argument's truth on both axes"
+    );
+
+    s.run(r#"line:SetTexture("Interface\\TaxiFrame\\UI-Taxi-Line", nil)"#)
+        .unwrap();
+    assert_eq!(texture_wrap(&s, "WrapLine"), (false, false));
+}
+
+/// The XML load's wrap (`0x485f40`): a `<TexCoords>` edge past `[0, 1]` wraps its own axis, as
+/// `ShapeshiftBarMiddle`'s `right="2"` does for `ShapeshiftBar_Update`'s
+/// `SetTexCoord(0, n-2, 0, 1)`, and `horizTile`/`vertTile` present wrap theirs whatever the value.
+#[test]
+fn the_xml_load_wraps_the_axes_its_tex_coords_overrun_or_its_tile_attributes_name() {
+    let s = script();
+    let xml = r#"<Ui>
+        <Frame name="XmlWrapOwner">
+            <Size x="100" y="50"/>
+            <Layers>
+                <Layer level="ARTWORK">
+                    <Texture name="XmlWrapStrip" file="Interface\ShapeshiftBar\ShapeshiftBarMiddle">
+                        <TexCoords left="0" right="2" top="0" bottom="1"/>
+                    </Texture>
+                    <Texture name="XmlWrapCrop" file="Interface\ShapeshiftBar\ShapeshiftBar">
+                        <TexCoords left="0" right="0.734375" top="0" bottom="0.296875"/>
+                    </Texture>
+                    <Texture name="XmlWrapTiled" file="Interface\Tooltips\UI-Tooltip-Background" vertTile="false"/>
+                </Layer>
+            </Layers>
+        </Frame>
+    </Ui>"#;
+    let doc = crate::framexml::parse(xml).expect("valid FrameXML");
+    let report = crate::loader::load(&s, &doc, &|_| None);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+    assert_eq!(texture_wrap(&s, "XmlWrapStrip"), (true, false));
+    assert_eq!(texture_wrap(&s, "XmlWrapCrop"), (false, false));
+    assert_eq!(
+        texture_wrap(&s, "XmlWrapTiled"),
+        (false, true),
+        "a present tile attribute wraps its axis even when false"
     );
 }

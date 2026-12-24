@@ -89,7 +89,8 @@ fn apply_global_sequences(
     // A collapsed rig's channels write only its own pose, so those drives (the drawn swaying
     // doodads) run in parallel; a joint drive writes other entities and runs after, serially.
     drives.par_iter_mut().for_each(|(mut drive, rig, parked)| {
-        let Some(t) = drive_cursor(&mut drive, now, parked) else {
+        let held = parked || rig.as_ref().is_some_and(|r| r.unlinked);
+        let Some(t) = drive_cursor(&mut drive, now, held) else {
             return;
         };
         let Some(mut rig) = rig else { return };
@@ -101,11 +102,11 @@ fn apply_global_sequences(
             }
         }
     });
-    for (drive, _, parked) in &drives {
+    for (drive, rig, parked) in &drives {
         let Some(t) = drive.anchor.map(|a| drive.clock.unwrap_or(now) - a) else {
             continue;
         };
-        if drive.paused || parked {
+        if drive.paused || parked || rig.is_some_and(|r| r.unlinked) {
             continue;
         }
         for (target, bone) in &drive.bones {
@@ -141,9 +142,19 @@ fn sample_into(tf: &mut Transform, bone: &GlobalBone, t: f64) {
     }
 }
 
-/// Register [`apply_global_sequences`] in the pose post-pass window (beside the body twist).
+/// Register [`apply_global_sequences`] with the evaluator: the bone update samples every track
+/// (`0x828680` at `0x82f82a`) before it multiplies in a bone's procedural turn, the twist's and the
+/// wheels' (`0x8272f0`), which [`super::PosePost`] writes after it.
 pub fn plugin(app: &mut App) {
-    app.add_systems(PostUpdate, apply_global_sequences.in_set(super::PosePost));
+    app.add_systems(
+        PostUpdate,
+        apply_global_sequences
+            // The model animate's track sampling (`0x828680` at `0x82f82a`).
+            .in_set(crate::schedule::WorldWork::Scene)
+            .in_set(bevy::app::AnimationSystems)
+            .after(super::pose::evaluate_rig_poses)
+            .before(bevy::transform::TransformSystems::Propagate),
+    );
 }
 
 #[cfg(test)]
@@ -274,6 +285,7 @@ mod tests {
             }],
             spine_bone: None,
             head_bone: None,
+            wheel_bones: [None; 8],
         };
         let host = app.world_mut().spawn_empty().id();
         app.world_mut().entity_mut(host).insert((

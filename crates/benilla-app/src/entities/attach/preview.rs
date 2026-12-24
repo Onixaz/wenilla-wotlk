@@ -309,17 +309,18 @@ pub(in crate::entities) fn build_glue_preview(
     let mut a = a;
     let ghost = match look {
         GlueLook::Select(l) if l.flags & CHARACTER_FLAG_GHOST != 0 => {
+            // The body still loading waits; a missing spell-visual catalog skips the kit and
+            // still shows the body, as the reference skips a missing kit record (`0x4e2ce0`).
+            let Some(body) = creatures.models.get(&display_id) else {
+                return;
+            };
             let mut pending = false;
-            let arm = (|| {
-                let body = creatures.models.get(&display_id)?;
-                glue_ghost_arm(
-                    body,
-                    &visuals.as_deref()?.0,
-                    fx.as_deref_mut()?,
-                    &asset_server,
-                    &mut pending,
-                )
-            })();
+            let arm = match (visuals.as_deref(), fx.as_deref_mut()) {
+                (Some(visuals), Some(fx)) => {
+                    glue_ghost_arm(body, &visuals.0, fx, &asset_server, &mut pending)
+                }
+                _ => None,
+            };
             if pending {
                 return; // an effect model is still loading: retry
             }
@@ -531,16 +532,30 @@ fn glue_ghost_arm(
                     ..super::super::display::empty_shell()
                 });
         let Some(parts) = dm.parts.as_deref() else {
-            *pending = true; // still loading: the caller retries
+            // Do not stall forever if the effect M2 failed to load.
+            let failed = matches!(
+                &dm.handle,
+                super::super::display::ModelHandle::M2(h)
+                    if matches!(asset_server.get_load_state(h), Some(bevy::asset::LoadState::Failed(_)))
+            );
+            if !failed {
+                *pending = true; // still loading: the caller retries
+            }
             continue;
         };
+        // `SpellVisualEffectName.dbc`'s scale (`+0x10`) as is, no bounds (`0x4e2c97`).
+        let scale = visuals.effect_scale(effect_id).map_or(1.0, |s| s.scale);
         for part in parts {
             match &part.billboard {
                 Some(info) => billboards.push(PreviewBillboard {
                     mesh: part.mesh.clone(),
+                    loops: part.booth_loops(),
+                    sort: part.geometry.sort,
+                    attached: true,
                     material: part.material.clone(),
                     bone: point.bone,
                     offset: point.offset + info.pivot,
+                    origin: point.offset,
                     kind: info.kind,
                     twins: BoothTwins {
                         blend: part.fade_blend.clone(),
@@ -549,6 +564,8 @@ fn glue_ghost_arm(
                 }),
                 None => riders.push(PreviewRider {
                     mesh: part.mesh.clone(),
+                    loops: part.booth_loops(),
+                    sort: part.geometry.sort,
                     material: part.material.clone(),
                     bone: point.bone,
                     offset: point.offset,
@@ -563,6 +580,7 @@ fn glue_ghost_arm(
             effects.push(PreviewEffects {
                 bone: point.bone,
                 offset: point.offset,
+                scale,
                 emitters: dm.emitters.clone(),
             });
         }
@@ -722,8 +740,8 @@ fn assemble(spec: &PreviewSpec, ctx: &mut PreviewCtx<'_, '_>) -> Option<Assemble
             skinned_mesh: p.skinned_mesh.clone(),
             material: steady_material(p, &char_mats).unwrap_or_else(|| p.material.clone()),
             twins: part_twins(p, &char_mats),
-            // Not carried yet: a character batch's authored dimming constant previews at 1.0.
-            alpha_anim: None,
+            loops: p.booth_loops(),
+            sort: p.geometry.sort,
         })
         .collect();
 
@@ -737,9 +755,13 @@ fn assemble(spec: &PreviewSpec, ctx: &mut PreviewCtx<'_, '_>) -> Option<Assemble
             let info = p.billboard.as_ref()?;
             Some(PreviewBillboard {
                 mesh: p.mesh.clone(),
+                loops: p.booth_loops(),
+                sort: p.geometry.sort,
+                attached: false,
                 material: p.material.clone(),
                 bone: info.bone,
                 offset: Vec3::ZERO,
+                origin: Vec3::ZERO,
                 kind: info.kind,
                 twins: BoothTwins {
                     blend: p.fade_blend.clone(),
@@ -771,9 +793,13 @@ fn assemble(spec: &PreviewSpec, ctx: &mut PreviewCtx<'_, '_>) -> Option<Assemble
                 match &p.billboard {
                     Some(info) => preview_billboards.push(PreviewBillboard {
                         mesh: p.mesh.clone(),
+                        loops: p.booth_loops(),
+                        sort: p.geometry.sort,
+                        attached: true,
                         material: p.material.clone(),
                         bone: point.bone,
                         offset: point.offset + info.pivot,
+                        origin: point.offset,
                         kind: info.kind,
                         twins: BoothTwins {
                             blend: p.fade_blend.clone(),
@@ -782,6 +808,8 @@ fn assemble(spec: &PreviewSpec, ctx: &mut PreviewCtx<'_, '_>) -> Option<Assemble
                     }),
                     None => riders.push(PreviewRider {
                         mesh: p.mesh.clone(),
+                        loops: p.booth_loops(),
+                        sort: p.geometry.sort,
                         material: p.material.clone(),
                         bone: point.bone,
                         offset: point.offset,
@@ -797,6 +825,7 @@ fn assemble(spec: &PreviewSpec, ctx: &mut PreviewCtx<'_, '_>) -> Option<Assemble
                 preview_effects.push(PreviewEffects {
                     bone: point.bone,
                     offset: point.offset,
+                    scale: 1.0,
                     emitters: item.emitters.clone(),
                 });
             }
@@ -827,9 +856,13 @@ fn assemble(spec: &PreviewSpec, ctx: &mut PreviewCtx<'_, '_>) -> Option<Assemble
                     match &p.billboard {
                         Some(info) => preview_billboards.push(PreviewBillboard {
                             mesh: p.mesh.clone(),
+                            loops: p.booth_loops(),
+                            sort: p.geometry.sort,
+                            attached: true,
                             material: p.material.clone(),
                             bone: point.bone,
                             offset: offset + info.pivot,
+                            origin: offset,
                             kind: info.kind,
                             twins: BoothTwins {
                                 blend: p.fade_blend.clone(),
@@ -838,6 +871,8 @@ fn assemble(spec: &PreviewSpec, ctx: &mut PreviewCtx<'_, '_>) -> Option<Assemble
                         }),
                         None => riders.push(PreviewRider {
                             mesh: p.mesh.clone(),
+                            loops: p.booth_loops(),
+                            sort: p.geometry.sort,
                             material: p.material.clone(),
                             bone: point.bone,
                             offset,
@@ -852,6 +887,7 @@ fn assemble(spec: &PreviewSpec, ctx: &mut PreviewCtx<'_, '_>) -> Option<Assemble
                     preview_effects.push(PreviewEffects {
                         bone: point.bone,
                         offset,
+                        scale: 1.0,
                         emitters: glow.emitters.clone(),
                     });
                 }
@@ -1081,7 +1117,8 @@ fn assemble_pet(
                 static_mesh: p.mesh.clone(),
                 skinned_mesh: p.skinned_mesh.clone(),
                 material: p.material.clone(),
-                alpha_anim: p.alpha_anim.clone(),
+                loops: p.booth_loops(),
+                sort: p.geometry.sort,
                 // The pet hangs on the scene, never the character, so it is never ghosted with its
                 // owner; the twins are the batch's all the same.
                 twins: BoothTwins {
@@ -1096,10 +1133,14 @@ fn assemble_pet(
                 let info = p.billboard.as_ref()?;
                 Some(PreviewBillboard {
                     mesh: p.mesh.clone(),
+                    loops: p.booth_loops(),
+                    sort: p.geometry.sort,
+                    attached: false,
                     material: p.material.clone(),
                     bone: info.bone,
                     // The rigged pet's booth joint already bakes the pivot.
                     offset: Vec3::ZERO,
+                    origin: Vec3::ZERO,
                     kind: info.kind,
                     twins: BoothTwins {
                         blend: p.fade_blend.clone(),

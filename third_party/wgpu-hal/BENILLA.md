@@ -29,9 +29,28 @@ releases it past the cap. `wgpu-core` destroys a staging buffer only once the GP
 (its pending-writes temp resources are triaged on the submission's completion), so the next write
 may fill it.
 
+## Patch 2 — `src/metal/command.rs`
+
+`set_bind_group` and `set_vertex_buffer` previously marked `changes_sizes_buffer = true` and
+called `make_sizes_buffer_update` + `set_vertex_bytes`/`set_fragment_bytes` unconditionally on
+every bind, even when `storage_buffer_length_map` or `vertex_buffer_size_map` already held the
+same size for that slot (`set_render_pipeline` already flushes the sizes buffer on pipeline
+switches). Checking whether the inserted size actually changed elides redundant Obj-C
+`set_vertex_bytes`/`set_fragment_bytes` calls on direct draws. `storage_buffer_length_map` is keyed by `(group, binding)` for both stages, so a
+`VERTEX_FRAGMENT` storage buffer is inserted by the vertex loop first and the fragment loop would
+see no change; the fragment flush therefore also runs whenever the vertex loop changed a size.
+
+## Warning fixes — `build.rs`, `src/dx12/device.rs`
+
+`main` allows `semicolon_in_expressions_from_macros` (the lint's name since rustc renamed
+`semicolon_in_expressions_from_non_local_macros`), which the `cfg_aliases!` expansion raises in a
+path dependency; the build itself is unchanged. `src/dx12/device.rs` drops the root
+signature's last `bind_cbv.register += 1` (after the special constants' binding), a store nothing
+reads after it, which raised `unused_assignments`.
+
 ## How to check
 
-`diff -ru <registry>/wgpu-hal-27.0.4 third_party/wgpu-hal` shows the patch and this file, nothing
-else. A `sample` of a Dalaran run shows the effect: next to no
+`diff -ru <registry>/wgpu-hal-27.0.4 third_party/wgpu-hal` shows the patch, the warning fixes and this
+file, nothing else. A `sample` of a Dalaran run shows the effect: next to no
 `StagingBuffer::new` under the render world's prepare systems, and no `-[AGXBuffer dealloc]` under
 `Queue::maintain`.

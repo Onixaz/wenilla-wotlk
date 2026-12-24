@@ -1,21 +1,14 @@
-//! The world-map data feed behind the stock `WorldMapFrame.xml` and benilla-ui's map engine:
+//! The world-map catalog behind the stock `WorldMapFrame.xml` and benilla-ui's map engine:
 //!
 //! - [`seed_world_map_catalog`], at world entry: the static catalog from `WorldMapArea`,
 //!   `WorldMapContinent`, `WorldMapOverlay`, `DungeonMap`, `DungeonMapChunk`,
 //!   `WorldMapTransforms`, `AreaPOI`, `AreaTable`, `Map` and the `.zmp` bitmaps, built as 12340's
-//!   `0x547eb0` builds it.
-//! - [`feed_world_map`], every frame: the world positions the engine projects when Lua asks, the
-//!   WMO group under the player its floor lookup keys on (`0x5439e0`), the
-//!   discovery bits, world states and guard marker its landmarks gate on, and the first-entry
-//!   selection (`0x5204f9` into `0x547170`).
+//!   `0x547eb0` builds it. The world itself, positions, explored words and the gossip point, is
+//!   read at each verb's call through the lent live view (#1748).
 //! - [`dev_map_jump`]: Alt+click the map to go there.
 
-use std::collections::HashMap;
-
-use bevy::ecs::system::NonSendMut;
 use bevy::prelude::*;
 
-use benilla_assets::coords::bevy_to_wow;
 use benilla_formats::{
     load_dungeon_map_catalog, load_dungeon_map_chunks, load_world_map_area_catalog,
     load_world_map_continent_catalog, load_world_map_overlay_catalog,
@@ -23,16 +16,14 @@ use benilla_formats::{
 };
 use benilla_ui::script::{
     UiScript, WorldMapCatalog, WorldMapChunkView, WorldMapContinentView, WorldMapDungeonView,
-    WorldMapExploreGate, WorldMapFeed, WorldMapOverlayView, WorldMapPlayer, WorldMapPoiView,
-    WorldMapPoint, WorldMapSheet, WorldMapTransformView, WorldMapZoneView,
+    WorldMapExploreGate, WorldMapOverlayView, WorldMapPoiView, WorldMapPoint, WorldMapSheet,
+    WorldMapTransformView, WorldMapZoneView,
 };
 
-use crate::net::{ObjectStore, SelfPlayer};
-use crate::player::Player;
-use crate::ui_script::UiInput;
+use crate::net::ObjectStore;
+
 use benilla_assets::MapCatalogRes;
 use benilla_assets::{LockRecover, WorldAssets};
-use benilla_world::world_map::CurrentMap;
 
 /// The map a row is drawn on (`+0x20`, else `+0x4`), which places it on a continent.
 fn shown_map(a: &WorldMapArea) -> u32 {
@@ -41,6 +32,56 @@ fn shown_map(a: &WorldMapArea) -> u32 {
 
 fn loc_rect(a: &WorldMapArea) -> (f32, f32, f32, f32) {
     (a.loc_left, a.loc_right, a.loc_top, a.loc_bottom)
+}
+
+/// One `WorldMapArea` row's overlays in `WorldMapOverlay.dbc` order, each revealed by its area
+/// slots' `AreaTable` exploration gates (`0x546310`).
+fn overlay_views(
+    id: u32,
+    areas: &AreaTableCatalog,
+    wma: &benilla_formats::WorldMapAreaCatalog,
+    wmo: &benilla_formats::WorldMapOverlayCatalog,
+) -> Vec<WorldMapOverlayView> {
+    wmo.for_area(id)
+        .iter()
+        .map(|o| {
+            let slots: Vec<_> = o
+                .area_id
+                .iter()
+                .filter(|&&aid| aid != 0)
+                .filter_map(|&aid| areas.get(aid))
+                .collect();
+            // `0x545c80`: the art under its own row's folder, else `World`'s; none when empty.
+            let texture = match (o.texture_name.is_empty(), wma.get(o.world_map_area_id)) {
+                (true, _) => String::new(),
+                (false, Some(row)) => {
+                    format!("Interface\\WorldMap\\{}\\{}", row.name, o.texture_name)
+                }
+                (false, None) => format!("Interface\\WorldMap\\World\\{}", o.texture_name),
+            };
+            WorldMapOverlayView {
+                texture,
+                width: o.texture_width,
+                height: o.texture_height,
+                offset_x: o.offset_x,
+                offset_y: o.offset_y,
+                map_point: (o.map_point_x, o.map_point_y),
+                explore_bits: slots
+                    .iter()
+                    .filter(|r| r.exploration_level >= 0)
+                    .map(|r| r.explore_flag)
+                    .collect(),
+                always_revealed: slots.iter().any(|r| r.exploration_level < 0),
+                hit_rect: (
+                    o.hit_rect_top,
+                    o.hit_rect_left,
+                    o.hit_rect_bottom,
+                    o.hit_rect_right,
+                ),
+                area_name: areas.name(o.area_id[0]).map(str::to_string),
+            }
+        })
+        .collect()
 }
 
 /// One `WorldMapArea` row as the engine sees it, its overlays revealed by their areas'
@@ -62,47 +103,7 @@ fn zone_view(
         map_file: a.name.clone(),
         loc_rect: loc_rect(a),
         default_dungeon_floor: a.default_dungeon_floor,
-        overlays: wmo
-            .for_area(id)
-            .iter()
-            .map(|o| {
-                let slots: Vec<_> = o
-                    .area_id
-                    .iter()
-                    .filter(|&&aid| aid != 0)
-                    .filter_map(|&aid| areas.get(aid))
-                    .collect();
-                // `0x545c80`: the art under its own row's folder, else `World`'s; none when empty.
-                let texture = match (o.texture_name.is_empty(), wma.get(o.world_map_area_id)) {
-                    (true, _) => String::new(),
-                    (false, Some(row)) => {
-                        format!("Interface\\WorldMap\\{}\\{}", row.name, o.texture_name)
-                    }
-                    (false, None) => format!("Interface\\WorldMap\\World\\{}", o.texture_name),
-                };
-                WorldMapOverlayView {
-                    texture,
-                    width: o.texture_width,
-                    height: o.texture_height,
-                    offset_x: o.offset_x,
-                    offset_y: o.offset_y,
-                    map_point: (o.map_point_x, o.map_point_y),
-                    explore_bits: slots
-                        .iter()
-                        .filter(|r| r.exploration_level >= 0)
-                        .map(|r| r.explore_flag)
-                        .collect(),
-                    always_revealed: slots.iter().any(|r| r.exploration_level < 0),
-                    hit_rect: (
-                        o.hit_rect_top,
-                        o.hit_rect_left,
-                        o.hit_rect_bottom,
-                        o.hit_rect_right,
-                    ),
-                    area_name: areas.name(o.area_id[0]).map(str::to_string),
-                }
-            })
-            .collect(),
+        overlays: overlay_views(id, areas, wma, wmo),
     }
 }
 
@@ -219,6 +220,7 @@ pub(crate) fn build_catalog(
             sheet,
             zone_grid,
             zones,
+            overlays: overlay_views(cont_id, areas, &wma, &wmo),
         });
     }
 
@@ -288,7 +290,7 @@ pub(crate) fn build_catalog(
 pub(crate) struct WorldMapCatalogRes(pub(crate) WorldMapCatalog);
 
 /// Push the map catalog into the VM before any interface file runs, from
-/// [`crate::ui_script::load_ingame_ui_on_world_entry`]: addons read `GetMapContinents` and
+/// the in-game UI load's start: addons read `GetMapContinents` and
 /// `GetMapZones` at file scope, and the reference holds this DBC data from load.
 pub(crate) fn seed_world_map_catalog(world: &mut World, script: &mut UiScript) {
     if !world.contains_resource::<WorldMapCatalogRes>() {
@@ -312,7 +314,11 @@ pub(crate) fn seed_world_map_catalog(world: &mut World, script: &mut UiScript) {
     let Some(catalog) = world.get_resource::<WorldMapCatalogRes>() else {
         return;
     };
-    script.set_world_map_catalog(catalog.0.clone());
+    let catalog = catalog.0.clone();
+    // The setter's landmark rebuild reads the world at the call, through the lent view.
+    crate::ui_script::live::lend_world(world, script, |script| {
+        script.set_world_map_catalog(catalog);
+    });
 }
 
 /// [`build_catalog`] over the app's `Startup` resources; only a bare test world gets `None`.
@@ -325,18 +331,8 @@ fn build_catalog_from_world(world: &World) -> Option<WorldMapCatalog> {
     build_catalog(&mut chain, &areas.0, maps, pois.map(|p| &p.0))
 }
 
-/// [`feed_world_map`]'s memos under one [`crate::ui_script::VmMemo`], so a new VM resets them all.
-#[derive(Default)]
-struct FeedMemos {
-    explored: Option<Vec<u32>>,
-    states: Option<u64>,
-    marker: Option<Option<WorldMapPoiView>>,
-    /// The first-entry selection has run: the reference's cached-zone `0` gate.
-    map_synced: bool,
-}
-
 /// The guard marker as a landmark source: ungated, its own icon in every slot.
-fn marker_view(poi: &AreaPoi) -> WorldMapPoiView {
+pub(crate) fn marker_view(poi: &AreaPoi) -> WorldMapPoiView {
     WorldMapPoiView {
         name: poi.name.clone(),
         description: poi.description.clone(),
@@ -348,156 +344,26 @@ fn marker_view(poi: &AreaPoi) -> WorldMapPoiView {
     }
 }
 
-fn feed_world_map(
-    script: Option<NonSendMut<UiScript>>,
-    catalog: Option<Res<WorldMapCatalogRes>>,
-    player: Res<Player>,
-    map: Option<Res<CurrentMap>>,
-    world: benilla_world::world_point::WorldPoint,
-    self_q: Query<&ObjectStore, With<SelfPlayer>>,
-    areas: Option<Res<crate::area::AreaTableRes>>,
-    death_net: Res<crate::death::DeathNet>,
-    poi_marker: Res<crate::poi_marker::PoiMarker>,
-    group: Res<crate::ui_party::GroupState>,
-    guids: Res<crate::net::GuidIndex>,
-    unit_pos: Query<&GlobalTransform, With<crate::net::NetEntity>>,
-    world_states: Res<crate::world_state::WorldStates>,
-    mut memo: Local<crate::ui_script::VmMemo<FeedMemos>>,
-) {
-    let (Some(mut script), Some(catalog), Some(map), Some(areas)) = (script, catalog, map, areas)
-    else {
-        return;
-    };
-    let explored: Vec<u32> = self_q
-        .iter()
-        .next()
-        .map(|store| {
-            (0..benilla_protocol::messages::PLAYER_EXPLORED_ZONES_SLOTS)
-                .map(|i| store.0.player_explored_zone_slot(i))
-                .collect()
-        })
-        .unwrap_or_default();
-    {
-        let memo = memo.get(&script);
-        if !explored.is_empty() && memo.explored.as_ref() != Some(&explored) {
-            memo.explored = Some(explored.clone());
-            script.set_world_map_explored(explored);
-        }
-    }
-    {
-        let generation = world_states.generation();
-        let memo = memo.get(&script);
-        if memo.states != Some(generation) {
-            memo.states = Some(generation);
-            script.set_world_map_world_states(world_states.pairs().collect::<HashMap<_, _>>());
-        }
-    }
-    {
-        let marker = poi_marker.poi.as_ref().map(marker_view);
-        let memo = memo.get(&script);
-        if memo.marker.as_ref() != Some(&marker) {
-            memo.marker = Some(marker.clone());
-            script.set_world_map_gossip_poi(marker);
-        }
-    }
-
-    let wow = bevy_to_wow(player.pos);
-    // CurrentArea is the MCNK leaf; its top zone is the zone the reference matches.
-    let top_zone = world.area().and_then(|aid| areas.0.top_zone(aid));
-    let point = |map: u32, [x, y, z]: [f32; 3]| WorldMapPoint { map, x, y, z };
-
-    // The `party1..4` blips: a streamed member's transform, else the `i16` position from
-    // `SMSG_PARTY_MEMBER_STATS`, whose zone names the continent and so the map.
-    let member = |m: &benilla_protocol::messages::GroupMemberEntry| {
-        let (px, py) = crate::minimap::party_member_pos(m, &group, &guids, &unit_pos)?;
-        let member_map = group
-            .stats
-            .get(&m.guid)
-            .and_then(|st| st.zone)
-            .and_then(|zone| {
-                catalog
-                    .0
-                    .continents
-                    .iter()
-                    .find(|c| c.zones.iter().any(|z| z.area_id == u32::from(zone)))
-                    .map(|c| c.map_id)
-            })
-            .unwrap_or(map.0);
-        // A streamed member at its own height, a stats one at 0 (`0x5444f0`).
-        let pz = guids
-            .0
-            .get(&m.guid)
-            .and_then(|e| unit_pos.get(*e).ok())
-            .map_or(0.0, |tf| bevy_to_wow(tf.translation())[2]);
-        Some(point(member_map, [px, py, pz]))
-    };
-    let me = point(map.0, wow);
-    // `raid1..40` in roster order, ourselves first so `raidN` matches; the stock map skips our
-    // own slot by `UnitIsUnit`.
-    let raid = if group.group_type == crate::ui_party::GROUPTYPE_RAID {
-        std::iter::once(Some(me))
-            .chain(group.members.iter().map(member))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    script.set_world_map_feed(WorldMapFeed {
-        player: Some(WorldMapPlayer {
-            pos: me,
-            facing: player.facing(),
-            zone: top_zone.unwrap_or(0),
-            wmo_group: world.wmo_group(),
-        }),
-        // The corpse at the query answer's display position, a dungeon corpse at its entrance.
-        corpse: death_net.corpse.map(|cp| {
-            point(
-                u32::try_from(cp.display_map).unwrap_or(u32::MAX),
-                cp.position,
-            )
-        }),
-        release: death_net.release.map(|r| point(r.map, r.position)),
-        party: group.party_slots().map(member).collect(),
-        raid,
-    });
-
-    // First world entry: the zone updater (`0x5204f9`), finding no cached zone, selects the
-    // player's map itself before any Lua asks. Once per VM, each login being a first entry.
-    let memo = memo.get(&script);
-    if !memo.map_synced && top_zone.is_some() {
-        memo.map_synced = true;
-        script.sync_world_map_to_player_zone();
-    }
+/// Our player's 128 explored words, as the map's gates read them.
+pub(crate) fn explored_words(store: &ObjectStore) -> Vec<u32> {
+    (0..benilla_protocol::messages::PLAYER_EXPLORED_ZONES_SLOTS)
+        .map(|i| store.0.player_explored_zone_slot(i))
+        .collect()
 }
 
 /// Alt+click the world map to go there, a dev jump: the click's UV back through the displayed
 /// rect to a world `(x, y)`, sent as `.go xy x y <mapid>` so the server finds the ground. It
 /// declines on the Azeroth sheet, whose click law does not invert. The click is not consumed:
-/// the stock `WorldMapButton_OnClick` still zooms into the clicked zone.
-fn dev_map_jump(
-    buttons: Res<ButtonInput<MouseButton>>,
-    keys: Res<ButtonInput<KeyCode>>,
-    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
-    script: Option<NonSendMut<UiScript>>,
-    net: Res<crate::net::NetCommands>,
-) {
-    // A dev affordance compiled into every build, so gated at run time.
-    if !crate::run_mode::dev_affordances() {
-        return;
-    }
-    let alt = keys.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]);
-    if !alt || !buttons.just_pressed(MouseButton::Left) {
-        return;
-    }
-    let (Some(script), Ok(window)) = (script, windows.single()) else {
+/// the stock `WorldMapButton_OnClick` still zooms into the clicked zone. It reads the VM's map and
+/// raises nothing.
+fn dev_map_jump(world: &mut World) {
+    let Ok(Some((x, y))) = world.run_system_cached(map_jump_click) else {
         return;
     };
-    let Some(cursor) = window.cursor_position() else {
+    let Some(script) = world.get_non_send_resource::<UiScript>() else {
         return;
     };
-    // Window px (y-down) to the VM's y-up 768-unit root, as the pointer feed converts them.
-    let s = crate::ui_script::seam_scale(window.height());
-    let Some((u, v)) = script.world_map_uv_at(cursor.x / s, (window.height() - cursor.y) / s)
-    else {
+    let Some((u, v)) = script.world_map_uv_at(x, y) else {
         return;
     };
     let Some((map_id, (left, right, top, bottom))) = script.world_map_displayed_rect() else {
@@ -508,29 +374,46 @@ fn dev_map_jump(
     let wx = top - (top - bottom) * v;
     let text = format!(".go xy {wx:.2} {wy:.2} {map_id}");
     info!("map-jump: {text}");
-    let _ = net.0.send(crate::net::ClientCommand::Chat {
-        kind: crate::net::ChatKind::Say,
-        target: None,
-        text,
-        language: None,
-    });
+    if let Some(net) = world.get_resource::<crate::net::NetCommands>() {
+        let _ = net.0.send(crate::net::ClientCommand::Chat {
+            kind: crate::net::ChatKind::Say,
+            target: None,
+            text: text.into(),
+            language: None,
+        });
+    }
 }
 
-/// The world-map data feed.
+/// An Alt+click's point in the VM's y-up 768-unit root, as the pointer feed converts it.
+fn map_jump_click(
+    buttons: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+) -> Option<(f32, f32)> {
+    let alt = keys.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]);
+    if !alt || !buttons.just_pressed(MouseButton::Left) {
+        return None;
+    }
+    let window = windows.single().ok()?;
+    let cursor = window.cursor_position()?;
+    let s = crate::ui_script::seam_scale(window.height());
+    Some((cursor.x / s, (window.height() - cursor.y) / s))
+}
+
+/// The world map's catalog and dev jump.
 pub(crate) struct WorldMapUiPlugin;
 
 impl Plugin for WorldMapUiPlugin {
     fn build(&self, app: &mut App) {
+        // benilla's own dev affordance, with no 12340 counterpart: after the script tick, so the
+        // jump hit-tests this tick's frame rects; gated at run time.
         app.add_systems(
             Update,
-            (
-                // Ahead of the world-state event, as the handler refreshes the map first (`0x5269c5`).
-                feed_world_map
-                    .after(UiInput)
-                    .before(crate::world_state_ui::feed_world_state_ui),
-                // After the script tick, so the jump hit-tests this tick's frame rects.
-                dev_map_jump.after(UiInput),
-            ),
+            dev_map_jump
+                .run_if(crate::run_mode::dev_affordances)
+                .in_set(crate::ui_script::UiDrain)
+                .after(crate::game_loop::LayerDrain::Cvars)
+                .before(crate::game_loop::LayerDrain::Barber),
         );
     }
 }

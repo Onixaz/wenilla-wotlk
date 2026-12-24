@@ -1,5 +1,7 @@
 use super::event::{default_color, ChatEvent, ChatEventKind as K};
 use super::input::{emote_gate, emote_send_eligible, emote_target, EmoteGate, ParsedChat};
+use super::ChatSink as _;
+use crate::creature_anim::move_flags::MoveFlags;
 
 thread_local! {
     /// The shipped `GlobalStrings.lua`, run in a VM once per test thread; built lazily, so a
@@ -619,7 +621,7 @@ fn a_mode_change_notice_parks_for_its_member_lines() {
     let _data = benilla_formats::wow_data_or_skip!();
     use benilla_protocol::messages::{channel_notice, ChannelNoticeTail};
 
-    let mut log = super::feed::ChatLog::default();
+    let mut log = crate::ui_script::live::UiEvents::default();
     log.push_channel_notice(
         channel_notice::MODE_CHANGE,
         "World".into(),
@@ -629,9 +631,9 @@ fn a_mode_change_notice_parks_for_its_member_lines() {
             new_flags: 1,
         },
     );
-    assert_eq!(
-        log.pending_len(),
-        1,
+    let lines = log.take_chat();
+    assert!(
+        matches!(lines[..], [super::ChatLine::Mode { guid: 42, .. }]),
         "one mode change waits on the member's name"
     );
 
@@ -641,10 +643,11 @@ fn a_mode_change_notice_parks_for_its_member_lines() {
         "World".into(),
         &ChannelNoticeTail::YouJoined {
             flags: 0,
+            instance: 0,
             text: None,
         },
     );
-    assert_eq!(log.pending_len(), 2);
+    assert!(matches!(log.take_chat()[..], [super::ChatLine::Event(_)]));
 }
 
 /// arg4, arg7, arg8 and arg9 are one channel record in the reference, defaulted together.
@@ -1073,7 +1076,6 @@ fn a_session_end_empties_the_window_and_the_boxs_memory() {
 
     super::frames::route(&mut s, &mut windows, &ev(K::Say, "hi there", "Bob"));
     super::frames::route(&mut s, &mut windows, &ev(K::Whisper, "psst", "Ann"));
-    log.push_event(ChatEvent::text_only(K::System, "queued".into()));
     assert_eq!(
         lines_in_window(&s),
         2,
@@ -1139,6 +1141,39 @@ fn the_invite_notice_reorders_its_two_names() {
     );
 }
 
+/// The log's `CHAT_<TOKEN>_NOTICE` takes the window's fill, arg8 for `%d` and arg4 for `[%s]`:
+/// 12340's log arm (`0x50aa65`-`0x50aaa9`) passes a buffer's address and the sender (DEVIATIONS.md).
+#[test]
+fn the_log_writes_a_join_and_a_leave_notice_as_the_window_fills_them() {
+    let _data = benilla_formats::wow_data_or_skip!();
+    use benilla_protocol::messages::channel_notice as n;
+    for (byte, expected) in [
+        (
+            n::YOU_JOINED,
+            "Joined Channel: |Hchannel:1|h[1. General - Stormwind City]|h",
+        ),
+        (
+            n::YOU_LEFT,
+            "Left Channel: |Hchannel:1|h[1. General - Stormwind City]|h",
+        ),
+    ] {
+        let mut e = ChatEvent::text_only(K::ChannelNotice, String::new());
+        e.channel = "1. General - Stormwind City".into();
+        e.channel_number = 1;
+        e.notice = byte.to_string();
+        let log = with_strings(|get| super::frames::log_line(&e, K::ChannelNotice, Some(7), get));
+        assert_eq!(log.as_deref(), Some(expected), "notice {byte:#04x}");
+    }
+    // A token with no string (NOT_IN_LFG has none) still writes its line, the lookup's empty
+    // default (`0x819d4c`) filled, as the log write stamps whatever it is handed (`0x775ade`).
+    let mut e = ChatEvent::text_only(K::ChannelNotice, String::new());
+    e.channel = "6. LookingForGroup".into();
+    e.channel_number = 6;
+    e.notice = n::NOT_IN_LFG.to_string();
+    let log = with_strings(|get| super::frames::log_line(&e, K::ChannelNotice, Some(7), get));
+    assert_eq!(log.as_deref(), Some(""));
+}
+
 /// A new kind breaks [`super::event::event_name`]'s exhaustive match; this makes it join `ALL`.
 #[test]
 fn every_kind_is_in_all() {
@@ -1151,7 +1186,7 @@ fn every_kind_is_in_all() {
     seen.sort_unstable();
     seen.dedup();
     assert_eq!(seen.len(), before, "a kind is listed twice in ALL");
-    assert_eq!(before, 50, "50 kinds — update this when the kind set grows");
+    assert_eq!(before, 51, "51 kinds — update this when the kind set grows");
 }
 
 #[test]
@@ -1344,7 +1379,7 @@ fn castvis_parses_id_and_phase() {
         parse_line("/castvis 133"),
         ParsedChat::CastVis {
             spell_id: 133,
-            kind: CastEventKind::Start,
+            kind: CastEventKind::Start { visuals: true },
             ground: false
         }
     );
@@ -1352,7 +1387,7 @@ fn castvis_parses_id_and_phase() {
         parse_line("/castvis 133 go"),
         ParsedChat::CastVis {
             spell_id: 133,
-            kind: CastEventKind::Go,
+            kind: CastEventKind::Go { ends_cast: true },
             ground: false
         }
     );
@@ -1361,7 +1396,7 @@ fn castvis_parses_id_and_phase() {
         parse_line("/castvis 1543 GROUND"),
         ParsedChat::CastVis {
             spell_id: 1543,
-            kind: CastEventKind::Go,
+            kind: CastEventKind::Go { ends_cast: true },
             ground: true
         }
     );
@@ -1371,7 +1406,8 @@ fn castvis_parses_id_and_phase() {
             spell_id: 689,
             kind: CastEventKind::Fail {
                 interrupt: false,
-                wire_reason: 0
+                wire_reason: 0,
+                ends_cast: true,
             },
             ground: false
         }
@@ -1598,7 +1634,7 @@ fn the_standing_still_arm_reports_moving_and_ignores_swimming() {
     const STILL: u32 = 0x4000;
 
     assert_eq!(
-        emote_send_eligible(STILL, 0, false, 0, false),
+        emote_send_eligible(STILL, 0, false, MoveFlags::empty(), false),
         EmoteGate::Send
     );
     // Any INTEGRATED bit trips it: a direction, a turn or a fall.
@@ -1606,7 +1642,7 @@ fn the_standing_still_arm_reports_moving_and_ignores_swimming() {
         move_flags::FORWARD,
         move_flags::BACKWARD,
         move_flags::STRAFE_LEFT,
-        move_flags::TURN_RIGHT,
+        move_flags::RIGHT,
         move_flags::FALLING,
     ] {
         assert_eq!(
@@ -1615,15 +1651,15 @@ fn the_standing_still_arm_reports_moving_and_ignores_swimming() {
             "move flag {f:#x}"
         );
     }
-    // SWIMMING is not in `0x20ff`: a still swimmer is still.
+    // SWIMMING is not in `0xc010ff`: a still swimmer is still.
     assert_eq!(
         emote_send_eligible(STILL, 0, false, move_flags::SWIMMING, false),
         EmoteGate::Send,
         "the mover-integration mask carries no SWIMMING"
     );
-    // WALK_MODE and LEVITATING are mode bits, not motion.
+    // WALKING and DISABLE_GRAVITY are mode bits, not motion.
     assert_eq!(
-        emote_send_eligible(STILL, 0, false, move_flags::WALK_MODE, false),
+        emote_send_eligible(STILL, 0, false, move_flags::WALKING, false),
         EmoteGate::Send
     );
     // Without the flag, movement is irrelevant.
@@ -1652,12 +1688,12 @@ fn the_flight_arm_refuses_a_mount_special_in_the_air() {
         EmoteGate::Suppressed
     );
     assert_eq!(
-        gate(NOT_IN_FLIGHT, 0, true),
+        gate(NOT_IN_FLIGHT, MoveFlags::empty(), true),
         EmoteGate::Suppressed,
         "a taxi"
     );
     assert_eq!(
-        gate(NOT_IN_FLIGHT, 0, false),
+        gate(NOT_IN_FLIGHT, MoveFlags::empty(), false),
         EmoteGate::Send,
         "on the ground"
     );
@@ -1667,7 +1703,7 @@ fn the_flight_arm_refuses_a_mount_special_in_the_air() {
         "the bit gates"
     );
     assert_eq!(
-        emote_gate(Some(NOT_IN_FLIGHT), 0, 0, false, 0, true),
+        emote_gate(Some(NOT_IN_FLIGHT), 0, 0, false, MoveFlags::empty(), true),
         EmoteGate::Suppressed,
         "through the row"
     );
@@ -1702,22 +1738,25 @@ const LAUGH: u32 = 0x0980;
 /// silently; a missing `Emotes.dbc` row returns too.
 #[test]
 fn a_possessed_unit_or_a_missing_row_refuses_the_emote() {
-    assert_eq!(emote_gate(Some(0), 0, 0, false, 0, false), EmoteGate::Send);
     assert_eq!(
-        emote_gate(Some(0), 0x0100_0000, 0, false, 0, false),
+        emote_gate(Some(0), 0, 0, false, MoveFlags::empty(), false),
+        EmoteGate::Send
+    );
+    assert_eq!(
+        emote_gate(Some(0), 0x0100_0000, 0, false, MoveFlags::empty(), false),
         EmoteGate::Suppressed
     );
     assert_eq!(
-        emote_gate(Some(0), 0x0100_0008, 0, false, 0, false),
+        emote_gate(Some(0), 0x0100_0008, 0, false, MoveFlags::empty(), false),
         EmoteGate::Suppressed
     );
     assert_eq!(
-        emote_gate(Some(0), 0x0200_0000, 0, false, 0, false),
+        emote_gate(Some(0), 0x0200_0000, 0, false, MoveFlags::empty(), false),
         EmoteGate::Send,
         "a neighbour bit"
     );
     assert_eq!(
-        emote_gate(None, 0, 0, false, 0, false),
+        emote_gate(None, 0, 0, false, MoveFlags::empty(), false),
         EmoteGate::Suppressed
     );
 }
@@ -1734,22 +1773,22 @@ fn a_chat_only_emote_reads_row_zero_and_is_refused_dead_or_asleep() {
     let row = cat.emote_flags(cat.text_emote(smile).unwrap_or(0));
     assert_eq!(row, Some(0), "row 0, no flags");
     assert_eq!(
-        emote_gate(row, 0, 7, false, 0, false),
+        emote_gate(row, 0, 7, false, MoveFlags::empty(), false),
         EmoteGate::Suppressed,
         "dead"
     );
     assert_eq!(
-        emote_gate(row, 0, 3, false, 0, false),
+        emote_gate(row, 0, 3, false, MoveFlags::empty(), false),
         EmoteGate::Suppressed,
         "asleep"
     );
     assert_eq!(
-        emote_gate(row, 0, 0, false, 0, false),
+        emote_gate(row, 0, 0, false, MoveFlags::empty(), false),
         EmoteGate::Send,
         "standing"
     );
     assert_eq!(
-        emote_gate(row, 0, 1, false, 0, false),
+        emote_gate(row, 0, 1, false, MoveFlags::empty(), false),
         EmoteGate::Send,
         "sitting"
     );
@@ -1759,11 +1798,11 @@ fn a_chat_only_emote_reads_row_zero_and_is_refused_dead_or_asleep() {
 fn seated_stand_required_emotes_are_suppressed() {
     let _data = benilla_formats::wow_data_or_skip!();
     assert_eq!(
-        emote_send_eligible(BOW, 1, false, 0, false),
+        emote_send_eligible(BOW, 1, false, MoveFlags::empty(), false),
         EmoteGate::Suppressed
     ); // 0x1 needs STAND
     assert_eq!(
-        emote_send_eligible(RUDE, 1, false, 0, false),
+        emote_send_eligible(RUDE, 1, false, MoveFlags::empty(), false),
         EmoteGate::Suppressed
     );
 }
@@ -1772,19 +1811,19 @@ fn seated_stand_required_emotes_are_suppressed() {
 fn seated_non_stand_emotes_pass() {
     let _data = benilla_formats::wow_data_or_skip!();
     assert_eq!(
-        emote_send_eligible(APPLAUD, 1, false, 0, false),
+        emote_send_eligible(APPLAUD, 1, false, MoveFlags::empty(), false),
         EmoteGate::Send
     );
     assert_eq!(
-        emote_send_eligible(CHEER, 1, false, 0, false),
+        emote_send_eligible(CHEER, 1, false, MoveFlags::empty(), false),
         EmoteGate::Send
     );
     assert_eq!(
-        emote_send_eligible(LAUGH, 1, false, 0, false),
+        emote_send_eligible(LAUGH, 1, false, MoveFlags::empty(), false),
         EmoteGate::Send
     );
     assert_eq!(
-        emote_send_eligible(SALUTE, 1, false, 0, false),
+        emote_send_eligible(SALUTE, 1, false, MoveFlags::empty(), false),
         EmoteGate::Send
     );
 }
@@ -1793,11 +1832,11 @@ fn seated_non_stand_emotes_pass() {
 fn swimming_suppresses_only_the_0x80_emotes() {
     let _data = benilla_formats::wow_data_or_skip!();
     assert_eq!(
-        emote_send_eligible(LAUGH, 0, true, 0, false),
+        emote_send_eligible(LAUGH, 0, true, MoveFlags::empty(), false),
         EmoteGate::Suppressed
     ); // 0x0980 has 0x80
     assert_eq!(
-        emote_send_eligible(CHEER, 0, true, 0, false),
+        emote_send_eligible(CHEER, 0, true, MoveFlags::empty(), false),
         EmoteGate::Send
     );
 }
@@ -1807,7 +1846,7 @@ fn standing_and_dry_everyone_is_eligible() {
     let _data = benilla_formats::wow_data_or_skip!();
     for flags in [BOW, RUDE, APPLAUD, CHEER, SALUTE, LAUGH] {
         assert_eq!(
-            emote_send_eligible(flags, 0, false, 0, false),
+            emote_send_eligible(flags, 0, false, MoveFlags::empty(), false),
             EmoteGate::Send,
             "flags {flags:#x}"
         );
@@ -1818,19 +1857,19 @@ fn standing_and_dry_everyone_is_eligible() {
 fn unconditional_and_sleep_dead_rules() {
     let _data = benilla_formats::wow_data_or_skip!();
     assert_eq!(
-        emote_send_eligible(0x0400, 0, false, 0, false),
+        emote_send_eligible(0x0400, 0, false, MoveFlags::empty(), false),
         EmoteGate::Suppressed
     ); // unconditional suppress
     assert_eq!(
-        emote_send_eligible(0, 3, false, 0, false),
+        emote_send_eligible(0, 3, false, MoveFlags::empty(), false),
         EmoteGate::Suppressed
     ); // SLEEP, no allow bit
     assert_eq!(
-        emote_send_eligible(0, 7, false, 0, false),
+        emote_send_eligible(0, 7, false, MoveFlags::empty(), false),
         EmoteGate::Suppressed
     ); // DEAD, no allow bit
     assert_eq!(
-        emote_send_eligible(0x0200, 3, false, 0, false),
+        emote_send_eligible(0x0200, 3, false, MoveFlags::empty(), false),
         EmoteGate::Send
     ); // 0x0200 allows it
 }
@@ -1853,7 +1892,7 @@ fn an_inbound_addon_line_splits_on_the_first_tab_only() {
     #[allow(non_snake_case)]
     let (PARTY, RAID, GUILD, BATTLEGROUND, SAY) = (party, raid, guild, battleground, say);
 
-    let mut log = super::feed::ChatLog::default();
+    let mut log = crate::ui_script::live::UiEvents::default();
     log.push_addon("oRA\tSYNC:1", PARTY, 7);
     // Tabs in the message: only the first divides.
     log.push_addon("CTRA\tA\tB\tC", RAID, 7);
@@ -1865,7 +1904,7 @@ fn an_inbound_addon_line_splits_on_the_first_tab_only() {
     log.push_addon("X\ty", SAY, 7);
 
     assert_eq!(
-        log.pending_addons(),
+        super::feed::addon_parts(log.take_chat()),
         vec![
             ("oRA".into(), "SYNC:1".into(), "PARTY".into()),
             ("CTRA".into(), "A\tB\tC".into(), "RAID".into()),
@@ -1944,11 +1983,11 @@ fn an_addon_message_survives_its_own_send_and_receive() {
     assert_eq!(sent.distribution.token(), "PARTY");
 
     // The same text arrives as a PARTY line in LANG_ADDON.
-    let mut log = super::feed::ChatLog::default();
-    log.push_addon(&sent.text, 0x01, 7);
+    let mut log = crate::ui_script::live::UiEvents::default();
+    log.push_addon(std::str::from_utf8(&sent.text).unwrap(), 0x01, 7);
 
     assert_eq!(
-        log.pending_addons(),
+        super::feed::addon_parts(log.take_chat()),
         vec![(
             "oRA".to_string(),
             "SYNC\t1\t2".to_string(),
@@ -2046,10 +2085,11 @@ fn the_talk_gesture_reads_the_plaintext_not_the_garbled_line() {
 fn the_party_leader_sends_the_leader_lane() {
     use super::input::party_lane;
     use crate::net::ChatKind as K;
-    assert_eq!(party_lane(K::Party, 7, Some(7)), K::PartyLeader);
-    assert_eq!(party_lane(K::Party, 7, Some(8)), K::Party);
-    assert_eq!(party_lane(K::Party, 0, Some(8)), K::Party);
-    assert_eq!(party_lane(K::Say, 7, Some(7)), K::Say);
+    assert_eq!(party_lane(K::Party, true), K::PartyLeader);
+    assert_eq!(party_lane(K::Raid, true), K::RaidLeader);
+    assert_eq!(party_lane(K::Battleground, true), K::BattlegroundLeader);
+    assert_eq!(party_lane(K::Party, false), K::Party);
+    assert_eq!(party_lane(K::Say, true), K::Say);
 }
 
 /// A speaker whose `UNIT_FIELD_FLAGS` hold `0x20000000` (Polymorph, Kidney Shot, ...) plays no talk
@@ -2087,7 +2127,7 @@ fn a_speaker_that_cannot_animate_queues_no_talk_gesture() {
 #[test]
 fn every_combat_log_kind_reaches_an_addon() {
     let _data = benilla_formats::wow_data_or_skip!();
-    for kind in K::ALL.iter().copied().filter(|k| k.is_combat_log()) {
+    for kind in [K::CombatMiscInfo, K::CombatFactionChange] {
         let name = super::event::event_name(kind);
         let mut s = chat_vm();
         let mut windows = super::frames::ChatWindows::default();
@@ -2125,12 +2165,46 @@ fn every_combat_log_kind_reaches_an_addon() {
     }
 }
 
+/// #441: the `COMBAT_` kinds are chat lines, so they go to the chat log; the combat log file
+/// holds only packed entries (`0x4fb3c0`).
+#[test]
+fn a_combat_chat_kind_goes_to_the_chat_log() {
+    let path = std::env::temp_dir().join(format!("benilla-chatlog-441-{}", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut s = benilla_ui::script::UiScript::new().unwrap();
+    // `LoggingChat`'s flag, which the add reads (`0x50a975`).
+    s.set_logging_flags(true, false);
+    let mut windows = super::frames::ChatWindows {
+        logs: super::logging::ChatLogFile(super::logging::LogFile::at(&path)),
+        ..Default::default()
+    };
+    for kind in [K::CombatMiscInfo, K::CombatFactionChange] {
+        let line = format!("a line for {}", super::event::event_name(kind));
+        super::frames::route(&mut s, &mut windows, &ChatEvent::text_only(kind, line));
+    }
+    drop(windows);
+    let written = std::fs::read_to_string(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let lines: Vec<&str> = written
+        .split("\r\n")
+        .filter(|l| !l.is_empty())
+        .map(|l| l.split_once("  ").map_or(l, |(_, text)| text))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "a line for CHAT_MSG_COMBAT_MISC_INFO",
+            "a line for CHAT_MSG_COMBAT_FACTION_CHANGE"
+        ]
+    );
+}
+
 /// The `COMBAT_` and `SPELL_` arms only `AddMessage(arg1)` (`ChatFrame.lua:1397`, `:1399`).
 #[test]
 fn a_combat_log_line_renders_verbatim() {
     let _data = benilla_formats::wow_data_or_skip!();
     let default_language = String::from("Common");
-    for kind in K::ALL.iter().copied().filter(|k| k.is_combat_log()) {
+    for kind in [K::CombatMiscInfo, K::CombatFactionChange] {
         let mut e = ChatEvent::text_only(kind, "You hit Kobold Vermin for 5.".into());
         // Populated so a fall-through to the player branch would show.
         e.sender = "Somebody".into();
@@ -2335,7 +2409,7 @@ fn the_posture_emotes_carry_no_swim_suppression_flag() {
         }
         // A standing swimmer's posture emote passes the gate.
         assert_eq!(
-            super::input::emote_send_eligible(flags, 0, true, 0, false),
+            super::input::emote_send_eligible(flags, 0, true, MoveFlags::empty(), false),
             super::input::EmoteGate::Send,
             "posture emote {id} passes the emote gate while swimming"
         );
@@ -2343,46 +2417,21 @@ fn the_posture_emotes_carry_no_swim_suppression_flag() {
 }
 
 /// The observer that is not a frame (`ChatWindows::routed`, the web bridge's chat feed): nothing
-/// is copied until it is asked for, then every routed line is, whichever windows wanted it.
+/// is copied until it is asked for, then every line is.
 #[test]
 fn routed_lines_are_copied_for_an_observer_only_while_it_observes() {
-    let _data = benilla_formats::wow_data_or_skip!();
-    let mut s = chat_vm();
     let mut windows = super::frames::ChatWindows::default();
-    super::frames::route(&mut s, &mut windows, &ev(K::Say, "unseen", "Bob"));
+    windows.copy_to_observer(&ev(K::Say, "unseen", "Bob"));
     assert!(windows.routed.is_empty(), "no observer, no copy");
 
     windows.observe = true;
-    super::frames::route(&mut s, &mut windows, &ev(K::Say, "seen", "Bob"));
+    windows.copy_to_observer(&ev(K::Say, "seen", "Bob"));
     let mut whisper = ev(K::Whisper, "psst", "Eve");
     whisper.sender_guid = 0x42;
-    super::frames::route(&mut s, &mut windows, &whisper);
-    // A kind no window registers still reaches the observer, like it reaches an addon.
-    super::frames::route(&mut s, &mut windows, &ev(K::CombatXpGain, "x hits y", ""));
+    windows.copy_to_observer(&whisper);
     let kinds: Vec<K> = windows.routed.iter().filter_map(|e| e.kind).collect();
-    assert_eq!(kinds, [K::Say, K::Whisper, K::CombatXpGain]);
+    assert_eq!(kinds, [K::Say, K::Whisper]);
     assert_eq!(windows.routed[1].sender_guid, 0x42, "the guid rides along");
-    assert!(s.errors().is_empty(), "handler errors: {:?}", s.errors());
-}
-
-/// `SMSG_LEVELUP_INFO`s park on `ChatLog` in arrival order and are taken once.
-#[test]
-fn level_ups_park_in_order_and_are_taken_once() {
-    use benilla_protocol::messages::LevelUpInfo;
-
-    let mut log = super::feed::ChatLog::default();
-    assert!(!log.has_level_ups());
-    let ding = |level| LevelUpInfo {
-        level,
-        health: 22,
-        powers: [15, 0, 0, 0, 0, 0, 0],
-        stats: [0, 1, 2, 3, 0],
-    };
-    log.push_level_up(ding(10));
-    log.push_level_up(ding(11));
-    assert!(log.has_level_ups());
-    assert_eq!(log.take_level_ups(), [ding(10), ding(11)]);
-    assert!(!log.has_level_ups(), "the entries were taken, not copied");
 }
 
 /// Fires `PLAYER_LEVEL_UP` with the nine reference args and returns every line the stock handler
@@ -2466,10 +2515,6 @@ fn a_negative_gain_prints_signed() {
 fn the_free_professions_line_is_printed_once() {
     let _data = benilla_formats::wow_data_or_skip!();
     let mut s = chat_vm();
-    s.set_talents(benilla_ui::script::TalentUiState {
-        points: (0, 2),
-        ..Default::default()
-    });
     s.run(
         r#"
         SkillLines = {}
@@ -2482,14 +2527,26 @@ fn the_free_professions_line_is_printed_once() {
     )
     .unwrap();
     let before = lines_in_window(&s);
-    // `ui_talent`'s fire: arg1 = the talent delta, arg2 = the profession delta.
-    s.fire_event(
-        "CHARACTER_POINTS_CHANGED",
-        vec![
-            benilla_ui::script::ScriptValue::Int(0),
-            benilla_ui::script::ScriptValue::Int(1),
-        ],
-    );
+    // The points watch's fire: arg1 = the talent delta, arg2 = the profession delta; the line
+    // reads our points at the call.
+    s.set_unit_guids(&benilla_ui::script::UnitGuids {
+        player: 0x10,
+        ..Default::default()
+    });
+    let mut points = crate::ui_talent::tests::TalentTestView {
+        units: (Some(0x10), None),
+        points: Some((0, 2)),
+        ..Default::default()
+    };
+    s.with_live(&mut points, |s| {
+        s.fire_event(
+            "CHARACTER_POINTS_CHANGED",
+            vec![
+                benilla_ui::script::ScriptValue::Int(0),
+                benilla_ui::script::ScriptValue::Int(1),
+            ],
+        )
+    });
     assert!(s.errors().is_empty(), "handler errors: {:?}", s.errors());
     assert_eq!(
         lines_in_window(&s) - before,
@@ -2644,45 +2701,97 @@ fn the_chat_cache_restore_is_finished_before_player_login() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// `/afk` then `/dnd` through the real drain: every type but AFK clears a standing AFK first, so
-/// `/dnd` (`0x15`) prints the clear and sends the empty `0x14` ahead of its own line and packet,
-/// three lines in all.
-#[test]
-fn afk_then_dnd_clears_the_afk_first() {
-    use crate::net::{ChatKind, ClientCommand, NetCommands};
-    use bevy::ecs::system::RunSystemOnce;
-
-    let mut world = bevy::prelude::World::new();
-    world.insert_non_send_resource(benilla_ui::script::UiScript::new().expect("VM"));
-    let (tx, rx) = crossbeam_channel::unbounded();
-    world.insert_resource(NetCommands(tx));
-    world.init_resource::<super::feed::ChatLog>();
-    world.init_resource::<super::away::AfkMirror>();
-    world.init_resource::<crate::cvars::Cvars>();
-    world.init_resource::<super::edit::ChannelState>();
-    world.init_resource::<crate::ui_party::GroupState>();
-    world.init_resource::<crate::net::SelfGuid>();
-    // The five `GlobalStrings.lua` keys the away lines read, at their enUS values.
-    world
-        .non_send_resource::<benilla_ui::script::UiScript>()
+/// A world where `SendChatMessage` runs on the host inside its call, the chat add lent: the VM's
+/// spy records each `CHAT_MSG_SYSTEM` text in order.
+fn send_world(
+    script: benilla_ui::script::UiScript,
+) -> (
+    bevy::prelude::World,
+    crossbeam_channel::Receiver<crate::net::ClientCommand>,
+) {
+    script
         .run(
             r#"
+            SystemSeen = {}
+            local f = CreateFrame("Frame")
+            f:RegisterEvent("CHAT_MSG_SYSTEM")
+            f:SetScript("OnEvent", function(_, _, text) SystemSeen[#SystemSeen + 1] = text end)
             MARKED_AFK_MESSAGE = "You are now AFK: %s"
             CLEARED_AFK = "You are no longer AFK."
+            CLEARED_DND = "You are no longer marked DND."
             MARKED_DND = "You are now DND: %s."
             DEFAULT_AFK_MESSAGE = "Away from Keyboard"
             DEFAULT_DND_MESSAGE = "Do not Disturb"
-            SendChatMessage("", "AFK")
-            SendChatMessage("", "DND")
             "#,
         )
         .expect("lua");
-    world
-        .run_system_once(super::input::drain_addon_chat_sends)
-        .expect("drain");
+    let mut world = bevy::prelude::World::new();
+    world.insert_non_send_resource(script);
+    let rx = super::feed::insert_add_resources(&mut world);
+    world.init_resource::<super::away::AfkMirror>();
+    world.init_resource::<crate::cvars::Cvars>();
+    world.init_resource::<crate::ui_party::GroupState>();
+    // The verb returns before its arguments with no active player (`0x50d1ab`).
+    world.spawn((
+        crate::net::SelfPlayer,
+        crate::net::ObjectStore(benilla_protocol::messages::ObjectFields::default()),
+    ));
+    (world, rx)
+}
 
+/// Replace the active player's descriptor that [`send_world`] spawned.
+fn set_self_store(world: &mut bevy::prelude::World, fields: benilla_protocol::ObjectFields) {
+    let me = world
+        .query_filtered::<bevy::prelude::Entity, bevy::prelude::With<crate::net::SelfPlayer>>()
+        .single(world)
+        .unwrap();
+    world.entity_mut(me).insert(crate::net::ObjectStore(fields));
+}
+
+/// Run `lua` with the `World` lent, as every call into Lua runs.
+fn run_lent(world: &mut bevy::prelude::World, lua: &str) -> mlua::Result<()> {
+    crate::ui_script::safe_world::lend(world, |s| s.run(lua)).expect("a VM")
+}
+
+/// The `CHAT_MSG_SYSTEM` texts the spy saw, drained.
+fn system_seen(world: &bevy::prelude::World) -> Vec<String> {
+    system_seen_on(world.non_send_resource::<benilla_ui::script::UiScript>())
+}
+
+/// [`system_seen`] on a VM held outside the `World`.
+fn system_seen_on(script: &benilla_ui::script::UiScript) -> Vec<String> {
+    script
+        .eval::<Vec<String>>("local s = SystemSeen SystemSeen = {} return s")
+        .unwrap()
+}
+
+/// `/afk` then `/dnd` inside their calls (`0x50d170`): every type but AFK clears a standing AFK
+/// first (`0x50d425`), so `/dnd` (`0x15`) prints the clear and sends the empty `0x14` ahead of its
+/// own line and packet, three lines in all, each added before the verb returns.
+#[test]
+fn afk_then_dnd_clears_the_afk_first() {
+    use crate::net::{ChatKind, ClientCommand};
+
+    let (mut world, rx) = send_world(benilla_ui::script::UiScript::new().expect("VM"));
+    run_lent(
+        &mut world,
+        r#"
+        SendChatMessage("", "AFK")
+        AfterAfk = #SystemSeen
+        SendChatMessage("", "DND")
+        "#,
+    )
+    .expect("lua");
     assert_eq!(
-        world.resource::<super::feed::ChatLog>().pending_lines(),
+        world
+            .non_send_resource::<benilla_ui::script::UiScript>()
+            .eval::<i64>("return AfterAfk")
+            .unwrap(),
+        1,
+        "the AFK line is added inside its call"
+    );
+    assert_eq!(
+        system_seen(&world),
         vec![
             "You are now AFK: Away from Keyboard",
             "You are no longer AFK.",
@@ -2692,7 +2801,7 @@ fn afk_then_dnd_clears_the_afk_first() {
     let sent: Vec<(ChatKind, String)> = rx
         .try_iter()
         .map(|c| match c {
-            ClientCommand::Chat { kind, text, .. } => (kind, text),
+            ClientCommand::Chat { kind, text, .. } => (kind, String::from_utf8(text).unwrap()),
             other => panic!("unexpected command {other:?}"),
         })
         .collect();
@@ -2707,40 +2816,247 @@ fn afk_then_dnd_clears_the_afk_first() {
     assert!(!world.resource::<super::away::AfkMirror>().is_afk());
 }
 
-/// `SendChatMessage`'s language through the real drain: the id the binding resolved rides every
-/// type's packet but AFK's, whose AFK mark never reads it.
+/// The AFK mark and clear write language 0 into their packets (`0x6dc724`, `0x6d5356`), not the
+/// speaker's tongue the plain send would take.
+#[test]
+fn the_afk_packets_carry_language_zero() {
+    use crate::net::{ChatKind, ClientCommand};
+
+    let (mut world, rx) = send_world(benilla_ui::script::UiScript::new().expect("VM"));
+    run_lent(&mut world, r#"SendChatMessage("", "AFK")"#).expect("lua");
+    super::input::clear_afk(&mut world, true);
+    let sent: Vec<(ChatKind, Option<u32>)> = rx
+        .try_iter()
+        .map(|c| match c {
+            ClientCommand::Chat { kind, language, .. } => (kind, language),
+            other => panic!("unexpected command {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        vec![(ChatKind::Afk, Some(0)), (ChatKind::Afk, Some(0))]
+    );
+}
+
+/// The AFK clear (`0x6d52d0`) acts only with the mirror set (`0x6d52d9`) and, unforced,
+/// `autoClearAFK` on (`0x6d52ea`); a mirror of 2 is set, as every reader tests non-zero. Acting, it
+/// zeroes the mirror, adds `CLEARED_AFK` in the call and sends the empty AFK message.
+#[test]
+fn the_afk_clear_is_gated_on_the_mirror_and_the_cvar() {
+    use crate::net::{ChatKind, ClientCommand};
+
+    let (mut world, rx) = send_world(benilla_ui::script::UiScript::new().expect("VM"));
+    world.resource_mut::<super::away::AfkMirror>().0 = 1;
+    world
+        .resource_mut::<crate::cvars::Cvars>()
+        .set("autoClearAFK", "0");
+    assert!(!super::input::clear_afk(&mut world, false), "cvar off");
+    assert!(world.resource::<super::away::AfkMirror>().is_afk());
+    assert!(
+        super::input::clear_afk(&mut world, true),
+        "forced past the cvar"
+    );
+    world
+        .resource_mut::<crate::cvars::Cvars>()
+        .set("autoClearAFK", "1");
+    assert!(!super::input::clear_afk(&mut world, false), "not AFK");
+    world.resource_mut::<super::away::AfkMirror>().0 = 2;
+    assert!(super::input::clear_afk(&mut world, false), "2 is set");
+    assert!(!world.resource::<super::away::AfkMirror>().is_afk());
+    assert_eq!(
+        system_seen(&world),
+        vec!["You are no longer AFK.", "You are no longer AFK."]
+    );
+    let sent: Vec<(ChatKind, String)> = rx
+        .try_iter()
+        .filter_map(|c| match c {
+            ClientCommand::Chat { kind, text, .. } => {
+                Some((kind, String::from_utf8(text).unwrap()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        vec![
+            (ChatKind::Afk, String::new()),
+            (ChatKind::Afk, String::new())
+        ]
+    );
+}
+
+/// The chat commands a test's receiver holds, as (type, text).
+fn chat_sent(
+    rx: &crossbeam_channel::Receiver<crate::net::ClientCommand>,
+) -> Vec<(crate::net::ChatKind, String)> {
+    rx.try_iter()
+        .filter_map(|c| match c {
+            crate::net::ClientCommand::Chat { kind, text, .. } => {
+                Some((kind, String::from_utf8(text).unwrap()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// An empty AFK line with the mirror set is the forced AFK clear (`0x50d5ee` -> `0x6d52d0`), which
+/// zeroes the mirror (`0x6d530e`) before it adds `CLEARED_AFK` (`0x6d531d`): a `CHAT_MSG_SYSTEM`
+/// listener that says something finds the mirror clear, so its SAY clears nothing and goes out
+/// ahead of the clear's own empty AFK packet.
+#[test]
+fn the_afk_clear_zeroes_the_mirror_before_its_line() {
+    use crate::net::ChatKind;
+
+    let (mut world, rx) = send_world(benilla_ui::script::UiScript::new().expect("VM"));
+    world.resource_mut::<super::away::AfkMirror>().0 = 1;
+    run_lent(
+        &mut world,
+        r#"
+        local f = CreateFrame("Frame")
+        f:RegisterEvent("CHAT_MSG_SYSTEM")
+        f:SetScript("OnEvent", function() if not Said then Said = true SendChatMessage("x", "SAY") end end)
+        SendChatMessage("", "AFK")
+        "#,
+    )
+    .expect("lua");
+    assert_eq!(system_seen(&world), vec!["You are no longer AFK."]);
+    assert_eq!(
+        chat_sent(&rx),
+        vec![(ChatKind::Say, "x".into()), (ChatKind::Afk, String::new())]
+    );
+    assert!(!world.resource::<super::away::AfkMirror>().is_afk());
+}
+
+/// The AFK mark (`0x6dc640`) under a live DND bit adds `CLEARED_DND` before `MARKED_AFK_MESSAGE`
+/// (`0x6dc675`-`0x6dc6e0`); with the mirror already set it adds nothing and still sends the text.
+#[test]
+fn the_afk_mark_clears_a_standing_dnd_in_text_first() {
+    use crate::net::ChatKind;
+
+    let (mut world, rx) = send_world(benilla_ui::script::UiScript::new().expect("VM"));
+    set_self_store(
+        &mut world,
+        benilla_protocol::ObjectFields::from_pairs(&[(
+            benilla_protocol::field::FIELD_PLAYER_FLAGS,
+            0x4,
+        )]),
+    );
+    run_lent(&mut world, r#"SendChatMessage("brb", "AFK")"#).expect("lua");
+    assert_eq!(
+        system_seen(&world),
+        vec!["You are no longer marked DND.", "You are now AFK: brb"]
+    );
+    run_lent(&mut world, r#"SendChatMessage("later", "AFK")"#).expect("lua");
+    assert!(system_seen(&world).is_empty(), "a set mirror adds nothing");
+    assert_eq!(
+        chat_sent(&rx),
+        vec![
+            (ChatKind::Afk, "brb".into()),
+            (ChatKind::Afk, "later".into())
+        ]
+    );
+    // The idle leg's mark (`0x52b349`) is the same function: the DND line, then the default text.
+    world.resource_mut::<super::away::AfkMirror>().0 = 0;
+    super::input::set_afk(&mut world, b"");
+    assert_eq!(
+        system_seen(&world),
+        vec![
+            "You are no longer marked DND.",
+            "You are now AFK: Away from Keyboard"
+        ]
+    );
+    assert_eq!(
+        chat_sent(&rx),
+        vec![(ChatKind::Afk, "Away from Keyboard".into())]
+    );
+}
+
+/// Speak `language` through the comprehend branch of the skill test (`0x6e0699`-`0x6e0751`): the
+/// `UNIT_FIELD_FLAGS_2` bit `0x8` and a held aura of type 244 on it.
+fn comprehend(world: &mut bevy::prelude::World, language: i32) {
+    const TONGUE: u32 = 90_000;
+    let mut spells = crate::ui_action::Spells::empty_for_tests();
+    spells.catalog = benilla_formats::SpellCatalog::from_displays(
+        [(
+            TONGUE,
+            benilla_formats::SpellDisplay {
+                effect_apply_aura: [244, 0, 0],
+                effect_misc_value: [language, 0, 0],
+                ..Default::default()
+            },
+        )]
+        .into_iter()
+        .collect(),
+    );
+    world.insert_resource(spells);
+    world.init_resource::<crate::ui_action::PlayerActions>();
+    world.insert_resource(crate::ui_spellbook::SkillLines {
+        catalog: std::sync::Arc::new(benilla_formats::SkillLineCatalog::from_lines([])),
+    });
+    set_self_store(
+        world,
+        benilla_protocol::ObjectFields::from_pairs(&[(
+            benilla_protocol::field::FIELD_UNIT_FLAGS_2,
+            0x8,
+        )]),
+    );
+    let me = world
+        .query_filtered::<bevy::prelude::Entity, bevy::prelude::With<crate::net::SelfPlayer>>()
+        .single(world)
+        .unwrap();
+    world
+        .entity_mut(me)
+        .insert(crate::unit_auras::UnitAuras::of(0, &[(0, TONGUE, 1)]));
+}
+
+/// Our race in `UNIT_FIELD_BYTES_0` byte 0 and `ChrRaces`' base language for it, which `0x6d5e70`
+/// reads, preserving any existing descriptor fields.
+fn speak_as_race(world: &mut bevy::prelude::World, race: u32, base: (u32, &str)) {
+    use benilla_protocol::field::FIELD_UNIT_BYTES_0;
+    world.insert_resource(crate::ui_unit::DefaultLanguagesRes(
+        benilla_formats::DefaultLanguages::from_rows(&[(race, base.0, base.1)]),
+    ));
+    let me = world
+        .query_filtered::<bevy::prelude::Entity, bevy::prelude::With<crate::net::SelfPlayer>>()
+        .single(world)
+        .unwrap();
+    let mut pairs: Vec<(u16, u32)> = world
+        .get::<crate::net::ObjectStore>(me)
+        .map(|s| {
+            s.0.raw_fields()
+                .filter(|&(f, _)| f != FIELD_UNIT_BYTES_0)
+                .collect()
+        })
+        .unwrap_or_default();
+    pairs.push((FIELD_UNIT_BYTES_0, race));
+    world.entity_mut(me).insert(crate::net::ObjectStore(
+        benilla_protocol::ObjectFields::from_pairs(&pairs),
+    ));
+}
+
+/// `SendChatMessage`'s language inside the call: the id the binding resolved rides every type's
+/// packet but AFK's, whose AFK mark never reads it and writes 0 (`0x6dc724`); a line naming none
+/// speaks our race's base language (`0x50d25e` -> `0x6d5e70`) with no skill check (`0x50d282`).
 #[test]
 fn a_named_language_rides_the_chat_command() {
-    use crate::net::{ChatKind, ClientCommand, NetCommands};
-    use bevy::ecs::system::RunSystemOnce;
+    use crate::net::{ChatKind, ClientCommand};
 
-    let mut world = bevy::prelude::World::new();
     let mut script = benilla_ui::script::UiScript::new().expect("VM");
     script.set_language_table(vec![(2, "Darnassian".into()), (7, "Common".into())]);
-    world.insert_non_send_resource(script);
-    let (tx, rx) = crossbeam_channel::unbounded();
-    world.insert_resource(NetCommands(tx));
-    world.init_resource::<super::feed::ChatLog>();
-    world.init_resource::<super::away::AfkMirror>();
-    world.init_resource::<crate::cvars::Cvars>();
-    world.init_resource::<super::edit::ChannelState>();
-    world.init_resource::<crate::ui_party::GroupState>();
-    world.init_resource::<crate::net::SelfGuid>();
-    world
-        .non_send_resource::<benilla_ui::script::UiScript>()
-        .run(
-            r#"
-            SendChatMessage("ishnu", "SAY", "darnassian")
-            SendChatMessage("hi", "WHISPER", "Darnassian", "Bob")
-            SendChatMessage("hi")
-            DEFAULT_AFK_MESSAGE = "Away from Keyboard"
-            SendChatMessage("brb", "AFK", "Darnassian")
-            "#,
-        )
-        .expect("lua");
-    world
-        .run_system_once(super::input::drain_addon_chat_sends)
-        .expect("drain");
+    let (mut world, rx) = send_world(script);
+    comprehend(&mut world, 2);
+    // A Night Elf, whose `ChrRaces` base language is Common (7), while comprehending Darnassian.
+    speak_as_race(&mut world, 4, (7, "Common"));
+    run_lent(
+        &mut world,
+        r#"
+        SendChatMessage("ishnu", "SAY", "darnassian")
+        SendChatMessage("hi", "WHISPER", "Darnassian", "Bob")
+        SendChatMessage("hi")
+        SendChatMessage("brb", "AFK", "Darnassian")
+        "#,
+    )
+    .expect("lua");
     let sent: Vec<(ChatKind, Option<u32>)> = rx
         .try_iter()
         .map(|c| match c {
@@ -2753,70 +3069,100 @@ fn a_named_language_rides_the_chat_command() {
         vec![
             (ChatKind::Say, Some(2)),
             (ChatKind::Whisper, Some(2)),
-            (ChatKind::Say, None),
-            (ChatKind::Afk, None),
+            (ChatKind::Say, Some(7)),
+            (ChatKind::Afk, Some(0)),
         ]
     );
 }
 
-/// `SendChatMessage`'s `CHANNEL` target through the real drain: an integer parse, so the packet
-/// carries the numbered slot's name, and a number naming no confirmed slot, or a name, sends
-/// nothing at all.
+/// A line naming no language speaks the race's base language with no skill check (`0x50d25e` ->
+/// `0x6d5e70`, `0x50d282`), never a faction tongue guessed from the race: a Blood Elf's is Orcish,
+/// so an addon's `SendChatMessage(msg, "SAY")` is not sent in Common.
+#[test]
+fn a_blood_elf_speaks_orcish_when_no_language_is_named() {
+    use crate::net::{ChatKind, ClientCommand};
+
+    let mut script = benilla_ui::script::UiScript::new().expect("VM");
+    script.set_language_table(vec![(1, "Orcish".into()), (7, "Common".into())]);
+    let (mut world, rx) = send_world(script);
+    speak_as_race(&mut world, 10, (1, "Orcish"));
+    run_lent(&mut world, r#"SendChatMessage("hi", "SAY")"#).expect("lua");
+    let sent: Vec<(ChatKind, Option<u32>)> = rx
+        .try_iter()
+        .map(|c| match c {
+            ClientCommand::Chat { kind, language, .. } => (kind, language),
+            other => panic!("unexpected command {other:?}"),
+        })
+        .collect();
+    assert_eq!(sent, vec![(ChatKind::Say, Some(1))]);
+}
+
+/// `SendChatMessage`'s `CHANNEL` target inside the call: an integer parse, so the packet carries
+/// the numbered slot's name, and a number naming no confirmed slot, or a name, sends nothing at all
+/// (`0x50d52f`-`0x50d569`).
 #[test]
 fn a_channel_send_carries_the_numbered_slots_name() {
     use super::edit::{ChannelSlot, ChannelState, SlotState};
-    use crate::net::{ChatKind, ClientCommand, NetCommands};
-    use bevy::ecs::system::RunSystemOnce;
+    use crate::net::{ChatKind, ClientCommand};
 
-    let mut world = bevy::prelude::World::new();
-    world.insert_non_send_resource(benilla_ui::script::UiScript::new().expect("VM"));
-    let (tx, rx) = crossbeam_channel::unbounded();
-    world.insert_resource(NetCommands(tx));
-    world.init_resource::<super::feed::ChatLog>();
-    world.init_resource::<super::away::AfkMirror>();
-    world.init_resource::<crate::cvars::Cvars>();
-    world.init_resource::<crate::ui_party::GroupState>();
-    world.init_resource::<crate::net::SelfGuid>();
+    let (mut world, rx) = send_world(benilla_ui::script::UiScript::new().expect("VM"));
     world.insert_resource(ChannelState {
         joined: vec![
-            Some(ChannelSlot::joined("General - Elwynn Forest")),
-            Some(ChannelSlot::joined("Trade - City")),
+            Some(ChannelSlot::zone("General - Elwynn Forest", 1)),
+            Some(ChannelSlot::zone("Trade - City", 2)),
             None,
             Some(ChannelSlot {
                 name: "LocalDefense - Elwynn Forest".into(),
+                id: 22,
                 state: SlotState::Suspended,
                 leave_asked: false,
+                flags: 0,
+                instance: 0,
+                voice: false,
+                permanent: false,
             }),
         ],
         ..Default::default()
     });
-    world
-        .non_send_resource::<benilla_ui::script::UiScript>()
-        .run(
-            r#"
-            SendChatMessage("lf1m", "CHANNEL", nil, 2)
-            SendChatMessage("hello", "CHANNEL", nil, "1")
-            SendChatMessage("float", "CHANNEL", nil, 2.7)
-            SendChatMessage("hole", "CHANNEL", nil, 3)
-            SendChatMessage("suspended", "CHANNEL", nil, 4)
-            SendChatMessage("past the end", "CHANNEL", nil, 9)
-            SendChatMessage("by name", "CHANNEL", nil, "General - Elwynn Forest")
-            SendChatMessage("zero", "CHANNEL", nil, "0")
-            SendChatMessage("none", "CHANNEL")
-            SendChatMessage("tell", "WHISPER", nil, "2")
-            "#,
-        )
-        .expect("lua");
-    world
-        .run_system_once(super::input::drain_addon_chat_sends)
-        .expect("drain");
-
+    run_lent(
+        &mut world,
+        r#"
+        SendChatMessage("lf1m", "CHANNEL", nil, 2)
+        SendChatMessage("hello", "CHANNEL", nil, "1")
+        SendChatMessage("float", "CHANNEL", nil, 2.7)
+        SendChatMessage("hole", "CHANNEL", nil, 3)
+        SendChatMessage("suspended", "CHANNEL", nil, 4)
+        SendChatMessage("past the end", "CHANNEL", nil, 9)
+        SendChatMessage("by name", "CHANNEL", nil, "General - Elwynn Forest")
+        SendChatMessage("zero", "CHANNEL", nil, "0")
+        SendChatMessage("tell", "WHISPER", nil, "2")
+        "#,
+    )
+    .expect("lua");
+    // No target is the verb's error and the chunk stops there (`0x50d587`, `0x50d302`).
+    for (chunk, error) in [
+        (
+            r#"SendChatMessage("none", "CHANNEL") SendChatMessage("after", "SAY")"#,
+            "SendChatMessage(): Channel send missing channel number",
+        ),
+        (
+            r#"SendChatMessage("empty", "CHANNEL", nil, "") SendChatMessage("after", "SAY")"#,
+            "SendChatMessage(): Channel send missing channel number",
+        ),
+        (
+            r#"SendChatMessage("hi", "WHISPER") SendChatMessage("after", "SAY")"#,
+            "SendChatMessage(): Whisper message missing target player!",
+        ),
+    ] {
+        let err = run_lent(&mut world, chunk).expect_err(chunk);
+        assert!(err.to_string().contains(error), "{chunk}: {err}");
+    }
     let sent: Vec<(ChatKind, Option<String>, String)> = rx
         .try_iter()
         .map(|c| match c {
             ClientCommand::Chat {
                 kind, target, text, ..
-            } => (kind, target, text),
+            } => (kind, target, String::from_utf8(text).unwrap()),
             other => panic!("unexpected command {other:?}"),
         })
         .collect();
@@ -2838,75 +3184,724 @@ fn a_channel_send_carries_the_numbered_slots_name() {
     );
 }
 
-/// `SendChatMessage`'s empty-line gate through the real drain: an empty line, or one whose first
-/// byte is NUL, of any type but AFK and DND sends nothing and leaves a standing AFK set, since the
-/// gate is ahead of the AFK clear. The type check comes first, so an unknown type still reports.
+/// The join verb claims a record for any channel, custom ones included, before its send
+/// (`0x507c47`); a held record skips the claim and the send but still answers (`0x507c1b` ->
+/// `0x507cea`); with all ten taken it shows `ERR_TOO_MANY_CHAT_CHANNELS` and answers nothing,
+/// sending nothing (`0x507755`, `0x507c51`, `0x50da57`).
 #[test]
-fn an_empty_line_sends_nothing_but_afk_and_dnd() {
-    use super::edit::{ChannelSlot, ChannelState};
-    use crate::net::{ChatKind, ClientCommand, NetCommands};
-    use bevy::ecs::system::RunSystemOnce;
+fn the_join_verb_claims_its_record_or_skips_the_send() {
+    use super::edit::ChannelState;
+    use crate::net::ClientCommand;
 
-    let mut world = bevy::prelude::World::new();
-    world.insert_non_send_resource(benilla_ui::script::UiScript::new().expect("VM"));
-    let (tx, rx) = crossbeam_channel::unbounded();
-    world.insert_resource(NetCommands(tx));
-    world.init_resource::<super::feed::ChatLog>();
-    world.insert_resource(super::away::AfkMirror(2));
-    world.init_resource::<crate::cvars::Cvars>();
-    world.init_resource::<crate::ui_party::GroupState>();
-    world.init_resource::<crate::net::SelfGuid>();
+    let script = benilla_ui::script::UiScript::new().expect("VM");
+    script
+        .run(
+            r#"
+            ERR_TOO_MANY_CHAT_CHANNELS = "You have joined too many channels."
+            "#,
+        )
+        .expect("lua");
+    let (mut world, rx) = send_world(script);
+    world.insert_resource(ChannelState::default());
+    let joins = |rx: &crossbeam_channel::Receiver<ClientCommand>| -> Vec<String> {
+        rx.try_iter()
+            .filter_map(|c| match c {
+                ClientCommand::JoinChannel { name, .. } => Some(name),
+                _ => None,
+            })
+            .collect()
+    };
+    let eval = |world: &mut bevy::prelude::World, lua: &str| -> String {
+        crate::ui_script::safe_world::lend(world, |s| s.eval::<String>(lua))
+            .expect("a VM")
+            .expect("lua")
+    };
+    assert_eq!(
+        eval(
+            &mut world,
+            "local n = select('#', JoinChannelByName('Mine'))              return n .. ':' .. GetChannelName('Mine')"
+        ),
+        "2:1",
+        "a custom channel's record is claimed inside the call"
+    );
+    assert_eq!(joins(&rx), vec!["Mine".to_string()]);
+    assert_eq!(
+        eval(
+            &mut world,
+            "return select('#', JoinChannelByName('mine', nil, 1))"
+        ),
+        "2",
+        "a held record answers"
+    );
+    assert_eq!(joins(&rx), Vec::<String>::new(), "and sends nothing");
+    for i in 2..=10 {
+        eval(&mut world, &format!("JoinChannelByName('C{i}') return ''"));
+    }
+    assert_eq!(joins(&rx).len(), 9);
+    run_lent(
+        &mut world,
+        r#"
+        ErrSeen = {}
+        local f = CreateFrame("Frame")
+        f:RegisterEvent("CHAT_MSG_SYSTEM")
+        f:SetScript("OnEvent", function(_, _, text) ErrSeen[#ErrSeen + 1] = text end)
+        "#,
+    )
+    .expect("lua");
+    assert_eq!(
+        eval(
+            &mut world,
+            "return select('#', JoinChannelByName('Eleventh', nil, 2))"
+        ),
+        "0",
+        "a failed claim answers nothing"
+    );
+    assert_eq!(joins(&rx), Vec::<String>::new(), "and sends nothing");
+    assert_eq!(
+        eval(&mut world, "return table.concat(ErrSeen, '|')"),
+        "You have joined too many channels."
+    );
+    assert_eq!(world.resource::<ChannelState>().number_of("Eleventh"), None);
+}
+
+/// The join's `ERR_TOO_MANY_CHAT_CHANNELS` shows inside the call on the calling VM (`0x507755` ->
+/// `0x5216f0`): with the `World`'s VM held outside it, as the world-entry load and a reload hold
+/// it while addons run, a file-scope join with ten held records still shows its line.
+#[test]
+fn a_join_with_ten_records_during_the_load_shows_its_line() {
+    use super::edit::{ChannelSlot, ChannelState};
+
+    let script = benilla_ui::script::UiScript::new().expect("VM");
+    script
+        .run(r#"ERR_TOO_MANY_CHAT_CHANNELS = "You have joined too many channels.""#)
+        .expect("lua");
+    let (mut world, rx) = send_world(script);
     world.insert_resource(ChannelState {
-        joined: vec![Some(ChannelSlot::joined("General - Elwynn Forest"))],
+        joined: (1..=10)
+            .map(|i| Some(ChannelSlot::joined(&format!("C{i}"))))
+            .collect(),
         ..Default::default()
     });
-    let script = |world: &bevy::prelude::World, lua: &str| {
-        world
-            .non_send_resource::<benilla_ui::script::UiScript>()
-            .run(lua)
-            .expect("lua");
-    };
-    let sent = |rx: &crossbeam_channel::Receiver<ClientCommand>| -> Vec<(ChatKind, String)> {
+    world.resource_mut::<super::ChatLog>().leave_world();
+    let mut vm = world
+        .remove_non_send_resource::<benilla_ui::script::UiScript>()
+        .expect("VM");
+    let answered = crate::ui_script::safe_world::lend_to(&mut world, &mut vm, |s| {
+        s.eval::<i64>("return select('#', JoinChannelByName('Eleventh'))")
+    })
+    .expect("lua");
+    assert_eq!(answered, 0, "a failed claim answers nothing");
+    assert_eq!(rx.try_iter().count(), 0, "and sends nothing");
+    world.insert_non_send_resource(vm);
+    super::feed::enter_world(&mut world);
+    assert_eq!(
+        system_seen(&world),
+        vec!["You have joined too many channels."]
+    );
+}
+
+/// `SendChatMessage` cuts its line at 255 bytes (`0x577d65`) even inside a UTF-8 sequence, and
+/// the packet carries the partial bytes as cut (`0x50d81c`).
+#[test]
+fn a_send_cut_inside_a_character_carries_its_bytes() {
+    use crate::net::ClientCommand;
+
+    let (mut world, rx) = send_world(benilla_ui::script::UiScript::new().expect("VM"));
+    run_lent(
+        &mut world,
+        r#"SendChatMessage(string.rep("a", 254) .. "\195\169", "SAY")"#,
+    )
+    .expect("lua");
+    let sent: Vec<Vec<u8>> = rx
+        .try_iter()
+        .filter_map(|c| match c {
+            ClientCommand::Chat { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect();
+    let mut want = vec![b'a'; 254];
+    want.push(0xC3);
+    assert_eq!(sent, vec![want]);
+}
+
+/// `SendAddonMessage`'s gates and packet in the call (`0x500678`-`0x50071f`): with no group, PARTY
+/// and a RAID taken as PARTY send nothing (`0x500684`) while GUILD and a WHISPER go out; in a
+/// party RAID goes as PARTY (`0x50066c`); in a raid it stays RAID.
+#[test]
+fn the_addon_message_gates_run_in_the_call() {
+    use crate::net::ClientCommand;
+    use benilla_ui::script::AddonDistribution as D;
+
+    let (mut world, rx) = send_world(benilla_ui::script::UiScript::new().expect("VM"));
+    let sent =
+        |rx: &crossbeam_channel::Receiver<ClientCommand>| -> Vec<(D, Option<String>, Vec<u8>)> {
+            rx.try_iter()
+                .filter_map(|c| match c {
+                    ClientCommand::AddonMessage {
+                        distribution,
+                        target,
+                        text,
+                    } => Some((distribution, target, text)),
+                    _ => None,
+                })
+                .collect()
+        };
+    run_lent(
+        &mut world,
+        r#"
+        SendAddonMessage("p", "a")
+        SendAddonMessage("p", "b", "RAID")
+        SendAddonMessage("p", "c", "GUILD")
+        SendAddonMessage("p", "d", "WHISPER", "Bob")
+        "#,
+    )
+    .expect("lua");
+    assert_eq!(
+        sent(&rx),
+        vec![
+            (D::Guild, None, b"p\tc".to_vec()),
+            (D::Whisper, Some("Bob".into()), b"p\td".to_vec()),
+        ]
+    );
+    lead_a_raid(&mut world, 0x99);
+    world
+        .resource_mut::<crate::ui_party::GroupState>()
+        .group_type = 0;
+    run_lent(&mut world, r#"SendAddonMessage("p", "e", "RAID")"#).expect("lua");
+    assert_eq!(sent(&rx), vec![(D::Party, None, b"p\te".to_vec())]);
+    lead_a_raid(&mut world, 0x99);
+    run_lent(&mut world, r#"SendAddonMessage("p", "f", "RAID")"#).expect("lua");
+    assert_eq!(sent(&rx), vec![(D::Raid, None, b"p\tf".to_vec())]);
+}
+
+/// A raid led by `leader` whose subgroup holds one other member, so the party test passes too.
+fn lead_a_raid(world: &mut bevy::prelude::World, leader: u64) {
+    lead_a_raid_rows(
+        &mut world.resource_mut::<crate::ui_party::GroupState>(),
+        leader,
+    );
+}
+
+/// `SendChatMessage`'s first gates and its UTF-8 test: with no active player it returns before any
+/// argument, its usage error included (`0x50d18b`-`0x50d1ab`); a bad lead or trail byte is the
+/// UTF-8 error (`0x50d244`), while a sequence the line's end cuts, and an overlong form, walk valid
+/// (`0x47bd40`).
+#[test]
+fn no_active_player_returns_first_and_the_line_walks_as_utf8() {
+    use crate::net::{ChatKind, ClientCommand};
+
+    let (mut world, rx) = send_world(benilla_ui::script::UiScript::new().expect("VM"));
+    let me = world
+        .query_filtered::<bevy::prelude::Entity, bevy::prelude::With<crate::net::SelfPlayer>>()
+        .single(&world)
+        .unwrap();
+    world.entity_mut(me).despawn();
+    run_lent(
+        &mut world,
+        r#"SendChatMessage(nil) SendChatMessage("hi", "BOGUS") SendChatMessage("\255")"#,
+    )
+    .expect("no active player: nothing is read");
+    assert_eq!(rx.try_iter().count(), 0);
+
+    world.spawn((
+        crate::net::SelfPlayer,
+        crate::net::ObjectStore(benilla_protocol::messages::ObjectFields::default()),
+    ));
+    for chunk in [
+        r#"SendChatMessage("a\255b")"#,
+        r#"SendChatMessage("\195x")"#,
+    ] {
+        let err = run_lent(&mut world, chunk).expect_err(chunk);
+        assert!(
+            err.to_string()
+                .contains("SendChatMessage(): Chat message must be UTF-8 text"),
+            "{chunk}: {err}"
+        );
+    }
+    run_lent(
+        &mut world,
+        r#"SendChatMessage("ok\195") SendChatMessage("\192\128")"#,
+    )
+    .expect("a cut sequence and an overlong form pass");
+    let sent: Vec<ChatKind> = rx
+        .try_iter()
+        .map(|c| match c {
+            ClientCommand::Chat { kind, .. } => kind,
+            other => panic!("unexpected command {other:?}"),
+        })
+        .collect();
+    assert_eq!(sent, vec![ChatKind::Say, ChatKind::Say]);
+}
+
+/// `SendChatMessage`'s line passes past the tutorial flag (`0x50d6ac`-`0x50d7ae`): `%t` names the
+/// target from the name cache with no query and `%f` with no focus is `FOCUS_TOKEN_NOT_FOUND`
+/// (`0x577d00`); a line break cuts the line (`0x50d6f7`); `||` passes, an unclosed `|c` cuts at its
+/// `|` (`0x50d7a9`), and any other escape is the verb's Lua error with nothing sent (`0x50d7b1`).
+#[test]
+fn the_line_passes_name_tokens_cut_lines_and_walk_escapes() {
+    use crate::net::ClientCommand;
+
+    let script = benilla_ui::script::UiScript::new().expect("VM");
+    script
+        .run(r#"FOCUS_TOKEN_NOT_FOUND = "<no focus>" TARGET_TOKEN_NOT_FOUND = "<no target>""#)
+        .expect("lua");
+    let (mut world, rx) = send_world(script);
+    world.init_resource::<crate::target::Selection>();
+    let sent = |rx: &crossbeam_channel::Receiver<ClientCommand>| -> Vec<String> {
         rx.try_iter()
             .map(|c| match c {
-                ClientCommand::Chat { kind, text, .. } => (kind, text),
+                ClientCommand::Chat { text, .. } => String::from_utf8(text).unwrap(),
                 other => panic!("unexpected command {other:?}"),
             })
             .collect()
     };
-    script(
-        &world,
+
+    run_lent(&mut world, r#"SendChatMessage("at %t, %f")"#).expect("lua");
+    assert_eq!(sent(&rx), vec!["at <no target>, <no focus>"]);
+
+    // A player target out of view: the name cache's record, read with no query.
+    world
+        .resource_mut::<crate::names::NameCache>()
+        .insert_player(0x42, "Tom".into(), None);
+    world.resource_mut::<crate::target::Selection>().guid = Some(0x42);
+    run_lent(
+        &mut world,
+        r#"SendChatMessage("hi %T 50%") SendChatMessage("a\\nb") SendChatMessage("x\ny")"#,
+    )
+    .expect("lua");
+    assert_eq!(sent(&rx), vec!["hi Tom 50%", "a", "x"]);
+
+    run_lent(
+        &mut world,
+        r#"SendChatMessage("a || b") SendChatMessage("|cffff0000red|r ok") SendChatMessage("cut |cffff0000 here")"#,
+    )
+    .expect("lua");
+    assert_eq!(
+        sent(&rx),
+        vec!["a || b", "|cffff0000red|r ok", "cut "],
+        "a closed colour passes; an unclosed one cuts at its pipe"
+    );
+
+    for chunk in [
+        r#"SendChatMessage("|Tfoo|t")"#,
+        r#"SendChatMessage("trail |")"#,
+        r#"SendChatMessage("|cff00ff00 ok|r |r")"#,
+    ] {
+        let err = run_lent(&mut world, chunk).expect_err(chunk);
+        assert!(
+            err.to_string()
+                .contains("SendChatMessage(): Invalid escape code in chat message"),
+            "{chunk}: {err}"
+        );
+    }
+    assert_eq!(
+        sent(&rx),
+        Vec::<String>::new(),
+        "a bad escape sends nothing"
+    );
+}
+
+/// [`lead_a_raid`] on a borrowed state.
+fn lead_a_raid_rows(g: &mut crate::ui_party::GroupState, leader: u64) {
+    g.in_group = true;
+    g.group_type = 1;
+    g.leader = leader;
+    g.own_flags = 0;
+    g.members = vec![benilla_protocol::messages::GroupMemberEntry {
+        name: "Bob".into(),
+        guid: 0x99,
+        status: 1,
+        flags: 0,
+        roles: 0,
+    }];
+    g.reseat_party();
+}
+
+/// `SendChatMessage`'s refusals ahead of the AFK clear (`0x50d417`), each in its call with no packet
+/// and the AFK left standing: the language skill (`0x50d2b0` -> `ERR_CANT_SPEAK_LANGAGE`), PARTY
+/// outside a party and a battleground raid (`0x50d31e`-`0x50d340`), RAID_WARNING from a raid's
+/// plain member (`0x50d386`) and outside any group (`0x50d3a2`), RAID and BATTLEGROUND with no raid
+/// (`0x50d3cc`-`0x50d3dd`). A party leader with no raid gets `ERR_NOT_IN_RAID`, never `0x27`.
+#[test]
+fn the_group_and_language_refusals_return_before_the_afk_clear() {
+    use crate::net::{ChatKind, ClientCommand};
+
+    let mut script = benilla_ui::script::UiScript::new().expect("VM");
+    script.set_language_table(vec![(1, "Orcish".into()), (2, "Darnassian".into())]);
+    script
+        .run(
+            r#"
+            ERR_CANT_SPEAK_LANGAGE = "You can't speak that language."
+            ERR_NOT_IN_GROUP = "You aren't in a party."
+            ERR_NOT_LEADER = "You are not the party leader."
+            ERR_NOT_IN_RAID = "You are not in a raid group"
+            ERR_NOT_IN_BATTLEGROUND = "You aren't in a Battleground."
+            ErrorSeen = {}
+            local f = CreateFrame("Frame")
+            f:RegisterEvent("UI_ERROR_MESSAGE")
+            f:RegisterEvent("CHAT_MSG_SYSTEM")
+            f:SetScript("OnEvent", function(_, _, text) ErrorSeen[#ErrorSeen + 1] = text end)
+            "#,
+        )
+        .expect("lua");
+    let (mut world, rx) = send_world(script);
+    world.insert_resource(crate::tutorial::Tutorials::banked_for_test());
+    world.insert_resource(crate::net::SelfGuid(Some(0x7)));
+    world.insert_resource(super::away::AfkMirror(2));
+    // We comprehend Darnassian alone, so Orcish is refused.
+    comprehend(&mut world, 2);
+    let sent = |rx: &crossbeam_channel::Receiver<ClientCommand>| -> Vec<(ChatKind, String)> {
+        rx.try_iter()
+            .filter_map(|c| match c {
+                ClientCommand::Chat { kind, text, .. } => {
+                    Some((kind, String::from_utf8(text).unwrap()))
+                }
+                // The chatting tutorial's flag (`0x50d695`), read off the banks.
+                ClientCommand::TutorialFlag { .. } => None,
+                other => panic!("unexpected command {other:?}"),
+            })
+            .collect()
+    };
+    let errors = |world: &bevy::prelude::World| -> Vec<String> {
+        world
+            .non_send_resource::<benilla_ui::script::UiScript>()
+            .eval("local s = ErrorSeen ErrorSeen = {} return s")
+            .unwrap()
+    };
+
+    // No group: every group type refuses; a named language we lack refuses first.
+    run_lent(
+        &mut world,
         r#"
-        MARKED_AFK_MESSAGE = "You are now AFK: %s"
-        CLEARED_AFK = "You are no longer AFK."
-        DEFAULT_AFK_MESSAGE = "Away from Keyboard"
+        SendChatMessage("l", "PARTY", "Orcish")
+        SendChatMessage("p", "PARTY")
+        SendChatMessage("w", "RAID_WARNING")
+        SendChatMessage("r", "RAID")
+        SendChatMessage("b", "BATTLEGROUND")
+        "#,
+    )
+    .expect("lua");
+    assert_eq!(
+        errors(&world),
+        vec![
+            "You can't speak that language.",
+            "You aren't in a party.",
+            "You aren't in a party.",
+            "You are not in a raid group",
+            "You aren't in a Battleground.",
+        ]
+    );
+    assert_eq!(sent(&rx), vec![], "no refused line reaches the wire");
+    system_seen(&world);
+    assert!(world.resource::<super::away::AfkMirror>().is_afk());
+    assert!(
+        !world
+            .resource::<crate::tutorial::Tutorials>()
+            .is_flagged(crate::tutorial::id::CHATTING),
+        "no tutorial"
+    );
+
+    // A party we lead, no raid: RAID is refused, never the 0x27 lane; PARTY takes 0x33 and
+    // RAID_WARNING passes outside a raid.
+    {
+        let mut g = world.resource_mut::<crate::ui_party::GroupState>();
+        lead_a_raid_rows(&mut g, 0x7);
+        g.group_type = 0;
+    }
+    run_lent(&mut world, r#"SendChatMessage("r", "RAID")"#).expect("lua");
+    assert_eq!(errors(&world), vec!["You are not in a raid group"]);
+    assert_eq!(sent(&rx), vec![]);
+    assert!(world.resource::<super::away::AfkMirror>().is_afk());
+    run_lent(
+        &mut world,
+        r#"SendChatMessage("p", "PARTY") SendChatMessage("w", "RAID_WARNING")"#,
+    )
+    .expect("lua");
+    assert_eq!(
+        sent(&rx),
+        vec![
+            (ChatKind::Afk, String::new()),
+            (ChatKind::PartyLeader, "p".into()),
+            (ChatKind::RaidWarning, "w".into()),
+        ]
+    );
+    assert_eq!(errors(&world), vec!["You are no longer AFK."]);
+
+    // A raid we do not lead: RAID_WARNING needs an officer; an assistant passes.
+    lead_a_raid(&mut world, 0x99);
+    run_lent(&mut world, r#"SendChatMessage("w", "RAID_WARNING")"#).expect("lua");
+    assert_eq!(errors(&world), vec!["You are not the party leader."]);
+    assert_eq!(sent(&rx), vec![]);
+    world
+        .resource_mut::<crate::ui_party::GroupState>()
+        .own_flags |= benilla_protocol::messages::GROUP_MEMBER_ASSISTANT;
+    run_lent(
+        &mut world,
+        r#"SendChatMessage("w", "RAID_WARNING") SendChatMessage("r", "RAID")"#,
+    )
+    .expect("lua");
+    assert_eq!(
+        sent(&rx),
+        vec![
+            (ChatKind::RaidWarning, "w".into()),
+            (ChatKind::Raid, "r".into()),
+        ]
+    );
+    assert!(errors(&world).is_empty());
+}
+
+/// `SendChatMessage` reads its strings and shows its refusals on the calling VM (`0x50d170`): with
+/// the `World`'s VM held outside it, as the world-entry load and a reload hold it while addons run,
+/// the DND default (`0x50d44e`) and its mark (`0x50d472`) and the AFK mark (`0x6dc6e0`) still read
+/// their globals, and a refusal (`0x50d340`) still shows in the call.
+#[test]
+fn a_send_during_the_load_reads_the_calling_vms_strings() {
+    use crate::net::ChatKind;
+
+    let script = benilla_ui::script::UiScript::new().expect("VM");
+    script
+        .run(r#"ERR_NOT_IN_GROUP = "You aren't in a party.""#)
+        .expect("lua");
+    let (mut world, rx) = send_world(script);
+    world.insert_resource(crate::tutorial::Tutorials::banked_for_test());
+    // The load: the chat add queues (`0x528cc9`) and the VM is out of the `World`.
+    world.resource_mut::<super::ChatLog>().leave_world();
+    let mut vm = world
+        .remove_non_send_resource::<benilla_ui::script::UiScript>()
+        .expect("VM");
+    crate::ui_script::safe_world::lend_to(&mut world, &mut vm, |s| {
+        s.run(
+            r#"
+            SendChatMessage("", "DND")
+            SendChatMessage("brb", "AFK")
+            SendChatMessage("p", "PARTY")
+            "#,
+        )
+    })
+    .expect("lua");
+    assert_eq!(
+        chat_sent(&rx),
+        vec![
+            (ChatKind::Dnd, "Do not Disturb".into()),
+            (ChatKind::Afk, "brb".into()),
+        ]
+    );
+    // Every line went through the chat add in its call, which queues them until the entry.
+    assert!(system_seen_on(&vm).is_empty());
+    world.insert_non_send_resource(vm);
+    super::feed::enter_world(&mut world);
+    assert_eq!(
+        system_seen(&world),
+        vec![
+            "You are now DND: Do not Disturb.",
+            "You are now AFK: brb",
+            "You aren't in a party."
+        ]
+    );
+}
+
+/// `SendChatMessage`'s steps in 12340's order (`0x50d170`): the type lookup before the language
+/// (`0x50d203`, `0x50d28b`), the leader's own lanes (`0x50d516`, `0x50d412`, `0x50d4e9`), the AFK
+/// clear (`0x50d425`), then the dead-or-ghost gate (`0x50d632`-`0x50d684`), then the chatting
+/// tutorial for every type that reaches it, SAY included (`0x50d695`).
+#[test]
+fn the_send_runs_its_steps_in_order() {
+    use crate::net::{ChatKind, ClientCommand};
+
+    let mut script = benilla_ui::script::UiScript::new().expect("VM");
+    script.set_language_table(vec![(7, "Common".into())]);
+    script
+        .run(
+            r#"
+            ERR_CHAT_WHILE_DEAD = "You can't chat when you're dead!"
+            ErrorSeen = {}
+            local f = CreateFrame("Frame")
+            f:RegisterEvent("UI_ERROR_MESSAGE")
+            f:SetScript("OnEvent", function(_, _, text) ErrorSeen[#ErrorSeen + 1] = text end)
+            "#,
+        )
+        .expect("lua");
+    let (mut world, rx) = send_world(script);
+    world.insert_resource(crate::tutorial::Tutorials::banked_for_test());
+    world.insert_resource(crate::net::SelfGuid(Some(0x7)));
+    lead_a_raid(&mut world, 0x7);
+    let sent = |rx: &crossbeam_channel::Receiver<ClientCommand>| -> Vec<(ChatKind, String)> {
+        rx.try_iter()
+            .filter_map(|c| match c {
+                ClientCommand::Chat { kind, text, .. } => {
+                    Some((kind, String::from_utf8(text).unwrap()))
+                }
+                // The chatting tutorial's flag (`0x50d695`), read off the banks.
+                ClientCommand::TutorialFlag { .. } => None,
+                other => panic!("unexpected command {other:?}"),
+            })
+            .collect()
+    };
+    // The chatting tutorial flagged since the last look (`0x50d695`), the banks cleared again.
+    let tutorials = |world: &mut bevy::prelude::World| -> bool {
+        let flagged = world
+            .resource::<crate::tutorial::Tutorials>()
+            .is_flagged(crate::tutorial::id::CHATTING);
+        world.insert_resource(crate::tutorial::Tutorials::banked_for_test());
+        flagged
+    };
+
+    // The type is looked up before the language, and the leader lanes are no tokens.
+    for (chunk, error) in [
+        (
+            r#"SendChatMessage("hi", "BOGUS", "Klingon")"#,
+            "Unknown chat type",
+        ),
+        (
+            r#"SendChatMessage("hi", "RAID_LEADER")"#,
+            "Unknown chat type",
+        ),
+        (
+            r#"SendChatMessage("hi", "BATTLEGROUND_LEADER")"#,
+            "Unknown chat type",
+        ),
+        (
+            r#"SendChatMessage("hi", "SAY", "Klingon")"#,
+            "SendChatMessage(): Unknown language",
+        ),
+        (
+            r#"SendChatMessage(nil)"#,
+            "Usage: SendChatMessage(text [,type] [,language] [,targetPlayer])",
+        ),
+    ] {
+        let err = run_lent(&mut world, chunk).expect_err(chunk);
+        assert!(err.to_string().contains(error), "{chunk}: {err}");
+    }
+    assert_eq!(sent(&rx), vec![]);
+
+    // Alive, the leader's group lines take the leader lanes and every send flags the tutorial.
+    run_lent(
+        &mut world,
+        r#"
+        SendChatMessage("p", "party")
+        SendChatMessage("r", "RAID")
+        SendChatMessage("b", "BATTLEGROUND")
+        SendChatMessage("s", "SAY")
+        "#,
+    )
+    .expect("lua");
+    assert_eq!(
+        sent(&rx),
+        vec![
+            (ChatKind::PartyLeader, "p".into()),
+            (ChatKind::RaidLeader, "r".into()),
+            (ChatKind::BattlegroundLeader, "b".into()),
+            (ChatKind::Say, "s".into()),
+        ]
+    );
+    assert!(tutorials(&mut world), "every send flags it, SAY too");
+
+    // Dead: the AFK clear runs first, then SAY, YELL and EMOTE show the refusal and send nothing,
+    // while the exempt lanes still speak.
+    set_self_store(
+        &mut world,
+        benilla_protocol::messages::ObjectFields::from_pairs(&[
+            (benilla_protocol::field::FIELD_UNIT_HEALTH, 0u32),
+            (benilla_protocol::field::FIELD_UNIT_MAXHEALTH, 100),
+        ]),
+    );
+    world.resource_mut::<super::away::AfkMirror>().0 = 2;
+    run_lent(
+        &mut world,
+        r#"
+        SendChatMessage("s", "SAY")
+        SendChatMessage("y", "YELL")
+        SendChatMessage("e", "EMOTE")
+        "#,
+    )
+    .expect("lua");
+    assert!(
+        !tutorials(&mut world),
+        "a refused line never reaches the tutorial"
+    );
+    run_lent(
+        &mut world,
+        r#"
+        SendChatMessage("g", "GUILD")
+        SendChatMessage("w", "WHISPER", nil, "Bob")
+        "#,
+    )
+    .expect("lua");
+    assert_eq!(
+        sent(&rx),
+        vec![
+            (ChatKind::Afk, String::new()),
+            (ChatKind::Guild, "g".into()),
+            (ChatKind::Whisper, "w".into()),
+        ]
+    );
+    assert_eq!(
+        system_seen(&world),
+        vec!["You are no longer AFK.".to_string()],
+        "the clear precedes the gate"
+    );
+    let errors: Vec<String> = world
+        .non_send_resource::<benilla_ui::script::UiScript>()
+        .eval("local s = ErrorSeen ErrorSeen = {} return s")
+        .unwrap();
+    assert_eq!(errors, vec!["You can't chat when you're dead!"; 3]);
+    assert!(tutorials(&mut world), "the exempt lanes speak and flag it");
+}
+
+/// `SendChatMessage`'s empty-line gate inside the call: an empty line, or one whose first byte is
+/// NUL, of any type but AFK and DND sends nothing and leaves a standing AFK set, since the gate is
+/// ahead of the AFK clear (`0x50d229`). The type check comes first, so an unknown type is the
+/// verb's Lua error (`0x50d20f`).
+#[test]
+fn an_empty_line_sends_nothing_but_afk_and_dnd() {
+    use super::edit::{ChannelSlot, ChannelState};
+    use crate::net::{ChatKind, ClientCommand};
+
+    let (mut world, rx) = send_world(benilla_ui::script::UiScript::new().expect("VM"));
+    world.insert_resource(super::away::AfkMirror(2));
+    world.insert_resource(ChannelState {
+        joined: vec![Some(ChannelSlot::joined("General - Elwynn Forest"))],
+        ..Default::default()
+    });
+    let sent = |rx: &crossbeam_channel::Receiver<ClientCommand>| -> Vec<(ChatKind, String)> {
+        rx.try_iter()
+            .map(|c| match c {
+                ClientCommand::Chat { kind, text, .. } => (kind, String::from_utf8(text).unwrap()),
+                other => panic!("unexpected command {other:?}"),
+            })
+            .collect()
+    };
+    run_lent(
+        &mut world,
+        r#"
         SendChatMessage("")
         SendChatMessage("", "PARTY")
         SendChatMessage("", "WHISPER", nil, "Bob")
         SendChatMessage("", "CHANNEL", nil, 1)
         SendChatMessage("\0hidden", "YELL")
-        SendChatMessage("", "BOGUS")
         "#,
+    )
+    .expect("lua");
+    let bogus = run_lent(&mut world, r#"SendChatMessage("", "BOGUS")"#).unwrap_err();
+    assert!(
+        bogus
+            .to_string()
+            .contains("SendChatMessage(): Unknown chat type"),
+        "{bogus}"
     );
-    world
-        .run_system_once(super::input::drain_addon_chat_sends)
-        .expect("drain");
     assert_eq!(sent(&rx), vec![], "no empty line reaches the wire");
-    assert_eq!(
-        world.resource::<super::feed::ChatLog>().pending_lines(),
-        vec!["Unknown chat type \"BOGUS\"."],
+    assert!(
+        system_seen(&world).is_empty(),
         "no AFK clear; the type check precedes the gate"
     );
     assert!(world.resource::<super::away::AfkMirror>().is_afk());
 
     // A line with text clears the standing AFK and says itself; an empty AFK marks it again.
-    script(
-        &world,
+    run_lent(
+        &mut world,
         r#"SendChatMessage("hi") SendChatMessage("", "AFK")"#,
-    );
-    world
-        .run_system_once(super::input::drain_addon_chat_sends)
-        .expect("drain");
+    )
+    .expect("lua");
     assert_eq!(
         sent(&rx),
         vec![
@@ -2964,4 +3959,110 @@ fn a_server_join_renames_the_zone_slot_by_id_and_an_unasked_one_takes_nothing() 
     );
     assert_eq!(channels.number_of("LookingForGroup"), None);
     assert_eq!(channels.zone_mask, Some(1), "no LookingForGroup bit");
+}
+
+/// The join and the leave take a channel's ChannelID only from their verb's Shortcut match
+/// (`0x507baa`, `0x509502`); a custom channel has id 0 and its record is found by name
+/// (`0x507c0a`, `0x50959f`), never by a row its name contains. The leave sends and clears the
+/// record's own ChannelID (`0x5095f1`, `0x509618`-`0x509639`).
+#[test]
+fn a_custom_channel_is_found_by_name_never_by_a_row_its_name_contains() {
+    use super::edit::JoinRecord;
+    let mut c = super::edit::ChannelState {
+        channels: benilla_formats::ChatChannelsCatalog::from_rows(vec![
+            benilla_formats::ChatChannelRow {
+                id: 26,
+                flags: 0x4_0039,
+                pattern: "LookingForGroup".into(),
+                shortcut: "LookingForGroup".into(),
+            },
+        ]),
+        zone_mask: Some(1 << 25),
+        ..Default::default()
+    };
+    assert_eq!(c.claim_walk_slot("LookingForGroup", 26), Some(1));
+    assert_eq!(
+        c.claim_for_join("LookingForGroupDK", 0, 0),
+        JoinRecord::Claimed(2),
+        "/join LookingForGroupDK claims its own record"
+    );
+    assert_eq!(c.slot(2).map(|s| s.id), Some(0));
+    assert_eq!(
+        c.claim_for_join("LookingForGroup", 26, 0),
+        JoinRecord::Held,
+        "the Shortcut's join finds the row's record by its id"
+    );
+    c.confirm_slot("LookingForGroupDK");
+    assert_eq!(c.leave_record("LookingForGroupDK", 0), Some(2));
+    assert_eq!(c.leave_record("LookingForGroup", 26), Some(1));
+    assert!(matches!(
+        c.leave_command("LookingForGroupDK".into()),
+        crate::net::ClientCommand::LeaveChannel { channel_id: 0, ref name }
+            if name == "LookingForGroupDK"
+    ));
+    c.note_zone_channel_left("LookingForGroupDK");
+    assert_eq!(c.zone_mask, Some(1 << 25), "the custom leave keeps bit 26");
+    assert!(matches!(
+        c.leave_command("LookingForGroup".into()),
+        crate::net::ClientCommand::LeaveChannel { channel_id: 26, .. }
+    ));
+    c.note_zone_channel_left("LookingForGroup");
+    assert_eq!(c.zone_mask, Some(0));
+}
+
+/// A channel verb sends inside its call (`0x50daa0` -> `0x507a80`): the join is on the wire before
+/// the verb returns, the zone row's slot claimed at the send.
+#[test]
+fn a_channel_join_sends_inside_its_call() {
+    use crate::net::ClientCommand;
+
+    let (mut world, rx) = send_world(benilla_ui::script::UiScript::new().expect("VM"));
+    run_lent(&mut world, r#"JoinChannelByName("Charz")"#).expect("lua");
+    assert!(
+        rx.try_iter()
+            .any(|c| matches!(c, ClientCommand::JoinChannel { ref name, .. } if name == "Charz")),
+        "the join went out in the call"
+    );
+    assert!(
+        world
+            .non_send_resource::<benilla_ui::script::UiScript>()
+            .share()
+            .take_channel_commands()
+            .is_empty(),
+        "nothing waits for a drain"
+    );
+}
+
+/// `ListChannels()` (`0x50dae0`) adds one `CHAT_MSG_CHANNEL_LIST` line in the call: each joined
+/// record as `[%d. %s] ` (`0x50db31`), a hole skipped, and an empty line with none (`0x50dbf2`).
+#[test]
+fn list_channels_adds_its_packed_line_in_the_call() {
+    use super::edit::{ChannelSlot, ChannelState};
+
+    let (mut world, _rx) = send_world(benilla_ui::script::UiScript::new().expect("VM"));
+    world
+        .non_send_resource::<benilla_ui::script::UiScript>()
+        .run(
+            r#"ListSeen = {}
+            local f = CreateFrame("Frame")
+            f:RegisterEvent("CHAT_MSG_CHANNEL_LIST")
+            f:SetScript("OnEvent", function(_, _, text) ListSeen[#ListSeen + 1] = text end)"#,
+        )
+        .unwrap();
+    run_lent(&mut world, "ListChannels() AfterEmpty = #ListSeen").expect("lua");
+    world.insert_resource(ChannelState {
+        joined: vec![
+            Some(ChannelSlot::joined("General - Elwynn Forest")),
+            None,
+            Some(ChannelSlot::joined("Charz")),
+        ],
+        ..Default::default()
+    });
+    run_lent(&mut world, "ListChannels()").expect("lua");
+    let script = world.non_send_resource::<benilla_ui::script::UiScript>();
+    assert_eq!(script.eval::<i64>("return AfterEmpty").unwrap(), 1);
+    assert_eq!(
+        script.eval::<Vec<String>>("return ListSeen").unwrap(),
+        ["", "[1. General - Elwynn Forest] [3. Charz] "]
+    );
 }

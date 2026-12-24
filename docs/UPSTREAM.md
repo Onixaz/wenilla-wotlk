@@ -76,6 +76,15 @@ The list is generated, not remembered:
 git diff --name-only $(git merge-base main upstream/main) main -- crates | grep -v '^crates/wenilla'
 ```
 
+A hunk that is only a clock swap takes upstream's side; `scripts/wasm-lint.sh` then names each
+file that still needs the swap, one crate at a time.
+
+The bridge presses a binding command from its own `webbridge/synth.rs`, over the `World` lent into
+the call (`ui_script::safe_world`), so `bindings.rs` carries nothing of ours. A system of ours runs
+in a slot of upstream's `game_loop.rs`, by set only: an order across slots, or a slot configured
+outside that file, fails its tests. `web_writer_pump` is ahead of the loop (`PreUpdate`), because a
+UI load in flight holds the loop's network poll and the page has no write thread to go on without it.
+
 The recurring ones and the rule for each:
 
 | file | our carry | resolution |
@@ -86,9 +95,14 @@ The recurring ones and the rule for each:
 | `benilla-app/src/sound/mixer.rs`, `sound/mod.rs` | kira backend per target: upstream's `OutputBackend` natively, our `sound/web_backend.rs` (Web Audio over cpal 0.17) on wasm32 | keep the split; kira's own cpal backend is on cpal 0.18, which cannot share the lockfile (`alsa-sys`) |
 | `benilla-app/src/sound/zone.rs`, `sound/web_load.rs` | soundscape loading off the frame on wasm: the music load, and the ambience bed's `OpeningBed` holding a `web_load::Pending` where native holds an IO-pool task | keep ours |
 | `benilla-app/src/cvars/mod.rs`, `cvars/browser.rs` | the page's URL overrides (wasm-only), `local_state` reads | follow upstream's `REGISTERED` shape |
-| `benilla-app/src/bindings.rs` | `BindingsState::synth_*`: the bridge presses a command by name through its `Bindings.xml` body, latched apart from the keys | keep ours |
 | `benilla-app/src/lib.rs`, `benilla-app/Cargo.toml` | plugin registration, wasm-only deps | keep ours plus upstream's additions |
-| `benilla-app/src/ui_script/lifecycle.rs`, `manifest.rs` | the entry load sliced across frames (`run_pending_entry_load`, `entry_prepare`/`entry_finish`/`entry_close`), stepping the core's `FrameXML.toc` rows through `manifest::load_core_missing`/`close_core` | keep the split; lift upstream's one-shot body into the three, and thread any new load input (`EntryInputs`) through the sliced path too |
+| `benilla-app/src/ui_script/lifecycle.rs` | an 8 ms `EntryLoadSlice` on wasm32, `signal_ready_once` after the first glue screen, the texture-span seam | take upstream's load (it slices the entry itself since #2057), re-add the three |
+| `benilla-app/src/ui_movie/player.rs`, `ui_script/lifecycle.rs` (`boot_screen`) | no movies in the browser: no movie host is seated on wasm32 and the page boots to `"login"` | take upstream's, re-add the two early returns and the `cfg` around the decode thread |
+| `benilla-app/src/ui_script/glue_mgr.rs` | `join_only_realm`: the page joins a server's only realm without the realm wizard or list | take upstream's, re-add the call in the realm list news |
+| `benilla-ui/src/script/{addon,saved,model}.rs` | `set_saved_file_reader`: an on-demand addon's saved variables read through `local_state::read` | take upstream's, re-add the reader |
+| `benilla-app/src/cursor.rs` | four small hooks into our `cursor_web.rs`: preload, `mode_key`, `icon`, and `other::drive` in the cursor drain | take upstream's, re-add the hooks |
+| `benilla-app/src/ui_chat/{frames,feed}.rs` | `ChatWindows::{observe, routed, copy_to_observer}`, called after a line's raise | take upstream's, re-add the calls |
+| `benilla-app/src/loading_screen.rs`, `pipe_warm/mod.rs` | the bar's share for files arriving; a smaller reveal slice on wasm32 | keep ours beside upstream's |
 | `benilla-app/src/local_state.rs`, `ui_saved.rs`, `ui_script/addons.rs`, `login/mod.rs` | state files through `local_state::read*`/`write_atomic*` (localStorage on the page) | keep ours; a new `std::fs` read of a state file takes the `local_state` twin |
 | `benilla-protocol/src/{auth,lib}.rs`, `world/{mod,reader,session,writer/mod}.rs`, `tests/auth.rs` | the awaited readers over `transport::Conn` | keep ours; upstream's edits there have been comment-only so far |
 | `AGENTS.md`, `README.md`, `.gitignore` | the fork's map and front page | keep ours; upstream's own map is `docs/METHOD.md` and `docs/MAP.md` |

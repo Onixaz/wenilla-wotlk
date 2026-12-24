@@ -234,6 +234,11 @@ fn a_failed_world_dial_keeps_the_logon_for_the_next_realm() {
             other => panic!("expected the dial to fail, got {other:?}"),
         }
     }
+    // `GetNetStats`' stamp is the connect's completion (`0x46851e` -> `0x632085`), not the dial.
+    assert!(
+        cycles.clock.lock().unwrap().stats().is_none(),
+        "a dial that never connects opens no connection"
+    );
     cycles.realm.send(RealmRequest::Refresh).unwrap();
     assert!(!next_list(&cycles.events).1, "the link answers the query");
     assert_eq!(realmd.lists(), 2);
@@ -243,6 +248,10 @@ fn a_failed_world_dial_keeps_the_logon_for_the_next_realm() {
         SessionEvent::CharacterList { .. }
     ));
     assert_eq!(realmd.logons(), 1, "one logon throughout");
+    assert!(
+        cycles.clock.lock().unwrap().stats().is_some(),
+        "the connected world link is stamped"
+    );
 }
 
 /// With no logon a realm list query fails at once (`REALM_LIST_FAILED`); the dial and the close
@@ -416,9 +425,9 @@ fn a_world_session_has_one_epoch_and_a_realm_change_a_new_one() {
     assert_ne!(seen[0], seen[1], "a new session has a new epoch");
 }
 
-/// A server that wants Warden answers the stock screen's first ask with `SMSG_WARDEN_DATA`: the
-/// login fails for good with the server's words, as it does at the park under the native policy,
-/// not as a lost stream.
+/// A server whose Warden module benilla cannot answer sends it at the stock screen's first ask: the
+/// login fails for good with the reason, as it does at the park under the native policy, not as a
+/// lost stream.
 #[test]
 fn a_warden_demand_at_the_asked_roster_is_a_terminal_login_failure() {
     let (realmd, world) = fake::servers(|world| vec![FakeRealm::new(REALM, world)]);

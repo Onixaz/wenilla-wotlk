@@ -1,13 +1,22 @@
-//! The death packet handlers filling [`DeathNet`], the movement-mode forward for our own mover,
-//! and the corpse-guid latch's hooks on the object lifecycle, called from the drain's object arms.
+//! The death packet handlers: each applies its packet to [`DeathNet`] and [`DeathGlobals`] and
+//! fires its UI events through [`UiEvents`], as 12340's handlers do; plus the movement-mode
+//! forward for our own mover and the corpse-guid latch's hooks on the object lifecycle, called
+//! from the drain's object arms.
 
+use crate::ui_chat::ChatSink as _;
 use benilla_protocol::{EntityKind, MoveMode, ObjectFields, SessionEvent, SessionEventKind};
+use benilla_ui::script::ScriptValue;
 use bevy::prelude::*;
 
-use super::{CorpsePoint, DeathNet, ReleasePoint, ResurrectOffer};
-use crate::net::{
-    GuidIndex, MoveModeMessage, NetHandlerApp, ObjectStore, SelfGuid, SelfPlayer, UnitMoveModes,
+use super::{
+    corpse_range_event, refresh_active_player, talk_to_spirit_healer, ActivePlayerInit,
+    CorpsePoint, DeathGlobals, DeathNet, ReleasePoint, ResurrectOffer,
 };
+use crate::net::{
+    GuidIndex, MoveModeMessage, NetCommands, NetHandlerApp, ObjectStore, SelfGuid, SelfPlayer,
+    UnitMoveModes,
+};
+use crate::ui_script::live::UiEvents;
 
 /// Register the death handlers and the session-end listener.
 pub(super) fn register(app: &mut App) {
@@ -32,10 +41,14 @@ fn self_ghost(self_q: &Query<&ObjectStore, With<SelfPlayer>>) -> Option<bool> {
     self_q.single().ok().map(|s| s.0.player_is_ghost())
 }
 
+/// `MSG_CORPSE_QUERY`'s answer (`0x526530`): a found corpse is kept only while we are a ghost; a
+/// not-found drops it and, on the range latch, fires `CORPSE_OUT_OF_RANGE` outside an arena.
 fn on_corpse_query(
     In(ev): In<SessionEvent>,
     self_q: Query<&ObjectStore, With<SelfPlayer>>,
     mut death_net: ResMut<DeathNet>,
+    mut ui: ResMut<UiEvents>,
+    arena: crate::ui_arena::ArenaInstance,
 ) {
     if let SessionEvent::CorpseQuery {
         found,
@@ -52,7 +65,10 @@ fn on_corpse_query(
             corpse_map,
             transport,
         });
-        corpse_query(answer, self_ghost(&self_q) == Some(true), &mut death_net);
+        let unlatched = corpse_query(answer, self_ghost(&self_q) == Some(true), &mut death_net);
+        if unlatched && !arena.active() {
+            ui.fire("CORPSE_OUT_OF_RANGE", Vec::new());
+        }
     }
 }
 
@@ -72,45 +88,81 @@ fn on_corpse_map_position(In(ev): In<SessionEvent>, mut death_net: ResMut<DeathN
     }
 }
 
-/// `SMSG_RESURRECT_FAILED` (`0x6ce470`) re-sends the dead or alive signal; `SMSG_FORCED_DEATH_UPDATE`
-/// derives the release timer first (`0x6e3f13`, `0x6e3f18`); `SMSG_PLAYER_SKINNED` carries its
-/// event's flag. The feed fires all three.
-fn on_death_refresh(In(ev): In<SessionEvent>, mut death_net: ResMut<DeathNet>) {
+/// `SMSG_PLAYER_SKINNED` fires its flag (`0x6cdf00` -> `0x512536`); `SMSG_RESURRECT_FAILED`
+/// refreshes the dead or alive signal (`0x6ce470`); `SMSG_FORCED_DEATH_UPDATE` derives the release
+/// timer first (`0x6e3f13`, `0x6e3f18`).
+fn on_death_refresh(
+    In(ev): In<SessionEvent>,
+    self_q: Query<&ObjectStore, With<SelfPlayer>>,
+    mut globals: ResMut<DeathGlobals>,
+    mut ui: ResMut<UiEvents>,
+    real_clock: Res<Time<Real>>,
+) {
+    let health = || self_q.single().ok().map(|s| s.0.unit_health().unwrap_or(0));
     match ev {
-        SessionEvent::PlayerSkinned { flag } => death_net.skinned = Some(flag),
-        SessionEvent::ResurrectFailed => death_net.refresh_pending = true,
+        SessionEvent::PlayerSkinned { flag } => {
+            ui.fire("PLAYER_SKINNED", vec![ScriptValue::Int(i64::from(flag))]);
+        }
+        SessionEvent::ResurrectFailed => {
+            if let Some(hp) = health() {
+                refresh_active_player(hp, &mut ui);
+            }
+        }
         SessionEvent::ForcedDeathUpdate => {
-            death_net.repop_forced = true;
-            death_net.refresh_pending = true;
+            if let Ok(store) = self_q.single() {
+                globals.update_repop_timer(&store.0, real_clock.elapsed_secs_f64());
+            }
+            if let Some(hp) = health() {
+                refresh_active_player(hp, &mut ui);
+            }
         }
         _ => {}
     }
 }
 
 /// `SMSG_CORPSE_NOT_IN_INSTANCE`: the message display's `ERR_CORPSE_IS_NOT_IN_INSTANCE`
-/// (`0x526530`).
+/// (`0x526530`), in the handler's turn.
 fn on_corpse_not_in_instance(
     In(ev): In<SessionEvent>,
-    mut errors: ResMut<crate::ui_action::UiErrorKeys>,
+    mut ui: ResMut<crate::ui_script::live::UiEvents>,
 ) {
     if let SessionEvent::CorpseNotInInstance = ev {
-        errors.0.push(crate::ui_action::UiError::key(
-            "ERR_CORPSE_IS_NOT_IN_INSTANCE",
-        ));
+        crate::ui_action::signals::SignalSink::line(
+            &mut *ui,
+            crate::ui_action::UiError::key("ERR_CORPSE_IS_NOT_IN_INSTANCE"),
+        );
     }
 }
 
+/// `SMSG_CORPSE_RECLAIM_DELAY` (`0x513a80`): the deadline, and on the range latch the in-range
+/// event again, so `RECOVER_CORPSE` re-shows with the new delay.
 fn on_corpse_reclaim_delay(
     In(ev): In<SessionEvent>,
-    mut death_net: ResMut<DeathNet>,
+    death_net: Res<DeathNet>,
+    mut globals: ResMut<DeathGlobals>,
+    mut ui: ResMut<UiEvents>,
     real_clock: Res<Time<Real>>,
 ) {
     if let SessionEvent::CorpseReclaimDelay { delay_ms } = ev {
-        corpse_reclaim_delay(delay_ms, real_clock.elapsed_secs_f64(), &mut death_net);
+        globals.reclaim_at = Some(real_clock.elapsed_secs_f64() + f64::from(delay_ms) / 1000.0);
+        if let Some(cp) = death_net.corpse.filter(|_| death_net.in_range) {
+            ui.fire(corpse_range_event(cp), Vec::new());
+        }
     }
 }
 
-fn on_resurrect_request(In(ev): In<SessionEvent>, mut death_net: ResMut<DeathNet>) {
+/// `SMSG_RESURRECT_REQUEST` (`0x6dbd00`): the offer latches whatever our state; a named caster
+/// asks at once while we are dead or a ghost, an unnamed one once the name cache answers
+/// (`0x6cde20`, `0x6dbc60`).
+fn on_resurrect_request(
+    In(ev): In<SessionEvent>,
+    self_q: Query<&ObjectStore, With<SelfPlayer>>,
+    mut globals: ResMut<DeathGlobals>,
+    mut ui: ResMut<UiEvents>,
+    names: Res<crate::names::NameCache>,
+    mut name_waits: Option<ResMut<crate::names::NameWaits>>,
+    net: Res<NetCommands>,
+) {
     if let SessionEvent::ResurrectRequest {
         caster,
         name,
@@ -118,17 +170,108 @@ fn on_resurrect_request(In(ev): In<SessionEvent>, mut death_net: ResMut<DeathNet
         has_timer,
     } = ev
     {
-        resurrect_request(caster, name, sickness, has_timer, &mut death_net);
+        let dead_or_ghost = self_q.single().ok().map(|s| s.0.is_dead_or_ghost());
+        let unnamed = name.is_empty();
+        // The cache by guid, asked once on a miss, whatever the packet names (`0x515950`).
+        let offerer = names.resolve(caster, &net).map(str::to_owned);
+        // A miss links the offer's callback on the caster's record (`0x6dbc60`).
+        if offerer.is_none() {
+            if let Some(waits) = name_waits.as_deref_mut() {
+                waits.wait_once(
+                    crate::names::NameKey::Player(caster),
+                    crate::names::NameWait::Resurrect,
+                );
+            }
+        }
+        let ask = if unnamed {
+            offerer.clone()
+        } else {
+            Some(name.clone())
+        };
+        globals.resurrect = Some(ResurrectOffer {
+            caster,
+            name,
+            sickness,
+            has_timer,
+            awaiting_name: unnamed && ask.is_none(),
+            offerer,
+        });
+        if let Some(name) = ask.filter(|n| !n.is_empty() && dead_or_ghost == Some(true)) {
+            ui.fire("RESURRECT_REQUEST", vec![ScriptValue::Str(name)]);
+        }
     }
 }
 
-fn on_spirit_healer_confirm(In(ev): In<SessionEvent>, mut death_net: ResMut<DeathNet>) {
+/// The offer's callback at its turn on the caster's record (`0x6dbc60`): a found record names the
+/// offerer and, for an unnamed offer, asks while we are dead or a ghost; a denial clears an unnamed
+/// offer.
+pub(crate) fn resurrect_name_callback(world: &mut World, guid: u64, found: bool) {
+    let name = found.then(|| {
+        world
+            .get_resource::<crate::names::NameCache>()
+            .and_then(|n| n.peek(guid))
+            .unwrap_or_default()
+            .to_owned()
+    });
+    let dead_or_ghost = world
+        .query_filtered::<&ObjectStore, With<SelfPlayer>>()
+        .single(world)
+        .is_ok_and(|s| s.0.is_dead_or_ghost());
+    let Some(mut globals) = world.get_resource_mut::<DeathGlobals>() else {
+        return;
+    };
+    if let (Some(offer), Some(name)) = (
+        globals.resurrect.as_mut().filter(|o| o.caster == guid),
+        name.as_ref(),
+    ) {
+        offer.offerer = Some(name.clone());
+    }
+    let Some(offer) = globals
+        .resurrect
+        .as_mut()
+        .filter(|o| o.awaiting_name && o.caster == guid)
+    else {
+        return;
+    };
+    offer.awaiting_name = false;
+    let Some(name) = name else {
+        globals.resurrect = None;
+        return;
+    };
+    if !name.is_empty() && dead_or_ghost {
+        world
+            .resource_mut::<UiEvents>()
+            .fire("RESURRECT_REQUEST", vec![ScriptValue::Str(name)]);
+    }
+}
+
+/// `SMSG_SPIRIT_HEALER_CONFIRM`: the healer's gossip asks through the talk (`0x6e2e90` ->
+/// `0x6db010`).
+fn on_spirit_healer_confirm(
+    In(ev): In<SessionEvent>,
+    self_q: Query<(&ObjectStore, &Transform), With<SelfPlayer>>,
+    index: Res<GuidIndex>,
+    units: Query<(&ObjectStore, &Transform)>,
+    mut globals: ResMut<DeathGlobals>,
+    mut ui: ResMut<UiEvents>,
+    net: Res<NetCommands>,
+) {
     if let SessionEvent::SpiritHealerConfirm { npc } = ev {
-        spirit_healer_confirm(npc, &mut death_net);
+        talk_to_spirit_healer(
+            npc,
+            self_q.single().ok(),
+            |guid| super::healer_reach(guid, &index, &units),
+            &mut globals,
+            &mut ui,
+            &net,
+        );
     }
 }
 
-fn on_durability_damage_death(In(ev): In<SessionEvent>, mut log: ResMut<crate::ui_chat::ChatLog>) {
+fn on_durability_damage_death(
+    In(ev): In<SessionEvent>,
+    mut log: ResMut<crate::ui_script::live::UiEvents>,
+) {
     if let SessionEvent::DurabilityDamageDeath = ev {
         durability_damage_death(&mut log);
     }
@@ -141,6 +284,7 @@ fn on_move_mode(
     index: Res<GuidIndex>,
     mut modes: Query<&mut UnitMoveModes>,
     mut death_net: ResMut<DeathNet>,
+    mut arrivals: ResMut<crate::net::ForcedMoveArrivals>,
     mut out: MessageWriter<MoveModeMessage>,
 ) {
     if let SessionEvent::MoveMode {
@@ -155,14 +299,19 @@ fn on_move_mode(
             return;
         }
         move_mode(
-            guid,
-            counter,
-            mode,
-            apply,
+            MoveModeMessage {
+                guid,
+                counter,
+                mode,
+                apply,
+                arrival: arrivals.next(),
+            },
             &self_guid,
             &mut death_net,
             &mut out,
         );
+        // Queued on its unit in this step (`0x6eeff0`).
+        commands.queue(crate::player::receive_server_moves);
         unit_move_mode(
             guid,
             mode,
@@ -176,8 +325,15 @@ fn on_move_mode(
 }
 
 /// The death stores are session-scoped; a reconnect while dead re-sends the reclaim delay.
-fn on_session_end(In(_): In<SessionEvent>, mut death_net: ResMut<DeathNet>) {
+fn on_session_end(
+    In(_): In<SessionEvent>,
+    mut death_net: ResMut<DeathNet>,
+    mut globals: ResMut<DeathGlobals>,
+    mut init: ResMut<ActivePlayerInit>,
+) {
     *death_net = DeathNet::default();
+    *globals = DeathGlobals::default();
+    init.0 = false;
 }
 
 /// Our corpse streaming in: latch its guid for the reclaim send. The reference's latch has one
@@ -231,13 +387,18 @@ pub(crate) fn forget_corpse(guid: u64, death_net: &mut DeathNet) {
 }
 
 /// `MSG_CORPSE_QUERY`'s answer (`0x526530`): a found corpse is kept only while we are a ghost; a
-/// not-found, asked or pushed at bones conversion, drops the marker.
-fn corpse_query(answer: Option<CorpsePoint>, ghost: bool, death_net: &mut DeathNet) {
+/// not-found, asked or pushed at bones conversion, drops the marker and the range latch, and
+/// says whether the latch was set.
+fn corpse_query(answer: Option<CorpsePoint>, ghost: bool, death_net: &mut DeathNet) -> bool {
     match answer {
         Some(cp) if ghost => death_net.corpse = Some(cp),
         Some(_) => {}
-        None => death_net.corpse = None,
+        None => {
+            death_net.corpse = None;
+            return std::mem::take(&mut death_net.in_range);
+        }
     }
+    false
 }
 
 /// `SMSG_DEATH_RELEASE_LOC` (`0x6e2e90`): kept unless we are a ghost or not streamed, which store
@@ -249,39 +410,9 @@ fn death_release_loc(map: i32, position: [f32; 3], ghost: Option<bool>, death_ne
     };
 }
 
-/// `SMSG_CORPSE_RECLAIM_DELAY`, anchored at arrival on the clock the feed reads. The 1.12 client
-/// re-fires the corpse-range events on each, hence the generation bump.
-fn corpse_reclaim_delay(delay_ms: u32, now_secs: f64, death_net: &mut DeathNet) {
-    death_net.reclaim_at = Some(now_secs + f64::from(delay_ms) / 1000.0);
-    death_net.reclaim_generation = death_net.reclaim_generation.wrapping_add(1);
-}
-
-/// `SMSG_RESURRECT_REQUEST`, the RESURRECT popup's data.
-fn resurrect_request(
-    caster: u64,
-    name: String,
-    sickness: bool,
-    has_timer: bool,
-    death_net: &mut DeathNet,
-) {
-    death_net.resurrect = Some(ResurrectOffer {
-        caster,
-        name,
-        sickness,
-        has_timer,
-    });
-    death_net.resurrect_generation = death_net.resurrect_generation.wrapping_add(1);
-}
-
-/// `SMSG_SPIRIT_HEALER_CONFIRM`: the healer's gossip re-sends it on every ask, and the reference
-/// fires `CONFIRM_XP_LOSS` per arrival.
-fn spirit_healer_confirm(npc: u64, death_net: &mut DeathNet) {
-    death_net.ask_spirit_healer(npc);
-}
-
 /// `SMSG_DURABILITY_DAMAGE_DEATH`, the 10% death durability loss: a `CHAT_MSG_COMBAT_MISC_INFO`
 /// line with no arguments, not an error; the body is ignored.
-fn durability_damage_death(log: &mut crate::ui_chat::ChatLog) {
+fn durability_damage_death(log: &mut crate::ui_script::live::UiEvents) {
     use crate::ui_chat::combat;
     log.push_combat(combat::ready(
         crate::ui_chat::ChatEventKind::CombatMiscInfo,
@@ -294,24 +425,17 @@ fn durability_damage_death(log: &mut crate::ui_chat::ChatLog) {
 /// the controller ([`crate::player::wire_in`]), which applies and acks those naming the unit it
 /// moves: our own body or a possessed one (`0x732450` resolves any unit by guid). Our own
 /// water-walk is also mirrored into [`DeathNet`] as a ghost cue.
+/// One acked event each (`0x6eed70`, `0x6eee50`, `0x6eeef0`, `0x6ef060`, `0x6ef150`, `0x6ee690`).
 fn move_mode(
-    guid: u64,
-    counter: u32,
-    mode: MoveMode,
-    apply: bool,
+    m: MoveModeMessage,
     self_guid: &SelfGuid,
     death_net: &mut DeathNet,
     out: &mut MessageWriter<MoveModeMessage>,
 ) {
-    if self_guid.0 == Some(guid) && mode == MoveMode::WaterWalk {
-        death_net.water_walk = apply;
+    if self_guid.0 == Some(m.guid) && m.mode == MoveMode::WaterWalk {
+        death_net.water_walk = m.apply;
     }
-    out.write(MoveModeMessage {
-        guid,
-        counter,
-        mode,
-        apply,
-    });
+    out.write(m);
 }
 
 /// Another unit's acked mode is that unit's own movement state (`0x6eeff0`), kept through a
@@ -370,7 +494,10 @@ mod tests {
         w.insert_resource(SelfGuid(Some(ME)));
         w.init_resource::<DeathNet>();
         w.init_resource::<Messages<MoveModeMessage>>();
-        let eye = w.spawn(UnitMoveModes(0x1000)).id();
+        w.init_resource::<crate::net::ForcedMoveArrivals>();
+        let eye = w
+            .spawn(UnitMoveModes(crate::creature_anim::move_flags::ROOT))
+            .id();
         let mut index = GuidIndex::default();
         index.0.insert(EYE, eye);
         w.insert_resource(index);
@@ -446,8 +573,11 @@ mod tests {
         send(&mut w, EYE, MoveMode::Root, false);
         send(&mut w, EYE, MoveMode::CanFly, true);
         let word = w.entity(eye).get::<UnitMoveModes>().unwrap().0;
-        assert_eq!(word & 0x1000, 0, "unrooted, so its launch path is taken");
-        assert_ne!(word & MoveMode::CanFly.flag(), 0);
+        assert!(
+            !word.intersects(crate::creature_anim::move_flags::ROOT),
+            "unrooted, so its launch path is taken"
+        );
+        assert!(word.intersects(MoveMode::CanFly.flag()));
         let forwarded = w.resource::<Messages<MoveModeMessage>>().len();
         assert_eq!(
             forwarded, 2,
@@ -470,5 +600,146 @@ mod tests {
         );
         send(&mut w, ME, MoveMode::WaterWalk, true);
         assert!(w.resource::<DeathNet>().water_walk, "our own ghost cue");
+    }
+
+    /// A world with our player at `health` (a ghost with `ghost`) and every death resource.
+    fn handler_world(health: u32, ghost: bool) -> World {
+        use benilla_protocol::field::{
+            FIELD_PLAYER_FLAGS, FIELD_UNIT_HEALTH, FIELD_UNIT_MAXHEALTH,
+        };
+        let mut w = World::new();
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        w.insert_resource(NetCommands(tx));
+        w.insert_resource(SelfGuid(Some(ME)));
+        w.init_resource::<DeathNet>();
+        w.init_resource::<DeathGlobals>();
+        w.init_resource::<UiEvents>();
+        w.init_resource::<crate::names::NameCache>();
+        w.init_resource::<crate::names::NameWaits>();
+        w.init_resource::<Time<Real>>();
+        w.spawn((
+            SelfPlayer,
+            ObjectStore(ObjectFields::from_pairs(&[
+                (FIELD_UNIT_MAXHEALTH, 100),
+                (FIELD_UNIT_HEALTH, health),
+                (FIELD_PLAYER_FLAGS, if ghost { 0x10 } else { 0 }),
+            ])),
+        ));
+        w
+    }
+
+    fn fired(w: &mut World) -> Vec<&'static str> {
+        let names = w.resource::<UiEvents>().names();
+        *w.resource_mut::<UiEvents>() = UiEvents::default();
+        names
+    }
+
+    fn offer(name: &str) -> SessionEvent {
+        SessionEvent::ResurrectRequest {
+            caster: 0x77,
+            name: name.into(),
+            sickness: true,
+            has_timer: false,
+        }
+    }
+
+    /// `0x6dbd00`: the offer always latches; a named caster asks at once only while dead or a
+    /// ghost (`0x6cde20`).
+    #[test]
+    fn a_resurrect_offer_latches_and_asks_only_the_dead() {
+        let mut w = handler_world(100, false);
+        w.run_system_once_with(on_resurrect_request, offer("Priest"))
+            .unwrap();
+        assert!(fired(&mut w).is_empty(), "alive: latched, not asked");
+        assert!(
+            w.resource::<DeathGlobals>()
+                .resurrect
+                .as_ref()
+                .unwrap()
+                .sickness
+        );
+        let mut w = handler_world(0, false);
+        w.run_system_once_with(on_resurrect_request, offer("Priest"))
+            .unwrap();
+        assert_eq!(fired(&mut w), ["RESURRECT_REQUEST"]);
+    }
+
+    /// An unnamed caster asks once the name lands (`0x6dbc60`); a miss clears the offer.
+    #[test]
+    fn an_unnamed_offer_asks_when_its_name_lands() {
+        let mut w = handler_world(0, false);
+        w.run_system_once_with(on_resurrect_request, offer(""))
+            .unwrap();
+        assert!(fired(&mut w).is_empty(), "the name query is out");
+        let land = |w: &mut World, name: &str| {
+            w.resource_mut::<crate::names::NameCache>()
+                .insert_player(0x77, name.into(), None);
+            crate::names::run_waits_now(w, crate::names::NameKey::Player(0x77));
+        };
+        land(&mut w, "Priest");
+        assert_eq!(fired(&mut w), ["RESURRECT_REQUEST"]);
+        land(&mut w, "Priest");
+        assert!(fired(&mut w).is_empty(), "once per offer");
+
+        w.resource_mut::<crate::names::NameCache>()
+            .invalidate_player(0x77);
+        w.run_system_once_with(on_resurrect_request, offer(""))
+            .unwrap();
+        land(&mut w, "");
+        assert!(fired(&mut w).is_empty());
+        assert!(w.resource::<DeathGlobals>().resurrect.is_none());
+    }
+
+    /// `0x513a80`: the delay re-fires the in-range event on the latch; `0x526530`: a not-found
+    /// answer drops the latch with `CORPSE_OUT_OF_RANGE`.
+    #[test]
+    fn the_reclaim_delay_and_a_lost_corpse_fire_on_the_range_latch() {
+        let mut w = handler_world(1, true);
+        w.run_system_once_with(
+            on_corpse_reclaim_delay,
+            SessionEvent::CorpseReclaimDelay { delay_ms: 30_000 },
+        )
+        .unwrap();
+        assert!(fired(&mut w).is_empty(), "no latch, no event");
+        {
+            let mut d = w.resource_mut::<DeathNet>();
+            d.corpse = Some(point(0));
+            d.in_range = true;
+        }
+        w.run_system_once_with(
+            on_corpse_reclaim_delay,
+            SessionEvent::CorpseReclaimDelay { delay_ms: 30_000 },
+        )
+        .unwrap();
+        assert_eq!(fired(&mut w), ["CORPSE_IN_RANGE"]);
+        let lost = SessionEvent::CorpseQuery {
+            found: false,
+            display_map: -1,
+            position: [0.0; 3],
+            corpse_map: 0,
+            transport: 0,
+        };
+        w.run_system_once_with(on_corpse_query, lost).unwrap();
+        assert_eq!(fired(&mut w), ["CORPSE_OUT_OF_RANGE"]);
+        assert!(!w.resource::<DeathNet>().in_range);
+    }
+
+    /// `0x6cdf00` fires the skinned flag; `0x6ce470` and the forced update refresh the dead or
+    /// alive signal (`0x520f70`).
+    #[test]
+    fn the_refresh_packets_fire_from_their_handlers() {
+        let mut w = handler_world(0, false);
+        w.run_system_once_with(on_death_refresh, SessionEvent::PlayerSkinned { flag: true })
+            .unwrap();
+        w.run_system_once_with(on_death_refresh, SessionEvent::ResurrectFailed)
+            .unwrap();
+        assert_eq!(
+            fired(&mut w),
+            ["PLAYER_SKINNED", "PLAYER_DEAD", "<clear cursor>"]
+        );
+        let mut w = handler_world(100, false);
+        w.run_system_once_with(on_death_refresh, SessionEvent::ForcedDeathUpdate)
+            .unwrap();
+        assert_eq!(fired(&mut w), ["PLAYER_ALIVE"]);
     }
 }

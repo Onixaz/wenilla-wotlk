@@ -17,7 +17,7 @@ pub(crate) struct ProbeCrossingPlugin;
 impl Plugin for ProbeCrossingPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<CrossingProbe>()
-            .add_systems(Update, crossing_probe);
+            .add_systems(Update, crossing_probe.in_set(crate::game_loop::Probe::Act));
     }
 }
 
@@ -133,7 +133,7 @@ fn crossing_probe(
                 let _ = net.0.send(ClientCommand::Chat {
                     kind: crate::net::ChatKind::Say,
                     target: None,
-                    text: format!(".go xyz {x} {y} {z} {}", m as i32),
+                    text: format!(".go xyz {x} {y} {z} {}", m as i32).into(),
                     language: None,
                 });
                 return;
@@ -167,7 +167,7 @@ fn crossing_probe(
                 let _ = net.0.send(ClientCommand::Chat {
                     kind: crate::net::ChatKind::Say,
                     target: None,
-                    text: format!(".go xyz {x} {y} {} ", z + DROP_HEIGHT),
+                    text: format!(".go xyz {x} {y} {} ", z + DROP_HEIGHT).into(),
                     language: None,
                 });
                 probe.phase = Phase::Boarding {

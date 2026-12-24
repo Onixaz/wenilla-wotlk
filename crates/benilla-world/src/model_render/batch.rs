@@ -44,8 +44,19 @@ pub struct EntityUvLane<'a> {
     pub instance: Option<Entity>,
 }
 
-/// One skybox batch's pair ([`M2BatchMaterials::skybox`]): the authored blend at full weight, and
-/// the SRC_ALPHA twin the 4-second crossfade rides.
+/// One off-world batch's material and fade twins ([`M2BatchMaterials::off_world_variants`]).
+pub struct OffWorldBatch {
+    /// The authored batch at alpha 1.
+    pub steady: Handle<WowModelMaterial>,
+    /// The `AlphaMode::Blend` twin a fade draws through; [`Self::steady`] when the batch already
+    /// blends or multiplies.
+    pub blend: Handle<WowModelMaterial>,
+    /// The depth-prime twin (`M2UseZFill`); `None` when the batch cannot feather.
+    pub zfill: Option<Handle<WowModelMaterial>>,
+}
+
+/// One skybox batch's pair ([`M2BatchMaterials::skybox`]): the authored blend at full alpha, and
+/// the SRC_ALPHA twin a partial weight or a fading batch rides.
 pub struct SkyboxBatch {
     /// Slot weight 1.0: the authored blend mode.
     pub steady: Handle<WowModelMaterial>,
@@ -96,21 +107,72 @@ impl M2BatchMaterials<'_> {
         ))
     }
 
-    /// The pair for a batch of a WMO skybox ([`crate::skybox`]), an ordinary M2 but for its depth:
-    /// it draws at the reverse-Z far value ([`crate::sky_order`]), never writes depth, and always
-    /// tests it, overriding M2 flag `0x08`, which the reference uses only to order the sky inside
-    /// its own depth slice `[0.975, 0.98]` (ported as [`super::skybox_sort_bias`]). The slot weight
-    /// (model `[+0x180]`) scales every batch's alpha, and `0 < A < 1` promotes a batch to
-    /// SRC_ALPHA blending: `fade_blend` is that twin, or `steady` when the batch already blends.
+    /// [`Self::steady`]'s fade twins, lit from the shared light buffer like it: the blend twin a
+    /// fade draws through (the steady material itself for a batch that already blends or
+    /// multiplies) and the depth-prime twin (`None` when the batch cannot feather).
+    pub fn steady_twins(
+        &mut self,
+        sub: &ModelSubmesh,
+        texture: Option<Handle<Image>>,
+        order: u16,
+    ) -> Option<(Handle<WowModelMaterial>, Option<Handle<WowModelMaterial>>)> {
+        let light = self.light.as_ref()?.0.clone();
+        let own_twin = matches!(
+            sub.blend,
+            ModelBlend::Blend | ModelBlend::Mod | ModelBlend::Mod2x
+        );
+        let blend = if own_twin {
+            self.build(
+                sub,
+                texture.clone(),
+                order,
+                shade_for(sub),
+                false,
+                false,
+                false,
+                &light,
+            )
+        } else {
+            self.build(
+                sub,
+                texture.clone(),
+                order,
+                shade_for(sub),
+                false,
+                true,
+                false,
+                &light,
+            )
+        };
+        let zfill = self.zfill_for(sub, texture, &light);
+        Some((blend, zfill))
+    }
+
+    /// The pair for a batch of a skybox ([`crate::skybox`]), an ordinary M2 but for its depth and
+    /// its clock: it draws at the reverse-Z far value ([`crate::sky_order`]), never writes depth,
+    /// and always tests it, overriding M2 flag `0x08`, which the reference uses only to order the
+    /// sky inside its own depth slice `[0.975, 0.98]` (ported as [`super::skybox_sort_bias`]). The
+    /// batch alpha (`fadeAlpha · colour · weight`) rides the `MeshTag`, and `0 < A < 1` promotes a
+    /// batch to SRC_ALPHA blending: `fade_blend` is that twin, or `steady` when the batch already
+    /// blends. `order` is [`super::skybox_order`]'s rung and batch.
+    ///
+    /// When `anim_slots` carries any non-zero [`crate::mat_anim_table::MatAnimTable`] index
+    /// `(uv0_t, uv0_aff, uv1_t, uv1_aff, rgb)`, the built material is cloned out of the shared
+    /// cache with those slot indices wired so the sky lane drives UV transforms and tint on the
+    /// GPU without mutating mesh assets.
     pub fn skybox(
         &mut self,
         sub: &benilla_formats::RenderSubmesh,
         texture: Option<Handle<Image>>,
+        stage2: Option<(&benilla_formats::Combiner, Option<&Handle<Image>>)>,
         order: u16,
+        anim_slots: (u16, u16, u16, u16, u16),
     ) -> Option<SkyboxBatch> {
         let light = self.light.as_ref()?.0.clone();
+        let (uv0_t, uv0_aff, uv1_t, uv1_aff, rgb) = anim_slots;
+        let has_anim = (uv0_t | uv0_aff | uv1_t | uv1_aff | rgb) != 0;
         let mut mk = |fade: bool| {
-            model_material(
+            let handle = model_material(
                 &mut self.cache.0,
                 &mut self.materials,
                 texture.clone(),
@@ -125,21 +187,34 @@ impl M2BatchMaterials<'_> {
                 false, // …and never skips the test
                 sub.fog_policy,
                 sub.env_map,
-                ShadeSel::Lit, // unread: every shipped skybox batch is UNLIT (0x01)
+                ShadeSel::Lit, // unread: every shipped sky batch is UNLIT (0x01)
                 order,
-                // No texture-transform or colour loop: neither shipped skybox authors one. Wiring
-                // one needs the `M2Model` lane's `Arc`, which the material key identifies it by.
-                None,
-                None,
+                None, // the lane writes stage 0's transform via MatAnimTable
+                None, // …and the tint via MatAnimTable
                 None, // M2: no MOBA class, no SIDN, no WINDOW
                 None,
                 false,
                 None,
                 true, // the sky lane
                 &light,
-                None, // one shared sky material, no per-sequence channel to key on
-                None, // a skybox batch draws one stage
-            )
+                None, // one material per batch and rung, no per-sequence channel to key on
+                stage2.map(|(combiner, texture)| super::Stage2 { combiner, texture }),
+            );
+            if !has_anim {
+                return handle;
+            }
+            // A new material is parked until a binding draws it ([`super::lazy`]): read it there.
+            let Some(mut own) =
+                super::lazy::with_material(&self.materials, handle.id(), WowModelMaterial::clone)
+            else {
+                return handle;
+            };
+            own.extension.anim_slots.x = f32::from(uv0_t);
+            own.extension.anim_slots.y = f32::from(rgb);
+            own.extension.anim_slots.z = f32::from(uv0_aff);
+            own.extension.stage1.z = f32::from(uv1_t);
+            own.extension.stage1.w = f32::from(uv1_aff);
+            self.materials.add(own)
         };
         let steady = mk(false);
         let fade_blend = if matches!(
@@ -167,6 +242,36 @@ impl M2BatchMaterials<'_> {
     ) -> Handle<WowModelMaterial> {
         let shade = if rig { ShadeSel::Rig } else { ShadeSel::Lit };
         self.build(sub, texture, order, shade, false, false, rig, light)
+    }
+
+    /// [`Self::off_world`]'s material with the twins a fade rides: the steady material, its blend
+    /// twin (the steady itself for a batch that already blends or multiplies) and its depth-prime
+    /// twin (`None` when the batch cannot feather).
+    pub fn off_world_variants(
+        &mut self,
+        sub: &ModelSubmesh,
+        texture: Option<Handle<Image>>,
+        order: u16,
+        light: &Buffer,
+        rig: bool,
+    ) -> OffWorldBatch {
+        let shade = if rig { ShadeSel::Rig } else { ShadeSel::Lit };
+        let steady = self.build(sub, texture.clone(), order, shade, false, false, rig, light);
+        let own_twin = matches!(
+            sub.blend,
+            ModelBlend::Blend | ModelBlend::Mod | ModelBlend::Mod2x
+        );
+        let blend = if own_twin {
+            steady.clone()
+        } else {
+            self.build(sub, texture.clone(), order, shade, false, true, rig, light)
+        };
+        let zfill = self.zfill_for(sub, texture, light);
+        OffWorldBatch {
+            steady,
+            blend,
+            zfill,
+        }
     }
 
     /// The variant set of any entity part, all lit with one indoor pair: the reference gives every

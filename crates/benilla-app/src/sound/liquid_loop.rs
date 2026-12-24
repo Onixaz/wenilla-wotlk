@@ -9,13 +9,12 @@ use bevy::prelude::*;
 
 use benilla_assets::coords::{bevy_to_wow, wow_to_bevy};
 use benilla_assets::{LiquidTables, WorldAssets};
-use benilla_world::schedule::WorldStage;
 
-use crate::net::Embodied;
+use crate::net::{Embodied, SelfPlayer};
 
 use super::kit::{
-    self, play_kit_ext, set_source_kit_gain, source_kit_playing, stop_source_kit, KitRef,
-    PlayExtras, SoundCategory, SoundKits,
+    play_kit_ext, set_source_kit_gain, source_kit_playing, stop_source_kit, KitRef, PlayExtras,
+    SoundCategory, SoundKits,
 };
 use super::{SoundConfig, SoundOutput};
 
@@ -58,12 +57,17 @@ impl LiquidLoopState {
 }
 
 /// The per-frame driver: fades every frame, the query on its cadence.
+#[allow(clippy::type_complexity)] // one Bevy system's full input set
 fn drive_liquid_loop(
     mut state: ResMut<LiquidLoopState>,
     tables: Option<Res<LiquidTables>>,
     world: benilla_world::world_point::WorldPoint,
-    player: Query<&Transform, With<Embodied>>,
-    mut emitters: Query<&mut Transform, Without<Embodied>>,
+    area: benilla_world::terrain_stream::AreaAtPosition,
+    player: Query<(&Transform, Option<&benilla_world::world_unit::WorldUnit>), With<SelfPlayer>>,
+    mut emitters: Query<
+        (&mut Transform, &mut GlobalTransform),
+        (Without<Embodied>, Without<SelfPlayer>, Without<ChildOf>),
+    >,
     time: Res<Time>,
     kits: Option<ResMut<SoundKits>>,
     assets: Option<Res<WorldAssets>>,
@@ -120,7 +124,7 @@ fn drive_liquid_loop(
         return;
     }
     state.since_query = 0.0;
-    let Ok(player_tf) = player.single() else {
+    let Ok((player_tf, body)) = player.single() else {
         return; // no avatar yet
     };
     let here = bevy_to_wow(player_tf.translation);
@@ -128,12 +132,21 @@ fn drive_liquid_loop(
         return;
     }
     state.last_query_at = Some(here);
+    // `0x7370d0` `0x7c2a70`: the link cast's half-collision-height point.
+    let height = body.map_or(0.0, |b| b.height);
+    let mid = player_tf.translation + player_tf.rotation * (Vec3::Y * (height * 0.5));
 
     let types = &tables.0.types;
-    let inside = world.area_interior().is_some();
+    // `0x4d23cc` finds the active player object (`0x4d23df`): its position feeds the liquid query
+    // (`0x4d2429` -> `0x77f390` at `0x4d244f`), and `0x4d2494`-`0x4d24af` tests `0x77f090` at that
+    // same object (`0x4d24a2`), skipping a flag-`0x80` type while inside.
+    let inside = std::cell::OnceCell::new();
     let want = world
         .nearest_liquid(here, QUERY_RADIUS, |id| {
-            types.sound(id).is_some_and(|(_, muted)| !(muted && inside))
+            let Some((_, muted)) = types.sound(id) else {
+                return false;
+            };
+            !muted || !*inside.get_or_init(|| area.inside_at(mid))
         })
         .and_then(|n| Some((types.sound(n.liquid_type)?.0, n.point, n.liquid_type)));
 
@@ -145,8 +158,10 @@ fn drive_liquid_loop(
             let d2: f32 = (0..3).map(|i| (l.at[i] - at[i]).powi(2)).sum();
             if d2 < MOVE_RADIUS * MOVE_RADIUS {
                 l.at = at;
-                if let Ok(mut tf) = emitters.get_mut(l.emitter) {
+                if let Ok((mut tf, mut global)) = emitters.get_mut(l.emitter) {
                     tf.translation = wow_to_bevy(at);
+                    // A root: its pose now, for the readers ahead of Bevy's pass.
+                    *global = crate::pass_now::propagated(None, &tf);
                 }
                 return;
             }
@@ -165,7 +180,11 @@ fn drive_liquid_loop(
 /// A new loop at `at`, started silent by the next frame's fade.
 fn spawn_loop(kit: u32, at: [f32; 3], commands: &mut Commands) -> Loop {
     let emitter = commands
-        .spawn(Transform::from_translation(wow_to_bevy(at)))
+        .spawn((
+            Transform::from_translation(wow_to_bevy(at)),
+            // Spawned after Bevy's transform pass: a root's pose is its own.
+            GlobalTransform::from_translation(wow_to_bevy(at)),
+        ))
         .id();
     Loop {
         emitter,
@@ -209,12 +228,19 @@ fn start_loop(
     set_source_kit_gain(out, emitter, kit_id, gain);
 }
 
+/// The water sounds' live loop kit, for the sound-idle tests.
+#[cfg(test)]
+pub(crate) fn liquid_loop_kit(world: &World) -> Option<Option<u32>> {
+    world
+        .get_resource::<LiquidLoopState>()
+        .map(|s| s.live.as_ref().map(|l| l.kit))
+}
+
 pub(super) fn plugin(app: &mut App) {
     app.init_resource::<LiquidLoopState>().add_systems(
-        Update,
-        // Before the channel pump, which applies this frame's gains and positions.
-        drive_liquid_loop
-            .in_set(WorldStage::Present)
-            .before(kit::pump_channels),
+        crate::game_loop::IdleWork(crate::game_loop::IdleHandler::WaterSounds),
+        // The water sounds' idle (`0x4d2390`, registered at `0x4d2747` after the zone sounds' at
+        // `0x4c9bd7`, so it runs ahead of the zone sounds at equal priority, `0x4804f0`).
+        drive_liquid_loop,
     );
 }

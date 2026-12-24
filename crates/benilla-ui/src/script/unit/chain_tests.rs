@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use crate::script::live::TestTargeting;
 use crate::script::{UiScript, UnitGuids, UnitState};
 
 const ME: u64 = 0x10;
@@ -208,8 +209,10 @@ fn a_token_without_a_hop_still_reads_its_own_push() {
         eval::<String>(&s, r#"return UnitName("targettarget")"#),
         "Pia"
     );
-    // And the entry is dropped with `None`.
+    // And the entry is dropped with `None`; with party1's own push gone too, no snapshot holds
+    // the guid.
     s.set_unit_by_guid(P1, None);
+    s.set_unit("party1", None);
     assert!(eval::<bool>(
         &s,
         r#"return UnitName("targettarget") == nil"#
@@ -233,6 +236,23 @@ fn a_malformed_chain_and_an_unknown_token_are_nobody() {
     }
     assert!(eval::<bool>(&s, r#"return UnitName("npctarget") == nil"#));
     assert!(eval::<bool>(&s, r#"return UnitHealth("bogustarget") == 0"#));
+}
+
+/// A raid member's name reads as its unit, the hops after a `-` off it (`0x60a630`); a name no
+/// member goes by names nobody.
+#[test]
+fn a_members_name_reads_as_its_unit() {
+    let mut s = world();
+    s.set_unit("raid2", Some(state("Pia", P1, 800)));
+    for (chunk, want) in [
+        (r#"return UnitName("pia")"#, "Pia"),
+        (r#"return UnitName("PIA")"#, "Pia"),
+        (r#"return UnitName("Pia-target")"#, "Boss"),
+    ] {
+        assert_eq!(eval::<String>(&s, chunk), want, "{chunk}");
+    }
+    assert!(eval::<bool>(&s, r#"return UnitName("Piatarget") == nil"#));
+    assert!(eval::<bool>(&s, r#"return UnitName("Nobody") == nil"#));
 }
 
 /// `UnitInParty` judges a chain by the unit it ends on, not by the `party` in its text.
@@ -263,36 +283,39 @@ fn unit_in_party_judges_the_unit_a_party_chain_ends_on() {
 /// the unit it ends on, and two tokens naming one unit answer alike.
 #[test]
 fn spell_can_target_unit_answers_the_verdict_of_the_unit_the_token_names() {
-    let mut s = world();
-    s.set_spell_targetable_units([BOSS, P1]);
-    let can = |s: &UiScript, token: &str| {
-        s.eval::<bool>(&format!("return SpellCanTargetUnit({token:?}) == 1"))
-            .unwrap()
-    };
-    let refused = |s: &UiScript, token: &str| {
-        s.eval::<bool>(&format!("return SpellCanTargetUnit({token:?}) == nil"))
-            .unwrap()
-    };
-    assert!(can(&s, "party1target"), "the boss");
-    assert!(can(&s, "raid2target"), "the boss by another base");
-    assert!(can(&s, "PARTY1TARGET"), "case folds");
-    assert!(can(&s, "targettarget"), "party1, by a hop off the target");
-    assert!(can(&s, "party1"), "a base, by its guid");
-    assert!(can(&s, "raid2"), "another token, one unit");
-    assert!(refused(&s, "raid3target"), "the add is not cleared");
-    assert!(refused(&s, "pettarget"));
-    assert!(refused(&s, "target"), "the mob is not cleared");
-    assert!(refused(&s, "party1targettarget"), "a unit nobody holds");
-    assert!(refused(&s, "party2target"), "a hop off a unit not held");
-    assert!(refused(&s, "party1targetfoo"), "junk after a hop");
-    assert!(refused(&s, ""), "no token names nobody");
+    crate::script::live::lending(&mut crate::script::live::TestView::default(), || {
+        let mut s = world();
+        s.set_spell_targeting(true);
+        s.set_spell_targetable_units([BOSS, P1]);
+        let can = |s: &UiScript, token: &str| {
+            s.eval::<bool>(&format!("return SpellCanTargetUnit({token:?}) == 1"))
+                .unwrap()
+        };
+        let refused = |s: &UiScript, token: &str| {
+            s.eval::<bool>(&format!("return SpellCanTargetUnit({token:?}) == nil"))
+                .unwrap()
+        };
+        assert!(can(&s, "party1target"), "the boss");
+        assert!(can(&s, "raid2target"), "the boss by another base");
+        assert!(can(&s, "PARTY1TARGET"), "case folds");
+        assert!(can(&s, "targettarget"), "party1, by a hop off the target");
+        assert!(can(&s, "party1"), "a base, by its guid");
+        assert!(can(&s, "raid2"), "another token, one unit");
+        assert!(refused(&s, "raid3target"), "the add is not cleared");
+        assert!(refused(&s, "pettarget"));
+        assert!(refused(&s, "target"), "the mob is not cleared");
+        assert!(refused(&s, "party1targettarget"), "a unit nobody holds");
+        assert!(refused(&s, "party2target"), "a hop off a unit not held");
+        assert!(refused(&s, "party1targetfoo"), "junk after a hop");
+        assert!(refused(&s, ""), "no token names nobody");
 
-    // The set moves with the push, and clearing it clears every token.
-    s.set_spell_targetable_units([ADD]);
-    assert!(can(&s, "raid3target"));
-    assert!(refused(&s, "party1target"));
-    s.set_spell_targetable_units([]);
-    assert!(refused(&s, "raid3target"));
+        // The set moves with the push, and clearing it clears every token.
+        s.set_spell_targetable_units([ADD]);
+        assert!(can(&s, "raid3target"));
+        assert!(refused(&s, "party1target"));
+        s.set_spell_targetable_units([]);
+        assert!(refused(&s, "raid3target"));
+    });
 }
 
 /// The reference gates the argument; a token the resolver does not know names nobody.

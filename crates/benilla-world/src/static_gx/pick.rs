@@ -185,6 +185,7 @@ mod tests {
         let mut b = batch_of(&fence, &g, Vec3::ZERO, None, ModelBlend::Opaque);
         b.fade = Some(GxFadeSeed {
             size: 0.8,
+            no_fade: false,
             local_center: Vec3::ZERO,
             radius: 1.0,
             stat_mesh: Handle::default(),
@@ -219,6 +220,7 @@ mod tests {
         let mut gx = StaticGx::default();
         let solid = Arc::new(RenderSubmesh {
             hit_test: true,
+            hit_skip: false,
             ..(*tri([0.0; 3])).clone()
         });
         let leaf = tri([0.0, 0.0, 2.0]); // WoW z 2 is Bevy y 2, between the ray and the rack

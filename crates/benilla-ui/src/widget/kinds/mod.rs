@@ -111,6 +111,29 @@ pub enum KindState {
     Cooldown(CooldownState),
     /// A `QuestPOIFrame`'s blob settings.
     QuestPoi(QuestPoiState),
+    /// A `MovieFrame`'s playback flags and captions; the pictures and sound are the app's.
+    Movie(MovieState),
+}
+
+/// The `MovieFrame` (`CSimpleMovieFrame`) state the verbs and the caption pass read.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MovieState {
+    /// `+0x2a0`: a movie is open; `StopMovie` does nothing while it is clear.
+    pub playing: bool,
+    /// `+0x2a8`: `EnableSubtitles`, clear at construction.
+    pub subtitles: bool,
+    /// The open movie's captions.
+    pub captions: Vec<MovieCaption>,
+    /// The caption on screen, an index into `captions`.
+    pub shown: Option<usize>,
+}
+
+/// One line of a movie's `.sbt` captions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MovieCaption {
+    pub start_ms: u32,
+    pub end_ms: u32,
+    pub text: String,
 }
 
 impl KindState {
@@ -244,6 +267,8 @@ impl TooltipAnchor {
 pub struct TooltipState {
     /// Lines currently filled (`NumLines`). Regions past this index exist but are hidden.
     pub num_lines: usize,
+    /// Whether the most recent content clear found any lines; consumed by `OnTooltipCleared`.
+    pub(crate) last_clear_had_lines: bool,
     /// The left-column FontString pool, index i = line i+1, grown on demand with no line cap.
     pub left_lines: Vec<RegionHandle>,
     /// The right-column pool (the `AddDoubleLine`/`TextRightN` half), parallel to `left_lines`.
@@ -258,11 +283,24 @@ pub struct TooltipState {
     pub min_width: f32,
     /// `SetMinimumWidth`'s `force` (`+0x3dc`), read back by `GetMinimumWidth`.
     pub min_width_forced: bool,
-    /// `FadeOut()`'s start on the `GetTime` clock; any fresh content or `Show` cancels the fade.
-    pub fade_start: Option<f64>,
-    /// The guid of the unit this tooltip shows (`+0x368`/`+0x36c`), whose health watcher drives the
-    /// bar; a `set_unit` push of that unit, under any token, re-drives it.
+    /// `FadeOut`'s countdown, the seconds left while armed (`+0x3cc`, `+0x3d0`); `SetOwner` and
+    /// `Show` disarm it.
+    pub fade: Option<f32>,
+    /// The guid of the unit this tooltip shows (`+0x368`/`+0x36c`), whose `UNIT_FIELD_HEALTH`
+    /// watcher (`0x61bf10`, registered at `0x6212e5`) re-drives the bar.
     pub unit_guid: Option<u64>,
+    /// The corpse this tooltip shows (stored at `0x622458`), which its owner's name callback
+    /// (`0x61dd20`) builds again; cleared with the content.
+    pub corpse_guid: Option<u64>,
+    /// The GameObject this tooltip shows (`+0x330`, stored at `0x626778`).
+    pub object_guid: Option<u64>,
+    /// A record that object's quest lines missed has landed, so its plate is due a rebuild
+    /// (`0x61dce0`).
+    pub object_stale: bool,
+    /// The guid of the destructible building whose health this tooltip's bar shows, set by the
+    /// GameObject plate (`0x626720`); its `GAMEOBJECT_BYTES_1` byte-3 watcher (`0x61bf80`)
+    /// re-drives the bar.
+    pub health_object: Option<u64>,
     /// Shows world-hover content, which fades when the hover is lost; a window hover never fades.
     pub world_owned: bool,
     /// Armed for a compare render: the next `SetInventoryItem` prepends "Currently Equipped"
@@ -305,8 +343,8 @@ pub const TOOLTIP_PAD: f32 = 10.0;
 pub const TOOLTIP_LINE_GAP: f32 = 2.0;
 /// The least double-line column gap, the stock `TextRightN` offset; the reference's is untraced.
 pub const TOOLTIP_DOUBLE_GAP: f32 = 40.0;
-/// `FadeOut`'s ramp length in seconds; the reference's constant is untraced.
-pub const TOOLTIP_FADE_SECS: f64 = 0.5;
+/// `FadeOut`'s countdown in seconds (`[0xa246d8]`); the alpha is the time left, capped at 1.
+pub const TOOLTIP_FADE_SECS: f32 = 2.0;
 /// A wrap-flagged line's width, pinned when it is appended; the reference's column is untraced.
 pub const TOOLTIP_WRAP_WIDTH: f32 = 260.0;
 
@@ -678,23 +716,22 @@ impl ModelState {
     }
 }
 
-/// The Minimap widget's state. The client keeps two zoom indices, outdoor (CVar `minimapZoom`) and
-/// indoor (CVar `minimapInsideZoom`, radii `{150,120,90,60,40,25}` yd); the WMO-interior flag picks
-/// which one `GetZoom`/`SetZoom` use.
+/// The Minimap widget's state. Its zoom indices are not the widget's: the client keeps one outdoor
+/// and one indoor index as statics (`0xaf4e4c`, `0xaf4e50`), which `GetZoom`/`SetZoom` reach through
+/// the live view, the indoor flag the minimap's draw writes (`0x7f5ba0`) picking one (`0x7f3b40`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct MinimapState {
-    /// The outdoor zoom index, 0 widest to 5 tightest; `SetZoom` clamps at 5.
-    pub zoom: u8,
-    pub inside_zoom: u8,
-    /// Inside a WMO interior, which picks the index; pushed by the app, which owns that test.
-    pub inside: bool,
-    /// `Minimap:SetMaskTexture`'s mask, write-only from Lua; `None` is [`MINIMAP_DEFAULT_MASK`].
-    pub mask_texture: Option<String>,
+    /// The facing its layer update last turned it to (`0x57bcc0` writes `+0x2a4`), `-10000` from
+    /// the ctor (`0x57dcc0`); the shared copy the ping reads (`0xbeba70`) starts at 0.
+    pub facing: f32,
     /// The player-arrow `Model` (`[Minimap+0x338]`), reached by the minimap's player-facing setter.
     pub player_arrow: Option<FrameHandle>,
     /// The player texture's `[width, height]` in frame units (`0x57e280`/`0x57e1c0`), unsized
     /// from the ctor (`0x57dca0`).
     pub player_texture_size: [f32; 2],
+    /// `SetPlayerTexture`'s file for the player arrow (`0x57e100`); `None` keeps the stock arrow,
+    /// and `Some("")` is the cleared texture, which draws no arrow (`0x485ac0`).
+    pub player_texture: Option<String>,
 }
 
 /// Both zoom CVars register with `"3"` and the reset copies the CVar in; a higher index zooms in, 3
@@ -704,34 +741,29 @@ pub const MINIMAP_DEFAULT_ZOOM: u8 = 3;
 impl Default for MinimapState {
     fn default() -> Self {
         Self {
-            zoom: MINIMAP_DEFAULT_ZOOM,
-            inside_zoom: MINIMAP_DEFAULT_ZOOM,
-            inside: false,
-            mask_texture: None,
+            facing: -10000.0,
             // Set by `WidgetArena::create` on insert, as the ctor builds its children.
             player_arrow: None,
             player_texture_size: [0.0; 2],
+            player_texture: None,
         }
     }
 }
 
-impl MinimapState {
-    /// The index `GetZoom`/`SetZoom` act on now.
-    pub fn active_zoom(&self) -> u8 {
-        if self.inside {
-            self.inside_zoom
-        } else {
-            self.zoom
-        }
-    }
+/// The outdoor zoom table, chunks across per index; the radius is half of it in 33.33 yd chunks.
+pub const MINIMAP_OUTDOOR_ZOOM_CHUNKS: [f32; 6] = [14.0, 12.0, 10.0, 8.0, 6.0, 4.0];
 
-    /// Writes the index the inside flag selects.
-    pub fn set_active_zoom(&mut self, zoom: u8) {
-        if self.inside {
-            self.inside_zoom = zoom;
-        } else {
-            self.zoom = zoom;
-        }
+/// The indoor view radius in yards per index.
+pub const MINIMAP_INDOOR_ZOOM_RADIUS: [f32; 6] = [150.0, 120.0, 90.0, 60.0, 40.0, 25.0];
+
+/// The minimap's view radius in yards (`0x7f3b90`): the indoor index's radius indoors, else half
+/// the outdoor index's chunk span.
+pub fn minimap_view_radius(zoom: u8, inside_zoom: u8, inside: bool) -> f32 {
+    let clamp = |z: u8| usize::from(z.min(MINIMAP_ZOOM_LEVELS - 1));
+    if inside {
+        MINIMAP_INDOOR_ZOOM_RADIUS[clamp(inside_zoom)]
+    } else {
+        MINIMAP_OUTDOOR_ZOOM_CHUNKS[clamp(zoom)] * 0.5 * (533.333_3 / 16.0)
     }
 }
 
@@ -831,7 +863,7 @@ pub struct ButtonState {
     /// `SetMotionScriptsWhileDisabled` (`motionScriptsWhileDisabled=`): a disabled button still runs
     /// its `OnEnter` and `OnLeave` (`0x96fca0`).
     pub motion_scripts_while_disabled: bool,
-    /// `LockHighlight()`: highlighted regardless of hover, both the texture and the label font.
+    /// `LockHighlight()` (`+0x114`): the hover leaves the HIGHLIGHT layer as it is.
     pub locked_highlight: bool,
     /// The shown state texture (`+0x4c4`), written only by `set_state` and `set_state_slot`.
     shown: Option<RegionHandle>,
@@ -1019,15 +1051,15 @@ impl ButtonState {
     }
 
     /// Whether a region of this button draws: a state texture only when shown, the highlight
-    /// while hovered or locked, the checked pair by their rule, anything else always.
-    pub fn region_visible(&self, rh: RegionHandle, hovered: bool) -> bool {
+    /// with the HIGHLIGHT layer (`lit`), the checked pair by their rule, anything else always.
+    pub fn region_visible(&self, rh: RegionHandle, lit: bool) -> bool {
         let some = Some(rh);
         if some == self.normal || some == self.pushed || some == self.disabled {
             return some == self.shown;
         }
         if some == self.highlight {
-            // No `enabled` term: `Disable()` turns the whole HIGHLIGHT layer off before this.
-            return hovered || self.locked_highlight;
+            // The setter moves the texture into that layer (`0x96f3eb`); ours may lie in another.
+            return lit;
         }
         if some == self.checked_tex {
             return self.checked && (self.enabled() || self.disabled_checked.is_none());
@@ -1048,12 +1080,17 @@ pub struct StatusBarState {
     pub max: f32,
     /// `+0x29c & 2`: a range was set, so a repeat of it fires no `OnMinMaxChanged` (`0x96181f`).
     pub range_set: bool,
+    /// `+0x29c & 4`: a value was set, so an equal one is skipped (`0x9618d8`) and a new range
+    /// re-applies it (`0x96185e`).
+    pub value_set: bool,
     /// The current value (`SetValue`/XML `defaultValue`), clamped into `[min, max]`.
     pub value: f32,
     /// VERTICAL fills bottom-up; HORIZONTAL, the default, left to right.
     pub vertical: bool,
     /// The fill texture (`<BarTexture>`), cropped to [`Self::fraction`] along the orientation axis.
     pub bar: Option<RegionHandle>,
+    /// `SetRotatesTexture`, `+0x29c` bit `0x8`, off from the constructor.
+    pub rotates_texture: bool,
 }
 
 impl StatusBarState {

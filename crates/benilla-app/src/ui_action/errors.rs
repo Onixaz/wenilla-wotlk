@@ -1,21 +1,15 @@
-//! The UI error line's queues and resolvers, which `super::feed_actions` drains into
-//! [`show_messages`]; cast failures resolve in [`super::cast_fail`].
+//! The UI error line's resolvers and display ([`show_one`], [`show_in_turn`]). Cast failures
+//! resolve in [`super::cast_fail`] and show through `super::cast_refusal`.
 
 use benilla_ui::messages::MessageRecord;
 use benilla_ui::script::{ScriptValue, UiScript};
 use bevy::prelude::*;
 
 use crate::net::ObjectStore;
-use crate::sound::MessageSounds;
 use crate::spell::validator::MountedGate;
-use crate::ui_chat::{ChatEvent, ChatEventKind, ChatLog};
 use crate::ui_items::{count_of, InventoryScope};
 
-/// Cast failures for the UI error line; the spell id lets the display key on the spell's record.
-#[derive(Resource, Default)]
-pub(crate) struct CastErrors(pub Vec<CastFail>);
-
-/// One queued cast failure. `arg` fills the message's `%s`; the reference raises its local refusals
+/// One cast failure. `arg` fills the message's `%s`; the reference raises its local refusals
 /// with none, except the crowd-control `0x8d`, which names the blocking aura's `SpellMechanic.dbc`
 /// id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +25,8 @@ pub(crate) struct CastFail {
     /// pass exits past both the line and the log; its retry, the cache callback, calls the error
     /// display directly and never the combat log, so a redisplay is not logged.
     pub redisplay: bool,
+    /// The casting item of an item use, the pending record's caster (`0x80624d`), which `0xb6` names (`0x808a0a`).
+    pub item: Option<u64>,
 }
 
 /// Who failed to cast, which picks the reference's handler: `SMSG_CAST_RESULT` and
@@ -56,6 +52,7 @@ impl CastFail {
             arg2: None,
             caster: Caster::Player,
             redisplay: false,
+            item: None,
         }
     }
 
@@ -68,57 +65,13 @@ impl CastFail {
     }
 }
 
-impl CastErrors {
-    /// Queue a [`CastFail::local`] refusal.
-    pub(crate) fn push_local(&mut self, spell_id: u32, reason: u8) {
-        self.0.push(CastFail::local(spell_id, reason));
-    }
-
-    /// Queue a client-local refusal with an argument word: the crowd-control `0x8d`, the missing
-    /// tool category `0x9c`.
-    pub(crate) fn push_local_arg(&mut self, spell_id: u32, reason: u8, arg: u32) {
-        self.0.push(CastFail {
-            spell_id,
-            reason,
-            arg: Some(arg),
-            arg2: None,
-            caster: Caster::Player,
-            redisplay: false,
-        });
-    }
-
-    /// Queue the pet's `SMSG_PET_CAST_FAILED` refusal; its handler (`0x806c30`) passes the
-    /// argument words to the message as the player's does.
-    pub(crate) fn push_pet(&mut self, spell_id: u32, reason: u8, arg: Option<u32>) {
-        self.0.push(CastFail {
-            spell_id,
-            reason,
-            arg,
-            arg2: None,
-            caster: Caster::Pet,
-            redisplay: false,
-        });
-    }
-}
-
-/// (Dis)mount refusals from `SMSG_MOUNTRESULT`/`SMSG_DISMOUNTRESULT` as `(mount, code)`, resolved
-/// by [`mount_result_key`].
-#[derive(Resource, Default)]
-pub(crate) struct MountErrors(pub Vec<(bool, u32)>);
-
-/// Taming refusals as the raw `SMSG_PET_TAME_FAILURE` reason. The reference resolves the reason's
-/// `PETTAME_*` string through the VM and passes it as `ERR_TAME_FAILED`'s `%s` (error id `0xee`),
-/// so both lookups wait for the VM at the drain.
-#[derive(Resource, Default)]
-pub(crate) struct PetTameFailures(pub Vec<u8>);
-
 /// Where a message shows: the `kind` field (`+0x04`) of the reference's message record, read from
 /// the catalog ([`benilla_ui::messages`]).
 pub(crate) use benilla_ui::messages::MsgKind;
 
 /// One argText argument; the list is ordered and mixed because a template's specifiers are:
 /// `ERR_USE_LOCKED_WITH_SPELL_KNOWN_SI` takes a string then an integer.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FillArg {
     S(String),
     D(i64),
@@ -132,7 +85,7 @@ pub(crate) enum FillArg {
 /// One error-display message, whatever its surface: a GlobalStrings key and the argText the
 /// reference pushes after the id, at most three strings. Extra arguments are ignored and a starved
 /// specifier shows verbatim, as the reference's printf does, so a short list is passed short.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UiError {
     pub key: &'static str,
     pub args: Vec<FillArg>,
@@ -187,28 +140,36 @@ impl UiError {
     }
 }
 
-/// Client-local refusals queued by GlobalStrings key: the error-display route for errors with no
-/// wire code and no spell record.
-#[derive(Resource, Default)]
-pub(crate) struct UiErrorKeys(pub Vec<UiError>);
+/// Where a line that arrives already resolved shows, with no key and no catalog record: the reference's message sink called as `(text, flag)` without the error display, flag 1 firing `UI_ERROR_MESSAGE` and 0 `UI_INFO_MESSAGE`, in the caller's turn. `SMSG_NOTIFICATION` passes 1, `SMSG_AREA_TRIGGER_MESSAGE` passes 0.
+pub(crate) trait TextSink {
+    fn text_line(&mut self, kind: MsgKind, text: String);
+}
 
-/// Lines that arrive already resolved, with no key and no catalog record: they reach the
-/// reference's message sink, called as `(text, flag)` without the error display, flag 1 firing
-/// `UI_ERROR_MESSAGE` and 0 `UI_INFO_MESSAGE`. `SMSG_NOTIFICATION` passes 1,
-/// `SMSG_AREA_TRIGGER_MESSAGE` passes 0.
-#[derive(Resource, Default)]
-pub(crate) struct UiErrorTexts(pub Vec<(String, MsgKind)>);
-
-impl UiErrorTexts {
-    /// The red `UI_ERROR_MESSAGE` arm (the sink's `(text, 1)`).
-    pub(crate) fn error(&mut self, text: String) {
-        self.0.push((text, MsgKind::Error));
+/// A handler's resolved line: a step in its turn, in order with its events.
+impl TextSink for crate::ui_script::live::UiEvents {
+    fn text_line(&mut self, kind: MsgKind, text: String) {
+        self.world(move |world| show_text_in_world(world, kind, text));
     }
+}
 
-    /// The yellow `UI_INFO_MESSAGE` arm (the sink's `(text, 0)`).
-    pub(crate) fn info(&mut self, text: String) {
-        self.0.push((text, MsgKind::Info));
+/// A test's record of the resolved lines, in order.
+#[cfg(test)]
+impl TextSink for Vec<(String, MsgKind)> {
+    fn text_line(&mut self, kind: MsgKind, text: String) {
+        self.push((text, kind));
     }
+}
+
+/// Show a resolved line now with the `World` lent: no record, so no sound; a chat line is added on the system type.
+pub(crate) fn show_text_in_world(world: &mut World, kind: MsgKind, text: String) {
+    let event = match kind {
+        MsgKind::Error => "UI_ERROR_MESSAGE",
+        MsgKind::Info => "UI_INFO_MESSAGE",
+        MsgKind::Chat => return crate::ui_chat::add_chat_line_now(world, 0, text),
+    };
+    crate::ui_script::live::with_live_world(world, |script| {
+        script.fire_event(event, vec![ScriptValue::Str(text)]);
+    });
 }
 
 /// Resolve a [`UiError`] to its text, the template filled in push order. Deviation: an absent or
@@ -252,11 +213,6 @@ pub(crate) struct Shown {
 }
 
 impl Shown {
-    #[cfg(test)]
-    pub(crate) fn text(&self) -> &str {
-        &self.text
-    }
-
     /// A catalog message by GlobalStrings key, the reference's error display by id: its record
     /// gives the surface and the sound. A key with no row cannot occur in the reference, where a
     /// message is an index, so it warns and falls back to a silent [`MsgKind::Error`]; the warning
@@ -273,8 +229,9 @@ impl Shown {
         }
     }
 
-    /// A line with no catalog row, the wire's own text ([`UiErrorTexts`]), which reaches the sink
+    /// A line with no catalog row, the wire's own text ([`TextSink`]), which reaches the sink
     /// without a record and so makes no sound.
+    #[cfg(test)]
     pub(crate) fn unkeyed(kind: MsgKind, text: String) -> Self {
         Self {
             record: None,
@@ -284,63 +241,130 @@ impl Shown {
     }
 }
 
-/// Resolve a message key against the VM's `GlobalStrings.lua` into a [`Shown`]; an absent or empty
-/// string is `None`, [`ui_error_text`]'s deviation.
-pub(crate) fn keyed_line(script: &UiScript, key: &'static str) -> Option<Shown> {
-    let text = script.lua().globals().get::<String>(key).ok()?;
-    (!text.is_empty()).then(|| Shown::keyed(key, text))
-}
-
-/// [`keyed_line`] for a `%s` template, each argument filling the next `%s`.
-pub(crate) fn keyed_line_s(script: &UiScript, key: &'static str, args: &[&str]) -> Option<Shown> {
-    let template = script.lua().globals().get::<String>(key).ok()?;
-    let args: Vec<benilla_ui::strings::Arg<'_>> = args
-        .iter()
-        .copied()
-        .map(benilla_ui::strings::Arg::S)
-        .collect();
-    let text = benilla_ui::strings::fill(&template, &args);
-    (!text.is_empty()).then(|| Shown::keyed(key, text))
-}
-
-/// The one sink for a resolved line: show it on its [`MsgKind`]'s surface and queue its catalog
-/// row's sound, which `crate::sound::message` plays after the input pass, the same frame. `who`
-/// tags the debug line. [`MsgKind::Chat`] lines go out as `CHAT_MSG_SYSTEM`; the three rows that
-/// ask for `CHAT_MSG_SKILL` ([`benilla_ui::messages::MessageRecord::chat_type`]) are not raised
-/// yet.
-pub(crate) fn show_messages(
-    script: &mut UiScript,
-    sink: &mut MessageSink,
-    who: &str,
-    lines: impl IntoIterator<Item = Shown>,
-) {
-    for Shown { record, kind, text } in lines {
-        debug!("{who}: message ({kind:?}) {text:?}");
-        // The reference sounds a message beside its text, so the sound shares the display's guards.
-        if let Some(record) = record {
-            sink.sounds.push(record);
+/// The one sink for a resolved line (`0x5216f0`): its row's sound played, then shown on its [`MsgKind`]'s surface, a [`MsgKind::Chat`] line on its row's chat type (26 `CHAT_MSG_SKILL`, else `CHAT_MSG_SYSTEM`); `who` tags the debug line.
+pub(super) fn show_one(script: &mut UiScript, who: &str, Shown { record, kind, text }: Shown) {
+    debug!("{who}: message ({kind:?}) {text:?}");
+    // The bag-full row (message 11) triggers its tutorial first (`0x52170c`).
+    if record.is_some_and(|r| r.id == 0xb) {
+        script.trigger_tutorial(crate::tutorial::id::BAG_FULL);
+    }
+    // The row's speech or kit plays in the display call, ahead of its event (`0x52172d`, `0x521765`).
+    if let Some(record) = record {
+        script.play_line_sound(record.key);
+    }
+    match kind {
+        // The display's chat arm on its row's chat type, through the chat add in the caller's turn (`0x521814` -> `0x509dd0`).
+        MsgKind::Chat => {
+            script.add_chat_text(record.map_or(0, |r| r.chat_type), text);
         }
-        match kind {
-            MsgKind::Chat => {
-                sink.chat
-                    .push_event(ChatEvent::text_only(ChatEventKind::System, text));
-            }
-            MsgKind::Info => {
-                script.fire_event("UI_INFO_MESSAGE", vec![ScriptValue::Str(text)]);
-            }
-            MsgKind::Error => {
-                script.fire_event("UI_ERROR_MESSAGE", vec![ScriptValue::Str(text)]);
-            }
+        MsgKind::Info => {
+            script.fire_event("UI_INFO_MESSAGE", vec![ScriptValue::Str(text)]);
+        }
+        MsgKind::Error => {
+            script.fire_event("UI_ERROR_MESSAGE", vec![ScriptValue::Str(text)]);
         }
     }
 }
 
-/// Where a shown message lands besides the VM: the chat log and the sound queue, one parameter
-/// because the feeds that raise messages are at Bevy's parameter limit.
-#[derive(bevy::ecs::system::SystemParam)]
-pub(crate) struct MessageSink<'w> {
-    pub(crate) chat: ResMut<'w, ChatLog>,
-    pub(crate) sounds: ResMut<'w, MessageSounds>,
+/// Show a handler's line in turn with its events, as the message display fires synchronously (`0x5216f0`: `0x521863`, `0x52188a`).
+pub(crate) fn show_in_turn(
+    ui: &mut crate::ui_script::live::UiEvents,
+    who: &'static str,
+    line: UiError,
+) {
+    #[cfg(test)]
+    LINES_IN_TURN.with(|lines| lines.borrow_mut().push(line.clone()));
+    ui.world(move |world| show_line_in_world(world, who, line));
+}
+
+/// [`show_in_turn`], then `then` in the same step: a handler's writes after its line, which its
+/// listeners read before them (`0x5216f0` returns before the handler goes on).
+pub(crate) fn show_in_turn_then(
+    ui: &mut crate::ui_script::live::UiEvents,
+    who: &'static str,
+    line: UiError,
+    then: impl FnOnce(&mut World) + Send + Sync + 'static,
+) {
+    #[cfg(test)]
+    LINES_IN_TURN.with(|lines| lines.borrow_mut().push(line.clone()));
+    ui.world(move |world| {
+        show_line_in_world(world, who, line);
+        // The line's chat add and its event run before the handler goes on (`0x52183c`).
+        crate::ui_script::live::fire_handler_events(world);
+        then(world);
+    });
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Every line [`show_in_turn`] queued on this thread, for the handlers' tests.
+    static LINES_IN_TURN: std::cell::RefCell<Vec<UiError>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The lines [`show_in_turn`] queued on this thread since the last take, in order.
+#[cfg(test)]
+pub(crate) fn take_lines_in_turn() -> Vec<UiError> {
+    LINES_IN_TURN.with(|lines| std::mem::take(&mut *lines.borrow_mut()))
+}
+
+/// Show `line` now from a step over the `World`, which holds the VM.
+pub(crate) fn show_line_in_world(world: &mut World, who: &'static str, line: UiError) {
+    let Some(mut vm) = world
+        .get_non_send_resource::<UiScript>()
+        .map(UiScript::share)
+    else {
+        return;
+    };
+    show_line_with_vm(world, &mut vm, who, line);
+}
+
+/// [`show_line_in_world`] on `vm`, the calling VM's handle: a verb's line shown inside its call
+/// whether or not the `World` holds the VM, which the world-entry load holds outside it
+/// (`0x5216f0`: `0x52183c`, `0x521863`, `0x52188a`).
+pub(crate) fn show_line_with_vm(
+    world: &mut World,
+    vm: &mut UiScript,
+    who: &'static str,
+    line: UiError,
+) {
+    let Some(shown) = ui_error_text(&line, &|key| vm.lua().globals().get::<String>(key).ok())
+        .map(|t| Shown::keyed(line.key, t))
+    else {
+        return;
+    };
+    show_at_step(world, vm, who, shown);
+}
+
+/// Show a resolved line at an exclusive step: the display with the `World` lent, so its row's sound
+/// plays and its listeners run before the step goes on (`0x5216f0`: `0x52172d`, `0x52183c`, `0x521863`).
+pub(crate) fn show_at_step(world: &mut World, vm: &mut UiScript, who: &'static str, shown: Shown) {
+    crate::ui_script::safe_world::lend_to(world, vm, |s| show_one(s, who, shown));
+}
+
+/// A custom spell-failed line shown on its own (`0x7fef10`): `SPELL_FAILED_CUSTOM_ERROR_<id>` through the message display on row `0x30` (`0x7fef51` -> `0x5216f0`), past the cast-failed display and its repeat test (`0x808200`).
+pub(crate) fn show_custom_fail_in_world(world: &mut World, who: &'static str, id: i32) {
+    let Some(mut vm) = world
+        .get_non_send_resource::<UiScript>()
+        .map(UiScript::share)
+    else {
+        return;
+    };
+    let key = format!("SPELL_FAILED_CUSTOM_ERROR_{id}");
+    let Some(text) = vm
+        .lua()
+        .globals()
+        .get::<String>(key)
+        .ok()
+        .filter(|t| !t.is_empty())
+    else {
+        return;
+    };
+    show_at_step(
+        world,
+        &mut vm,
+        who,
+        Shown::keyed("ERR_SPELL_FAILED_S", text),
+    );
 }
 
 /// The `UNIT_FIELD_FLAGS` crowd-control bits the attack-start validator refuses on, in its test
@@ -360,13 +384,13 @@ pub(crate) fn attack_actor_refusal(
     actor: Option<&ObjectStore>,
     self_guid: Option<u64>,
     mounted: MountedGate,
-    errors: &mut UiErrorKeys,
+    sink: &mut dyn super::signals::SignalSink,
 ) -> bool {
     let Some(key) = attack_actor_blocked(actor, self_guid, mounted) else {
         return false;
     };
     debug!("attack refused locally by the actor's own state — {key}");
-    errors.0.push(UiError::key(key));
+    sink.line(UiError::key(key));
     true
 }
 
@@ -425,7 +449,7 @@ pub(crate) fn reagent_totem_refusal(
     self_store: Option<&ObjectStore>,
     objects: &crate::net::Objects,
     tools: Option<ToolCheck>,
-    errors: &mut CastErrors,
+    errors: &mut impl super::CastRefusals,
 ) -> bool {
     let (Some(d), Some(store)) = (def, self_store) else {
         return false;
@@ -528,28 +552,60 @@ pub(super) fn mount_result_key(mount: bool, code: u32) -> Option<&'static str> {
 }
 #[cfg(test)]
 mod shown_tests {
-    use super::{MessageSink, MessageSounds, MsgKind, Shown};
+    use super::{MsgKind, Shown};
     use crate::ui_chat::ChatLog;
     use benilla_ui::script::UiScript;
     use bevy::prelude::*;
 
-    /// Through [`super::show_messages`]: a keyed line queues its catalog row; an unkeyed line and
-    /// an unknown key queue nothing.
+    /// The chat lines added through the lent chat log, by chat type.
+    #[derive(Default)]
+    struct ChatAdds(Vec<(u8, String)>);
+
+    impl benilla_ui::script::LiveState for ChatAdds {
+        fn add_chat_line(
+            &mut self,
+            chat_type: u8,
+            text: &str,
+        ) -> Option<(&'static str, Vec<benilla_ui::script::ScriptValue>)> {
+            self.0.push((chat_type, text.to_string()));
+            None
+        }
+
+        fn unit_flags(&self, _: u64) -> Option<u32> {
+            None
+        }
+
+        fn unit_health(&self, _: u64) -> Option<u32> {
+            None
+        }
+
+        fn active_player(&self) -> Option<u64> {
+            None
+        }
+
+        fn has_control(&self) -> bool {
+            true
+        }
+
+        fn far_sight(&self) -> bool {
+            false
+        }
+    }
+
+    /// Through [`super::show_one`]: a keyed line plays its catalog row; an unkeyed line and
+    /// an unknown key play nothing.
     #[test]
-    fn a_keyed_line_queues_its_row_and_an_unkeyed_one_queues_nothing() {
+    fn a_keyed_line_plays_its_row_and_an_unkeyed_one_plays_nothing() {
         let mut world = World::new();
         world.init_resource::<ChatLog>();
-        world.init_resource::<MessageSounds>();
-        let mut state = bevy::ecs::system::SystemState::<MessageSink>::new(&mut world);
         let mut script = UiScript::new().expect("VM");
 
+        // The chat row is added inside the call through the lent chat log (`0x509dd0`).
+        let mut log = ChatAdds::default();
+        let lua = script.lua().clone();
         {
-            let mut sink = state.get_mut(&mut world);
-            super::show_messages(
-                &mut script,
-                &mut sink,
-                "test",
-                [
+            benilla_ui::script::world_loan::lend_live(&lua, &mut log, || {
+                for line in [
                     // A voiced refusal, a named cue, a chat row and a silent row.
                     Shown::keyed("ERR_OUT_OF_MANA", "Not enough mana".into()),
                     Shown::keyed("ERR_NEWTAXIPATH", "New flight path discovered!".into()),
@@ -557,12 +613,24 @@ mod shown_tests {
                     Shown::keyed("ERR_CANT_STACK", "That item cannot stack".into()),
                     Shown::unkeyed(MsgKind::Error, "the server said so".into()),
                     Shown::keyed("ERR_NOT_A_REAL_MESSAGE", "invented".into()),
-                ],
-            );
+                ] {
+                    super::show_one(&mut script, "test", line);
+                }
+            });
         }
-        state.apply(&mut world);
+        assert_eq!(log.0, [(0, "Bob is already in a group".to_string())]);
 
-        let queued = world.resource::<MessageSounds>().queued().to_vec();
+        // No host is lent, so each play waits in call order.
+        let queued: Vec<_> = script
+            .take_sounds()
+            .into_iter()
+            .map(|s| match s {
+                benilla_ui::script::SoundRequest::Message(key) => {
+                    benilla_ui::messages::by_key(key).expect("a row")
+                }
+                other => panic!("not a row's sound: {other:?}"),
+            })
+            .collect();
         let keys: Vec<&str> = queued.iter().map(|r| r.key).collect();
         assert_eq!(
             keys,
@@ -574,14 +642,14 @@ mod shown_tests {
             ],
             "the unkeyed line and the unknown key have no row to sound"
         );
-        // What each asks the drain for.
+        // What each asks the play for.
         assert_eq!(queued[0].type_tag, 0x0f, "the voice line");
         assert_eq!(queued[1].sound, Some("TaxiNodeDiscovered"), "the named cue");
         assert_eq!(queued[2].kind, MsgKind::Chat, "a chat row sounds too");
         assert_eq!(
             (queued[3].type_tag, queued[3].sound),
             (0x44, None),
-            "queued and silent — the drain's own no-op"
+            "played and silent — the play's own no-op"
         );
     }
 }
@@ -720,15 +788,16 @@ mod ui_error_tests {
 #[cfg(test)]
 mod attack_actor_tests {
     use super::*;
+    use crate::creature_anim::move_flags::MoveFlags;
     use crate::spell::cast_target::AutoDismount;
     use benilla_protocol::ObjectFields;
 
-    const HEALTH: u16 = 22;
-    const MAXHEALTH: u16 = 28;
-    const FLAGS: u16 = 46;
-    const CHARMEDBY: u16 = 10;
-    const MOUNT: u16 = 133;
-    const PLAYER_FLAGS: u16 = 190;
+    const HEALTH: u16 = benilla_protocol::field::FIELD_UNIT_HEALTH;
+    const MAXHEALTH: u16 = benilla_protocol::field::FIELD_UNIT_MAXHEALTH;
+    const FLAGS: u16 = benilla_protocol::field::FIELD_UNIT_FLAGS;
+    const CHARMEDBY: u16 = benilla_protocol::field::FIELD_UNIT_CHARMEDBY;
+    const MOUNT: u16 = benilla_protocol::field::FIELD_UNIT_MOUNTDISPLAYID;
+    const PLAYER_FLAGS: u16 = benilla_protocol::field::FIELD_PLAYER_FLAGS;
 
     fn actor(pairs: &[(u16, u32)]) -> ObjectStore {
         // A live, unowned, unmounted, unimpaired unit unless a case says otherwise.
@@ -738,24 +807,29 @@ mod attack_actor_tests {
     }
 
     fn refusal(store: Option<&ObjectStore>, self_guid: Option<u64>) -> Option<&'static str> {
-        refusal_at(store, self_guid, 0, AutoDismount::default())
+        refusal_at(
+            store,
+            self_guid,
+            MoveFlags::empty(),
+            AutoDismount::default(),
+        )
     }
 
     fn refusal_at(
         store: Option<&ObjectStore>,
         self_guid: Option<u64>,
-        move_flags: u32,
+        move_flags: MoveFlags,
         auto_dismount: AutoDismount,
     ) -> Option<&'static str> {
-        let mut errors = UiErrorKeys::default();
+        let mut lines: Vec<&'static str> = Vec::new();
         let mounted = MountedGate::player(move_flags, Some(&auto_dismount));
-        let refused = attack_actor_refusal(store, self_guid, mounted, &mut errors);
+        let refused = attack_actor_refusal(store, self_guid, mounted, &mut lines);
         assert_eq!(
             refused,
-            !errors.0.is_empty(),
+            !lines.is_empty(),
             "a refusal and a message are the same event — the ref raises one per veto"
         );
-        errors.0.first().map(|e| e.key)
+        lines.first().copied()
     }
 
     /// Every gate of the validator's Phase A, each on its own, against an otherwise-healthy actor.
@@ -914,7 +988,7 @@ mod totem_reagent_tests {
             reagents,
             ..Default::default()
         };
-        let mut errors = CastErrors::default();
+        let mut errors: Vec<CastFail> = Vec::new();
         assert!(reagent_totem_refusal(
             2575,
             Some(&mining),
@@ -924,11 +998,11 @@ mod totem_reagent_tests {
             &mut errors
         ));
         assert_eq!(
-            (errors.0[0].reason, errors.0[0].arg),
+            (errors[0].reason, errors[0].arg),
             (0x9c, Some(165)),
             "the tool leg runs before the reagents"
         );
-        let mut errors = CastErrors::default();
+        let mut errors: Vec<CastFail> = Vec::new();
         assert!(reagent_totem_refusal(
             2575,
             Some(&mining),
@@ -937,7 +1011,7 @@ mod totem_reagent_tests {
             None,
             &mut errors
         ));
-        assert_eq!(errors.0.as_slice(), &[CastFail::local(2575, 0x5c)]);
+        assert_eq!(errors.as_slice(), &[CastFail::local(2575, 0x5c)]);
     }
 
     /// Against empty bags: a totem spell refuses `0x78`, a reagent spell `0x5c`, totems first; a
@@ -947,7 +1021,7 @@ mod totem_reagent_tests {
         let mut objs = objects();
         let st = store();
         let mining = spell([2901, 0], [(0, 0); 8]);
-        let mut errors = CastErrors::default();
+        let mut errors: Vec<CastFail> = Vec::new();
         assert!(reagent_totem_refusal(
             2575,
             Some(&mining),
@@ -956,12 +1030,12 @@ mod totem_reagent_tests {
             None,
             &mut errors
         ));
-        assert_eq!(errors.0.as_slice(), &[CastFail::local(2575, 0x78)]);
+        assert_eq!(errors.as_slice(), &[CastFail::local(2575, 0x78)]);
 
         let mut reagents = [(0, 0); 8];
         reagents[0] = (17056, 1); // Slow Fall's Light Feather
         let slow_fall = spell([0, 0], reagents);
-        let mut errors = CastErrors::default();
+        let mut errors: Vec<CastFail> = Vec::new();
         assert!(reagent_totem_refusal(
             130,
             Some(&slow_fall),
@@ -970,10 +1044,10 @@ mod totem_reagent_tests {
             None,
             &mut errors
         ));
-        assert_eq!(errors.0.as_slice(), &[CastFail::local(130, 0x5c)]);
+        assert_eq!(errors.as_slice(), &[CastFail::local(130, 0x5c)]);
 
         let both = spell([2901, 0], reagents);
-        let mut errors = CastErrors::default();
+        let mut errors: Vec<CastFail> = Vec::new();
         assert!(reagent_totem_refusal(
             1,
             Some(&both),
@@ -982,10 +1056,10 @@ mod totem_reagent_tests {
             None,
             &mut errors
         ));
-        assert_eq!(errors.0.as_slice(), &[CastFail::local(1, 0x78)]);
+        assert_eq!(errors.as_slice(), &[CastFail::local(1, 0x78)]);
 
         let plain = spell([0, 0], [(0, 0); 8]);
-        let mut errors = CastErrors::default();
+        let mut errors: Vec<CastFail> = Vec::new();
         assert!(!reagent_totem_refusal(
             133,
             Some(&plain),
@@ -1010,7 +1084,7 @@ mod totem_reagent_tests {
             None,
             &mut errors
         ));
-        assert!(errors.0.is_empty());
+        assert!(errors.is_empty());
     }
 
     /// Against empty bags, the first nonzero totem and reagent.
@@ -1026,5 +1100,78 @@ mod totem_reagent_tests {
         let none = spell([0, 0], [(0, 0); 8]);
         assert_eq!(first_missing_totem(&none, &st, &objs.get()), None);
         assert_eq!(first_short_reagent(&none, &st, &objs.get()), None);
+    }
+}
+
+#[cfg(test)]
+mod chat_arm_tests {
+    use benilla_ui::script::UiScript;
+    use bevy::prelude::*;
+
+    use super::{show_line_in_world, UiError};
+
+    /// A world past its entry with a spy on the chat events and `PLAYER_TARGET_CHANGED`, each
+    /// entry carrying `STATE` as the listener read it.
+    fn world() -> World {
+        let mut world = World::new();
+        let _wire = crate::ui_chat::insert_add_resources(&mut world);
+        let script = UiScript::new().unwrap();
+        script
+            .run(
+                r#"SEEN = {} STATE = 1 ERR_SKILL_GAINED_S = "You have gained the %s skill."
+                local f = CreateFrame("Frame")
+                f:RegisterEvent("CHAT_MSG_SKILL")
+                f:RegisterEvent("CHAT_MSG_SYSTEM")
+                f:RegisterEvent("PLAYER_TARGET_CHANGED")
+                f:SetScript("OnEvent", function(_, e, t)
+                    SEEN[#SEEN + 1] = e .. ":" .. tostring(t) .. ":" .. STATE
+                end)"#,
+            )
+            .unwrap();
+        world.insert_non_send_resource(script);
+        world
+    }
+
+    fn seen(world: &World) -> String {
+        world
+            .non_send_resource::<UiScript>()
+            .eval("return table.concat(SEEN, ',')")
+            .unwrap()
+    }
+
+    /// A handler's chat-kind line goes out on its row's chat type (`0x521814` -> `0x509dd0`): a
+    /// type-26 row fires `CHAT_MSG_SKILL`, not `CHAT_MSG_SYSTEM`, in the handler's turn.
+    #[test]
+    fn a_skill_rows_line_fires_chat_msg_skill_in_the_handlers_turn() {
+        let mut world = world();
+        show_line_in_world(
+            &mut world,
+            "test",
+            UiError::s("ERR_SKILL_GAINED_S", "Swords"),
+        );
+        crate::ui_script::live::fire_handler_events(&mut world);
+        assert_eq!(
+            seen(&world),
+            "CHAT_MSG_SKILL:You have gained the Swords skill.:1"
+        );
+    }
+
+    /// The display's chat arm adds its line inside the handler (`0x521814` -> `0x509dd0`, recorded
+    /// at `0x50a8a5`, signalled at `0x4fdd5c`): its listener reads the state before the handler's
+    /// next write, and its event fires ahead of the handler's next event.
+    #[test]
+    fn a_handlers_chat_line_is_read_before_its_next_write_and_event() {
+        let mut world = world();
+        {
+            let mut ui = world.resource_mut::<crate::ui_script::live::UiEvents>();
+            super::show_in_turn(&mut ui, "test", UiError::s("ERR_SKILL_GAINED_S", "Swords"));
+            ui.write(|s| s.run("STATE = 2").unwrap());
+            ui.fire("PLAYER_TARGET_CHANGED", Vec::new());
+        }
+        crate::ui_script::live::fire_handler_events(&mut world);
+        assert_eq!(
+            seen(&world),
+            "CHAT_MSG_SKILL:You have gained the Swords skill.:1,PLAYER_TARGET_CHANGED:nil:2"
+        );
     }
 }

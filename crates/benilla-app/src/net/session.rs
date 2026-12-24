@@ -8,19 +8,17 @@ use bevy::prelude::*;
 
 use crate::items::Items;
 use crate::names::NameCache;
-use crate::ui_quest::QuestGiver;
 
 use benilla_protocol::{SessionEvent, SessionEventKind};
 use bevy::ecs::system::SystemParam;
 
 use super::{
-    CharActionResultMessage, CharListMessage, CharacterLoginFailedMessage,
-    CinematicTriggeredMessage, ClientControlMessage, DisconnectedMessage, DroppedOpcodes,
-    EnteredWorldMessage, GameTime, GuidIndex, HomeBind, KnockBackMessage, LoggedOutMessage,
-    LoginFailedMessage, LoginQueuedMessage, LoginStageMessage, NetCommands, NetHandlerApp,
-    NetStatus, ObjectStore, PendingTransfer, Proficiencies, RealmListMessage, Reputations,
-    RosterFailedMessage, SelfGuid, ServerTime, ServerWallClock, TeleportMessage, WorldAuthMessage,
-    WorldportMessage,
+    CharActionResultMessage, CharListMessage, CharacterLoginFailedMessage, ControlFlag,
+    DisconnectedMessage, DroppedOpcodes, EnteredWorldMessage, GameTime, GuidIndex, HomeBind,
+    KnockBackMessage, LoggedOutMessage, LoginFailedMessage, LoginQueuedMessage, LoginStageMessage,
+    NetCommands, NetHandlerApp, NetStatus, ObjectStore, PendingTransfer, Proficiencies,
+    RealmListMessage, Reputations, RosterFailedMessage, SelfGuid, ServerTime, ServerWallClock,
+    TeleportMessage, WorldAuthMessage, WorldportMessage,
 };
 
 /// Registers the session handlers.
@@ -35,15 +33,17 @@ pub(super) fn register(app: &mut App) {
         .net_handler(K::RealmList, on_login_edge)
         .net_handler(K::CharacterList, on_character_list)
         .net_handler(K::CharActionResult, on_login_edge)
+        .net_handler(K::CharacterLoginFailed, on_login_failed_head)
         .net_handler(K::CharacterLoginFailed, on_login_edge)
-        .net_handler(K::CinematicTriggered, on_login_edge)
         .net_handler(K::Connected, on_connected)
+        .net_handler(K::LoggedOut, on_logout_head)
         .net_handler(K::LoggedOut, on_logged_out)
+        .net_handler(K::LoggedOut, on_logout_tail)
         .net_handler(K::Disconnected, on_disconnected)
         .net_handler(K::KickReason, on_kick_reason)
         .net_handler(K::Teleport, on_mover_edge)
         .net_handler(K::KnockBack, on_mover_edge)
-        .net_handler(K::ClientControl, on_mover_edge)
+        .net_handler(K::ClientControl, on_control_update)
         .net_handler(K::Worldport, on_worldport)
         .net_handler(K::TransferPending, on_transfer)
         .net_handler(K::TransferAborted, on_transfer)
@@ -52,14 +52,10 @@ pub(super) fn register(app: &mut App) {
         .net_handler(K::GameTimeSync, on_clock)
         .net_handler(K::GameSpeed, on_clock)
         .net_handler(K::ServerUnixTime, on_clock)
-        .net_handler(K::Reputations, on_reputations)
-        .net_handler(K::ReputationDelta, on_reputation_delta)
-        .net_handler(K::ReputationAtWar, on_reputation_at_war)
-        .net_handler(K::ReputationVisible, on_reputations)
         .net_handler(K::ForcedReactions, on_reputations)
         .add_systems(
             OnExit(crate::char_select::ClientState::InWorld),
-            clear_forced_reactions,
+            (clear_forced_reactions, forget_loaded_map),
         )
         .net_handler(K::BindPoint, on_player_store)
         .net_handler(K::Proficiency, on_player_store)
@@ -79,6 +75,7 @@ pub(crate) struct Edges<'w> {
     entered_world: MessageWriter<'w, EnteredWorldMessage>,
     addon_reply: ResMut<'w, super::AddonInfoReply>,
     account_expansion: ResMut<'w, super::AccountExpansion>,
+    billing_time_rested: Option<ResMut<'w, super::BillingTimeRested>>,
     logged_out: MessageWriter<'w, LoggedOutMessage>,
     knockbacks: MessageWriter<'w, KnockBackMessage>,
     login_stages: MessageWriter<'w, LoginStageMessage>,
@@ -87,9 +84,8 @@ pub(crate) struct Edges<'w> {
     roster_failed: MessageWriter<'w, RosterFailedMessage>,
     login_failures: MessageWriter<'w, LoginFailedMessage>,
     disconnects: MessageWriter<'w, DisconnectedMessage>,
-    client_control: MessageWriter<'w, ClientControlMessage>,
-    cinematics: MessageWriter<'w, CinematicTriggeredMessage>,
     transfer: ResMut<'w, PendingTransfer>,
+    transfers_pending: MessageWriter<'w, crate::net::TransferPendingMessage>,
 }
 
 /// The bridge state the session edges write.
@@ -153,9 +149,6 @@ fn on_login_edge(In(ev): In<SessionEvent>, mut e: Edges) {
         SessionEvent::CharacterLoginFailed { result } => {
             character_login_failed(result, &mut e.char_login_failures)
         }
-        SessionEvent::CinematicTriggered { cinematic_id } => {
-            cinematic_triggered(cinematic_id, &mut e.cinematics)
-        }
         _ => {}
     }
 }
@@ -180,7 +173,12 @@ fn on_character_list(In(ev): In<SessionEvent>, mut e: Edges, mut b: Bridge) {
     }
 }
 
-fn on_connected(In(ev): In<SessionEvent>, mut e: Edges, mut b: Bridge) {
+fn on_connected(
+    In(ev): In<SessionEvent>,
+    mut e: Edges,
+    mut b: Bridge,
+    mut name_waits: Option<ResMut<crate::names::NameWaits>>,
+) {
     if let SessionEvent::Connected {
         self_guid: guid,
         name,
@@ -191,10 +189,15 @@ fn on_connected(In(ev): In<SessionEvent>, mut e: Edges, mut b: Bridge) {
     } = ev
     {
         e.account_expansion.0 = expansion;
+        if let Some(billing) = e.billing_time_rested.as_mut() {
+            billing.0 = billing_time_rested;
+        }
+        if let Some(waits) = name_waits.as_deref_mut() {
+            waits.clear_world_session();
+        }
         connected(
             guid,
             name,
-            billing_time_rested,
             tutorial_flags,
             addon_info,
             &mut e.addon_reply,
@@ -206,15 +209,24 @@ fn on_connected(In(ev): In<SessionEvent>, mut e: Edges, mut b: Bridge) {
     }
 }
 
-fn on_logged_out(In(ev): In<SessionEvent>, mut e: Edges, mut b: Bridge) {
-    if let SessionEvent::LoggedOut = ev {
-        logged_out(
-            &mut b.commands,
-            &mut b.index,
-            &mut b.self_guid,
-            &mut e.logged_out,
-        );
+/// `SMSG_LOGOUT_COMPLETE` (`0x6b21b0` -> `0x406510`): the game's destroy runs its head with every object still held, then the bridge drops our player.
+fn on_logged_out(In(ev): In<SessionEvent>, world: &mut World) {
+    if !matches!(ev, SessionEvent::LoggedOut) {
+        return;
     }
+    crate::ui_script::destroy_game_head(world);
+    if let Err(e) = world.run_system_cached(logged_out_edge) {
+        error!("net: the logout's teardown did not run: {e}");
+    }
+}
+
+fn logged_out_edge(mut e: Edges, mut b: Bridge) {
+    logged_out(
+        &mut b.commands,
+        &mut b.index,
+        &mut b.self_guid,
+        &mut e.logged_out,
+    );
 }
 
 /// The bridge's half of the session end; each window's own listener runs after it.
@@ -227,7 +239,26 @@ fn on_kick_reason(In(ev): In<SessionEvent>, mut kick: ResMut<super::KickReason>)
     }
 }
 
-fn on_disconnected(
+/// The connection's end (`0x4daa8e` -> `0x406510`): a character's end runs the game's destroy head with every object still held, then the bridge tears the world down.
+fn on_disconnected(In(ev): In<SessionEvent>, world: &mut World) {
+    let SessionEvent::Disconnected { end, .. } = &ev else {
+        return;
+    };
+    if character_ends(*end) {
+        crate::ui_script::destroy_game_head(world);
+    }
+    if let Err(e) = world.run_system_cached_with(disconnected_edge, ev) {
+        error!("net: the disconnect's teardown did not run: {e}");
+    }
+}
+
+/// Whether a session end ends the character: a logout, a refused login, or a lost link nothing reconnects.
+fn character_ends(end: benilla_protocol::SessionEnd) -> bool {
+    end == benilla_protocol::SessionEnd::LoggedOut
+        || DisconnectedMessage::new(String::new(), end).session_over
+}
+
+fn disconnected_edge(
     In(ev): In<SessionEvent>,
     mut e: Edges,
     mut b: Bridge,
@@ -251,13 +282,13 @@ fn on_disconnected(
     }
 }
 
-/// Teleport, knockback and client control, forwarded unjudged to the controller, which applies
-/// and answers them.
+/// Teleport and knockback, forwarded unjudged to the controller, which applies and answers them.
 fn on_mover_edge(
     In(ev): In<SessionEvent>,
     mut e: Edges,
-    b: Bridge,
+    mut b: Bridge,
     movers: Query<&super::Guid, With<super::ActiveMover>>,
+    mut arrivals: ResMut<super::ForcedMoveArrivals>,
 ) {
     match ev {
         SessionEvent::Teleport {
@@ -273,7 +304,9 @@ fn on_mover_edge(
             transport,
             orientation,
             &b.self_guid,
+            &mut arrivals,
             &mut e.teleports,
+            &mut b.commands,
         ),
         SessionEvent::KnockBack {
             guid,
@@ -285,17 +318,136 @@ fn on_mover_edge(
             launch,
             &b.self_guid,
             movers.single().ok().map(|g| g.0),
+            &mut arrivals,
             &mut e.knockbacks,
+            &mut b.commands,
         ),
-        SessionEvent::ClientControl { mover, allow_move } => {
-            e.client_control
-                .write(ClientControlMessage { mover, allow_move });
-        }
         _ => {}
     }
 }
 
-fn on_worldport(
+/// The control update's UI half (`0x520fe0`): only for our own unit (`0x71c98b`) it writes the
+/// control flag and, on a change, fires `PLAYER_CONTROL_GAINED` or — after clearing the cursor
+/// (`0x521010`) and cancelling the player's casts (`0x521015`) — `PLAYER_CONTROL_LOST`, then runs
+/// the usable update (`0x521007`, `0x52102a`).
+pub(crate) fn control_flag_half(
+    In(ev): In<SessionEvent>,
+    self_guid: Res<SelfGuid>,
+    mut flag: ResMut<ControlFlag>,
+    mut ui: ResMut<crate::ui_script::live::UiEvents>,
+) {
+    let SessionEvent::ClientControl { mover, allow_move } = ev else {
+        return;
+    };
+    if self_guid.0 != Some(mover) || flag.0 == allow_move {
+        return;
+    }
+    flag.0 = allow_move;
+    if allow_move {
+        ui.fire("PLAYER_CONTROL_GAINED", Vec::new());
+    } else {
+        ui.clear_cursor();
+        ui.world(|world| {
+            // `0x809ac0` cancels every cast of ours, our own spell's targeting cursor first, as
+            // the transfer's control clear does (`0x5194c0`).
+            crate::spell::targeting::stop_own_spell_cursor_in_world(world);
+            if world.contains_resource::<crate::spell::PendingCast>()
+                && world.contains_resource::<crate::spell::ActiveChannel>()
+            {
+                crate::net::handlers::step(world, crate::ui_transfer::cancel_player_spells, ());
+            }
+        });
+        ui.fire("PLAYER_CONTROL_LOST", Vec::new());
+    }
+    ui.world(crate::ui_action::usable_cache::step(
+        crate::ui_action::usable_cache::Pass::Full,
+    ));
+}
+
+/// `SMSG_CLIENT_CONTROL_UPDATE` (`0x72d0b0`): the update in its handler's step, or deferred for a
+/// unit not in view.
+fn on_control_update(In(ev): In<SessionEvent>, world: &mut World) {
+    if let SessionEvent::ClientControl { mover, allow_move } = ev {
+        crate::player::control_update(world, mover, allow_move);
+    }
+}
+
+/// `SMSG_NEW_WORLD` arms the new world's load on a zero timer (`0x403dbe`, `0x403dcb`), which runs once the net poll has handled every packet queued with it (`0x6334f0`): the rest of the batch still sees the world being left. `SMSG_LOGIN_VERIFY_WORLD` loads in its handler (`0x403ea3`), only for a map other than the object manager's (`0x403e2c`, `0x403e37`). Either drops a map with no `Map.dbc` row unloaded (`0x403da5`, `0x403e81`).
+fn on_worldport(In(ev): In<SessionEvent>, world: &mut World) {
+    let SessionEvent::Worldport {
+        map_id, needs_ack, ..
+    } = ev
+    else {
+        return;
+    };
+    if world
+        .get_resource::<benilla_assets::MapCatalogRes>()
+        .is_some_and(|c| c.0.directory(map_id).is_none())
+    {
+        warn!("net: worldport to map {map_id}, which has no Map.dbc row: not loaded");
+        return;
+    }
+    if needs_ack {
+        world.get_resource_or_init::<NewWorldLoad>().0 = Some(ev);
+    } else if world
+        .get_resource::<LoadedMap>()
+        .is_some_and(|m| m.0 == Some(map_id))
+    {
+        debug!("net: login verify names map {map_id}, the one loaded: nothing to do");
+    } else {
+        load_new_world(world, ev);
+    }
+}
+
+/// The map the object manager was built for (`0x403bf9` -> `0x4d77d2`), `None` with no game. benilla's first load is the login verify's, which stands in for the game's own build at the character's login (`0x4055dd`).
+#[derive(Resource, Default)]
+pub(crate) struct LoadedMap(pub(crate) Option<u32>);
+
+/// The game's teardown drops the object manager (`0x406601`).
+fn forget_loaded_map(mut commands: Commands) {
+    commands.remove_resource::<LoadedMap>();
+}
+
+/// The load `SMSG_NEW_WORLD` armed and the net poll has not yet run; the last one armed wins, as the map global its parse writes does (`0xb2f048`, `0x403d17`), the directory's beside it (`0xb2f040`, `0x403dc5`).
+#[derive(Resource, Default)]
+pub(crate) struct NewWorldLoad(Option<SessionEvent>);
+
+/// Run the armed load, after the poll's batch.
+pub(crate) fn run_new_world_load(world: &mut World) {
+    if let Some(ev) = world
+        .get_resource_mut::<NewWorldLoad>()
+        .and_then(|mut l| l.0.take())
+    {
+        load_new_world(world, ev);
+    }
+}
+
+/// The new world's load (`0x403b70`), on a port and a changed-map login verify alike: the targeting stop (`0x403b9d`), the barber shop's close (`0x403ba2`), then the object manager's teardown (`0x403ba7`), whose destroy of our player leaves the UI's world, ahead of the despawns, its rebuild for the new map (`0x403bf9`), the close of every roll (`0x403c03`), then the LFG slot check (`0x403c08`); only the ack waits on the port (`0x403c9c`).
+fn load_new_world(world: &mut World, ev: SessionEvent) {
+    // The session's in-game clear, which cancels a logout still pending (`0x403b82` -> `0x6b1840`).
+    crate::ui_logout::set_in_game(world, false);
+    crate::ui_script::live::fire_handler_events(world);
+    crate::spell::targeting::stop_targeting_in_world(world);
+    crate::ui_barber::world_left(world);
+    // The close's `BARBER_SHOP_CLOSE` at its step, ahead of the destroy's regen (`0x403ba2` before `0x403ba7`).
+    crate::ui_script::live::fire_handler_events(world);
+    crate::ui_unit::destroy_active_player(world);
+    if let SessionEvent::Worldport { map_id, .. } = ev {
+        // The rebuild (`0x403bf9` -> `0x4d7750`): the UI's map latched and written, then the object manager's (`0x4d77d2`).
+        crate::ui_instance::load_map(world, map_id);
+        world.get_resource_or_init::<LoadedMap>().0 = Some(map_id);
+    }
+    crate::ui_script::live::fire_handler_events(world);
+    if let Err(e) = world.run_system_cached_with(unload_world, ev) {
+        error!("net: the worldport's load did not run: {e}");
+    }
+    crate::ui_loot_roll::close_all_rolls(world);
+    crate::ui_script::live::fire_handler_events(world);
+    crate::ui_lfg::check_clear_lfg_slot(world);
+}
+
+/// The teardown's object side: every streamed object purged, the destination handed on.
+fn unload_world(
     In(ev): In<SessionEvent>,
     mut e: Edges,
     mut b: Bridge,
@@ -309,7 +461,14 @@ fn on_worldport(
     } = ev
     {
         // Every streamed roster member is about to be purged; the reference deactivates each.
-        crate::ui_party::net::roster_deactivated(&mut group, &b.index, &b.stores, &b.auras, &b.net);
+        // A party slot's disable queues `PARTY_MEMBER_DISABLE` (`0x52c82c`).
+        if crate::ui_party::net::roster_deactivated(
+            &mut group, &b.index, &b.stores, &b.auras, &b.net,
+        ) {
+            b.commands.queue(|world: &mut World| {
+                crate::ui_script::live::queue_unit_signal(world, 0, "PARTY_MEMBER_DISABLE");
+            });
+        }
         worldport(
             map_id,
             position,
@@ -329,7 +488,12 @@ fn on_transfer(In(ev): In<SessionEvent>, mut e: Edges) {
         SessionEvent::TransferPending {
             map_id,
             transport_entry,
-        } => transfer_pending(map_id, transport_entry, &mut e.transfer),
+            transport_map,
+        } => {
+            let info = transfer_pending(map_id, transport_entry, transport_map, &mut e.transfer);
+            e.transfers_pending
+                .write(crate::net::TransferPendingMessage(info));
+        }
         SessionEvent::TransferAborted { map, reason, .. } => {
             transfer_aborted(map, reason, &mut e.transfer)
         }
@@ -365,19 +529,13 @@ fn on_clock(In(ev): In<SessionEvent>, mut b: Bridge) {
     }
 }
 
+/// `SMSG_SET_FORCED_REACTIONS` (`0x5d15d0`): the list replaced, then every reaction re-read
+/// (`0x71f8f0`), which the reaction readers do off this resource's change. The reputation pane's
+/// handlers are `crate::ui_reputation`'s.
 fn on_reputations(In(ev): In<SessionEvent>, mut b: Bridge) {
-    match ev {
-        SessionEvent::Reputations { standings } => reputations(standings, &mut b.reputations),
-        SessionEvent::ReputationVisible { list_id } => {
-            reputation_visible(list_id, &mut b.reputations)
-        }
-        // `0x5d15d0` replaces the list, then re-reads every reaction (`0x71f8f0`), which the
-        // reaction readers do off this resource's change.
-        SessionEvent::ForcedReactions { reactions } => {
-            info!("net: {} forced reactions", reactions.len());
-            b.reputations.1 = reactions;
-        }
-        _ => {}
+    if let SessionEvent::ForcedReactions { reactions } = ev {
+        info!("net: {} forced reactions", reactions.len());
+        b.reputations.1 = reactions;
     }
 }
 
@@ -385,67 +543,6 @@ fn on_reputations(In(ev): In<SessionEvent>, mut b: Bridge) {
 /// (`0x5d24c0`).
 fn clear_forced_reactions(mut reputations: ResMut<Reputations>) {
     reputations.1.clear();
-}
-
-/// The chat line reads the deltas against the store, so it must run before the overwrite.
-fn on_reputation_delta(
-    In(ev): In<SessionEvent>,
-    mut b: Bridge,
-    factions: Option<Res<crate::target::ring::Factions>>,
-    mut chat_log: ResMut<crate::ui_chat::ChatLog>,
-    mut center: MessageWriter<crate::ui_unit::CombatTextEvent>,
-    mut quest: ResMut<QuestGiver>,
-) {
-    if let SessionEvent::ReputationDelta {
-        bonus,
-        show_effect: _,
-        standings,
-    } = ev
-    {
-        // Our race and class pick each faction's base, our gender the rank labels.
-        let me = b
-            .self_guid
-            .0
-            .and_then(|g| b.index.0.get(&g).copied())
-            .and_then(|e| b.stores.get(e).ok())
-            .map(|s| {
-                (
-                    s.0.unit_race().unwrap_or(0),
-                    s.0.unit_class().unwrap_or(0),
-                    s.0.unit_gender() == Some(1),
-                )
-            })
-            .unwrap_or((0, 0, false));
-        let mut lines = FactionLines {
-            catalog: factions.as_deref().map(|f| f.catalog()),
-            me,
-            bonus,
-            log: &mut chat_log,
-            texts: Vec::new(),
-        };
-        reputation_delta(standings, &mut b.reputations, &mut quest, &mut lines);
-        center.write_batch(lines.texts);
-    }
-}
-
-/// `SMSG_SET_FACTION_ATWAR` (`0x5d0850`): the slot's at-war bit set or cleared (`0x5d0896`); the
-/// reputation pane's `UPDATE_FACTION` and the unit reactions read the store.
-fn on_reputation_at_war(In(ev): In<SessionEvent>, mut b: Bridge) {
-    if let SessionEvent::ReputationAtWar { list_id, at_war } = ev {
-        let Some(i) = reputation_slot(list_id, "SMSG_SET_FACTION_ATWAR") else {
-            return;
-        };
-        let reps = &mut b.reputations;
-        if reps.0.len() <= i {
-            reps.0.resize(i + 1, (0, 0));
-        }
-        let flags = &mut reps.0[i].0;
-        if at_war {
-            *flags |= benilla_formats::faction_flags::AT_WAR;
-        } else {
-            *flags &= !benilla_formats::faction_flags::AT_WAR;
-        }
-    }
 }
 
 /// The player's login-scoped stores the bridge defines.
@@ -540,22 +637,10 @@ fn character_login_failed(result: u8, out: &mut MessageWriter<CharacterLoginFail
     out.write(CharacterLoginFailedMessage { result });
 }
 
-/// `SMSG_TRIGGER_CINEMATIC`, handed to [`crate::cinematic`], which sends the ack at the end of
-/// playback. While a cinematic runs unacked, vmangos anchors visibility to the camera
-/// (`Player::UpdateCinematic`), so every path there must still ack.
-fn cinematic_triggered(
-    cinematic_id: u32,
-    triggered: &mut MessageWriter<CinematicTriggeredMessage>,
-) {
-    info!("net: cinematic {cinematic_id} triggered");
-    triggered.write(CinematicTriggeredMessage { cinematic_id });
-}
-
 /// The first in-world event: records our guid and seeds the name cache with our own name.
 fn connected(
     guid: u64,
     name: String,
-    billing_time_rested: u32,
     tutorial_flags: Option<Vec<u8>>,
     addon_info: Option<Vec<String>>,
     addon_reply: &mut crate::net::AddonInfoReply,
@@ -573,13 +658,33 @@ fn connected(
     names.clear_world_session();
     // Our own name came with the login, so "player" never queries.
     names.insert_player(guid, name, None);
-    // Set before the world-entry UI load reads it, and every login, so a silent server inherits
-    // no earlier answer.
+    // The link's reply, which the park announced before the UI load read it; set again at every
+    // login, so a silent server inherits no earlier answer.
     addon_reply.0 = addon_info;
-    entered_world.write(EnteredWorldMessage {
-        billing_time_rested,
-        tutorial_flags,
-    });
+    entered_world.write(EnteredWorldMessage { tutorial_flags });
+}
+
+/// `SMSG_LOGOUT_COMPLETE`'s head (`0x6b2180`), ahead of the game's destroy: the in-game flag clears
+/// while set (`0x6b2183`-`0x6b218e`, before `0x6b21b0`).
+fn on_logout_head(In(ev): In<SessionEvent>, world: &mut World) {
+    if let SessionEvent::LoggedOut = ev {
+        crate::ui_logout::leave_game_head(world);
+    }
+}
+
+/// `SMSG_LOGOUT_COMPLETE`'s tail, after the game's destroy (`0x6b21bf`, `0x6b21cb`).
+fn on_logout_tail(In(ev): In<SessionEvent>, world: &mut World) {
+    if let SessionEvent::LoggedOut = ev {
+        crate::ui_logout::logout_complete_tail(world);
+    }
+}
+
+/// `SMSG_CHARACTER_LOGIN_FAILED`'s head (`0x6b2070`), ahead of the game's destroy: the in-game
+/// flag clears while set (`0x6b2076`-`0x6b2081`, before `0x6b20a7`).
+fn on_login_failed_head(In(ev): In<SessionEvent>, world: &mut World) {
+    if let SessionEvent::CharacterLoginFailed { .. } = ev {
+        crate::ui_logout::leave_game_head(world);
+    }
 }
 
 /// `SMSG_LOGOUT_COMPLETE`: back to character select.
@@ -590,7 +695,7 @@ fn logged_out(
     logged_out: &mut MessageWriter<LoggedOutMessage>,
 ) {
     // A logout ends the character's session, so the avatar goes too, unlike a reconnectable
-    // disconnect; clearing `SelfGuid` first makes the following teardown total.
+    // disconnect; the game destroy's head has run, so `SelfGuid` and the avatar go now.
     info!("net: logged out — back to character select");
     if let Some(guid) = self_guid.0.take() {
         if let Some(e) = index.0.remove(&guid) {
@@ -621,14 +726,13 @@ fn disconnected(
         kick_reason,
         ..DisconnectedMessage::new(reason.clone(), end)
     };
-    let over = msg.session_over;
     disconnects.write(msg);
     warn!("net: {reason} — tearing down the streamed world");
     // An unfinished far teleport dies with the socket.
     pending_transfer.0 = None;
     status.connected = false;
     // A logout or a refused login ends the character, the link kept: nothing reconnects it.
-    let character_over = over || end == benilla_protocol::SessionEnd::LoggedOut;
+    let character_over = character_ends(end);
     // The RTT ring is not cleared here: the read thread wipes it as it re-enters its cycle loop.
     // Every streamed entity despawns at once, not faded, so none races the reconnect's creates.
     // The self avatar stays as the local puppet for the reconnect to refresh, unless the
@@ -657,7 +761,9 @@ fn disconnected(
 }
 
 /// `MSG_MOVE_TELEPORT_ACK`: only our own is forwarded to the controller, whose ack resumes our
-/// movement.
+/// movement. The pose is deck-local when a transport is named, else the world's (`0x6eca00`). Its
+/// receipt ends the movement under way (`0x72aec0` at `0x72d33b`), in this handler's step.
+#[allow(clippy::too_many_arguments)]
 fn teleport(
     guid: u64,
     counter: u32,
@@ -665,7 +771,9 @@ fn teleport(
     transport: Option<benilla_protocol::TransportPose>,
     orientation: f32,
     self_guid: &SelfGuid,
+    arrivals: &mut super::ForcedMoveArrivals,
     teleports: &mut MessageWriter<TeleportMessage>,
+    commands: &mut Commands,
 ) {
     if self_guid.0 == Some(guid) {
         teleports.write(TeleportMessage {
@@ -674,41 +782,67 @@ fn teleport(
             position,
             orientation,
             transport: transport.map(|t| (t.guid, [t.pos.x, t.pos.y, t.pos.z], t.orientation)),
+            arrival: arrivals.next(),
         });
+        // Our body made the mover first (`0x72d319`-`0x72d32e`), then its movement ended.
+        commands.queue(move |world: &mut World| crate::vehicle::set_active_mover(world, guid));
+        commands.queue(move |world: &mut World| {
+            crate::player::mover_sync::server_moves_mover(world, guid, "teleport");
+        });
+        commands.queue(crate::player::receive_server_moves);
     }
 }
 
 /// `SMSG_MOVE_KNOCK_BACK`: a ballistic launch our controller flies and acks, for our body or the
 /// unit we drive (`0x72d1b0`); AzerothCore names a possessed unit when it is our mover. Observers
-/// get `MSG_MOVE_KNOCK_BACK`, so one naming any other unit is dropped.
+/// get `MSG_MOVE_KNOCK_BACK`, so one naming any other unit is dropped. Its receipt ends the
+/// movement under way (`0x72d1be`-`0x72d236`), in this handler's step.
 fn knock_back(
     guid: u64,
     counter: u32,
     launch: JumpInfo,
     self_guid: &SelfGuid,
     active_mover: Option<u64>,
+    arrivals: &mut super::ForcedMoveArrivals,
     knockbacks: &mut MessageWriter<KnockBackMessage>,
+    commands: &mut Commands,
 ) {
     if self_guid.0 == Some(guid) || active_mover == Some(guid) {
         knockbacks.write(KnockBackMessage {
             guid,
             counter,
             launch,
+            arrival: arrivals.next(),
         });
+        commands.queue(move |world: &mut World| {
+            crate::player::mover_sync::server_moves_mover(world, guid, "knockback");
+        });
+        // The unit made the mover (`0x72d27b`-`0x72d291`) before its launch is queued on it
+        // (`0x6ecc80` at `0x72d2bb`), in this step.
+        commands.queue(move |world: &mut World| crate::vehicle::set_active_mover(world, guid));
+        commands.queue(crate::player::receive_server_moves);
     }
 }
 
 /// `SMSG_TRANSFER_PENDING`: latched for the worldport; its transport block makes `NEW_WORLD`'s
 /// coordinates boat-local.
-fn transfer_pending(map_id: u32, transport_entry: Option<u32>, pending: &mut PendingTransfer) {
+fn transfer_pending(
+    map_id: u32,
+    transport_entry: Option<u32>,
+    transport_map: Option<u32>,
+    pending: &mut PendingTransfer,
+) -> crate::net::PendingTransferInfo {
     match transport_entry {
         Some(entry) => info!("net: transfer pending → map {map_id} riding transport {entry}"),
         None => info!("net: transfer pending → map {map_id}"),
     }
-    pending.0 = Some(crate::net::PendingTransferInfo {
+    let info = crate::net::PendingTransferInfo {
         map_id,
         transport_entry,
-    });
+        transport_map,
+    };
+    pending.0 = Some(info);
+    info
 }
 
 /// `SMSG_TRANSFER_ABORTED`: clears the latch; [`crate::ui_transfer`] shows the refusal.
@@ -731,6 +865,7 @@ fn worldport(
     transports: &Query<&crate::transport::Transport>,
     worldports: &mut MessageWriter<WorldportMessage>,
 ) {
+    let mut disabled = Vec::new();
     index.0.retain(|guid, e| {
         if transports.get(*e).is_ok_and(|t| t.touches_map(map_id)) {
             // info, not debug: rare, and the crossing depends on it firing for the ridden boat.
@@ -738,7 +873,19 @@ fn worldport(
             return true;
         }
         commands.entity(*e).try_despawn();
+        disabled.push(*guid);
         false
+    });
+    // Each object left behind is disabled, which clears its unit's threat list (`0x73509e`),
+    // destroys a totem slot its unit holds (`0x73574a`) and zeroes the mover global naming it
+    // (`0x7351c8`).
+    commands.queue(move |world: &mut World| {
+        for guid in disabled {
+            crate::ui_threat::unit_disabled(world, guid);
+            crate::ui_totem::unit_disabled(world, guid);
+            crate::vehicle::mover_disabled(world, guid);
+        }
+        crate::player::movement_destroyed(world);
     });
     let announced = pending.0.take();
     if let Some(p) = announced {
@@ -807,7 +954,7 @@ fn game_speed(timescale: f32, server_time: &mut ServerTime) {
 /// `SMSG_QUERY_TIME_RESPONSE`: the server wall clock that absolute descriptor stamps (the
 /// timed-quest timer) are dated in; its skew against ours is logged once per session.
 fn server_unix_time(unix_time: u32, reset_in: u32, clock: &mut ServerWallClock) {
-    if clock.0.is_none() {
+    if !clock.is_set() {
         let local = web_time::SystemTime::now()
             .duration_since(web_time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
@@ -818,133 +965,6 @@ fn server_unix_time(unix_time: u32, reset_in: u32, clock: &mut ServerWallClock) 
         );
     }
     clock.sample(unix_time, reset_in);
-}
-
-/// `SMSG_INITIALIZE_FACTIONS`: the login reputation store.
-fn reputations(standings: Vec<(u8, i32)>, reputations: &mut Reputations) {
-    info!("net: reputation store ({} slots)", standings.len());
-    reputations.0 = standings;
-}
-
-/// What a standing change prints through: the faction table, our race, class and gender, the
-/// packet's bonus, the chat log, and the combat texts owed.
-struct FactionLines<'a> {
-    catalog: Option<&'a benilla_formats::FactionCatalog>,
-    me: (u8, u8, bool),
-    bonus: f32,
-    log: &'a mut crate::ui_chat::ChatLog,
-    texts: Vec<crate::ui_unit::CombatTextEvent>,
-}
-
-/// The stored flag `0x40` whose rows always print their change (`0x5d211d`).
-const FACTION_FLAG_ALWAYS_LOGGED: u8 = 0x40;
-/// The stored flag `0x80` that lets an invisible faction print its rank change (`0x5d2236`).
-const FACTION_FLAG_RANK_SHOWN: u8 = 0x80;
-
-/// `SMSG_SET_FACTION_STANDING` (`0x5d20a0`), row by row:
-///
-/// - The line (`0x5d211d`-`0x5d2142`): a faction with flag `0x40` always, in the generic form
-///   with `HIDDEN`; any other only as the packet's first row and not `HIDDEN`.
-/// - A new standing is stored and its delta printed (`0x5d217b`, `0x5d21b2`).
-/// - A faction neither `VISIBLE` nor `HIDDEN` is revealed (`0x5d21d9`).
-/// - A rank below Unfriendly sets `AT_WAR` (`0x5d21f7`); a rise in rank clears it (`0x5d2200`).
-/// - A rank change prints `FACTION_STANDING_CHANGED` (`0x5d2243`) unless the faction is `HIDDEN`,
-///   a header without `0x80`, or revealed by this row.
-fn reputation_delta(
-    standings: Vec<(u32, i32)>,
-    reputations: &mut Reputations,
-    quest: &mut QuestGiver,
-    lines: &mut FactionLines,
-) {
-    use benilla_formats::faction_flags as flag;
-    let (race, class, female) = lines.me;
-    for (row, (list_id, standing)) in standings.into_iter().enumerate() {
-        let Some(i) = reputation_slot(list_id, "SMSG_SET_FACTION_STANDING") else {
-            continue;
-        };
-        if reputations.0.len() <= i {
-            reputations.0.resize(i + 1, (0, 0));
-        }
-        let (mut flags, old) = reputations.0[i];
-        let mode = if flags & FACTION_FLAG_ALWAYS_LOGGED != 0 {
-            Some(flags & flag::HIDDEN != 0)
-        } else if row == 0 && flags & flag::HIDDEN == 0 {
-            Some(false)
-        } else {
-            None
-        };
-        // The wire's list id is `Faction.dbc`'s `rep_index`.
-        let faction = lines.catalog.and_then(|c| {
-            c.reputation_factions()
-                .find(|(_, f)| i32::try_from(list_id).is_ok_and(|l| f.rep_index == l))
-                .map(|(id, f)| {
-                    (
-                        c.faction_name(id).unwrap_or_default(),
-                        f.base_for(race, class),
-                    )
-                })
-        });
-        let base = faction.map_or(0, |(_, base)| base);
-        let old_rank = benilla_formats::reputation_rank(base + old);
-        reputations.0[i].1 = standing;
-        if let (Some(generic), Some((name, _))) = (mode, faction) {
-            lines
-                .texts
-                .extend(crate::combat_log::chat::faction_change_line(
-                    name,
-                    standing - old,
-                    generic,
-                    lines.bonus,
-                    lines.log,
-                ));
-        }
-        let new_rank = benilla_formats::reputation_rank(base + standing);
-        let revealed = flags & (flag::VISIBLE | flag::HIDDEN) == 0;
-        if revealed {
-            flags |= flag::VISIBLE;
-        }
-        if new_rank < 2 {
-            flags |= flag::AT_WAR;
-        } else if new_rank > old_rank {
-            flags &= !flag::AT_WAR;
-        }
-        reputations.0[i].0 = flags;
-        let shown = flags & flag::HIDDEN == 0
-            && (flags & flag::HEADER == 0 || flags & FACTION_FLAG_RANK_SHOWN != 0);
-        if new_rank != old_rank && shown && !revealed {
-            if let Some((name, _)) = faction {
-                crate::combat_log::chat::faction_rank_line(name, new_rank, female, lines.log);
-            }
-        }
-    }
-    // Standing feeds questgiver status (`SatisfyQuestReputation`); the reference re-asks here too.
-    quest.bump_reask();
-}
-
-/// `SMSG_SET_FACTION_VISIBLE`: sets `FACTION_FLAG_VISIBLE` on the slot and nothing else; it
-/// carries no standing, and the reputation pane lists a faction by this bit.
-fn reputation_visible(list_id: u32, reputations: &mut Reputations) {
-    let Some(i) = reputation_slot(list_id, "SMSG_SET_FACTION_VISIBLE") else {
-        return;
-    };
-    if reputations.0.len() <= i {
-        reputations.0.resize(i + 1, (0, 0));
-    }
-    reputations.0[i].0 |= benilla_formats::faction_flags::VISIBLE;
-}
-
-/// A wire `repListId` as a store index, or `None` (logged) past the `FACTION_LIST_LEN` array
-/// (128 in 12340); unchecked, `0xFFFF_FFFF` would resize the store to 34 GB.
-fn reputation_slot(list_id: u32, opcode: &str) -> Option<usize> {
-    let i = usize::try_from(list_id).ok()?;
-    if i >= benilla_protocol::messages::FACTION_LIST_LEN {
-        warn!(
-            "net: {opcode} names reputation slot {list_id}, past the {}-entry faction list — dropped",
-            benilla_protocol::messages::FACTION_LIST_LEN
-        );
-        return None;
-    }
-    Some(i)
 }
 
 /// The dropped-packet tally: counts each drop and logs an opcode's first drop at info, one line
@@ -966,6 +986,29 @@ fn packet_dropped(opcode: u16, unparseable: bool, dropped: &mut DroppedOpcodes) 
         tally.unparseable += 1;
     } else {
         tally.unknown += 1;
+    }
+}
+
+#[cfg(test)]
+mod logout_order_tests {
+    use crate::net::handlers::NetHandlers;
+    use benilla_protocol::SessionEventKind;
+
+    /// `0x6b2180`: the in-game flag clears (`0x6b218e`), the game's destroy runs (`0x6b21b0`),
+    /// then the pending byte clears (`0x6b21bf`) and a quit closes (`0x6b21cb`).
+    #[test]
+    fn the_logout_completion_runs_head_destroy_then_tail() {
+        let app = crate::game_plugins::schedule_tests::headless_client();
+        let names =
+            app.world().resource::<NetHandlers>().census()[&SessionEventKind::LoggedOut].clone();
+        let at = |name: &str| {
+            names
+                .iter()
+                .position(|n| n.ends_with(&format!("::{name}")))
+                .unwrap_or_else(|| panic!("{name} not among {names:?}"))
+        };
+        assert!(at("on_logout_head") < at("on_logged_out"), "{names:?}");
+        assert!(at("on_logged_out") < at("on_logout_tail"), "{names:?}");
     }
 }
 
@@ -1046,16 +1089,20 @@ mod knock_back_tests {
         let mut world = World::new();
         world.init_resource::<Messages<KnockBackMessage>>();
         world
-            .run_system_once(move |mut out: MessageWriter<KnockBackMessage>| {
-                knock_back(
-                    guid,
-                    1,
-                    JumpInfo::default(),
-                    &SelfGuid(Some(ME)),
-                    active_mover,
-                    &mut out,
-                );
-            })
+            .run_system_once(
+                move |mut out: MessageWriter<KnockBackMessage>, mut commands: Commands| {
+                    knock_back(
+                        guid,
+                        1,
+                        JumpInfo::default(),
+                        &SelfGuid(Some(ME)),
+                        active_mover,
+                        &mut Default::default(),
+                        &mut out,
+                        &mut commands,
+                    );
+                },
+            )
             .unwrap();
         world.resource::<Messages<KnockBackMessage>>().len()
     }
@@ -1070,6 +1117,144 @@ mod knock_back_tests {
             0,
             "a unit we only watch is not ours to fly"
         );
+    }
+
+    /// The mover global after a knockback, or a teleport, naming our body arrives while `EYE` is
+    /// the mover.
+    fn mover_after(teleported: bool) -> u64 {
+        let mut world = World::new();
+        world.init_resource::<Messages<KnockBackMessage>>();
+        world.init_resource::<Messages<TeleportMessage>>();
+        world.insert_resource(crate::vehicle::MoverGlobal(EYE));
+        world
+            .run_system_once(
+                move |mut knocks: MessageWriter<KnockBackMessage>,
+                      mut teleports: MessageWriter<TeleportMessage>,
+                      mut commands: Commands| {
+                    if teleported {
+                        teleport(
+                            ME,
+                            1,
+                            [0.0; 3],
+                            None,
+                            0.0,
+                            &SelfGuid(Some(ME)),
+                            &mut Default::default(),
+                            &mut teleports,
+                            &mut commands,
+                        );
+                    } else {
+                        knock_back(
+                            ME,
+                            1,
+                            JumpInfo::default(),
+                            &SelfGuid(Some(ME)),
+                            Some(EYE),
+                            &mut Default::default(),
+                            &mut knocks,
+                            &mut commands,
+                        );
+                    }
+                },
+            )
+            .unwrap();
+        world.resource::<crate::vehicle::MoverGlobal>().0
+    }
+
+    /// A knockback or a teleport naming our body while another unit is the mover makes our body
+    /// the mover before its launch or its snap (`0x72d291`, `0x72d32e`).
+    #[test]
+    fn a_launch_or_a_teleport_on_our_body_makes_it_the_mover() {
+        assert_eq!(mover_after(false), ME, "the knockback");
+        assert_eq!(mover_after(true), ME, "the teleport");
+    }
+}
+
+#[cfg(test)]
+mod worldport_tests {
+    use super::*;
+    use crate::player::move_queue::{MoveEvent, Queued};
+    use bevy::ecs::system::RunSystemOnce;
+
+    /// The worldport destroys every object and the movement with it (`0x4d6750` at `0x403ba7`,
+    /// `0x6f0c30` at `0x403b87`): an event our mover queued before it never runs after it.
+    #[test]
+    fn a_worldport_empties_the_movers_queue() {
+        let mut world = World::new();
+        world.init_resource::<GuidIndex>();
+        world.init_resource::<PendingTransfer>();
+        world.init_resource::<Messages<WorldportMessage>>();
+        world.init_resource::<crate::player::Player>();
+        world
+            .resource_mut::<crate::player::Player>()
+            .driven
+            .queue
+            .enqueue(Queued {
+                time: 5,
+                event: MoveEvent::Start { forward: true },
+            });
+        world
+            .run_system_once(
+                |mut commands: Commands,
+                 mut index: ResMut<GuidIndex>,
+                 mut pending: ResMut<PendingTransfer>,
+                 transports: Query<&crate::transport::Transport>,
+                 mut out: MessageWriter<WorldportMessage>| {
+                    worldport(
+                        571,
+                        [0.0; 3],
+                        0.0,
+                        true,
+                        &mut commands,
+                        &mut index,
+                        &mut pending,
+                        &transports,
+                        &mut out,
+                    );
+                },
+            )
+            .unwrap();
+        assert!(world
+            .resource::<crate::player::Player>()
+            .driven
+            .queue
+            .is_empty());
+    }
+
+    /// The mover's object is disabled with every other at the worldport, which zeroes the mover
+    /// global (`0x7351c8`); our player's create on the new map stores it again (`0x717c50`).
+    #[test]
+    fn a_worldport_zeroes_the_mover_global() {
+        const EYE: u64 = 0xF130_006F_5F29_221A;
+        let mut world = World::new();
+        world.init_resource::<GuidIndex>();
+        world.init_resource::<PendingTransfer>();
+        world.init_resource::<Messages<WorldportMessage>>();
+        world.insert_resource(crate::vehicle::MoverGlobal(EYE));
+        let e = world.spawn_empty().id();
+        world.resource_mut::<GuidIndex>().0.insert(EYE, e);
+        world
+            .run_system_once(
+                |mut commands: Commands,
+                 mut index: ResMut<GuidIndex>,
+                 mut pending: ResMut<PendingTransfer>,
+                 transports: Query<&crate::transport::Transport>,
+                 mut out: MessageWriter<WorldportMessage>| {
+                    worldport(
+                        571,
+                        [0.0; 3],
+                        0.0,
+                        true,
+                        &mut commands,
+                        &mut index,
+                        &mut pending,
+                        &transports,
+                        &mut out,
+                    );
+                },
+            )
+            .unwrap();
+        assert_eq!(world.resource::<crate::vehicle::MoverGlobal>().0, 0);
     }
 }
 
@@ -1155,98 +1340,51 @@ mod teardown_tests {
 }
 
 #[cfg(test)]
-mod reputation_delta_tests {
+mod worldport_gate_tests {
     use super::*;
 
-    /// One `SMSG_SET_FACTION_STANDING` through the row rule against the install's `Faction.dbc`,
-    /// as a Human Warrior (Stormwind's base 4000, Friendly).
+    fn port(map_id: u32, needs_ack: bool) -> SessionEvent {
+        SessionEvent::Worldport {
+            map_id,
+            position: [0.0; 3],
+            orientation: 0.0,
+            needs_ack,
+        }
+    }
+
+    /// Both handlers drop a map with no `Map.dbc` row unloaded (`0x403da5`, `0x403e81`), and a port arms its load even for the object manager's own map (`0x403dcb`): only the verify gates on the map (`0x403e37`, pinned in the barber characterization). Skips without data.
     #[test]
-    fn the_rows_pick_their_lines_and_the_rank_moves_the_war_flag() {
-        use benilla_formats::faction_flags as flag;
+    fn a_port_loads_only_a_known_map() {
         let data = benilla_formats::wow_data_or_skip!();
         let mut chain = benilla_formats::open_chain(&data).expect("open chain");
-        let catalog = benilla_formats::load_faction_catalog(&mut chain).expect("dbc");
-        let slot = |name: &str| {
-            catalog
-                .reputation_factions()
-                .find(|(id, _)| catalog.faction_name(*id) == Some(name))
-                .map(|(_, f)| f.rep_index as u32)
-                .unwrap_or_else(|| panic!("{name} has a reputation slot"))
+        let maps = benilla_formats::load_map_catalog(&mut chain).expect("Map.dbc");
+        let mut world = World::new();
+        world.insert_resource(benilla_assets::MapCatalogRes(maps));
+        let armed = |world: &World| {
+            world
+                .get_resource::<NewWorldLoad>()
+                .is_some_and(|l| l.0.is_some())
         };
-        let (stormwind, darnassus) = (slot("Stormwind"), slot("Darnassus"));
-        let mut reps = Reputations::default();
-        reps.0.resize(128, (0, 0));
-        reps.0[stormwind as usize].0 = flag::VISIBLE;
-        reps.0[darnassus as usize].0 = flag::VISIBLE | flag::AT_WAR;
-        let mut quest = QuestGiver::default();
-        let mut log = crate::ui_chat::ChatLog::default();
-        let mut lines = FactionLines {
-            catalog: Some(&catalog),
-            me: (1, 1, false),
-            bonus: 0.0,
-            log: &mut log,
-            texts: Vec::new(),
-        };
-        // Stormwind first, up to Honored: its change line and text, and the rank line. Darnassus
-        // second changes silently but still prints its rank and drops below Unfriendly.
-        let darnassus_base = catalog
-            .reputation_factions()
-            .find(|(_, f)| f.rep_index == darnassus as i32)
-            .map(|(_, f)| f.base_for(1, 1))
+
+        world
+            .run_system_cached_with(on_worldport, port(9999, true))
             .unwrap();
-        reputation_delta(
-            vec![(stormwind, 5100), (darnassus, -9000 - darnassus_base)],
-            &mut reps,
-            &mut quest,
-            &mut lines,
-        );
-        assert_eq!(lines.texts.len(), 1, "one FACTION text, the first row's");
-        assert_eq!(
-            log.pending_len(),
-            3,
-            "change + rank for Stormwind, rank for Darnassus"
-        );
-        assert_eq!(reps.0[stormwind as usize], (flag::VISIBLE, 5100));
-        assert_ne!(
-            reps.0[darnassus as usize].0 & flag::AT_WAR,
-            0,
-            "Hated sets war"
-        );
+        assert!(!armed(&world), "an unknown map arms no load");
+        world
+            .run_system_cached_with(on_worldport, port(9999, false))
+            .unwrap();
+        assert!(world.get_resource::<LoadedMap>().is_none(), "nor loads one");
 
-        // Back up past Hostile: a rise in rank clears the war flag.
-        let mut log = crate::ui_chat::ChatLog::default();
-        let mut lines = FactionLines {
-            catalog: Some(&catalog),
-            me: (1, 1, false),
-            bonus: 0.0,
-            log: &mut log,
-            texts: Vec::new(),
-        };
-        reputation_delta(
-            vec![(darnassus, -darnassus_base)],
-            &mut reps,
-            &mut quest,
-            &mut lines,
+        world.insert_resource(LoadedMap(Some(1)));
+        world
+            .run_system_cached_with(on_worldport, port(1, true))
+            .unwrap();
+        assert!(
+            armed(&world),
+            "a port to the map we are on still arms its load"
         );
-        assert_eq!(
-            reps.0[darnassus as usize].0 & flag::AT_WAR,
-            0,
-            "a rise clears war"
-        );
-
-        // A hidden faction prints nothing, first row or not, and is not revealed.
-        reps.0[stormwind as usize].0 = flag::HIDDEN;
-        let mut log = crate::ui_chat::ChatLog::default();
-        let mut lines = FactionLines {
-            catalog: Some(&catalog),
-            me: (1, 1, false),
-            bonus: 0.0,
-            log: &mut log,
-            texts: Vec::new(),
-        };
-        reputation_delta(vec![(stormwind, 40000)], &mut reps, &mut quest, &mut lines);
-        assert!(lines.texts.is_empty());
-        assert_eq!(log.pending_len(), 0);
-        assert_eq!(reps.0[stormwind as usize].0 & flag::VISIBLE, 0);
     }
 }
+
+#[cfg(test)]
+mod control_flag_tests;

@@ -163,6 +163,12 @@ pub(crate) fn character_dir(account: &str, realm: &str, character: &str) -> Opti
     )
 }
 
+/// `WTF\Account\<ACCOUNT>\<Character>\`, the realm-less folder of older clients that a rename or
+/// customize also moves (`0x4e2870`, `0x4e29e0`).
+pub(crate) fn character_legacy_dir(account: &str, character: &str) -> Option<PathBuf> {
+    Some(account_dir(account)?.join(wtf_component(character)))
+}
+
 /// The logged-in account, upper-cased as the reference keeps it (the login upper-cases the account
 /// name before the logon; `0xc24418`): the `<ACCOUNT>` of every `WTF\Account` path the UI's files
 /// take.
@@ -245,9 +251,16 @@ pub(crate) fn wdb_dir(locale: &str) -> Option<PathBuf> {
     client_root().map(|r| r.join("Cache").join("WDB").join(file_token(locale)))
 }
 
-/// `Logs\` (`0x9fa4e4`, `0xa02ef8`): `WoWChatLog.txt`, `WoWCombatLog.txt` and `FrameXML.log`.
+/// `Logs\` (`0x9fa4e4`, `0xa02ef8`, `0x9f3d5c`, `0xa2db98`, `0xa4c400`, `0xa4ff70`, `0xa02f54`):
+/// `WoWChatLog.txt`, `WoWCombatLog.txt`, `FrameXML.log`, `GlueXML.log`, `connection.log`, `gx.log`,
+/// `cpu.log`, `SESound.log` and `taint.log`.
 pub(crate) fn logs_dir() -> Option<PathBuf> {
     client_root().map(|r| r.join("Logs"))
+}
+
+/// `Errors\` (`0x771221`): fatal crash logs (`<YYYY-MM-DD HH.MM.SS> Crash.txt` and `.dmp`).
+pub(crate) fn errors_dir() -> Option<PathBuf> {
+    client_root().map(|r| r.join("Errors"))
 }
 
 /// `benilla-config/shots.txt`: the framing instrument's camera poses (`/shot`, dev builds).
@@ -261,9 +274,15 @@ pub(crate) fn screenshots_dir() -> Option<PathBuf> {
     client_root().map(|r| r.join("Screenshots"))
 }
 
-/// `Interface\AddOns\`: where third-party addons are read from, with their art and fonts.
+/// `Interface\` (`0x5f4d90`): where loose `FrameXML`, `GlueXML` and `AddOns` live.
+pub(crate) fn interface_dir() -> Option<PathBuf> {
+    client_root().map(|r| r.join("Interface"))
+}
+
+/// `Interface\AddOns\`: where third-party addons are read from, with their art, fonts, `.pub` and
+/// `.url` files.
 pub(crate) fn addons_dir() -> Option<PathBuf> {
-    client_root().map(|r| r.join("Interface").join("AddOns"))
+    interface_dir().map(|d| d.join("AddOns"))
 }
 
 /// `benilla-config/Diagnostics/`: the stuck-thread sampler's profiles ([`crate::perf::stall`]) and
@@ -557,14 +576,18 @@ mod tests {
         );
         assert_eq!(client_root(), Some(state.clone()));
         assert_eq!(logs_dir(), Some(state.join("Logs")));
+        assert_eq!(errors_dir(), Some(state.join("Errors")));
         assert_eq!(screenshots_dir(), Some(state.join("Screenshots")));
+        assert_eq!(interface_dir(), Some(state.join("Interface")));
         assert_eq!(addons_dir(), Some(state.join("Interface").join("AddOns")));
 
         let _d2 = EnvGuard::set("BENILLA_TEST_DROP_IN", install.to_str().unwrap());
         assert_eq!(drop_in_install(), Some(install.clone()));
         assert_eq!(client_root(), Some(install.clone()));
         assert_eq!(logs_dir(), Some(install.join("Logs")));
+        assert_eq!(errors_dir(), Some(install.join("Errors")));
         assert_eq!(screenshots_dir(), Some(install.join("Screenshots")));
+        assert_eq!(interface_dir(), Some(install.join("Interface")));
         assert_eq!(addons_dir(), Some(install.join("Interface").join("AddOns")));
         assert_eq!(
             home(),
@@ -576,7 +599,9 @@ mod tests {
         assert_eq!(drop_in_install(), None, "a capture writes no install");
         assert_eq!(client_root(), None);
         assert_eq!(logs_dir(), None);
+        assert_eq!(errors_dir(), None);
         assert_eq!(screenshots_dir(), None);
+        assert_eq!(interface_dir(), None);
         assert_eq!(addons_dir(), None);
     }
 
@@ -593,7 +618,9 @@ mod tests {
         assert_eq!(config_path(), None);
     }
 
-    /// A missing or wrong `$WOW_DATA` does not move or lose the state folder.
+    /// The state folder is not found through the install, so a missing or wrong `$WOW_DATA` does
+    /// not move or lose it. Read against the run's own install: setting `$WOW_DATA` here would
+    /// hide the install from the data tests running beside this one.
     #[test]
     fn the_state_folder_no_longer_depends_on_finding_the_install() {
         let _l = ENV_LOCK
@@ -601,14 +628,18 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _c = EnvGuard::unset("WOW_CAPTURE");
         let _h = EnvGuard::unset("BENILLA_HOME");
-        let _d = EnvGuard::set("WOW_DATA", "/nonexistent/benilla-test/Data");
         let h =
             resident_home().expect("a broken install path must not cost the player their config");
-        assert!(
-            !h.starts_with("/nonexistent"),
-            "home() still reads $WOW_DATA: {}",
-            h.display()
-        );
+        if let Some(install) =
+            benilla_formats::wow_data().and_then(|d| d.parent().map(Path::to_path_buf))
+        {
+            assert!(
+                !h.starts_with(&install),
+                "home() resolves inside the install at {}: {}",
+                install.display(),
+                h.display()
+            );
+        }
         assert!(h.ends_with(STATE_DIR), "{}", h.display());
     }
 

@@ -1,0 +1,385 @@
+//! The frame-end check behind [`super`]: a render write into a Bevy pass input that does not also
+//! set what the pass derives draws a frame late, and the static write test in `game_loop` cannot
+//! see an exclusive system's writes or an entity a writer missed. So, at the end of every frame a
+//! test harness runs, each entity whose pass input the render changed has what Bevy's passes
+//! derive recomputed and compared, and a mismatch panics, naming the entity and the value.
+//!
+//! Test-only: a regression guard over the whole suite, with no runtime need.
+
+use bevy::camera::primitives::Frustum;
+use bevy::camera::{Camera, Projection, RenderTarget};
+use bevy::ecs::change_detection::Tick;
+use bevy::ecs::system::SystemChangeTick;
+use bevy::prelude::*;
+
+use super::{frame_camera, frustum_of, propagated, target_info};
+
+/// The change tick between the scene and the render.
+#[derive(Resource, Default)]
+pub(crate) struct PassesDone(Tick);
+
+/// Installs the check: the marker between the scene and the render (a write before it reaches the
+/// passes, which run around the render), and the check in `Last`, after every `PostUpdate` writer
+/// and pass and before the draw extracts.
+pub(crate) fn install(app: &mut App) {
+    use crate::game_loop::PostPaint;
+    app.init_resource::<PassesDone>()
+        .add_systems(
+            PostUpdate,
+            mark_passes
+                .after(PostPaint::Scene)
+                .before(PostPaint::Render),
+        )
+        .add_systems(Last, check_frame);
+    crate::game_loop::paint_tail_assets(app, &CheckFlushed);
+}
+
+/// The asset flush's check: in `Last`, a change still queued in an asset store the present
+/// flushes was made after that flush, and reaches the draw a frame late.
+struct CheckFlushed;
+
+impl crate::game_loop::PerAsset for CheckFlushed {
+    fn add<A: bevy::asset::Asset>(&self, app: &mut App) {
+        if app.world().contains_resource::<Assets<A>>() {
+            app.add_systems(Last, check_flushed::<A>);
+        }
+    }
+}
+
+fn check_flushed<A: bevy::asset::Asset>(assets: Res<Assets<A>>) {
+    assert!(
+        !Assets::<A>::asset_events_condition(assets),
+        "a change to an {} after the present's asset flush reaches the draw a frame late",
+        std::any::type_name::<A>()
+    );
+}
+
+fn mark_passes(ticks: SystemChangeTick, mut done: ResMut<PassesDone>) {
+    done.0 = ticks.this_run();
+}
+
+/// What one late write left wrong.
+struct Miss {
+    entity: Entity,
+    what: &'static str,
+    detail: String,
+}
+
+/// Recomputes, for every entity whose pass input changed after [`PassesDone`], what the passes
+/// derive from it, and panics on a mismatch: a pass that ran after the write leaves them equal.
+pub(crate) fn check_frame(world: &mut World) {
+    let Some(since) = world.get_resource::<PassesDone>().map(|d| d.0) else {
+        return;
+    };
+    let now = world.read_change_tick();
+    let late = |t: Tick| t.is_newer_than(since, now);
+    let mut misses = Vec::new();
+
+    let moved = changed::<Transform>(world, late);
+    for &e in &moved {
+        check_transforms(world, e, &mut misses);
+    }
+    let mut views = changed::<Camera>(world, late);
+    views.extend(changed::<Projection>(world, late));
+    views.extend(changed::<RenderTarget>(world, late));
+    views.extend(
+        moved
+            .iter()
+            .copied()
+            .filter(|&e| world.get::<Camera>(e).is_some()),
+    );
+    views.sort();
+    views.dedup();
+    for &v in &views {
+        check_view(world, v, &mut misses);
+    }
+    let posed = changed::<AnimationPlayer>(world, late);
+    check_rigs(world, &posed, &mut misses);
+
+    if misses.is_empty() {
+        return;
+    }
+    let lines: Vec<String> = misses
+        .iter()
+        .map(|m| {
+            format!(
+                "{} {}: {} [{}]",
+                m.entity,
+                m.what,
+                m.detail,
+                owner(world, m.entity)
+            )
+        })
+        .collect();
+    panic!(
+        "render writes that left what Bevy's passes derive a frame late:\n{}",
+        lines.join("\n")
+    );
+}
+
+/// The entities whose `T` changed after the passes.
+fn changed<T: Component>(world: &mut World, late: impl Fn(Tick) -> bool) -> Vec<Entity> {
+    let mut q = world.query::<(Entity, Ref<T>)>();
+    q.iter(world)
+        .filter(|(_, r)| late(r.last_changed()))
+        .map(|(e, _)| e)
+        .collect()
+}
+
+/// Where a miss can be traced: the entity's name and what it is made of, and its root's.
+fn owner(world: &World, e: Entity) -> String {
+    let parts = |e: Entity| -> String {
+        let name = world
+            .get::<Name>(e)
+            .map_or(String::new(), |n| format!("{n:?} "));
+        let kinds: Vec<String> = world
+            .inspect_entity(e)
+            .map(|infos| {
+                infos
+                    .map(|i| {
+                        let n = format!("{}", i.name());
+                        n.rsplit("::").next().unwrap_or(&n).to_string()
+                    })
+                    .filter(|n| !n.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        format!("{name}{}", kinds.join(","))
+    };
+    let mut root = e;
+    while let Some(p) = world.get::<ChildOf>(root) {
+        root = p.parent();
+    }
+    if root == e {
+        parts(e)
+    } else {
+        format!("{}; root {root}: {}", parts(e), parts(root))
+    }
+}
+
+fn near(a: &GlobalTransform, b: &GlobalTransform) -> bool {
+    a.affine().abs_diff_eq(b.affine(), 1e-3)
+}
+
+/// A card the scene faces after propagation (`benilla_world::billboard`), whose frame is not the
+/// pass's.
+fn faced(world: &World, e: Entity) -> bool {
+    world
+        .get::<benilla_world::billboard::BillboardCard>(e)
+        .is_some()
+}
+
+/// Bevy's transform propagation over `root`'s subtree, from its parent's frame.
+fn check_transforms(world: &World, root: Entity, misses: &mut Vec<Miss>) {
+    let parent = world
+        .get::<ChildOf>(root)
+        .and_then(|c| world.get::<GlobalTransform>(c.parent()))
+        .copied();
+    let mut stack = vec![(root, parent)];
+    while let Some((e, parent)) = stack.pop() {
+        if faced(world, e) {
+            continue;
+        }
+        let want = world
+            .get::<Transform>(e)
+            .map(|t| propagated(parent.as_ref(), t));
+        if let (Some(want), Some(got)) = (want, world.get::<GlobalTransform>(e)) {
+            if !near(&want, got) {
+                misses.push(Miss {
+                    entity: e,
+                    what: "GlobalTransform",
+                    detail: format!(
+                        "{:?}, the pass gives {:?}",
+                        got.to_scale_rotation_translation(),
+                        want.to_scale_rotation_translation()
+                    ),
+                });
+            }
+        }
+        if let Some(children) = world.get::<Children>(e) {
+            let next = want.or(parent);
+            stack.extend(children.iter().map(|c| (c, next)));
+        }
+    }
+}
+
+/// Bevy's camera and frustum passes for one view a writer moved.
+fn check_view(world: &mut World, v: Entity, misses: &mut Vec<Miss>) {
+    let Some((mut camera, mut lens)) = world
+        .get::<Camera>(v)
+        .cloned()
+        .zip(world.get::<Projection>(v).cloned())
+    else {
+        return;
+    };
+    let target = world.get::<RenderTarget>(v).and_then(|t| {
+        world
+            .get_resource::<Assets<Image>>()
+            .and_then(|images| target_info(t, images))
+    });
+    let got = camera.computed.clone();
+    frame_camera(&mut camera, &mut lens, target);
+    let size = |c: &Option<bevy::camera::RenderTargetInfo>| {
+        c.as_ref().map(|t| (t.physical_size, t.scale_factor))
+    };
+    if size(&camera.computed.target_info) != size(&got.target_info)
+        || !camera
+            .computed
+            .clip_from_view
+            .abs_diff_eq(got.clip_from_view, 1e-4)
+    {
+        misses.push(Miss {
+            entity: v,
+            what: "Camera",
+            detail: format!(
+                "target {:?} clip {:?}, the pass gives {:?} {:?}",
+                got.target_info.map(|t| t.physical_size),
+                got.clip_from_view,
+                camera.computed.target_info.map(|t| t.physical_size),
+                camera.computed.clip_from_view
+            ),
+        });
+    }
+    let Some(global) = world.get::<GlobalTransform>(v).copied() else {
+        return;
+    };
+    let want = frustum_of(&lens, &global);
+    if let Some(got) = world.get::<Frustum>(v) {
+        let same = got
+            .half_spaces
+            .iter()
+            .zip(want.half_spaces.iter())
+            .all(|(a, b)| a.normal_d().abs_diff_eq(b.normal_d(), 1e-3));
+        if !same {
+            misses.push(Miss {
+                entity: v,
+                what: "Frustum",
+                detail: "not the view's lens at its pose".into(),
+            });
+        }
+    }
+}
+
+/// The rig passes for each rig whose player a writer moved: posed again and compared.
+fn check_rigs(world: &mut World, players: &[Entity], misses: &mut Vec<Miss>) {
+    use benilla_world::rig_anim::{AnimParked, RigPose};
+    for &e in players {
+        if world.get::<AnimParked>(e).is_some() {
+            continue;
+        }
+        let Some(before) = world.get::<RigPose>(e).map(|p| p.model.clone()) else {
+            continue;
+        };
+        benilla_world::rig_anim::repose_now(world, &[e]);
+        let Some(after) = world.get::<RigPose>(e) else {
+            continue;
+        };
+        let same = before.len() == after.model.len()
+            && before
+                .iter()
+                .zip(&after.model)
+                .all(|(a, b)| a.abs_diff_eq(*b, 1e-3));
+        if !same {
+            misses.push(Miss {
+                entity: e,
+                what: "RigPose",
+                detail: "not the pose its player gives".into(),
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game_loop::PostPaint;
+
+    /// A moved node and its child, and whether the writer sets what the transform pass derives.
+    #[derive(Resource, Clone, Copy)]
+    struct Moved {
+        node: Entity,
+        derive: bool,
+    }
+
+    /// Bevy's propagation in the scene, the check around the render, and `writer` in the render.
+    fn app<M>(writer: impl IntoScheduleConfigs<bevy::ecs::system::ScheduleSystem, M>) -> App {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::transform::TransformPlugin));
+        crate::game_loop::fixture_paint_tail(
+            &mut app,
+            &[bevy::transform::TransformSystems::Propagate.intern()],
+        );
+        install(&mut app);
+        app.add_systems(PostUpdate, writer.in_set(PostPaint::Render));
+        app
+    }
+
+    fn spawn(app: &mut App, derive: bool) {
+        let node = app
+            .world_mut()
+            .spawn((Transform::default(), Visibility::default()))
+            .id();
+        app.world_mut()
+            .spawn((Transform::from_xyz(0.0, 1.0, 0.0), ChildOf(node)));
+        app.insert_resource(Moved { node, derive });
+        app.update();
+    }
+
+    /// The writer moves the node after the passes, then sets its subtree's frames, or not.
+    fn move_node(
+        moved: Res<Moved>,
+        mut nodes: Query<(&mut Transform, &mut GlobalTransform)>,
+        children: Query<&Children>,
+    ) {
+        let Ok((mut t, mut g)) = nodes.get_mut(moved.node) else {
+            return;
+        };
+        t.translation.x += 5.0;
+        if !moved.derive {
+            return;
+        }
+        let at = propagated(None, &t);
+        *g = at;
+        for c in children.iter_descendants(moved.node) {
+            if let Ok((t, mut g)) = nodes.get_mut(c) {
+                *g = propagated(Some(&at), &t);
+            }
+        }
+    }
+
+    /// [`move_node`] with the `World`, as an exclusive writer.
+    fn move_node_exclusive(world: &mut World) {
+        let _ = world.run_system_cached(move_node);
+    }
+
+    #[test]
+    fn a_render_write_that_sets_what_the_pass_derives_passes() {
+        let mut app = app(move_node);
+        spawn(&mut app, true);
+        app.update();
+        app.update();
+    }
+
+    #[test]
+    #[should_panic(expected = "GlobalTransform")]
+    fn a_render_write_that_leaves_the_derived_frame_fires() {
+        let mut app = app(move_node);
+        spawn(&mut app, false);
+        app.update();
+    }
+
+    #[test]
+    fn an_exclusive_render_write_that_sets_what_the_pass_derives_passes() {
+        let mut app = app(move_node_exclusive);
+        spawn(&mut app, true);
+        app.update();
+    }
+
+    #[test]
+    #[should_panic(expected = "GlobalTransform")]
+    fn an_exclusive_render_write_that_leaves_the_derived_frame_fires() {
+        let mut app = app(move_node_exclusive);
+        spawn(&mut app, false);
+        app.update();
+    }
+}

@@ -1987,7 +1987,6 @@ mod tests {
 
         // Registered by a chain file we load and fired by nothing here; each says why.
         // The 3.3.5a listeners still to be fed, by feature.
-        const R_0: &str = "the protected-action refusal; benilla has no protected-call taint model, so nothing can raise it";
         const R_1: &str = "a 12340 event nothing here fires yet";
         const R_2: &str = "Real ID: 12340's Battle.net events, not built; a 3.3.5a server has no Battle.net service";
         const R_3: &str = "the knowledge base behind the help frame, not built";
@@ -1996,24 +1995,12 @@ mod tests {
         const R_6: &str = "voice chat, not built";
         const UNPRODUCED: &[(&str, &str)] = &[
             // ── The stock `UIParent.lua`'s listeners first, then the other files' ──
-            ("ADDON_ACTION_BLOCKED", R_0),
-            ("MACRO_ACTION_BLOCKED", R_0),
             ("FRIENDLIST_SHOW", R_1),
-            ("ITEM_UNLOCKED", R_1),
             ("MAIL_LOCK_SEND_ITEMS", R_1),
             ("MODIFIER_STATE_CHANGED", R_1),
-            ("PARTY_CONVERTED_TO_RAID", R_1),
             ("PET_BAR_HIDE", R_1),
             ("PET_SPELL_POWER_UPDATE", R_1),
-            ("PLAYER_ENTERING_BATTLEGROUND", R_1),
-            ("PLAYER_ROLES_ASSIGNED", R_1),
-            ("RAISED_AS_GHOUL", R_1),
-            ("TRADE_POTENTIAL_BIND_ENCHANT", R_1),
-            ("UPDATE_SHAPESHIFT_COOLDOWN", R_1),
-            ("UPDATE_SHAPESHIFT_FORM", R_1),
-            ("UPDATE_SHAPESHIFT_USABLE", R_1),
             ("UPDATE_STEALTH", R_1),
-            ("WORLD_STATE_UI_TIMER_UPDATE", R_1),
             ("WOW_MOUSE_NOT_FOUND", R_1),
             ("BN_BLOCK_LIST_UPDATED", R_2),
             ("BN_CHAT_CHANNEL_CLOSED", R_2),
@@ -2064,15 +2051,6 @@ mod tests {
             ("VOICE_STATUS_UPDATE", R_6),
             ("VOICE_STOP", R_6),
             (
-                "ADDON_ACTION_FORBIDDEN",
-                "UIParent.lua — the protected-action refusal; benilla has no protected-call \
-                 taint model, so nothing can raise it",
-            ),
-            (
-                "MACRO_ACTION_FORBIDDEN",
-                "UIParent.lua — the macro half of ADDON_ACTION_FORBIDDEN, same reason",
-            ),
-            (
                 "BILLING_NAG_DIALOG",
                 "UIParent.lua — the subscription-time nag; vmangos never sends it",
             ),
@@ -2096,7 +2074,6 @@ mod tests {
                  hide path only",
             ),
             ("DISPLAY_SIZE_CHANGED", "the four paperdoll files"),
-            ("PET_UI_CLOSE", "PetPaperDollFrame.lua"),
             (
                 "SHOW_COMPARE_TOOLTIP",
                 "PaperDollFrame.lua — the second `TRADE_REQUEST`: event 377 is \
@@ -2109,12 +2086,6 @@ mod tests {
                  event would be a divergence, not a fix",
             ),
             ("SYSMSG", "UIErrorsFrame.lua"),
-            ("UNIT_DEFENSE", "PetPaperDollFrame.lua"),
-            (
-                "UNIT_MODEL_CHANGED",
-                "four files — the paperdoll model refresh",
-            ),
-            ("UNIT_PORTRAIT_UPDATE", "three files — the portrait refresh"),
             (
                 "ZONE_UNDER_ATTACK",
                 "ChatFrame.lua — the stock frame formats the line on this event; benilla writes \
@@ -2184,11 +2155,11 @@ mod tests {
                     // rustfmt splits a long chain at its dots, so the three shapes are matched
                     // with the whitespace before each `.` removed.
                     let text = glue_chains(&text);
-                    // The engine's deferred lane, `pending_events.push((name, args))`, fires too.
+                    // A verb's own event, `model.raise(name, args)`, fires too.
                     const CALLS: [&str; 3] = [
                         concat!("fire_event", "("),
                         concat!("fire_event_into", "("),
-                        concat!("pending_events.push", "(("),
+                        concat!(".raise", "("),
                     ];
                     let mut fires_indirectly = false;
                     for call in CALLS {
@@ -2382,11 +2353,153 @@ mod tests {
         assert_eq!(s.errors().len(), before, "{:?}", s.errors());
     }
 
+    /// The stock handle's binding methods (`RestrictedFrames.lua`, `HANDLE:SetBinding` and kin)
+    /// run from a wrapped click's secure snippet in combat (#370): a plain override and a spell
+    /// override stand over the saved binding, `ClearBinding` takes one key back, and
+    /// `ClearBindings` restores the saved one.
+    #[test]
+    fn the_stock_handle_binding_methods_override_and_restore() {
+        let _data = benilla_formats::wow_data_or_skip!();
+        let mut s = UiScript::new().expect("VM");
+        s.set_screen_size(1024.0, 768.0);
+        seat_a_player(&mut s);
+        let _ = super::super::manifest::load_default_ui(&s);
+        let before = s.errors().len();
+        s.run(
+            r#"
+            SetBinding("F7", "JUMP")
+            local header = CreateFrame("Frame", nil, UIParent, "SecureHandlerBaseTemplate")
+            BindButton = CreateFrame("Button", "BindButton", UIParent, "SecureActionButtonTemplate")
+            BindButton:RegisterForClicks("AnyUp")
+            SecureHandlerWrapScript(BindButton, "OnClick", header, [[
+                if button == "LeftButton" then
+                    owner:SetBinding(false, "F7", "TOGGLEAUTORUN")
+                    owner:SetBindingSpell(true, "F8", "Fireball")
+                    owner:SetBindingClick(false, "F9", "BindButton", "RightButton")
+                    owner:SetBindingMacro(false, "F10", 3)
+                    owner:SetBindingItem(false, "F11", "Hearthstone")
+                elseif button == "RightButton" then
+                    owner:ClearBinding("F8")
+                else
+                    owner:ClearBindings()
+                end
+            ]])
+            "#,
+        )
+        .unwrap();
+        s.set_regen_enabled(false);
+        s.run(r#"BindButton:Click("LeftButton")"#).unwrap();
+        let action = |s: &UiScript, key: &str| -> String {
+            s.eval(&format!("return GetBindingAction('{key}', true)"))
+                .unwrap()
+        };
+        assert_eq!(action(&s, "F7"), "TOGGLEAUTORUN", "{:?}", s.errors());
+        assert_eq!(action(&s, "F8"), "SPELL Fireball");
+        assert_eq!(action(&s, "F9"), "CLICK BindButton:RightButton");
+        assert_eq!(action(&s, "F10"), "MACRO 3");
+        assert_eq!(action(&s, "F11"), "ITEM Hearthstone");
+        assert_eq!(
+            s.eval::<String>("return GetBindingAction('F7')").unwrap(),
+            "JUMP",
+            "the saved binding is untouched underneath"
+        );
+        s.run(r#"BindButton:Click("RightButton")"#).unwrap();
+        assert_eq!(action(&s, "F8"), "");
+        assert_eq!(action(&s, "F7"), "TOGGLEAUTORUN");
+        s.run(r#"BindButton:Click("MiddleButton")"#).unwrap();
+        assert_eq!(action(&s, "F7"), "JUMP", "the saved binding is back");
+        assert!(s.override_bindings().is_empty());
+        assert_eq!(s.errors().len(), before, "{:?}", s.errors());
+    }
+
+    /// The stock secure code's two `GetRect` callers run clean (#1270): a restricted snippet
+    /// reads its frame handle's rect (`RestrictedFrames.lua`), and the hover driver reads every
+    /// frame `RegisterAutoHide` lists, each update (`SecureHoverDriver.lua`), hiding the frame
+    /// once the cursor has been off it for the delay.
+    #[test]
+    fn the_stock_get_rect_callers_run_clean() {
+        let _data = benilla_formats::wow_data_or_skip!();
+        let mut s = UiScript::new().expect("VM");
+        s.set_screen_size(1024.0, 768.0);
+        seat_a_player(&mut s);
+        let _ = super::super::manifest::load_default_ui(&s);
+        let before = s.errors().len();
+        s.run(
+            r#"
+            RectHeader = CreateFrame("Frame", nil, UIParent, "SecureHandlerBaseTemplate")
+            RectHeader:SetWidth(100) RectHeader:SetHeight(50)
+            RectHeader:SetPoint("BOTTOMLEFT", UIParent, "BOTTOMLEFT", 200, 300)
+            "#,
+        )
+        .unwrap();
+        s.resolve();
+        s.run(
+            r#"
+            SecureHandlerExecute(RectHeader,
+                'local l, b, w, h = self:GetRect() self:SetAttribute("rect", l .. "," .. b .. "," .. w .. "," .. h)')
+            AutoHideBox = CreateFrame("Frame", "AutoHideBox", UIParent, "SecureHandlerBaseTemplate")
+            AutoHideBox:SetWidth(40) AutoHideBox:SetHeight(40) AutoHideBox:SetPoint("CENTER")
+            RegisterAutoHide(AutoHideBox, 0.1)
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            s.eval::<String>("return RectHeader:GetAttribute('rect')")
+                .unwrap(),
+            "200,300,100,50"
+        );
+        s.resolve();
+        // The countdown starts when the cursor leaves the box it was on: the driver's updates
+        // then read the box's rect and hide it after 0.1 s.
+        s.mouse_move(512.0, 384.0);
+        s.tick(0.05);
+        assert!(s.eval::<bool>("return AutoHideBox:IsShown() == 1").unwrap());
+        s.mouse_move(10.0, 10.0);
+        for _ in 0..10 {
+            s.tick(0.05);
+        }
+        assert_eq!(s.errors().len(), before, "{:?}", s.errors());
+        assert!(
+            !s.eval::<bool>("return AutoHideBox:IsShown() == 1").unwrap(),
+            "the driver hid the box"
+        );
+    }
+
+    /// The stock UI's style attributes reach the flags their getters answer: every chat window's
+    /// font is `indented` (`ChatFrame.xml:19`), and the aura and gear-set icons are `nonBlocking`
+    /// (`BuffFrame.xml:8`, `PaperDollFrame.xml:154`), the second a button's normal-texture slot.
+    #[test]
+    fn the_stock_style_attributes_reach_their_getters() {
+        let _data = benilla_formats::wow_data_or_skip!();
+        let mut s = UiScript::new().expect("VM");
+        s.set_screen_size(1024.0, 768.0);
+        seat_a_player(&mut s);
+        let _ = super::super::manifest::load_default_ui(&s);
+        s.run(
+            r#"CreateFrame("Button", "StyleAura", UIParent, "AuraButtonTemplate")
+               CreateFrame("CheckButton", "StyleGearSet", UIParent, "GearSetPopupButtonTemplate")"#,
+        )
+        .unwrap();
+        for (lua, what) in [
+            (
+                "ChatFrame1:GetIndentedWordWrap() == 1",
+                "the chat font is indented",
+            ),
+            (
+                "StyleAuraIcon:GetNonBlocking() == 1",
+                "the aura icon is non-blocking",
+            ),
+            (
+                "StyleGearSetIcon:GetNonBlocking() == 1",
+                "the gear-set icon is non-blocking",
+            ),
+        ] {
+            assert!(s.eval::<bool>(&format!("return {lua}")).unwrap(), "{what}");
+        }
+    }
+
     /// 1.12.1 producers still to remove, each with what replaces it; the list only shrinks.
-    const STILL_1_12_EVENTS: &[(&str, &str)] = &[(
-        "CONFIRM_PET_UNLEARN",
-        "1.12.1's pet trainer prompt: 12340 has no handler for 0x2F1 and no ConfirmPetUnlearn",
-    )];
+    const STILL_1_12_EVENTS: &[(&str, &str)] = &[];
 
     /// Every event benilla fires exists in the 3.3.5a client: an event it can dispatch is a
     /// NUL-terminated string in `WoW.exe`, and a name missing there no stock listener can ever
@@ -2423,18 +2536,40 @@ mod tests {
                     continue;
                 }
                 let text = std::fs::read_to_string(&p).unwrap_or_default();
-                // Split so this file cannot match its own walker.
-                const CALL: &str = concat!("fire_event", "(");
-                let mut from = 0;
-                while let Some(i) = text[from..].find(CALL) {
-                    let at = from + i + CALL.len();
-                    from = at;
-                    let rest = text[at..].trim_start();
-                    if let Some(body) = rest.strip_prefix('"') {
+                // Every send: the VM's own, the handler queue's, and the per-token unit signals,
+                // whose event is the first upper-case literal among the call's arguments. Split so
+                // this file cannot match its own walker.
+                const CALLS: [&str; 5] = [
+                    concat!("fire_event", "("),
+                    concat!(".fire", "("),
+                    concat!("fire_unit_event", "("),
+                    concat!("unit_signal", "("),
+                    concat!("watch_signal", "("),
+                ];
+                let event_name = |n: &str| {
+                    n.len() > 2
+                        && n.bytes()
+                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                        && n.as_bytes()[0].is_ascii_uppercase()
+                };
+                for call in CALLS {
+                    let mut from = 0;
+                    while let Some(i) = text[from..].find(call) {
+                        let at = from + i + call.len();
+                        from = at;
+                        // The call's arguments, to the statement's end.
+                        let args = &text[at..];
+                        let args = &args[..args.find(';').unwrap_or(args.len()).min(200)];
+                        let Some(open) = args.find('"') else {
+                            continue;
+                        };
+                        let body = &args[open + 1..];
                         if let Some(end) = body.find('"') {
-                            fired
-                                .entry(body[..end].to_string())
-                                .or_insert_with(|| p.display().to_string());
+                            if event_name(&body[..end]) {
+                                fired
+                                    .entry(body[..end].to_string())
+                                    .or_insert_with(|| p.display().to_string());
+                            }
                         }
                     }
                 }

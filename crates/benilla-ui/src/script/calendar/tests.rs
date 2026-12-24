@@ -1,5 +1,16 @@
 use super::*;
-use crate::script::UiScript;
+use crate::script::{ScriptCall, UiScript};
+
+/// The calendar sends `src` makes, each inside its call.
+fn sends(s: &mut UiScript, src: &str) -> Vec<CalendarRequest> {
+    s.run_recording(src)
+        .into_iter()
+        .filter_map(|c| match c {
+            ScriptCall::Calendar(r) => Some(r),
+            _ => None,
+        })
+        .collect()
+}
 
 const ME: u64 = 0x10;
 const FRIEND: u64 = 0x20;
@@ -46,7 +57,7 @@ fn script() -> UiScript {
         pvp_faction: 1,
         faction_group: 1,
     }));
-    s.set_calendar_clock(today());
+    s.calendar_minute_tick(today());
     s.run(
         r#"
         LOG = {}
@@ -89,8 +100,10 @@ fn an_empty_calendar_reads_the_clock() {
     assert_eq!(month, [10.0, 2026.0, 31.0, 5.0]);
     let pending: f64 = s.eval("return CalendarGetNumPendingInvites()").unwrap();
     assert_eq!(pending, 0.0);
-    s.run("OpenCalendar(); OpenCalendar()").unwrap();
-    assert_eq!(s.take_calendar_requests(), [CalendarRequest::GetCalendar]);
+    assert_eq!(
+        sends(&mut s, "OpenCalendar(); OpenCalendar()"),
+        [CalendarRequest::GetCalendar]
+    );
 }
 
 fn snapshot_with_invite() -> CalendarSnapshotView {
@@ -145,7 +158,8 @@ fn a_pending_invite_lands_on_its_day() {
         (title.as_str(), hour, kind.as_str()),
         ("Naxx", 20.0, "PLAYER")
     );
-    // The inviter's name is asked for and its arrival repaints the list.
+    // The inviter's name is asked for inside the call (`0x5c1287`), and its arrival repaints the
+    // list.
     assert!(s.calendar_names_wanted().contains(&FRIEND));
     s.set_calendar_names(HashMap::from([(
         FRIEND,
@@ -156,9 +170,11 @@ fn a_pending_invite_lands_on_its_day() {
     )]));
     assert_eq!(log(&s), ["CALENDAR_UPDATE_EVENT_LIST"]);
     // Opening a fetched event asks the server and holds the action pending.
-    s.run("CalendarOpenEvent(0, 28, 1)").unwrap();
     assert_eq!(
-        s.take_calendar_requests(),
+        sends(&mut s, "CalendarOpenEvent(0, 28, 1)")
+            .into_iter()
+            .filter(|r| !matches!(r, CalendarRequest::AskName(_)))
+            .collect::<Vec<_>>(),
         [CalendarRequest::GetEvent { event_id: 7 }]
     );
     let busy: bool = s.eval("return CalendarIsActionPending()").unwrap();
@@ -220,12 +236,11 @@ fn a_new_event_is_staged_and_added() {
     let mut s = script();
     s.run("CalendarNewEvent()").unwrap();
     assert_eq!(log(&s), ["CALENDAR_UPDATE_INVITE_LIST=true"]);
-    s.run(
+    let requests = sends(
+        &mut s,
         "CalendarEventSetTitle('Raid\\n night') CalendarEventSetDate(10, 30, 2026) \
          CalendarEventSetTime(19, 45) CalendarEventSetType(2) CalendarAddEvent()",
-    )
-    .unwrap();
-    let requests = s.take_calendar_requests();
+    );
     let [CalendarRequest::AddEvent {
         title,
         event_type,
@@ -260,8 +275,7 @@ fn an_untitled_add_shows_the_error_line() {
     s.run("CalendarNewEvent() CalendarEventSetDate(10, 30, 2026) CalendarEventSetTime(19, 0)")
         .unwrap();
     log(&s);
-    s.run("CalendarAddEvent()").unwrap();
-    assert!(s.take_calendar_requests().is_empty());
+    assert!(sends(&mut s, "CalendarAddEvent()").is_empty());
     assert_eq!(
         log(&s),
         [
@@ -333,7 +347,7 @@ fn an_accepted_event_alarms_fifteen_minutes_early() {
     snapshot.events[0].start = at(24, 15, 0);
     s.calendar_packet(CalendarWire::SendCalendar(Box::new(snapshot)));
     log(&s);
-    s.set_calendar_clock(WowTime {
+    s.calendar_minute_tick(WowTime {
         minute: 45,
         ..today()
     });

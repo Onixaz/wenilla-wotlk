@@ -62,8 +62,14 @@ pub(crate) fn wrapper(lua: &Lua, id: u32) -> mlua::Result<Table> {
     }
     let t = lua.create_table()?;
     t.raw_set(0, Value::LightUserData(id_to_lud(id)))?;
+    let is_point = crate::script::model_mut_of(lua)
+        .anims
+        .points
+        .contains_key(&id);
     let meta: Table = if is_group(lua, id) {
         lua.named_registry_value(REG_GROUP_META)?
+    } else if is_point {
+        lua.named_registry_value(super::path::REG_POINT_META)?
     } else {
         let kind = crate::script::model_mut_of(lua)
             .anims
@@ -92,11 +98,41 @@ fn publish(lua: &Lua, name: Option<&str>, t: &Table) -> mlua::Result<()> {
 pub(crate) fn owner_wrapper(lua: &Lua, owner: Owner) -> mlua::Result<Table> {
     match owner {
         Owner::Frame(h) => {
-            let id = crate::script::model_mut_of(lua).frame_id(h);
+            let cached = lua
+                .app_data_ref::<crate::script::ModelCell>()
+                .expect("model app_data")
+                .frame_to_id
+                .get(&h)
+                .copied();
+            let id = match cached {
+                Some(id) => id,
+                None => {
+                    let mut model = crate::script::model_mut_of(lua);
+                    let quiet = model.epoch();
+                    let id = model.frame_id(h);
+                    model.set_epoch(quiet);
+                    id
+                }
+            };
             frame_wrapper(lua, id)
         }
         Owner::Region(r) => {
-            let id = crate::script::model_mut_of(lua).region_id(r);
+            let cached = lua
+                .app_data_ref::<crate::script::ModelCell>()
+                .expect("model app_data")
+                .region_to_id
+                .get(&r)
+                .copied();
+            let id = match cached {
+                Some(id) => id,
+                None => {
+                    let mut model = crate::script::model_mut_of(lua);
+                    let quiet = model.epoch();
+                    let id = model.region_id(r);
+                    model.set_epoch(quiet);
+                    id
+                }
+            };
             crate::script::region::region_wrapper(lua, id)
         }
     }
@@ -123,13 +159,28 @@ fn scripts_of(lua: &Lua, id: u32) -> mlua::Result<Option<Table>> {
     }
 }
 
-/// Set one script slot, `None` clearing it.
+/// An animation's key in the script-taint map, apart from the frame ids.
+const ANIM_TAINT_KEY: u32 = 1 << 31;
+
+/// Set one script slot under the running taint, `None` clearing it.
 pub(crate) fn set_script(
     lua: &Lua,
     id: u32,
-    name: &str,
+    name: &'static str,
     func: Option<Function>,
 ) -> mlua::Result<()> {
+    set_script_tainted(lua, id, name, func, crate::script::taint::running())
+}
+
+/// Set one script slot, `None` clearing it, recording the taint its dispatch runs with.
+fn set_script_tainted(
+    lua: &Lua,
+    id: u32,
+    name: &'static str,
+    func: Option<Function>,
+    taint: u8,
+) -> mlua::Result<()> {
+    crate::script::taint::note_script_taint(lua, id | ANIM_TAINT_KEY, name, taint);
     let all: Table = lua.named_registry_value(REG_SCRIPTS)?;
     let per = match scripts_of(lua, id)? {
         Some(t) => t,
@@ -151,15 +202,19 @@ pub(crate) fn fire(lua: &Lua, id: u32, name: &str, args: Vec<Value>) {
         Ok(Some(f)) => f,
         _ => return,
     };
-    let outcome = wrapper(lua, id)
-        .and_then(|w| crate::script::event::invoke_with_globals(lua, w, &func, None, args));
+    let taint = crate::script::taint::script_taint(lua, id | ANIM_TAINT_KEY, name);
+    let outcome = wrapper(lua, id).and_then(|w| {
+        crate::script::taint::run_as(taint, || {
+            crate::script::event::invoke_with_globals(lua, w, &func, None, args)
+        })
+    });
     if let Err(e) = outcome {
         crate::script::model_mut_of(lua).record_lua_error(&e);
     }
 }
 
 /// The receiver's id, checked to be a live group or animation.
-fn this_id(lua: &Lua, this: &Table, group: bool) -> mlua::Result<u32> {
+pub(super) fn this_id(lua: &Lua, this: &Table, group: bool) -> mlua::Result<u32> {
     let id = decode_id(this)?;
     let model = crate::script::model_mut_of(lua);
     let live = if group {
@@ -174,7 +229,7 @@ fn this_id(lua: &Lua, this: &Table, group: bool) -> mlua::Result<u32> {
     }
 }
 
-fn name_of(lua: &Lua, id: u32) -> String {
+pub(super) fn name_of(lua: &Lua, id: u32) -> String {
     let model = crate::script::model_mut_of(lua);
     model
         .anims
@@ -182,6 +237,7 @@ fn name_of(lua: &Lua, id: u32) -> String {
         .get(&id)
         .and_then(|g| g.name.clone())
         .or_else(|| model.anims.anims.get(&id).and_then(|a| a.name.clone()))
+        .or_else(|| model.anims.points.get(&id).and_then(|p| p.name.clone()))
         .unwrap_or_else(|| "<unnamed>".into())
 }
 
@@ -189,7 +245,7 @@ fn number(lua: &Lua, v: Value) -> mlua::Result<Option<f64>> {
     lua.coerce_number(v)
 }
 
-fn usage(lua: &Lua, id: u32, text: &str) -> mlua::Error {
+pub(super) fn usage(lua: &Lua, id: u32, text: &str) -> mlua::Error {
     mlua::Error::RuntimeError(format!("Usage: {}:{text}", name_of(lua, id)))
 }
 
@@ -225,6 +281,28 @@ pub(crate) fn create_anim(
     let t = wrapper(lua, id)?;
     publish(lua, name.as_deref(), &t)?;
     Ok((id, t))
+}
+
+/// `Path:CreateControlPoint` (`0x4a7bf0`): the point, its order set, published under its name.
+pub(super) fn create_point(
+    lua: &Lua,
+    path: u32,
+    name: Option<String>,
+    order: Option<i32>,
+) -> mlua::Result<Table> {
+    let id = {
+        let mut model = crate::script::model_mut_of(lua);
+        let s = &mut model.anims;
+        let at = super::path::new_point_order(s, path, order);
+        let id = s.new_point(path, name.clone());
+        if let Some(p) = s.points.get_mut(&id) {
+            p.order = at;
+        }
+        id
+    };
+    let t = wrapper(lua, id)?;
+    publish(lua, name.as_deref(), &t)?;
+    Ok(t)
 }
 
 /// An XML-built animation, not yet in an order list: the animation sort places it at the group's
@@ -279,6 +357,11 @@ fn install_script_methods(lua: &Lua, m: &Table, group: bool) -> mlua::Result<()>
                     name_of(lua, id)
                 )));
             };
+            // Reading a tainted script taints the reader (`0x49eb70`).
+            let taint = crate::script::taint::script_taint(lua, id | ANIM_TAINT_KEY, k);
+            if taint != 0 {
+                crate::script::taint::set_running(taint);
+            }
             Ok(match scripts_of(lua, id)? {
                 Some(t) => t.get::<Option<Function>>(k)?,
                 None => None,
@@ -325,11 +408,15 @@ fn install_script_methods(lua: &Lua, m: &Table, group: bool) -> mlua::Result<()>
                 Some(t) => t.get::<Option<Function>>(k)?,
                 None => None,
             };
-            let func = match current {
-                None => hook,
-                Some(orig) => crate::script::secure_call::hook_wrapper(lua, orig, hook)?,
-            };
-            set_script(lua, id, k, Some(func))
+            // A hooked script keeps the taint it was set with (`0x49edb0`).
+            match current {
+                None => set_script(lua, id, k, Some(hook)),
+                Some(orig) => {
+                    let taint = crate::script::taint::script_taint(lua, id | ANIM_TAINT_KEY, k);
+                    let func = crate::script::secure_call::hook_wrapper(lua, orig, hook)?;
+                    set_script_tainted(lua, id, k, Some(func), taint)
+                }
+            }
         })?,
     )?;
     Ok(())
@@ -375,14 +462,18 @@ fn install_object_methods(lua: &Lua, m: &Table, type_name: &'static str) -> mlua
         lua.create_function(move |lua, this: Table| {
             let id = this_id(lua, &this, group)?;
             if group {
-                let owner = crate::script::model_mut_of(lua)
+                let owner = lua
+                    .app_data_ref::<crate::script::ModelCell>()
+                    .expect("model app_data")
                     .anims
                     .groups
                     .get(&id)
                     .map(|g| g.owner);
                 return owner.map(|o| owner_wrapper(lua, o)).transpose();
             }
-            let g = crate::script::model_mut_of(lua)
+            let g = lua
+                .app_data_ref::<crate::script::ModelCell>()
+                .expect("model app_data")
                 .anims
                 .anims
                 .get(&id)
@@ -797,7 +888,9 @@ fn install_anim_methods(lua: &Lua, type_name: &'static str) -> mlua::Result<Tabl
             owner.map(|o| owner_wrapper(lua, o)).transpose()
         })?,
     )?;
+    super::path::install_anim_set_parent(lua, &m)?;
     match type_name {
+        "Path" => super::path::install_path_methods(lua, &m)?,
         "Alpha" => install_alpha(lua, &m)?,
         "Translation" => install_translation(lua, &m)?,
         "Rotation" => install_rotation(lua, &m)?,
@@ -1015,6 +1108,7 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
         metas.set(kind, meta(install_anim_methods(lua, kind)?)?)?;
     }
     lua.set_named_registry_value(REG_ANIM_META, metas)?;
+    super::path::install_point_meta(lua)?;
     let _ = (LOOP_STATES, NONE);
     Ok(())
 }

@@ -36,7 +36,7 @@ impl Plugin for ProbeInteractPlugin {
             mask,
             phase: Phase::Wait { since: None },
         })
-        .add_systems(Update, interact_probe);
+        .add_systems(Update, interact_probe.in_set(crate::game_loop::Probe::Act));
     }
 }
 
@@ -70,7 +70,7 @@ fn interact_probe(
         let _ = net.0.send(ClientCommand::Chat {
             kind: ChatKind::Say,
             target: None,
-            text,
+            text: text.into(),
             language: None,
         });
     };

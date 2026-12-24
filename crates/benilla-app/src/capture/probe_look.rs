@@ -60,6 +60,7 @@ pub(crate) fn from_env() -> Option<ProbeLook> {
 pub(crate) fn drive_probe_look(
     probe: Res<ProbeLook>,
     time: ProbeClock,
+    clock: crate::async_clock::AsyncClock,
     mut player: ResMut<Player>,
     self_player: Query<(), With<crate::net::SelfPlayer>>,
 ) {
@@ -75,7 +76,8 @@ pub(crate) fn drive_probe_look(
         .map(|t| t.rate)
         .sum();
     if rate != 0.0 {
-        player.turn_aim(rate * dt);
+        let facing = player.facing() + rate * dt;
+        player.queue_facing(facing, clock.now());
     }
 }
 
@@ -89,7 +91,8 @@ impl Plugin for ProbeLookPlugin {
             return;
         };
         app.insert_resource(look).add_systems(
-            Update,
+            // In the movement idle, ahead of our control.
+            crate::game_loop::IdleWork(crate::game_loop::IdleHandler::Movement),
             drive_probe_look
                 .in_set(WorldStage::Input)
                 .before(crate::player::PlayerControlSet)

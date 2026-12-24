@@ -1,22 +1,25 @@
-//! The skills-pane bindings behind the stock `SkillFrame`. The app pushes a flat snapshot of known
-//! skill lines, resolved from `SkillLine.dbc` and `SkillLineCategory.dbc`, and the engine groups,
-//! sorts and folds it as the client's list build does: one header per category, by `category_order`
-//! (category id breaks a tie), and within a category the untrained lines (rank 0) after the trained
-//! ones, each by name. A push re-expands every group. Every Lua index is 1-based into the visible
-//! rows, headers plus the entries of expanded groups; the selection is held by skill id, so it
-//! survives a re-push, and selecting a header clears it. Which lines reach the engine at all is the
-//! app's half (`feed_skills`).
+//! The skills-pane bindings behind the stock `SkillFrame`. The client's skill list
+//! (`0xc22ae8`-`0xc22b18`, [`SkillList`]) is the game's, not the UI's: the game start sets it up
+//! (`0x5ce880`), the rebuild alone writes its rows (`0x5cd9b0`), and only the game shutdown frees it
+//! (`0x5cd3a0`), so it outlives a UI reload and the verbs read it through the lent view at the call.
+//! The rebuild resolves the known lines from `SkillLine.dbc` and `SkillLineCategory.dbc`, and the
+//! list groups, sorts and folds them as the client's list build does: one header per category, by
+//! `category_order` (category id breaks a tie), and within a category the untrained lines (rank 0)
+//! after the trained ones, each by name. As in `0x5cd5e0`, the visible rows come first and the
+//! folded groups' entries after them, which every index but `GetNumSkillLines` reaches; the
+//! selection is held by skill id. The ranks and bonuses each row shows are read off the player at
+//! the call (`0x5cdfe7`).
 //!
 //! `numTempPoints` is what `AddSkillUp` has pending on the line, which a rebuild drops. `stepCost` is
 //! the tier the line's flags open and `rankCost` the next rank's price; the shipped data gives
 //! neither a value on a line a player holds.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use mlua::{Lua, MultiValue, Value};
 
 use super::binding_abi;
-use super::Model;
+use super::live::LiveState;
 
 /// One known skill line off the player's `PLAYER_SKILL_INFO` block, resolved by the app.
 #[derive(Clone, Debug, PartialEq)]
@@ -86,35 +89,107 @@ pub(crate) struct SkillGroup {
     entries: Vec<usize>,
 }
 
+/// The client's skill list (`0xc22ae8`-`0xc22b18`): the rebuilt rows, the fold state
+/// (`0xc22af8`), the selected line (`0xc22af4`) and the pending skill-ups with their cost
+/// (`0xc22b00`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SkillList {
+    state: SkillsState,
+    groups: Vec<SkillGroup>,
+    /// Collapsed skill categories by id.
+    collapsed: HashSet<u32>,
+    /// The selection as a skill id, not a row (`0x5cd8ca`).
+    selected: Option<u32>,
+    /// `AddSkillUp`'s pending points by skill line.
+    ups: HashMap<u32, u32>,
+    /// The cost of the pending points (`[0xc22b00]`).
+    up_points: i32,
+}
+
+impl SkillList {
+    /// The rebuild (`0x5cd9b0`): the new rows, every group expanded (`0x5cd9e1`) and no points
+    /// pending (`0x5cd9fd`); the selected id is not touched, and reads 0 while no visible row holds
+    /// it (`0x5cd360`).
+    pub fn rebuild(&mut self, state: SkillsState) {
+        self.groups = build_groups(&state.entries);
+        self.state = state;
+        self.collapsed.clear();
+        self.ups.clear();
+        self.up_points = 0;
+    }
+}
+
 impl super::UiScript {
-    /// Replace the skills snapshot: rebuild the tree, re-expand every group (the client's rebuild
-    /// stores `expandedMask = 0xFFFFFFFF`) and keep the selection if its skill is still present.
+    /// Rebuild the list the verbs read where no view lends the game's, for the VM's own tests.
     pub fn set_skills(&mut self, state: SkillsState) {
-        let mut model = self.model_mut();
-        let groups = build_groups(&state.entries);
-        model.skills_collapsed.clear();
-        if let Some(sid) = model.skills_selected {
-            if !state.entries.iter().any(|e| e.skill_id == sid) {
-                model.skills_selected = None;
-            }
-        }
-        model.skills_groups = groups;
-        model.skills = state;
-        // The rebuild's new rows carry no pending points (`0x5cd9b0`).
-        model.skill_ups.clear();
-        model.skill_up_points = 0;
+        self.model_mut().skill_list.rebuild(state);
     }
+}
 
-    /// Drain the skill buys since the last call.
-    pub fn take_skill_requests(&mut self) -> Vec<SkillRequest> {
-        drain_field!(self, skill_requests)
-    }
+/// One skill slot as `GetSkillLineInfo` reads it off the player at the call (`0x5cdfe7`-`0x5ce00a`): the ranks, the two bonuses, and what the step decides.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SkillLive {
+    pub value: u32,
+    pub max: u32,
+    pub temp_bonus: i32,
+    pub perm_bonus: i32,
+    /// A nonzero step and the unlearnable flag (`0x5ce147`).
+    pub abandonable: bool,
+    /// The tier the flags and the step open, else 0 (`0x5ce16d`).
+    pub tier_cost: u32,
+}
 
-    /// Drain the skill ids `AbandonSkill` queued, one `CMSG_UNLEARN_SKILL` each; the removal comes
-    /// back as a skill-field update.
-    pub fn take_skill_abandons(&mut self) -> Vec<u32> {
-        drain_field!(self, skill_abandons)
+/// `f` over the skill list at the call and the lent view: the view's list, else the model's.
+fn read_list<R>(lua: &Lua, f: impl FnOnce(&SkillList, Option<&dyn LiveState>) -> R) -> R {
+    let mut f = Some(f);
+    if let Some(Some(out)) = super::read_live(|l| {
+        l.skill_list()
+            .map(|list| (f.take().expect("unrun"))(list, Some(l)))
+    }) {
+        return out;
     }
+    let model = lua
+        .app_data_ref::<crate::script::ModelCell>()
+        .expect("model app_data");
+    let out = super::read_live(|l| (f.take().expect("unrun"))(&model.skill_list, Some(l)));
+    out.unwrap_or_else(|| (f.take().expect("unrun"))(&model.skill_list, None))
+}
+
+/// `f` over the skill list at the call, mutably: the view's list, else the model's.
+fn write_list<R>(lua: &Lua, f: impl FnOnce(&mut SkillList) -> R) -> R {
+    let mut f = Some(f);
+    if let Some(Some(out)) = super::write_live(|l| {
+        l.skill_list_mut()
+            .map(|list| (f.take().expect("unrun"))(list))
+    }) {
+        return out;
+    }
+    (f.take().expect("unrun"))(&mut crate::script::model_mut_of(lua).skill_list)
+}
+
+/// `e` with the player's slot read at the call (`0x5cdfe7`): a line the player no longer holds reads slot -1 unchecked (`0x6dc222`); with no view lent, as rebuilt.
+fn live_entry<'a>(
+    e: &'a SkillEntry,
+    live: Option<&dyn LiveState>,
+) -> std::borrow::Cow<'a, SkillEntry> {
+    match live.and_then(|l| l.skill_slot(e.skill_id)) {
+        None => std::borrow::Cow::Borrowed(e),
+        Some(slot) => std::borrow::Cow::Owned(SkillEntry {
+            value: slot.value,
+            max: slot.max,
+            temp_bonus: slot.temp_bonus,
+            perm_bonus: slot.perm_bonus,
+            abandonable: slot.abandonable,
+            tier_cost: slot.tier_cost,
+            ..e.clone()
+        }),
+    }
+}
+
+/// `PLAYER_CHARACTER_POINTS2` read at the call (`0x5ce815`); with no view lent, as rebuilt.
+fn skill_points(list: &SkillList, live: Option<&dyn LiveState>) -> u32 {
+    live.and_then(|l| l.skill_points())
+        .unwrap_or(list.state.points)
 }
 
 /// One visible row: a header (its group index) or an entry (its position in
@@ -164,30 +239,45 @@ fn build_groups(entries: &[SkillEntry]) -> Vec<SkillGroup> {
     groups
 }
 
-/// The visible rows; the Lua's 1-based index is a position in this list.
-fn rows(model: &Model) -> Vec<Row> {
+/// The whole list: headers and expanded entries, then the folded entries the line sort puts last.
+fn rows(list: &SkillList) -> Vec<Row> {
     let mut out = Vec::new();
-    for (gi, g) in model.skills_groups.iter().enumerate() {
+    let mut folded = Vec::new();
+    for (gi, g) in list.groups.iter().enumerate() {
         out.push(Row::Header(gi));
-        if !model.skills_collapsed.contains(&g.category_id) {
-            for &ei in &g.entries {
-                out.push(Row::Entry(ei));
-            }
-        }
+        let collapsed = list.collapsed.contains(&g.category_id);
+        let sink = if collapsed { &mut folded } else { &mut out };
+        sink.extend(g.entries.iter().map(|&ei| Row::Entry(ei)));
     }
+    out.extend(folded);
     out
 }
 
-fn num_rows(model: &Model) -> usize {
-    rows(model).len()
+/// `GetNumSkillLines()` (`0x5cd1b0`): the visible rows, the list less the folded entries.
+fn num_rows(list: &SkillList) -> usize {
+    let folded: usize = list
+        .groups
+        .iter()
+        .filter(|g| list.collapsed.contains(&g.category_id))
+        .map(|g| g.entries.len())
+        .sum();
+    rows(list).len() - folded
 }
 
-/// The entry at a 1-based visible index; `None` for a header.
-fn entry_at(model: &Model, index: usize) -> Option<&SkillEntry> {
+/// The entry at a 1-based index into the whole list; `None` for a header.
+fn entry_at(list: &SkillList, index: usize) -> Option<&SkillEntry> {
     let n = index.checked_sub(1)?;
-    match rows(model).get(n)? {
-        Row::Entry(ei) => model.skills.entries.get(*ei),
+    match rows(list).get(n)? {
+        Row::Entry(ei) => list.state.entries.get(*ei),
         Row::Header(_) => None,
+    }
+}
+
+/// The category of the row at a 0-based index into the whole list, header or entry.
+fn category_at(list: &SkillList, n: usize) -> Option<u32> {
+    match *rows(list).get(n)? {
+        Row::Header(gi) => list.groups.get(gi).map(|g| g.category_id),
+        Row::Entry(ei) => list.state.entries.get(ei).map(|e| e.category_id),
     }
 }
 
@@ -201,70 +291,90 @@ fn rank_cost(e: &SkillEntry, rank: i64) -> u32 {
 }
 
 /// The points `AddSkillUp` has pending on a line.
-fn skill_ups(model: &Model, skill_id: u32) -> u32 {
-    model.skill_ups.get(&skill_id).copied().unwrap_or(0)
+fn skill_ups(list: &SkillList, skill_id: u32) -> u32 {
+    list.ups.get(&skill_id).copied().unwrap_or(0)
+}
+
+/// Whether the active player is held, which the skill-up verbs and the adjusted points require.
+fn player_held(lua: &Lua) -> bool {
+    lua.app_data_ref::<crate::script::ModelCell>()
+        .expect("model app_data")
+        .player_guid()
+        != 0
 }
 
 /// `AddSkillUp` (`0x5cdbf0`): one more point on the line, if the rank and the points allow it.
-fn add_skill_up(model: &mut Model, index: usize) -> bool {
-    let Some(e) = entry_at(model, index).filter(|_| model.unit_guids.player != 0) else {
+fn add_skill_up(lua: &Lua, index: usize) -> bool {
+    if !player_held(lua) {
+        return false;
+    }
+    let step = read_list(lua, |list, live| {
+        // The ranks and the points are read at the call (`0x5cdca4`, `0x5cdce5`).
+        let e = live_entry(entry_at(list, index)?, live);
+        let ups = skill_ups(list, e.skill_id);
+        if e.value + ups >= e.max {
+            return None;
+        }
+        let cost = i64::from(rank_cost(&e, i64::from(e.value + ups + 1)));
+        if cost + i64::from(list.up_points) > i64::from(skill_points(list, live)) {
+            return None;
+        }
+        Some((e.skill_id, ups + 1, cost as i32))
+    });
+    let Some((id, ups, cost)) = step else {
         return false;
     };
-    let (id, ups) = (e.skill_id, skill_ups(model, e.skill_id));
-    if e.value + ups >= e.max {
-        return false;
-    }
-    let cost = i64::from(rank_cost(e, i64::from(e.value + ups + 1)));
-    if cost + i64::from(model.skill_up_points) > i64::from(model.skills.points) {
-        return false;
-    }
-    model.skill_ups.insert(id, ups + 1);
-    model.skill_up_points += cost as i32;
+    write_list(lua, |list| {
+        list.ups.insert(id, ups);
+        list.up_points += cost;
+    });
     true
 }
 
 /// `RemoveSkillUp` (`0x5cdd20`): one point back off the line.
-fn remove_skill_up(model: &mut Model, index: usize) -> bool {
-    let Some(e) = entry_at(model, index).filter(|_| model.unit_guids.player != 0) else {
-        return false;
-    };
-    let (id, ups) = (e.skill_id, skill_ups(model, e.skill_id));
-    if ups == 0 {
+fn remove_skill_up(lua: &Lua, index: usize) -> bool {
+    if !player_held(lua) {
         return false;
     }
-    let cost = rank_cost(e, i64::from(e.value + ups));
-    model.skill_ups.insert(id, ups - 1);
-    model.skill_up_points -= cost as i32;
+    let step = read_list(lua, |list, live| {
+        let e = live_entry(entry_at(list, index)?, live);
+        let ups = skill_ups(list, e.skill_id);
+        if ups == 0 {
+            return None;
+        }
+        Some((
+            e.skill_id,
+            ups - 1,
+            rank_cost(&e, i64::from(e.value + ups)) as i32,
+        ))
+    });
+    let Some((id, ups, cost)) = step else {
+        return false;
+    };
+    write_list(lua, |list| {
+        list.ups.insert(id, ups);
+        list.up_points -= cost;
+    });
     true
 }
 
-/// Collapse or expand the category whose header is at visible index `id`; 0 is every group, and a
-/// non-header index does nothing.
-fn set_collapsed(model: &mut Model, id: usize, collapse: bool) {
-    if id == 0 && !collapse {
-        model.skills_collapsed.clear();
-        return;
-    }
-    let targets: Vec<u32> = if id == 0 {
-        model.skills_groups.iter().map(|g| g.category_id).collect()
-    } else {
-        match rows(model).get(id - 1) {
-            Some(Row::Header(gi)) => model
-                .skills_groups
-                .get(*gi)
-                .map(|g| g.category_id)
-                .into_iter()
-                .collect(),
-            _ => Vec::new(),
-        }
+/// Fold or unfold the row's group, any row, or every group below 1 (`0x5cd760`, `0x5ce3dc`).
+fn set_collapsed(list: &mut SkillList, index: i32, collapse: bool) -> bool {
+    let targets: Vec<u32> = match usize::try_from(index.wrapping_sub(1)) {
+        Err(_) => list.groups.iter().map(|g| g.category_id).collect(),
+        Ok(n) => match category_at(list, n) {
+            Some(c) => vec![c],
+            None => return false,
+        },
     };
     for c in targets {
         if collapse {
-            model.skills_collapsed.insert(c);
+            list.collapsed.insert(c);
         } else {
-            model.skills_collapsed.remove(&c);
+            list.collapsed.remove(&c);
         }
     }
+    true
 }
 
 /// `GetSkillLineInfo`'s out-of-range answer, thirteen values: the reference's one unsigned bounds
@@ -289,18 +399,23 @@ fn out_of_range_tuple(_lua: &Lua) -> mlua::Result<MultiValue> {
     ]))
 }
 
-fn set_selected(model: &mut Model, index: u32) {
-    model.skills_selected = entry_at(model, index as usize).map(|e| e.skill_id);
+/// `SetSelectedSkill(index)` (`0x5cd860`): the row's line id (`0x5cd8ca`), 0 past the list (`0x5cd8d6`).
+fn set_selected(list: &mut SkillList, index: i32) {
+    list.selected = usize::try_from(index)
+        .ok()
+        .and_then(|i| entry_at(list, i))
+        .map(|e| e.skill_id);
 }
 
-/// `GetSelectedSkill()`: the selection's current visible index, 0 when none or folded away.
-fn selected_index(model: &Model) -> u32 {
-    let Some(sid) = model.skills_selected else {
+/// `GetSelectedSkill()`: the selection's visible index, 0 when none or folded (`0x5cd360`).
+fn selected_index(list: &SkillList) -> u32 {
+    let Some(sid) = list.selected else {
         return 0;
     };
-    rows(model)
+    rows(list)
         .iter()
-        .position(|r| matches!(r, Row::Entry(ei) if model.skills.entries[*ei].skill_id == sid))
+        .take(num_rows(list))
+        .position(|r| matches!(r, Row::Entry(ei) if list.state.entries[*ei].skill_id == sid))
         .map_or(0, |p| (p + 1) as u32)
 }
 
@@ -321,62 +436,72 @@ fn displayed_ranks(e: &SkillEntry, rating_points: i64) -> (i64, i64) {
     (rank, max)
 }
 
+/// One row of `GetSkillLineInfo`, read off the list and the player at the call.
+enum LineInfo {
+    Header { name: String, expanded: bool },
+    Entry { entry: SkillEntry, ups: u32 },
+}
+
 /// Register the skills-pane globals.
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     let g = lua.globals();
 
-    // GetNumSkillLines() → the visible row count (0 before any push).
+    // GetNumSkillLines() → the visible row count (0 before the first rebuild).
     g.set(
         "GetNumSkillLines",
-        lua.create_function(|lua, ()| {
-            let model = lua
-                .app_data_ref::<crate::script::ModelCell>()
-                .expect("model app_data");
-            Ok(num_rows(&model) as i64)
-        })?,
+        lua.create_function(|lua, ()| Ok(read_list(lua, |list, _| num_rows(list)) as i64))?,
     )?;
 
     // GetSkillLineInfo(index) → 13 values on a skill row, 12 on a header; out of range, the
     // 13-value tuple, whose nil first slot drives stock `SkillFrame.lua:211`'s early return.
     g.set(
         "GetSkillLineInfo",
-        lua.create_function(|lua, index: usize| {
-            let model = lua
-                .app_data_ref::<crate::script::ModelCell>()
-                .expect("model app_data");
-            let Some(n) = index.checked_sub(1) else {
+        lua.create_function(|lua, index: Value| {
+            let index = binding_abi::number_arg(lua, index, "Usage: GetSkillLineInfo(index)")?;
+            let Some(n) = usize::try_from(index).ok().and_then(|i| i.checked_sub(1)) else {
                 return out_of_range_tuple(lua);
             };
-            let Some(row) = rows(&model).get(n).copied() else {
-                return out_of_range_tuple(lua);
-            };
-            match row {
+            let info = read_list(lua, |list, live| match *rows(list).get(n)? {
                 Row::Header(gi) => {
-                    let grp = &model.skills_groups[gi];
-                    let expanded = !model.skills_collapsed.contains(&grp.category_id);
-                    Ok(MultiValue::from_vec(vec![
-                        Value::String(lua.create_string(&grp.name)?),
-                        Value::Integer(1), // isHeader
-                        binding_abi::flag(expanded),
-                        Value::Integer(0), // skillRank
-                        Value::Integer(0), // numTempPoints
-                        Value::Integer(0), // skillModifier
-                        Value::Integer(0), // skillMaxRank
-                        Value::Nil,        // isAbandonable
-                        Value::Nil,        // stepCost
-                        Value::Nil,        // rankCost
-                        Value::Integer(0), // minLevel
-                        Value::Integer(0), // skillCostType, the last header return
-                    ]))
+                    let grp = &list.groups[gi];
+                    Some(LineInfo::Header {
+                        name: grp.name.clone(),
+                        expanded: !list.collapsed.contains(&grp.category_id),
+                    })
                 }
+                // The slot is read off the player at the call (`0x5cdfe7`).
                 Row::Entry(ei) => {
-                    let e = &model.skills.entries[ei];
-                    let rating_points = model
-                        .player_combat_stats
-                        .as_ref()
-                        .map_or(0, |s| s.skill_line_rating_points(e.skill_id));
-                    let (rank, max) = displayed_ranks(e, i64::from(rating_points));
-                    let ups = skill_ups(&model, e.skill_id);
+                    let entry = live_entry(&list.state.entries[ei], live).into_owned();
+                    let ups = skill_ups(list, entry.skill_id);
+                    Some(LineInfo::Entry { entry, ups })
+                }
+            });
+            match info {
+                None => out_of_range_tuple(lua),
+                Some(LineInfo::Header { name, expanded }) => Ok(MultiValue::from_vec(vec![
+                    Value::String(lua.create_string(&name)?),
+                    Value::Integer(1), // isHeader
+                    binding_abi::flag(expanded),
+                    Value::Integer(0), // skillRank
+                    Value::Integer(0), // numTempPoints
+                    Value::Integer(0), // skillModifier
+                    Value::Integer(0), // skillMaxRank
+                    Value::Nil,        // isAbandonable
+                    Value::Nil,        // stepCost
+                    Value::Nil,        // rankCost
+                    Value::Integer(0), // minLevel
+                    Value::Integer(0), // skillCostType, the last header return
+                ])),
+                Some(LineInfo::Entry { entry: e, ups }) => {
+                    // The hand ratings are read off the player at the call (`0x5ce037`).
+                    let rating_points = {
+                        let model = lua
+                            .app_data_ref::<crate::script::ModelCell>()
+                            .expect("model app_data");
+                        super::char_stats::player_combat_stats(&model)
+                            .map_or(0, |s| s.skill_line_rating_points(e.skill_id))
+                    };
+                    let (rank, max) = displayed_ranks(&e, i64::from(rating_points));
                     let cost = |c: u32| match c {
                         0 => Value::Nil,
                         c => Value::Integer(i64::from(c)),
@@ -392,7 +517,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                         binding_abi::flag(e.abandonable), // isAbandonable
                         // stepCost, rankCost: nil for none, since Lua reads `0` as true.
                         cost(e.tier_cost),
-                        cost(rank_cost(e, rank + i64::from(ups) + 1)),
+                        cost(rank_cost(&e, rank + i64::from(ups) + 1)),
                         Value::Integer(i64::from(e.min_level)), // minLevel
                         // skillCostType: the cost index plus one.
                         Value::Integer(i64::from(e.cost_index) + 1),
@@ -403,41 +528,45 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // Collapse/ExpandSkillHeader(id): by the header's visible index, 0 for every group.
-    g.set(
-        "CollapseSkillHeader",
-        lua.create_function(|lua, id: usize| {
-            let mut model = crate::script::model_mut_of(lua);
-            set_collapsed(&mut model, id, true);
-            Ok(())
-        })?,
-    )?;
-    g.set(
-        "ExpandSkillHeader",
-        lua.create_function(|lua, id: usize| {
-            let mut model = crate::script::model_mut_of(lua);
-            set_collapsed(&mut model, id, false);
-            Ok(())
-        })?,
-    )?;
+    // Collapse/ExpandSkillHeader(index): the rebuild fires `SKILL_LINES_CHANGED` (`0x5cd701`).
+    for (verb, usage, collapse) in [
+        (
+            "CollapseSkillHeader",
+            "Usage: CollapseSkillHeader(index)",
+            true,
+        ),
+        (
+            "ExpandSkillHeader",
+            "Usage: ExpandSkillHeader(index)",
+            false,
+        ),
+    ] {
+        g.set(
+            verb,
+            lua.create_function(move |lua, index: Value| {
+                let index = binding_abi::number_arg(lua, index, usage)?;
+                if write_list(lua, |list| set_collapsed(list, index, collapse)) {
+                    super::tick::fire_event_into(lua, "SKILL_LINES_CHANGED", Vec::new());
+                }
+                Ok(())
+            })?,
+        )?;
+    }
 
-    // SetSelectedSkill(index) / GetSelectedSkill(): visible indices, held by skill id;
+    // SetSelectedSkill(index) (`0x5cd860`) / GetSelectedSkill(): held by skill id;
     // `GetSelectedSkill` always answers one number, 0 included.
     g.set(
         "SetSelectedSkill",
-        lua.create_function(|lua, index: u32| {
-            let mut model = crate::script::model_mut_of(lua);
-            set_selected(&mut model, index);
+        lua.create_function(|lua, index: Value| {
+            let index = binding_abi::number_arg(lua, index, "Usage: SetSelectedSkill(index)")?;
+            write_list(lua, |list| set_selected(list, index));
             Ok(())
         })?,
     )?;
     g.set(
         "GetSelectedSkill",
         lua.create_function(|lua, ()| {
-            let model = lua
-                .app_data_ref::<crate::script::ModelCell>()
-                .expect("model app_data");
-            Ok(i64::from(selected_index(&model)))
+            Ok(i64::from(read_list(lua, |list, _| selected_index(list))))
         })?,
     )?;
 
@@ -446,14 +575,12 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "GetAdjustedSkillPoints",
         lua.create_function(|lua, ()| {
-            let model = lua
-                .app_data_ref::<crate::script::ModelCell>()
-                .expect("model app_data");
-            Ok(if model.unit_guids.player == 0 {
-                0
-            } else {
-                i64::from(model.skills.points) - i64::from(model.skill_up_points)
-            })
+            if !player_held(lua) {
+                return Ok(0);
+            }
+            Ok(read_list(lua, |list, live| {
+                i64::from(skill_points(list, live)) - i64::from(list.up_points)
+            }))
         })?,
     )?;
 
@@ -463,7 +590,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         (
             "AddSkillUp",
             "Usage: AddSkillUp(index)",
-            add_skill_up as fn(&mut Model, usize) -> bool,
+            add_skill_up as fn(&Lua, usize) -> bool,
         ),
         (
             "RemoveSkillUp",
@@ -475,9 +602,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             verb,
             lua.create_function(move |lua, index: Value| {
                 let index = binding_abi::number_arg(lua, index, usage)?;
-                let moved = usize::try_from(index)
-                    .is_ok_and(|i| apply(&mut crate::script::model_mut_of(lua), i));
-                if moved {
+                if usize::try_from(index).is_ok_and(|i| apply(lua, i)) {
                     super::tick::fire_event_into(lua, "SKILL_LINES_CHANGED", Vec::new());
                 }
                 Ok(())
@@ -485,57 +610,70 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         )?;
     }
 
-    // AcceptSkillUps() (`0x5ce5d0`): with a cost pending, one packet for the visible lines; every
-    // line's points clear, with no event.
+    // AcceptSkillUps() (`0x5ce5d0`): with a cost pending, one packet for the visible lines, sent in
+    // the call (`0x5ce686`); every line's points clear, with no event.
     g.set(
         "AcceptSkillUps",
         lua.create_function(|lua, ()| {
-            let mut model = crate::script::model_mut_of(lua);
-            if model.skill_up_points == 0 {
-                return Ok(());
+            let lines = write_list(lua, |list| {
+                if list.up_points == 0 {
+                    return None;
+                }
+                let lines = rows(list)
+                    .into_iter()
+                    .filter_map(|row| match row {
+                        Row::Entry(ei) => list.state.entries.get(ei),
+                        Row::Header(_) => None,
+                    })
+                    .map(|e| (e.skill_id, skill_ups(list, e.skill_id)))
+                    .filter(|&(_, ups)| ups != 0)
+                    .collect();
+                list.ups.clear();
+                list.up_points = 0;
+                Some(lines)
+            });
+            if let Some(lines) = lines {
+                super::write_live(|l| l.send_skill_request(SkillRequest::BuyRanks(lines)));
             }
-            let lines = rows(&model)
-                .into_iter()
-                .filter_map(|row| match row {
-                    Row::Entry(ei) => model.skills.entries.get(ei),
-                    Row::Header(_) => None,
-                })
-                .map(|e| (e.skill_id, skill_ups(&model, e.skill_id)))
-                .filter(|&(_, ups)| ups != 0)
-                .collect();
-            model.skill_requests.push(SkillRequest::BuyRanks(lines));
-            model.skill_ups.clear();
-            model.skill_up_points = 0;
             Ok(())
         })?,
     )?;
 
-    // BuySkillTier(index) (`0x5ce6f0`): the line's open tier, when the points cover it.
+    // BuySkillTier(index) (`0x5ce6f0`): the line's open tier off its step at the call (`0x5ce7ea`), when the points cover it (`0x5ce815`), sent in the call (`0x5ce849`).
     g.set(
         "BuySkillTier",
         lua.create_function(|lua, index: Value| {
             let index = binding_abi::number_arg(lua, index, "Usage: BuySkillTier(index)")?;
-            let mut model = crate::script::model_mut_of(lua);
-            let line = usize::try_from(index)
-                .ok()
-                .and_then(|i| entry_at(&model, i))
-                .filter(|e| e.tier_cost != 0 && e.tier_cost <= model.skills.points)
-                .map(|e| e.skill_id);
+            let line = read_list(lua, |list, live| {
+                let points = skill_points(list, live);
+                usize::try_from(index)
+                    .ok()
+                    .and_then(|i| entry_at(list, i))
+                    .map(|e| live_entry(e, live))
+                    .filter(|e| e.tier_cost != 0 && e.tier_cost <= points)
+                    .map(|e| e.skill_id)
+            });
             if let Some(line) = line {
-                model.skill_requests.push(SkillRequest::BuyTier(line));
+                super::write_live(|l| l.send_skill_request(SkillRequest::BuyTier(line)));
             }
             Ok(())
         })?,
     )?;
 
-    // AbandonSkill(index): queue the entry's skill id for `CMSG_UNLEARN_SKILL`, changing nothing
-    // locally: the reference waits for the skill-field update (vmangos `SetSkill(id,0,0)`).
+    // AbandonSkill(index) (`0x5ce2c0`): `CMSG_UNLEARN_SKILL` with the row's line, a header's 0 included, sent in the call (`0x5ce368`); nothing changes locally until the skill fields move.
     g.set(
         "AbandonSkill",
-        lua.create_function(|lua, index: usize| {
-            let mut model = crate::script::model_mut_of(lua);
-            if let Some(id) = entry_at(&model, index).map(|e| e.skill_id) {
-                model.skill_abandons.push(id);
+        lua.create_function(|lua, index: Value| {
+            let index = binding_abi::number_arg(lua, index, "Usage: AbandonSkill(index)")?;
+            let line = read_list(lua, |list, _| {
+                let n = usize::try_from(index).ok()?.checked_sub(1)?;
+                Some(match *rows(list).get(n)? {
+                    Row::Entry(ei) => list.state.entries[ei].skill_id,
+                    Row::Header(_) => 0,
+                })
+            });
+            if let Some(id) = line {
+                super::write_live(|l| l.send_unlearn_skill(id));
             }
             Ok(())
         })?,
@@ -546,11 +684,10 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "CancelSkillUps",
         lua.create_function(|lua, ()| {
-            {
-                let mut model = crate::script::model_mut_of(lua);
-                model.skill_ups.clear();
-                model.skill_up_points = 0;
-            }
+            write_list(lua, |list| {
+                list.ups.clear();
+                list.up_points = 0;
+            });
             super::tick::fire_event_into(lua, "SKILL_LINES_CHANGED", Vec::new());
             Ok(())
         })?,
@@ -615,23 +752,71 @@ mod skill_up_tests {
     #[test]
     fn accept_sends_the_pending_points_once() {
         let mut s = priced(7, 0);
-        s.run("AddSkillUp(2) AcceptSkillUps() AcceptSkillUps()")
-            .unwrap();
-        assert_eq!(
-            s.take_skill_requests(),
-            vec![SkillRequest::BuyRanks(vec![(40, 1)])]
-        );
+        let mut v = crate::script::live::TestView::default();
+        s.with_live(&mut v, |s| {
+            s.run("AddSkillUp(2) AcceptSkillUps()").unwrap();
+            // Sent inside the call (`0x5ce686`).
+            assert_eq!(
+                crate::script::live::test_view(|v| v.skill_sends.clone()),
+                vec![SkillRequest::BuyRanks(vec![(40, 1)])]
+            );
+            s.run("AcceptSkillUps()").unwrap();
+        });
+        assert_eq!(v.skill_sends, vec![SkillRequest::BuyRanks(vec![(40, 1)])]);
     }
 
-    /// `0x5ce6f0`: a tier needs a cost the points cover.
+    /// `0x5ce6f0`: a tier needs a cost the points cover, and goes out in the call (`0x5ce849`).
     #[test]
     fn a_tier_needs_the_points() {
         let mut s = priced(4, 5);
-        s.run("BuySkillTier(2)").unwrap();
-        assert!(s.take_skill_requests().is_empty());
+        let mut v = crate::script::live::TestView::default();
+        s.with_live(&mut v, |s| s.run("BuySkillTier(2)").unwrap());
+        assert!(v.skill_sends.is_empty());
         let mut s = priced(5, 5);
-        s.run("BuySkillTier(2)").unwrap();
-        assert_eq!(s.take_skill_requests(), vec![SkillRequest::BuyTier(40)]);
+        s.with_live(&mut v, |s| s.run("BuySkillTier(2)").unwrap());
+        assert_eq!(v.skill_sends, vec![SkillRequest::BuyTier(40)]);
+    }
+
+    /// `0x5cdfe7`: the ranks, bonuses, step and points are read off the player at the call, not the rebuilt rows.
+    #[test]
+    fn the_line_info_reads_the_slot_at_the_call() {
+        let mut s = priced(7, 0);
+        let mut v = crate::script::live::TestView {
+            skills: Some(std::collections::HashMap::from([(
+                40,
+                SkillLive {
+                    value: 2,
+                    max: 3,
+                    temp_bonus: 4,
+                    perm_bonus: 0,
+                    abandonable: true,
+                    tier_cost: 9,
+                },
+            )])),
+            ..Default::default()
+        };
+        let (rank, modifier, max, abandon, step) = s.with_live(&mut v, |s| {
+            s.eval::<(i64, i64, i64, Option<i64>, Option<i64>)>(
+                "local _,_,_,r,_,m,x,a,st = GetSkillLineInfo(2) return r, m, x, a, st",
+            )
+            .unwrap()
+        });
+        assert_eq!(
+            (rank, modifier, max, abandon, step),
+            (2, 4, 3, Some(1), Some(9))
+        );
+        // A line the player no longer holds reads slot -1 (`0x6dc222`) until the next rebuild drops it.
+        v.skills = Some(Default::default());
+        v.skill_slot_minus_one = SkillLive {
+            value: 1234,
+            max: 3,
+            ..Default::default()
+        };
+        let (rank, max) = s.with_live(&mut v, |s| {
+            s.eval::<(i64, i64)>("local _,_,_,r,_,_,x = GetSkillLineInfo(2) return r, x")
+                .unwrap()
+        });
+        assert_eq!((rank, max), (1234, 3));
     }
 }
 
@@ -733,15 +918,20 @@ mod tests {
         assert_eq!(ab(&mut s, 5), Some(1), "First Aid is abandonable");
         assert_eq!(ab(&mut s, 1), None, "a header never is");
 
-        // Queued by skill id; a header or an out-of-range index does nothing; the list stays.
-        s.run("AbandonSkill(5)").unwrap();
-        s.run("AbandonSkill(1)").unwrap();
-        s.run("AbandonSkill(99)").unwrap();
-        assert_eq!(s.take_skill_abandons(), vec![129]);
-        assert!(
-            s.take_skill_abandons().is_empty(),
-            "drain empties the queue"
-        );
+        // Sent by skill id in the call (`0x5ce368`); a header's row sends its line 0 (`0x5ce356`),
+        // an out-of-range index nothing (`0x5ce31d`); the list stays.
+        let mut v = crate::script::live::TestView::default();
+        s.with_live(&mut v, |s| {
+            s.run("AbandonSkill(5)").unwrap();
+            assert_eq!(
+                crate::script::live::test_view(|v| v.unlearn_sends.clone()),
+                vec![129],
+                "the send leaves inside the call"
+            );
+            s.run("AbandonSkill(1)").unwrap();
+            s.run("AbandonSkill(99)").unwrap();
+        });
+        assert_eq!(v.unlearn_sends, vec![129, 0]);
         assert_eq!(
             s.eval::<i64>("return GetNumSkillLines()").unwrap(),
             6,
@@ -778,6 +968,61 @@ mod tests {
         assert_eq!(s.eval::<i64>("return GetNumSkillLines()").unwrap(), 6);
     }
 
+    /// A fold fires the repaint, any row folds its group, folded rows stay addressable.
+    #[test]
+    fn a_fold_fires_the_repaint_and_any_row_names_its_group() {
+        let mut s = UiScript::new().unwrap();
+        s.set_skills(state());
+        s.run(
+            "SKILL_FIRES = 0 \
+             local f = CreateFrame('Frame') f:RegisterEvent('SKILL_LINES_CHANGED') \
+             f:SetScript('OnEvent', function() SKILL_FIRES = SKILL_FIRES + 1 end)",
+        )
+        .unwrap();
+        let fires = |s: &mut UiScript| s.eval::<i64>("return SKILL_FIRES").unwrap();
+
+        // Swords (row 3), an entry, folds Weapon Skills; its lines move past the visible four.
+        s.run("CollapseSkillHeader(3)").unwrap();
+        assert_eq!(fires(&mut s), 1, "the rebuild fires once");
+        assert_eq!(s.eval::<i64>("return GetNumSkillLines()").unwrap(), 4);
+        assert_eq!(row_kind(&mut s, 2), ("Professions".into(), "header".into()));
+        assert_eq!(row_kind(&mut s, 5), ("Defense".into(), "entry".into()));
+        assert_eq!(row_kind(&mut s, 6), ("Swords".into(), "entry".into()));
+
+        // A folded line's index unfolds its group too.
+        s.run("ExpandSkillHeader(6)").unwrap();
+        assert_eq!(fires(&mut s), 2);
+        assert_eq!(s.eval::<i64>("return GetNumSkillLines()").unwrap(), 6);
+
+        // Past the list nothing is rebuilt; below 1 is every group, rebuilt either way.
+        s.run("CollapseSkillHeader(7)").unwrap();
+        assert_eq!(fires(&mut s), 2, "no rebuild past the end");
+        s.run("CollapseSkillHeader(-3)").unwrap();
+        assert_eq!(fires(&mut s), 3);
+        assert_eq!(s.eval::<i64>("return GetNumSkillLines()").unwrap(), 2);
+        s.run("ExpandSkillHeader(0)").unwrap();
+        assert_eq!(fires(&mut s), 4);
+
+        // Not a number: the binding's usage error.
+        let err = s.run("CollapseSkillHeader(nil)").unwrap_err().to_string();
+        assert!(err.contains("Usage: CollapseSkillHeader(index)"), "{err}");
+        let err = s.run("ExpandSkillHeader('x')").unwrap_err().to_string();
+        assert!(err.contains("Usage: ExpandSkillHeader(index)"), "{err}");
+    }
+
+    /// A selection inside a folded group reads 0 until the group unfolds.
+    #[test]
+    fn a_folded_selection_reads_zero() {
+        let mut s = UiScript::new().unwrap();
+        s.set_skills(state());
+        s.run("SetSelectedSkill(5)").unwrap(); // First Aid
+        assert_eq!(s.eval::<i64>("return GetSelectedSkill()").unwrap(), 5);
+        s.run("CollapseSkillHeader(4)").unwrap();
+        assert_eq!(s.eval::<i64>("return GetSelectedSkill()").unwrap(), 0);
+        s.run("ExpandSkillHeader(4)").unwrap();
+        assert_eq!(s.eval::<i64>("return GetSelectedSkill()").unwrap(), 5);
+    }
+
     #[test]
     fn a_repush_keeps_the_selection_and_re_expands_every_group() {
         let mut s = UiScript::new().unwrap();
@@ -804,11 +1049,14 @@ mod tests {
             .unwrap();
         assert_eq!((name.as_str(), rank), ("Swords", 201));
 
-        // A re-push that drops the selected skill entirely clears the selection.
+        // A rebuild that drops the selected line reads 0 (`0x5cd391`) but keeps its id
+        // (`0xc22af4` is written only by `SetSelectedSkill`), so the line's return is selected again.
         let mut without_swords = state();
         without_swords.entries.remove(0);
         s.set_skills(without_swords);
         assert_eq!(s.eval::<i64>("return GetSelectedSkill()").unwrap(), 0);
+        s.set_skills(state());
+        assert_eq!(s.eval::<i64>("return GetSelectedSkill()").unwrap(), 3);
     }
 
     #[test]

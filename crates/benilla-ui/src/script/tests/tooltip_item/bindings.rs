@@ -392,10 +392,19 @@ fn set_hyperlink_renders_items_and_ignores_other_links() {
         tt:SetOwner(a, "ANCHOR_RIGHT")
         tt:SetHyperlink("item:7002")
         assert(TTTextLeft1:GetText() == "New Loop", "bare item: form renders")
+        tt:SetHyperlink("trade:7411:150:225:ABC:BC")
+        assert(TTTextLeft1:GetText() == "New Loop", "trade: builds no tooltip")
     "#,
     )
     .unwrap();
     assert!(s.take_errors().is_empty());
+    assert!(
+        s.take_script_calls().iter().any(|c| matches!(
+            c,
+            crate::script::ScriptCall::SetTradeSkillLink(raw) if raw == "7411:150:225:ABC:BC"
+        )),
+        "trade: hands everything after the prefix to the tradeskill link setter"
+    );
 }
 
 #[test]
@@ -462,6 +471,7 @@ fn ts_recipe(spell_id: u32, name: &str, group: (u32, u32, &str)) -> TradeSkillRe
         min_made: 1,
         max_made: 1,
         cooldown_end: None,
+        cooldown_on_hold: false,
         description: None,
         search_text: Vec::new(),
         reagents: vec![TradeSkillReagent {

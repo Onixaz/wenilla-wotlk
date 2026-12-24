@@ -1,44 +1,80 @@
-//! The active mover as the vehicle UI hears of it: a new mover fires `VEHICLE_UPDATE` and sets
-//! the aim sliders (`0x747f40`): `VEHICLE_ANGLE_SHOW` and `VEHICLE_POWER_SHOW` with 1 for a
-//! vehicle whose record aims (`0x400`) or powers (`0x800`) and which may move, else bare
-//! (`0x74c5a0`), then the angle (`VEHICLE_ANGLE_UPDATE`, `0x5fa910`).
+//! The active mover as the vehicle UI hears of it. The mover global (`[0xca1238]`) is set by the
+//! mover setter (`0x729010`), which runs its tail (`0x747f40`) on a new guid, and by the active
+//! player's init (`0x6e7f50` -> `0x513880` -> `0x717c50`), which runs it whatever the global held.
+//! The tail fires `VEHICLE_UPDATE` for a held mover, then sets the aim sliders (`0x74c5a0`):
+//! `VEHICLE_ANGLE_SHOW` and `VEHICLE_POWER_SHOW` with 1 for a vehicle whose record aims (`0x400`)
+//! or powers (`0x800`) and which may move, else bare, then the angle (`VEHICLE_ANGLE_UPDATE`,
+//! `0x5fa910`). Each raises at its step, with the `World` lent.
 
 use bevy::prelude::*;
 
 use benilla_formats::VehicleRec;
-use benilla_ui::script::{ScriptValue, UiScript};
+use benilla_ui::script::ScriptValue;
 
-use crate::net::{ActiveMover, Guid, GuidIndex, ObjectStore, SelfGuid};
+use crate::net::{GuidIndex, ObjectStore, SelfGuid};
+use crate::player::Player;
+use crate::ui_script::safe_world::raise;
 
 use super::aim::VehicleAim;
-use super::{Passenger, Vehicle, VehicleTables, SEATED};
+use super::{Passenger, SeatStop, Vehicle, VehicleTables, SEATED};
 
-/// `0x74ba40`, for the mover: a transition holds it, or its charmer's seat stops it, or nobody
-/// it may move holds it.
-fn movement_prevented(
+/// The active mover (`[0xca1238]`), 0 for none: what the mover setter and the active player's
+/// init last stored, whether or not the object is held.
+#[derive(Resource, Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MoverGlobal(pub(crate) u64);
+
+/// `0x74ba40`, for the mover: its or its charmer's passenger transition (`0x74ba50`-`0x74babd`) or
+/// anim wait (`0x74ba6d`-`0x74ba7a`, `0x74babf`-`0x74bac6`), its charmer's stopped seat
+/// (`0x74bad3`), or nobody it may move holds it (`0x74bae1`-`0x74bb03`).
+pub(super) fn movement_prevented(
     mover: u64,
     store: &ObjectStore,
     passenger_of: impl Fn(u64) -> Option<Passenger>,
+    waiting: impl Fn(u64) -> bool,
+    held_unit: impl Fn(u64) -> bool,
     me: u64,
     stopped: bool,
 ) -> bool {
+    // `0x74ba50`-`0x74ba6c`: the mover's own passenger state in a transition.
     if passenger_of(mover).is_some_and(|p| p.state != 0 && p.state != SEATED) {
         return true;
     }
-    if let Some(charmer) = store.0.unit_charmed_by() {
-        // A charmer seated in a vehicle that stopped its movement (`m_flags & 0x8`); only our own
-        // seat stops (`0x747fa0`).
-        return charmer == me && stopped && passenger_of(me).is_some_and(|p| p.state == SEATED);
+    // `0x74ba6d`-`0x74ba7a`: the mover waiting for its vehicle's transition anim (`0x748073`).
+    if waiting(mover) {
+        return true;
     }
-    // `UNIT_FLAG_POSSESSED` (`0x1000000`) or our own body.
+    // `0x74ba80`-`0x74baa7`: the charmer, held as a unit in the object manager.
+    if let Some(charmer) = store.0.unit_charmed_by().filter(|&c| held_unit(c)) {
+        // `0x74bab3`-`0x74babd`: its passenger state in a transition.
+        if passenger_of(charmer).is_some_and(|p| p.state != 0 && p.state != SEATED) {
+            return true;
+        }
+        // `0x74babf`-`0x74bac6`: it waiting for its vehicle's transition anim (`0x748073`).
+        if waiting(charmer) {
+            return true;
+        }
+        // `0x74bac8`-`0x74bad9`: it in a vehicle whose seat stopped its movement (`0x747fa0`).
+        return charmer == me && stopped && passenger_of(charmer).is_some_and(|p| p.state != 0);
+    }
+    // `0x74bae1`-`0x74bb03`: `UNIT_FLAG_POSSESSED` (`0x1000000`) or our own body.
     store.0.unit_flags() & 0x100_0000 == 0 && mover != me
 }
 
 /// `0x5fa910`: the aim pitch normalised over the record's limits (`flags & 0x40`), else over
 /// ±π/2, and the angle itself.
 pub(super) fn angle_update(rec: &VehicleRec, pitch: f32) -> [f32; 2] {
-    let (min, max) = if rec.flags & 0x40 != 0 {
-        (rec.pitch_min, rec.pitch_max)
+    angle_update_limits(rec.flags, rec.pitch_min, rec.pitch_max, pitch)
+}
+
+/// [`angle_update`] over the copied row fields a move keeps after its table borrow ends.
+pub(super) fn angle_update_limits(
+    flags: u32,
+    pitch_min: f32,
+    pitch_max: f32,
+    pitch: f32,
+) -> [f32; 2] {
+    let (min, max) = if flags & 0x40 != 0 {
+        (pitch_min, pitch_max)
     } else {
         (-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2)
     };
@@ -51,69 +87,206 @@ pub(super) fn angle_update(rec: &VehicleRec, pitch: f32) -> [f32; 2] {
     [norm, pitch]
 }
 
-/// Fire the mover's UI events when the active mover changes (`0x729010` → `0x747f40`).
-#[allow(clippy::too_many_arguments)] // a Bevy system's full input set
-pub(super) fn on_mover_change(
-    script: Option<NonSendMut<UiScript>>,
-    mover: Query<(&Guid, &ObjectStore, Option<&Vehicle>), With<ActiveMover>>,
-    passengers: Query<&Passenger>,
+/// `VEHICLE_ANGLE_UPDATE`'s arguments.
+pub(super) fn angle_args([norm, angle]: [f32; 2]) -> Vec<ScriptValue> {
+    vec![
+        ScriptValue::Number(f64::from(norm)),
+        ScriptValue::Number(f64::from(angle)),
+    ]
+}
+
+/// `0x5fa910`: the active mover's vehicle record, if it has one, as `VEHICLE_ANGLE_UPDATE` at
+/// `pitch`; the record's `0x40` picks its own limits (`0x5fa94d`) and no `0x400` gate applies.
+pub(crate) fn report_angle(world: &mut World, pitch: f32) {
+    let Some(mover) = world.get_resource::<MoverGlobal>().map(|m| m.0) else {
+        return;
+    };
+    if mover == 0 {
+        return;
+    }
+    let Some(e) = world
+        .get_resource::<GuidIndex>()
+        .and_then(|i| i.0.get(&mover).copied())
+    else {
+        return;
+    };
+    let Some(id) = world.get::<Vehicle>(e).map(|v| v.id) else {
+        return;
+    };
+    let Some(args) = world
+        .get_resource::<VehicleTables>()
+        .and_then(|t| t.vehicle(id).map(|r| angle_args(angle_update(r, pitch))))
+    else {
+        return;
+    };
+    raise(world, "VEHICLE_ANGLE_UPDATE", args);
+}
+
+/// The mover setter (`0x729010`): a guid other than the global's is stored and the tail runs.
+pub(crate) fn set_active_mover(world: &mut World, guid: u64) {
+    let old = world.get_resource_or_init::<MoverGlobal>().0;
+    if old == guid {
+        return;
+    }
+    // The clock read on entry, which the incoming mover's sync runs at (`0x729032`, pushed at
+    // `0x7291f8`).
+    let entry = crate::async_clock::now(world);
+    crate::player::body_acks_before_the_return(world, guid);
+    // The outgoing mover, still in view, clears its tracking with the stop leg (`0x72908d`) and
+    // bit 31 (`0x729092`), then hands over (`0x7290c1`-`0x7290fd`).
+    if old != 0 && held_unit(world, old) {
+        crate::player::mover_sync::end_auto_move(world);
+        unseed_relay(world, old);
+        crate::player::mover_outgoing(world, old);
+    }
+    world.resource_mut::<MoverGlobal>().0 = guid;
+    debug!("vehicle: active mover {guid:#x}");
+    crate::player::mover_stored(world, guid);
+    // A new mover in view is activated, then syncs, ahead of the tail (`0x7291a2`, `0x7291f3`,
+    // `0x729205`).
+    if guid != 0 && held_unit(world, guid) {
+        crate::player::mover_activated(world, guid);
+        crate::player::mover_sync::sync_at(world, true, entry);
+    }
+    set_mover_tail(world, guid);
+}
+
+/// Bit 31 of `guid`'s flag word cleared: its relayed moves' chain seeds afresh (`0x729092`).
+fn unseed_relay(world: &mut World, guid: u64) {
+    let e = world
+        .get_resource::<GuidIndex>()
+        .and_then(|i| i.0.get(&guid).copied());
+    if let Some(mut motion) = e.and_then(|e| world.get_mut::<crate::net::RemoteMotion>(e)) {
+        motion.relay.unseed();
+    }
+}
+
+/// `guid` names a unit in view (`0x4d4db0`).
+fn held_unit(world: &World, guid: u64) -> bool {
+    world
+        .get_resource::<GuidIndex>()
+        .and_then(|i| i.0.get(&guid).copied())
+        .is_some_and(|e| world.get::<ObjectStore>(e).is_some())
+}
+
+/// A unit's disable or destruction (`0x7351c8`, `0x734c16`): the global zeroed when it names that
+/// unit, with no tail run.
+pub(crate) fn mover_disabled(world: &mut World, guid: u64) {
+    if let Some(mut global) = world.get_resource_mut::<MoverGlobal>() {
+        if global.0 == guid && guid != 0 {
+            global.0 = 0;
+        }
+    }
+}
+
+/// The unit system's init at a world session's start: no mover (`0x742b1e`), and no control update
+/// held for a unit not in view (`0x742b85`).
+pub(crate) fn init_unit_system(world: &mut World) {
+    if let Some(mut global) = world.get_resource_mut::<MoverGlobal>() {
+        global.0 = 0;
+    }
+    crate::player::clear_deferred_control(world);
+}
+
+/// The active player's mover init (`0x717c50`): our guid stored and the tail run, as at every
+/// create of our own player.
+pub(crate) fn take_own_mover(world: &mut World, guid: u64) {
+    world.get_resource_or_init::<MoverGlobal>().0 = guid;
+    debug!("vehicle: active mover {guid:#x} (our create's init)");
+    // Its sync, past the mover's send, ahead of the tail (`0x717ccb`).
+    crate::player::mover_sync::sync_at_site(world, true);
+    set_mover_tail(world, guid);
+}
+
+/// The setter's tail (`0x747f40`): with the mover held, `VEHICLE_UPDATE` and its sliders, else the
+/// sliders bare.
+fn set_mover_tail(world: &mut World, guid: u64) {
+    // A new mover starts unaimed, its keys let go; the launch power is a global only its verb
+    // writes (`0xc24958`).
+    if let Some(mut aim) = world.get_resource_mut::<VehicleAim>() {
+        *aim = VehicleAim {
+            power: aim.power,
+            ..Default::default()
+        };
+    }
+    let held = guid != 0 && held_unit(world, guid);
+    if held {
+        raise(world, "VEHICLE_UPDATE", Vec::new());
+    }
+    update_sliders(world, held.then_some(guid));
+}
+
+/// What `0x74c5a0` fires for `unit`: the two shows' flags, and the angle the mover's record gives.
+fn slider_facts(
+    In(unit): In<Option<u64>>,
     index: Res<GuidIndex>,
+    units: Query<(&ObjectStore, Option<&Vehicle>)>,
+    passengers: Query<&Passenger>,
+    waits: Query<(), With<super::TransitWait>>,
     self_guid: Res<SelfGuid>,
+    mover: Option<Res<MoverGlobal>>,
     tables: Res<VehicleTables>,
-    mut aim: ResMut<VehicleAim>,
-    stop: Res<super::SeatStop>,
-    mut last: Local<crate::ui_script::VmMemo<u64>>,
-) {
-    let Some(mut script) = script else {
+    stop: Res<SeatStop>,
+    player: Option<Res<Player>>,
+) -> (bool, bool, Option<[f32; 2]>) {
+    let entity = |g: u64| index.0.get(&g).copied();
+    let passenger_of = |g: u64| entity(g).and_then(|e| passengers.get(e).ok()).copied();
+    let waiting = |g: u64| entity(g).is_some_and(|e| waits.contains(e));
+    let held_unit = |g: u64| {
+        entity(g)
+            .and_then(|e| units.get(e).ok())
+            .is_some_and(|(store, _)| store.is_unit())
+    };
+    let record_of = |g: u64| {
+        let (_, v) = units.get(entity(g)?).ok()?;
+        tables.vehicle(v?.id)
+    };
+    let Some(unit) = unit else {
+        return (false, false, None);
+    };
+    let rec = record_of(unit);
+    let enable = entity(unit)
+        .and_then(|e| units.get(e).ok())
+        .is_some_and(|(store, _)| {
+            !movement_prevented(
+                unit,
+                store,
+                passenger_of,
+                waiting,
+                held_unit,
+                self_guid.0.unwrap_or(0),
+                stop.at.is_some(),
+            )
+        });
+    let shown = |flag: u32| enable && rec.is_some_and(|r| r.flags & flag != 0);
+    // `0x5fa910` reads the active mover's own record, with the mover's pitch
+    // (`0x74c62b`-`0x74c640`).
+    let pitch = player.as_deref().map_or(0.0, |p| p.driven.block.pitch);
+    let angle = mover
+        .and_then(|m| record_of(m.0))
+        .map(|r| angle_update(r, pitch));
+    (shown(0x400), shown(0x800), angle)
+}
+
+/// `0x74c5a0` for `unit`, `None` the bare reset: each show, then the angle for a held unit.
+pub(super) fn update_sliders(world: &mut World, unit: Option<u64>) {
+    let Ok((angle_shown, power_shown, angle)) = world.run_system_cached_with(slider_facts, unit)
+    else {
         return;
     };
-    // A new VM hears the current mover afresh.
-    let last = last.get(&script);
-    let now = mover.single().ok();
-    let guid = now.map_or(0, |(g, ..)| g.0);
-    if std::mem::replace(last, guid) == guid {
-        return;
-    }
-    // A new mover starts unaimed, its keys let go.
-    *aim = VehicleAim::default();
-    let passenger_of = |g: u64| {
-        index
-            .0
-            .get(&g)
-            .and_then(|&e| passengers.get(e).ok())
-            .copied()
-    };
-    let rec = now.and_then(|(_, _, v)| tables.vehicle(v?.id));
-    let enable = now.is_some_and(|(g, store, _)| {
-        !movement_prevented(
-            g.0,
-            store,
-            passenger_of,
-            self_guid.0.unwrap_or(0),
-            stop.at.is_some(),
-        )
-    });
-    if now.is_some() {
-        script.fire_event("VEHICLE_UPDATE", vec![]);
-    }
-    for (event, flag) in [("VEHICLE_ANGLE_SHOW", 0x400), ("VEHICLE_POWER_SHOW", 0x800)] {
-        let shown = enable && rec.is_some_and(|r| r.flags & flag != 0);
+    for (event, shown) in [
+        ("VEHICLE_ANGLE_SHOW", angle_shown),
+        ("VEHICLE_POWER_SHOW", power_shown),
+    ] {
         let args = if shown {
             vec![ScriptValue::Int(1)]
         } else {
-            vec![]
+            Vec::new()
         };
-        script.fire_event(event, args);
+        raise(world, event, args);
     }
-    if let Some(rec) = rec {
-        let [norm, angle] = angle_update(rec, aim.pitch);
-        script.fire_event(
-            "VEHICLE_ANGLE_UPDATE",
-            vec![
-                ScriptValue::Number(f64::from(norm)),
-                ScriptValue::Number(f64::from(angle)),
-            ],
-        );
+    if let Some(angle) = angle.filter(|_| unit.is_some()) {
+        raise(world, "VEHICLE_ANGLE_UPDATE", angle_args(angle));
     }
 }
 
@@ -142,8 +315,12 @@ mod tests {
         const ME: u64 = 0x10;
         const CART: u64 = 0xF150_0000_0000_0001;
         let charmed = ObjectStore(
-            benilla_protocol::ObjectFields::from_pairs(&[(2, 0x9), (10, ME as u32), (11, 0)])
-                .into_created(benilla_protocol::messages::ObjectType::Unit),
+            benilla_protocol::ObjectFields::from_pairs(&[
+                (benilla_protocol::field::FIELD_OBJECT_TYPE, 0x9),
+                (benilla_protocol::field::FIELD_UNIT_CHARMEDBY, ME as u32),
+                (benilla_protocol::field::FIELD_UNIT_CHARMEDBY + 1, 0),
+            ])
+            .into_created(benilla_protocol::messages::ObjectType::Unit),
         );
         let seated = |g: u64| {
             (g == ME).then_some(Passenger {
@@ -152,19 +329,69 @@ mod tests {
                 state: SEATED,
             })
         };
-        assert!(!movement_prevented(CART, &charmed, seated, ME, false));
-        assert!(movement_prevented(CART, &charmed, seated, ME, true));
-        let free = ObjectStore(
-            benilla_protocol::ObjectFields::from_pairs(&[(2, 0x9)])
-                .into_created(benilla_protocol::messages::ObjectType::Unit),
+        let held = |g: u64| g == ME;
+        let no_wait = |_: u64| false;
+        assert!(!movement_prevented(
+            CART, &charmed, seated, no_wait, held, ME, false
+        ));
+        assert!(movement_prevented(
+            CART, &charmed, seated, no_wait, held, ME, true
+        ));
+        let entering = |g: u64| {
+            (g == ME).then_some(Passenger {
+                vehicle: CART,
+                seat: 0,
+                state: 1,
+            })
+        };
+        assert!(
+            movement_prevented(CART, &charmed, entering, no_wait, held, ME, false),
+            "a charmer in a transition holds the mover"
         );
         assert!(
-            movement_prevented(CART, &free, |_| None, ME, false),
+            movement_prevented(CART, &charmed, |_| None, |g| g == CART, held, ME, false),
+            "a mover waiting for its vehicle's anim holds it"
+        );
+        assert!(
+            movement_prevented(CART, &charmed, seated, |g| g == ME, held, ME, false),
+            "a charmer waiting for its vehicle's anim holds the mover"
+        );
+        let free = ObjectStore(
+            benilla_protocol::ObjectFields::from_pairs(&[(
+                benilla_protocol::field::FIELD_OBJECT_TYPE,
+                0x9,
+            )])
+            .into_created(benilla_protocol::messages::ObjectType::Unit),
+        );
+        let unheld = |_: u64| false;
+        assert!(
+            movement_prevented(CART, &free, |_| None, no_wait, unheld, ME, false),
             "not ours to move"
         );
         assert!(
-            !movement_prevented(ME, &free, |_| None, ME, false),
+            !movement_prevented(ME, &free, |_| None, no_wait, unheld, ME, false),
             "our own body"
+        );
+        assert!(
+            movement_prevented(CART, &charmed, |_| None, no_wait, unheld, ME, false),
+            "an unheld charmer falls to not ours to move"
+        );
+        assert!(
+            !movement_prevented(ME, &charmed, |_| None, no_wait, unheld, ME, false),
+            "an unheld charmer falls to our own body"
+        );
+        let possessed = ObjectStore(
+            benilla_protocol::ObjectFields::from_pairs(&[
+                (benilla_protocol::field::FIELD_OBJECT_TYPE, 0x9),
+                (benilla_protocol::field::FIELD_UNIT_CHARMEDBY, ME as u32),
+                (benilla_protocol::field::FIELD_UNIT_CHARMEDBY + 1, 0),
+                (benilla_protocol::field::FIELD_UNIT_FLAGS, 0x100_0000),
+            ])
+            .into_created(benilla_protocol::messages::ObjectType::Unit),
+        );
+        assert!(
+            !movement_prevented(CART, &possessed, |_| None, no_wait, unheld, ME, false),
+            "an unheld charmer falls to the possessed mover"
         );
     }
 }

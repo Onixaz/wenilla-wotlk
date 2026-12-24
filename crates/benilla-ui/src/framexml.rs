@@ -15,9 +15,20 @@ pub struct Element {
     /// The node's own direct text (the reference node's body text at `+0xc`): a handler or
     /// `<Script>` body.
     pub body: String,
+    /// Execution taint of the XML file/template that authored this node (`0x813be0` stores
+    /// `0xd4139c`, `0x48f400` switches taint per inherited template). `0` means secure.
+    pub taint: u8,
 }
 
 impl Element {
+    /// Stamp `taint` onto this element and every descendant (called once when a parsed XML
+    /// template or instance enters the loader, before `inherits=` expansion merges templates).
+    pub fn stamp_taint(&mut self, taint: u8) {
+        self.taint = taint;
+        for child in &mut self.children {
+            child.stamp_taint(taint);
+        }
+    }
     /// Case-insensitive attribute lookup.
     pub fn attr(&self, name: &str) -> Option<&str> {
         self.attrs
@@ -318,6 +329,7 @@ fn element_from_node(node: roxmltree::Node) -> Element {
             .map(element_from_node)
             .collect(),
         body: direct_text(node),
+        taint: 0,
     }
 }
 
@@ -345,6 +357,76 @@ pub fn expand_known(
 ) -> Element {
     let mut active = HashSet::new();
     expand_inner(element, templates, fonts, warnings, &mut active)
+}
+
+/// [`expand_known`] directly over owned `String`-keyed registries so callers do not rebuild a
+/// temporary `&str` view over the whole template and font tables on every expansion.
+pub fn expand_known_owned(
+    element: &Element,
+    templates: &HashMap<String, Element>,
+    fonts: &HashMap<String, Element>,
+    warnings: &mut Vec<String>,
+) -> Element {
+    if element.attr("inherits").is_none() {
+        return element.clone();
+    }
+    let mut active = HashSet::new();
+    expand_inner_owned(element, templates, fonts, warnings, &mut active)
+}
+
+fn expand_inner_owned(
+    element: &Element,
+    templates: &HashMap<String, Element>,
+    fonts: &HashMap<String, Element>,
+    warnings: &mut Vec<String>,
+    active: &mut HashSet<String>,
+) -> Element {
+    let Some(inherits) = element.attr("inherits") else {
+        return element.clone();
+    };
+
+    let mut base: Option<Element> = None;
+    for name in inherit_names(inherits) {
+        if !active.insert(name.to_string()) {
+            warnings.push(format!(
+                "inheritance cycle detected at template '{name}'; skipping this reference"
+            ));
+            continue;
+        }
+        let hit = templates.get(name).or_else(|| {
+            templates
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v)
+        });
+        let Some(template) = hit else {
+            if !fonts.contains_key(name) {
+                warnings.push(format!(
+                    "unknown template '{name}' referenced by inherits; skipping"
+                ));
+            }
+            active.remove(name);
+            continue;
+        };
+        let expanded_template = expand_inner_owned(template, templates, fonts, warnings, active);
+        active.remove(name);
+        base = Some(match base {
+            None => expanded_template,
+            Some(acc) => merge(&acc, &expanded_template),
+        });
+    }
+
+    match base {
+        Some(mut base) => {
+            base.attrs.retain(|(k, _)| {
+                !["name", "id", "virtual"]
+                    .iter()
+                    .any(|own| k.eq_ignore_ascii_case(own))
+            });
+            merge(&base, element)
+        }
+        None => element.clone(),
+    }
 }
 
 /// The template names an `inherits=` value names, in application order: the value split on
@@ -415,10 +497,27 @@ fn expand_inner(
     }
 }
 
+/// A StatusBar node's `defaultValue` loads only with that node's own non-empty `minValue` and
+/// `maxValue` (`0x961f13`-`0x961f42` jump past it), as the XML load runs once per node of the
+/// chain: a node without them neither overrides nor carries a `defaultValue` into the merge.
+fn statusbar_drops_default_value(tag: &str, node: &Element) -> bool {
+    tag.eq_ignore_ascii_case("StatusBar")
+        && !["minValue", "maxValue"]
+            .iter()
+            .all(|a| node.attr(a).is_some_and(|v| !v.is_empty()))
+}
+
 /// [`expand`]'s merge; `over`'s tag wins, and its body when it has one.
 fn merge(base: &Element, over: &Element) -> Element {
     let mut attrs = base.attrs.clone();
+    if statusbar_drops_default_value(&over.tag, base) {
+        attrs.retain(|(k, _)| !k.eq_ignore_ascii_case("defaultValue"));
+    }
+    let drop_over_default = statusbar_drops_default_value(&over.tag, over);
     for (k, v) in &over.attrs {
+        if drop_over_default && k.eq_ignore_ascii_case("defaultValue") {
+            continue;
+        }
         if let Some(slot) = attrs.iter_mut().find(|(ek, _)| ek.eq_ignore_ascii_case(k)) {
             slot.1 = v.clone();
         } else {
@@ -438,6 +537,7 @@ fn merge(base: &Element, over: &Element) -> Element {
         } else {
             over.body.clone()
         },
+        taint: over.taint,
     }
 }
 
@@ -450,6 +550,7 @@ pub fn inherits_node(tag: &str, inherits: &str) -> Element {
         attrs: vec![("inherits".to_string(), inherits.to_string())],
         children: Vec::new(),
         body: String::new(),
+        taint: 0,
     }
 }
 

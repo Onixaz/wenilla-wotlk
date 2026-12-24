@@ -4,8 +4,8 @@
 //! The local player's counters are private descriptor fields the app pushes as a [`HonorState`];
 //! another player's arrive as a `MSG_INSPECT_HONOR_STATS` reply ([`InspectHonorData`]), whose
 //! presence is `HasInspectHonorData`. With nothing held every getter answers zeros at full width,
-//! as the reference reads zero-initialised slots ungated. A foreign player's current rank is
-//! public and rides [`UnitState::pvp_rank`](super::UnitState::pvp_rank).
+//! as the reference reads zero-initialised slots ungated. In 3.3.5a `UnitPVPRank` (`0x611c40`)
+//! always returns 0.
 //!
 //! The internal rank (0 none, 1..=4 dishonorable, 5..=18 Scout or Private to High Warlord or
 //! Grand Marshal, 19 the racial "Leader") keys the `PVP_RANK_<rank>_<team>` GlobalStrings; the
@@ -35,9 +35,6 @@ pub struct HonorState {
     /// `PLAYER_FIELD_BYTES` byte 3: the highest lifetime rank, internal scale. Carried raw: only
     /// `GetPVPLifetimeStats` hides a value below 5.
     pub highest_rank: u8,
-    /// The current rank, internal scale, 0 for none; the same public byte as
-    /// [`UnitState::pvp_rank`](super::UnitState).
-    pub rank: u8,
     /// `PLAYER_FIELD_HONOR_CURRENCY` and `_ARENA_CURRENCY`, the point balances.
     pub honor_currency: u32,
     pub arena_currency: u32,
@@ -62,87 +59,55 @@ pub struct InspectHonorData {
     pub highest_rank: u8,
 }
 
-/// One of the inspected player's arena teams, `GetInspectArenaTeamData`'s eighteen (`0x5e8030`):
-/// the reply's six words and the team cache's name, size and banner.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct InspectArenaTeamView {
-    pub name: String,
-    pub team_size: u32,
+/// An inspected arena team as `MSG_INSPECT_ARENA_TEAMS` wrote it (`0x5e7b57`), joined with the cache when called (`0x5e8030`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InspectArenaTeamWords {
+    pub team_id: u32,
     pub rating: u32,
-    /// The reply's third to sixth words, pushed in their order.
+    /// The reply's third to sixth words, in their order.
     pub games: u32,
     pub wins: u32,
     pub played: u32,
     pub personal_rating: u32,
-    /// The banner: background colour, emblem style and colour, border style and colour, each
-    /// colour three 0..1 channels.
-    pub background: [f64; 3],
-    pub emblem: u32,
-    pub emblem_color: [f64; 3],
-    pub border: u32,
-    pub border_color: [f64; 3],
 }
 
 impl super::UiScript {
-    /// Drain the queued `TogglePVP` calls, one `CMSG_TOGGLE_PVP` each; the packet is empty, so
-    /// two toggles in a frame are two sends.
+    /// A test's `TogglePVP` sends, made where no view has a wire, taken.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn take_pvp_toggles(&mut self) -> u32 {
-        drain_field!(self, pvp_toggles)
+        self.take_calls_where(|c| {
+            matches!(
+                c,
+                crate::script::ScriptCall::Send(crate::script::VerbSend::TogglePvp)
+            )
+            .then_some(())
+        })
+        .len() as u32
     }
 
-    /// Push the PvP toggle timer (`0x6de7a0`): 300000 without the PvP timer flag, else the ms left
-    /// on the flag watch's five-minute stamp, or -1 once it passed.
-    pub fn set_pvp_toggle_timer(&mut self, ms: i32) {
-        set_field!(self, pvp_toggle_timer, ms);
-    }
-
-    /// Drain the queued `SetPVP` calls, the one-byte `CMSG_TOGGLE_PVP` each sends.
+    /// A test's `SetPVP` bytes, made where no view has a wire, taken.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn take_pvp_sets(&mut self) -> Vec<u8> {
-        drain_field!(self, pvp_sets)
+        self.take_calls_where(|c| match c {
+            crate::script::ScriptCall::Send(crate::script::VerbSend::SetPvp(byte)) => Some(*byte),
+            _ => None,
+        })
     }
 
-    /// Push the inspected player's arena teams by slot; the app fires `INSPECT_HONOR_UPDATE`.
-    pub fn set_inspect_arena_teams(&mut self, teams: [Option<InspectArenaTeamView>; 3]) {
-        set_field!(self, inspect_arena_teams, teams);
-    }
-
-    /// Queue a toggle for `/pvp`, which benilla parses in Rust; the reference's `/pvp` is Lua over
-    /// `TogglePVP`.
-    pub fn queue_pvp_toggle(&mut self) {
-        self.model_mut().pvp_toggles += 1;
-    }
-
-    /// Push or clear the local player's honor snapshot, the self getters' only source. It fires
-    /// no event: the app fires `PLAYER_PVP_KILLS_CHANGED`/`PLAYER_PVP_RANK_CHANGED` alongside.
-    pub fn set_honor(&mut self, honor: Option<HonorState>) {
-        set_field!(self, honor, honor);
-    }
-
-    /// Push or clear the last `MSG_INSPECT_HONOR_STATS` reply, paired with the pane's
-    /// `INSPECT_HONOR_UPDATE`. Its presence is `HasInspectHonorData`, so the app clears it on
-    /// `ClearInspectPlayer` and the pane's `OnShow` asks again for the next player. Either way the
-    /// in-flight latch clears, as the engine's reply and re-key do.
+    /// A test's inspect honor reply, read where no view is lent; `Some` is latched.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn set_inspect_honor(&mut self, data: Option<InspectHonorData>) {
-        let mut model = self.model_mut();
-        model.inspect_honor = data;
-        model.inspect_honor_pending = false;
-    }
-
-    /// Drain the queued `RequestInspectHonorData` calls, each a `MSG_INSPECT_HONOR_STATS` and a
-    /// `MSG_INSPECT_ARENA_TEAMS` send for the app's inspect target (`0x5e9140`). At most 1: the
-    /// `pending` latch refuses another until [`Self::set_inspect_honor`] resolves the first.
-    pub fn take_inspect_honor_requests(&mut self) -> u32 {
-        drain_field!(self, inspect_honor_requests)
+        self.model_mut().fixture_inspect_honor = data;
     }
 
     /// A rank's localized title for the app's `SMSG_PVP_CREDIT` chat line, `None` if missing or
     /// empty. Gendered, unlike the pane's: the credit formatter resolves through the gendered
-    /// lookup. No range check, so rank 19 names "Leader"; `rank` is the internal rank the credit
-    /// carries (`HonorMgr::SendPVPCredit` sends `GetRank().rank`).
+    /// lookup (`0x50b7ab`). No range check, so rank 19 names "Leader"; `rank` is the signed
+    /// internal rank the credit carries (`0x50b78b`).
     ///
     /// The caller owns two facts: the gender is the local player's while the team is the victim's,
-    /// and a victim whose team is -1 gets no line at all, hence `team: u8`.
-    pub fn pvp_rank_title(&self, rank: u8, team: u8, female: bool) -> Option<String> {
+    /// and a negative rank skips this lookup altogether (`0x50b717`).
+    pub fn pvp_rank_title(&self, rank: i32, team: u8, female: bool) -> Option<String> {
         rank_title_gendered(
             self.lua(),
             RankTitle {
@@ -166,10 +131,9 @@ fn visual_rank(rank: i64) -> i64 {
     }
 }
 
-fn honor(lua: &Lua) -> Option<HonorState> {
-    lua.app_data_ref::<crate::script::ModelCell>()
-        .expect("model app_data")
-        .honor
+/// Our honor block, read off the active player when called.
+fn honor(_lua: &Lua) -> Option<HonorState> {
+    crate::script::live::read_live(|l| l.honor()).flatten()
 }
 
 fn read(lua: &Lua) -> mlua::AppDataRef<'_, crate::script::ModelCell> {
@@ -177,10 +141,15 @@ fn read(lua: &Lua) -> mlua::AppDataRef<'_, crate::script::ModelCell> {
         .expect("model app_data")
 }
 
-fn inspect_honor(lua: &Lua) -> Option<InspectHonorData> {
-    lua.app_data_ref::<crate::script::ModelCell>()
-        .expect("model app_data")
-        .inspect_honor
+/// The inspected honor cells and their latch, read at the call (`0x5e7780`, `0x5e77c0`); with
+/// no view lent, a test's reply.
+fn inspect_honor(lua: &Lua) -> (bool, InspectHonorData) {
+    crate::script::live::read_live(|l| l.inspect_honor())
+        .flatten()
+        .unwrap_or_else(|| {
+            let fixture = read(lua).fixture_inspect_honor;
+            (fixture.is_some(), fixture.unwrap_or_default())
+        })
 }
 
 /// A GlobalString off the VM's globals, `None` when absent or empty, as `GetPVPRankInfo` tests
@@ -216,7 +185,7 @@ fn team_arg(lua: &Lua, v: Value) -> mlua::Result<i64> {
         let model = lua
             .app_data_ref::<crate::script::ModelCell>()
             .expect("model app_data");
-        return Ok(model.unit("player").map_or(0, team_of));
+        return Ok(model.unit("player").map_or(0, |u| team_of(&u)));
     };
     let token = Some(token.to_str()?.to_owned());
     let model = lua
@@ -229,7 +198,7 @@ fn team_arg(lua: &Lua, v: Value) -> mlua::Result<i64> {
         // `UnitPVPRank`: on this arm nothing else tells a creature, which has a race too, from a
         // player.
         .filter(|u| u.is_player)
-        .map_or(0, team_of))
+        .map_or(0, |u| team_of(&u)))
 }
 
 /// `PVP_RANK_<internal>_<team>`, ungendered: `GetPVPRankInfo`'s global-string lookup of
@@ -243,9 +212,9 @@ fn rank_title_ungendered(lua: &Lua, rank: i64, team: i64) -> Option<String> {
 /// world-text pass's builder key on the same three.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct RankTitle {
-    /// `PLAYER_BYTES_3` byte 3 (`UnitPVPRank`), the internal rank 0..=18; 19 is the racial
-    /// "Leader" the keys still name.
-    pub rank: u8,
+    /// Internal rank (`PLAYER_BYTES_3` byte 3 for `UnitPVPRank`, or the signed wire rank on
+    /// `SMSG_PVP_CREDIT` at `0x50b78b`); 19 is the racial "Leader" the keys still name.
+    pub rank: i32,
     /// The team digit from the race: 0 Horde, 1 Alliance, -1 no side.
     pub team: i8,
     /// Female takes the `_FEMALE` twin and falls back to the base key.
@@ -261,7 +230,10 @@ fn rank_title_gendered(lua: &Lua, title: RankTitle) -> Option<String> {
 
 /// [`rank_title_gendered`]'s key construction over a string lookup, so a caller with no VM (the
 /// world-text pass) resolves the same `_FEMALE` twin and fallback.
-fn rank_title(lookup: &impl Fn(&str) -> Option<String>, title: RankTitle) -> Option<String> {
+pub(crate) fn rank_title(
+    lookup: &impl Fn(&str) -> Option<String>,
+    title: RankTitle,
+) -> Option<String> {
     title
         .female
         .then(|| lookup(&format!("PVP_RANK_{}_{}_FEMALE", title.rank, title.team)))
@@ -294,22 +266,14 @@ pub(super) fn format_two_strings(fmt: &str, a: &str, b: &str) -> String {
     out
 }
 
-/// The install keys the overhead name's title slot can resolve beside `CharTitles.dbc`: the
-/// `PVP_MEDAL<n>` line under a chosen title, for every value of `PLAYER_BYTES_3` byte 2
-/// (`0x72a35d`). The world-text pass, which runs without the VM, reads them off each VM once.
-pub fn pvp_name_global_keys() -> Vec<String> {
-    (1..=u8::MAX).map(|n| format!("PVP_MEDAL{n}")).collect()
-}
-
 /// The unit's chosen title (`0x72a290`) with titles on, the name `UnitPVPName` and the unit
 /// tooltip's first line (`0x6219a0`) show: a player's chosen title filled with `name`, else `name`.
 pub(super) fn pvp_name(lua: &Lua, u: &super::UnitState, name: &str) -> String {
     if !u.is_player {
         return name.to_owned();
     }
-    let model = read(lua);
     super::title::chosen_title_name(
-        &model.title_rows,
+        super::title::live_title_row,
         u.chosen_title,
         u.sex == 3,
         u.pvp_medal,
@@ -330,18 +294,17 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "TogglePVP",
         lua.create_function(|lua, ()| {
-            let mut model = crate::script::model_mut_of(lua);
-            model.pvp_toggles += 1;
+            super::live::send_in_call(lua, crate::script::VerbSend::TogglePvp);
             Ok(())
         })?,
     )?;
 
-    // GetPVPTimer() (`0x51bd00`): the toggle timer plus 1000 ms.
+    // GetPVPTimer() (`0x51bd00`): the toggle timer plus 1000 ms, 0 without the active player (`0x51bd34`).
     g.set(
         "GetPVPTimer",
-        lua.create_function(|lua, ()| {
-            let model = read(lua);
-            Ok(f64::from(model.pvp_toggle_timer.wrapping_add(1000)))
+        lua.create_function(|_, ()| {
+            let timer = crate::script::live::read_live(|l| l.pvp_toggle_timer()).flatten();
+            Ok(timer.map_or(0.0, |t| f64::from(t.wrapping_add(1000))))
         })?,
     )?;
 
@@ -366,7 +329,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 Some(n) => super::binding_abi::ftol(n) as u8,
                 None => 0,
             };
-            crate::script::model_mut_of(lua).pvp_sets.push(byte);
+            super::live::send_in_call(lua, crate::script::VerbSend::SetPvp(byte));
             Ok(())
         })?,
     )?;
@@ -453,25 +416,13 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // UnitPVPRank(unit) → the unit's current rank, internal, 0 for none. The reference reads the
-    // named object's own byte (`[+0xe68]+0x1f`, in public `PLAYER_BYTES_3`), which is how the
-    // inspect pane reads a foreign rank. Anything unresolved reads 0, never nil; a non-string
-    // argument raises.
-    //
-    // The engine's player gate is not re-applied: it tests the type mask, while our `is_player`
-    // comes from the app's later guid-keyed enrichment, so a snapshot pushed before it would zero a
-    // real player's rank. A creature has no player block, so its byte is 0.
+    // UnitPVPRank(unit) (`0x611c40`): 3.3.5a has no current PvP rank; validates a string
+    // argument (raising `Usage: UnitPVPRank("unit")` otherwise) and always pushes 0.
     g.set(
         "UnitPVPRank",
         lua.create_function(|lua, token: Value| {
-            let token = Some(string_arg(lua, token, "Usage: UnitPVPRank(\"unit\")")?);
-            let model = lua
-                .app_data_ref::<crate::script::ModelCell>()
-                .expect("model app_data");
-            Ok(token
-                .as_ref()
-                .and_then(|t| model.unit(t))
-                .map_or(0i64, |u| i64::from(u.pvp_rank)))
+            let _ = string_arg(lua, token, "Usage: UnitPVPRank(\"unit\")")?;
+            Ok(0i64)
         })?,
     )?;
 
@@ -486,7 +437,10 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 let model = lua
                     .app_data_ref::<crate::script::ModelCell>()
                     .expect("model app_data");
-                token.as_ref().and_then(|t| model.unit(t)).cloned()
+                token
+                    .as_ref()
+                    .and_then(|t| model.unit(t))
+                    .map(std::borrow::Cow::into_owned)
             };
             let Some(u) = unit else {
                 return Ok(Value::Nil);
@@ -501,45 +455,29 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 
     // ── The inspect half ─────────────────────────────────────────────────────────────────────
 
-    // RequestInspectHonorData(): `InspectHonorFrame_OnShow` calls it while `HasInspectHonorData()`
-    // is false; the app sends `MSG_INSPECT_HONOR_STATS` for its inspect target. Zero return values.
-    //
-    // The reference bails silently if data is held, if a query is in flight (`pending`) or if the
-    // target guid is 0. The first two are here; the guid is the app's, which drops a request with
-    // no target. Our `pending` latches on queue, not send, so a dropped request holds it until the
-    // next `set_inspect_honor` or `ClearInspectPlayer`, which clears both at once as the
-    // reference's does.
+    // RequestInspectHonorData() (`0x5eac90` -> `0x5e9140`): with no reply latched, none pending and
+    // a target held, `MSG_INSPECT_HONOR_STATS` and `MSG_INSPECT_ARENA_TEAMS` for the target and the
+    // pending latch, inside the call. Zero return values.
     g.set(
         "RequestInspectHonorData",
-        lua.create_function(|lua, ()| {
-            let mut model = crate::script::model_mut_of(lua);
-            if model.inspect_honor.is_some() || model.inspect_honor_pending {
-                return Ok(());
-            }
-            model.inspect_honor_requests += 1;
-            model.inspect_honor_pending = true;
+        lua.create_function(|_, ()| {
+            crate::script::live::write_live(|l| l.request_inspect_honor());
             Ok(())
         })?,
     )?;
 
-    // HasInspectHonorData() → 1 or nil: whether a reply is held.
+    // HasInspectHonorData() (`0x5e7780`) → 1 or nil: the reply's latch.
     g.set(
         "HasInspectHonorData",
-        lua.create_function(|lua, ()| {
-            Ok(if inspect_honor(lua).is_some() {
-                Value::Integer(1)
-            } else {
-                Value::Nil
-            })
-        })?,
+        lua.create_function(|lua, ()| Ok(super::binding_abi::flag(inspect_honor(lua).0)))?,
     )?;
 
     // GetInspectHonorData() (`0x5e77c0`) → todayHK, todayHonor, yesterdayHK, yesterdayHonor,
-    // lifetimeHK, lifetimeHighestRank; six on every path, zeros with nothing held.
+    // lifetimeHK, lifetimeHighestRank: the cells as the last reply left them, with no latch check.
     g.set(
         "GetInspectHonorData",
         lua.create_function(|lua, ()| {
-            let d = inspect_honor(lua).unwrap_or_default();
+            let d = inspect_honor(lua).1;
             Ok(MultiValue::from_vec(vec![
                 Value::Number(f64::from(d.today_hk)),
                 Value::Number(f64::from(d.today_honor)),
@@ -561,32 +499,36 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 index,
                 "Usage: GetInspectArenaTeamData(index)",
             )?;
-            let model = lua
-                .app_data_ref::<crate::script::ModelCell>()
-                .expect("model app_data");
-            let team = usize::try_from(index)
+            // The 0-based slot below 3 with a team id, then the team cache's record, asked with
+            // the inspect callback on a miss (`0x5e8030`).
+            let Some((t, r)) = usize::try_from(index)
                 .ok()
                 .and_then(|i| i.checked_sub(1))
-                .and_then(|i| model.inspect_arena_teams.get(i))
-                .and_then(Option::as_ref);
-            let Some(t) = team else {
+                .filter(|&i| i < 3)
+                .and_then(|i| crate::script::live::write_live(|l| l.inspect_arena_team(i)))
+                .flatten()
+                .flatten()
+            else {
                 return Ok(MultiValue::new());
             };
             let n = |v: u32| Value::Number(f64::from(v as i32));
+            let rgb = |c: u32| {
+                [16, 8, 0].map(|s| Value::Number(f64::from((c >> s) & 0xFF) * 0.003_921_568_9))
+            };
             let mut out = vec![
-                Value::String(lua.create_string(&t.name)?),
-                n(t.team_size),
+                Value::String(lua.create_string(&r.name)?),
+                n(r.team_type),
                 n(t.rating),
                 n(t.games),
                 n(t.wins),
                 n(t.played),
                 n(t.personal_rating),
             ];
-            out.extend(t.background.iter().map(|&c| Value::Number(c)));
-            out.push(n(t.emblem));
-            out.extend(t.emblem_color.iter().map(|&c| Value::Number(c)));
-            out.push(n(t.border));
-            out.extend(t.border_color.iter().map(|&c| Value::Number(c)));
+            out.extend(rgb(r.background_color));
+            out.push(n(r.emblem_style));
+            out.extend(rgb(r.emblem_color));
+            out.push(n(r.border_style));
+            out.extend(rgb(r.border_color));
             Ok(MultiValue::from_vec(out))
         })?,
     )?;

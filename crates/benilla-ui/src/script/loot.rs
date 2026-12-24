@@ -1,6 +1,8 @@
-//! The loot-window bindings: the app pushes the open loot ([`UiScript::set_loot`]), a coin row
-//! first when there is gold, and the Lua verbs queue intents it drains. `slot` is 1-based; the app
-//! maps a row to the money intent or the item's wire slot, which Lua never sees.
+//! The loot-window bindings. The window is the client's (`[0xbfa8d8]` the object, `[0xbfa8d0]` the
+//! coins, the 18-row table at `0xbfa690`), read at each call through the live view
+//! ([`super::LiveState::loot_window`]); a coin row comes first while the window has coins. Its events
+//! fire from the packet handlers that move it. `slot` is 1-based; the app maps a row to the money
+//! intent or the item's wire slot, which Lua never sees.
 //!
 //! `LootSlot` is the take: 12340's binding `0x589520` calls the take dispatcher `0x589140`, and the
 //! stock row click ends in it (`LootFrame.lua:221`). `ConfirmLootSlot` (`0x589590` → `0x589300`)
@@ -11,6 +13,7 @@
 use mlua::{Lua, MultiValue, Value};
 
 use super::binding_abi::flag;
+use super::model::Model;
 
 /// The quality `GetLootSlotInfo` answers on an item-cache miss: the reference's -1, never nil.
 /// Stock `UIParent.lua:66` builds `ITEM_QUALITY_COLORS` from -1, and `LootFrame_Update` indexes it
@@ -26,15 +29,15 @@ const CACHE_MISS_NAME: &str = "";
 /// pushes as nil.
 const MISSING_ICON: &str = "Interface\\Icons\\INV_Misc_QuestionMark";
 
-/// The quality of a slot with no item (past the end, slot 0, no window): the reference's guards
-/// return 0. A cleared slot takes -1 instead: its itemId is 0, which the reference turns into a
-/// NULL record, the cache-miss arm.
+/// The quality of a slot with no item (past the table, slot 0, no window, the coin slot once its
+/// coins are taken): the reference's guards return 0 (`0x588310`). A cleared item row takes -1
+/// instead: its itemId is 0, which the reference turns into a NULL record, the cache-miss arm.
 const NO_SLOT_QUALITY: i64 = 0;
 
-/// One loot-window row, resolved by the app; its 1-based slot is its place in [`LootState::rows`].
+/// One loot-window row, resolved at the call; its 1-based slot is its place in [`LootState::rows`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LootRow {
-    /// Item name or the coin's money text; `None` while in flight, answered as [`CACHE_MISS_NAME`].
+    /// Item name; `None` while in flight, answered as [`CACHE_MISS_NAME`], and for the coin row.
     pub name: Option<String>,
     /// Icon path; `None` without a display icon, answered as [`MISSING_ICON`].
     pub texture: Option<String>,
@@ -44,6 +47,9 @@ pub struct LootRow {
     pub quality: Option<u32>,
     /// The synthesized coin pile (`LootSlotIsCoin` true, `LootSlotIsItem` false).
     pub is_coin: bool,
+    /// The coin row's copper, its text composed at the call from the global strings (`0x588430`);
+    /// 0 for an item row.
+    pub coins: u32,
     /// The tooltip store's key, 0 for the coin row.
     pub item_id: u32,
     /// The wire `slot_type` is `LOCKED` (3): `GetLootSlotInfo`'s fifth return, which tints the row
@@ -52,24 +58,24 @@ pub struct LootRow {
     /// `GetLootSlotLink`'s answer; `None` for the coin row and while the template is in flight.
     pub link: Option<String>,
     /// The drop's random-suffix roll (`randomPropertyId`, 0 unrolled), resolved by the tooltip
-    /// against [`super::Model::random_properties`]. A loot slot is no item object, so this is its
-    /// only enchant source (`SetLootItem` copies it from the loot record's `+0x14`).
+    /// against [`super::ItemTables::random_properties`]. A loot slot is no item object, so this
+    /// is its only enchant source (`SetLootItem` copies it from the loot record's `+0x14`).
     pub random_property_id: u32,
 }
 
-/// One open loot window, pushed whole by the app; `None` means no loot is open.
+/// One open loot window as a verb reads it; `None` means no loot is open.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LootState {
-    /// The fixed slot list. A looted slot becomes `None`: still counted by `GetNumLootItems`, read
-    /// once at `OnShow` (`LootFrame.lua:132`), but neither item nor coin, so `LootFrame_Update`
-    /// hides its button in place (`LootFrame.lua:80`).
+    /// The display slots: the coin row first when [`Self::coin_slot`], then the item table. A
+    /// looted slot is `None`: neither item nor coin, so `LootFrame_Update` hides its button in
+    /// place (`LootFrame.lua:80`). The live view lists all 18 table rows, an empty one `None`.
     pub rows: Vec<Option<LootRow>>,
+    /// Display slot 1 is the coin's (`[0xbfa8d0]` nonzero), kept once its coins are taken
+    /// (`0x589184` stores -1), so the item rows keep their slots.
+    pub coin_slot: bool,
     /// `IsFishingLoot` (wire `loot_type` 3): the reel-in sound and portrait (`LootFrame.lua:137`).
     pub fishing: bool,
-    /// The names `GetMasterLootCandidate(i)` answers by 1-based slot, from `SMSG_LOOT_MASTER_LIST`.
-    /// Not packed: in a raid each candidate sits in their subgroup's five-slot block, which the
-    /// dropdown labels "Group N" (`LootFrame.lua:197-213`). A `None` (an empty slot, or a name not
-    /// yet resolved) answers nil.
+    /// The names `GetMasterLootCandidate(i)` answers by 1-based slot where no view is lent.
     pub master_candidates: Vec<Option<String>>,
     /// The loot source resolves as a unit object (typemask 8): a corpse, not a chest, a bobber or
     /// an item. `SetLootPortrait` bakes it under the token [`LOOT_PORTRAIT_UNIT`].
@@ -79,50 +85,89 @@ pub struct LootState {
     pub source_level: u32,
 }
 
+impl LootState {
+    /// `GetNumLootItems` (`0x588190`): through the last table row with an item, plus the coin slot,
+    /// so a trailing looted row drops off the count.
+    fn count(&self) -> usize {
+        let coin = usize::from(self.coin_slot);
+        let items = self.rows.get(coin..).unwrap_or_default();
+        coin + items.iter().rposition(Option::is_some).map_or(0, |i| i + 1)
+    }
+}
+
 /// The portrait key `SetLootPortrait` binds a texture to, which the app bakes from the loot
 /// source. Upper case, so no `SetPortraitTexture` token, which is lowercased, can name it.
 pub const LOOT_PORTRAIT_UNIT: &str = "LOOT";
 
+/// The open loot at the call; with no view lent, a fixture's.
+pub(crate) fn window(model: &Model) -> Option<LootState> {
+    if let Some(window) = super::read_live(|l| l.loot_window()).flatten() {
+        return window;
+    }
+    #[cfg(any(test, feature = "fixtures"))]
+    {
+        model.loot.clone()
+    }
+    #[cfg(not(any(test, feature = "fixtures")))]
+    {
+        let _ = model;
+        None
+    }
+}
+
+/// The looted object (`[0xbfa8d8]`), 0 with no loot open; with no view lent, a fixture's.
+pub(crate) fn source(model: &Model) -> u64 {
+    if let Some(Some(guid)) = super::read_live(|l| l.loot_source()) {
+        return guid;
+    }
+    #[cfg(any(test, feature = "fixtures"))]
+    {
+        model.loot_source
+    }
+    #[cfg(not(any(test, feature = "fixtures")))]
+    {
+        let _ = model;
+        0
+    }
+}
+
 impl super::UiScript {
-    /// Push (or clear, with `None`) the open loot.
+    /// A test's or a capture fixture's open loot (or none), read where no view is lent.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn set_loot(&mut self, state: Option<LootState>) {
         set_field!(self, loot, state);
     }
 
-    /// Push the looted object's guid, 0 with no loot open (`[0xbfa8d8]`).
+    /// A test's looted object, 0 with no loot open, read where no view is lent.
+    #[cfg(any(test, feature = "fixtures"))]
     pub fn set_loot_source(&mut self, guid: u64) {
         set_field!(self, loot_source, guid);
     }
-
-    /// Drain the 1-based rows `LootSlot` took; the app maps each to the coin or the item's wire
-    /// slot and applies the bind-on-pickup deferral.
-    pub fn take_loot_picks(&mut self) -> Vec<u32> {
-        drain_field!(self, loot_picks)
-    }
-
-    /// Drain the 1-based rows `ConfirmLootSlot` queued; the app honours only the one a LOOT_BIND
-    /// confirm is pending for (the reference's `[0xacee24]` gate, `0x589300`).
-    pub fn take_loot_confirms(&mut self) -> Vec<u32> {
-        drain_field!(self, loot_confirms)
-    }
-
-    /// `CloseLoot` since the last drain, with its "unable to open the UI" flag; the app releases
-    /// an open loot.
-    pub fn take_loot_close(&mut self) -> Option<bool> {
-        drain_field!(self, loot_close)
-    }
-
-    /// Drain the `GiveMasterLoot(slot, candidateIndex)` pairs, both 1-based; the app resolves them
-    /// to a wire slot and a guid for `CMSG_LOOT_MASTER_GIVE`.
-    pub fn take_loot_master_gives(&mut self) -> Vec<(u32, u32)> {
-        drain_field!(self, loot_master_gives)
-    }
 }
 
-/// A loot verb's slot as its binding converts it: truncated toward zero, and nothing below 1.
-fn loot_slot_arg(slot: f64) -> Option<u32> {
-    let slot = slot.trunc();
-    (slot >= 1.0).then_some(slot as u32)
+/// `LootSlot`'s and `ConfirmLootSlot`'s usage error, which both raise (`0x589539`, `0x5895a9`).
+const LOOT_SLOT_USAGE: &str = "Usage: LootSlot(slot)";
+
+/// `GiveMasterLoot`'s usage error, on either argument not a number (`0x589697`).
+const GIVE_MASTER_LOOT_USAGE: &str = "Usage: GiveMasterLoot(slot, index)";
+
+/// A loot verb's 1-based argument as its binding converts it (the truncating `fistp`, then `sub 1`):
+/// below 1 the decremented index fails the unsigned bound, so it names nothing.
+fn one_based(n: i32) -> Option<u32> {
+    u32::try_from(n).ok().filter(|&n| n >= 1)
+}
+
+/// Run `verb` inside this call over the host's lent state; with nothing lent it is a lost verb.
+fn run_loot(lua: &Lua, verb: super::LootVerb) {
+    super::calls::make(lua, super::ScriptCall::Loot(verb));
+}
+
+/// Display slot `slot` (1-based) of the open loot: `Some(Some(row))` an item or the coins,
+/// `Some(None)` an empty row or taken coins, `None` no such slot.
+fn slot_of(window: Option<&LootState>, slot: usize) -> Option<Option<&LootRow>> {
+    window
+        .and_then(|l| slot.checked_sub(1).and_then(|n| l.rows.get(n)))
+        .map(Option::as_ref)
 }
 
 /// Register the loot globals.
@@ -138,7 +183,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, texture: Value| {
             let rh = super::region::this_texture(lua, &texture)?;
             let mut model = crate::script::model_mut_of(lua);
-            if !model.loot.as_ref().is_some_and(|l| l.source_unit) {
+            if !window(&model).is_some_and(|l| l.source_unit) {
                 super::region::clear_texture(&mut model, rh);
                 return Ok(Value::Nil);
             }
@@ -151,54 +196,55 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // GetNumLootItems(): cleared slots included, so it holds still while a window is open.
+    // GetNumLootItems() (`0x588190`): through the last row with an item, plus the coin slot.
     g.set(
         "GetNumLootItems",
         lua.create_function(|lua, ()| {
-            let model = lua
-                .app_data_ref::<crate::script::ModelCell>()
-                .expect("model app_data");
-            Ok(model.loot.as_ref().map_or(0, |l| l.rows.len()) as i64)
+            let model = crate::script::model_mut_of(lua);
+            Ok(window(&model).map_or(0, |l| l.count()) as i64)
         })?,
     )?;
 
     // GetLootSlotInfo(slot) → texture, item, quantity, quality, locked (`0x588570`,
     // `LootFrame.lua:97`), five on every leg: `locked` is 1 for a `LOCKED` slot type
-    // (`[0xbfa6ac]` == 3) and nil otherwise. No item is `nil, "", 0, 0`, a cleared slot
-    // `nil, "", 0, -1`. The miss sentinels are a floor: the reference opens no window before every
-    // template lands, and the app holds `LOOT_OPENED` back likewise.
+    // (`[0xbfa6ac]` == 3) and nil otherwise. No slot is `nil, "", 0, 0`, a looted item row
+    // `nil, "", 0, -1` (`0x588310` reads the record of item 0), taken coins `nil, "", 0, 0`
+    // (`0x5883a7`, `0x588459`, `0x588329`). The miss sentinels are a floor: the window opens once
+    // every record has landed (`0x5896b0`, `0x589460`).
     g.set(
         "GetLootSlotInfo",
-        lua.create_function(|lua, slot: usize| {
-            // `Some(Some(row))` live, `Some(None)` cleared, `None` no such slot.
-            let slot_state = {
-                let model = lua
-                    .app_data_ref::<crate::script::ModelCell>()
-                    .expect("model app_data");
-                model
-                    .loot
-                    .as_ref()
-                    .and_then(|l| slot.checked_sub(1).and_then(|n| l.rows.get(n)))
-                    .cloned()
+        lua.create_function(|lua, slot: Value| {
+            let slot = super::binding_abi::number_arg(lua, slot, "Usage: GetLootSlotInfo(slot)")?;
+            let window = {
+                let model = crate::script::model_mut_of(lua);
+                window(&model)
             };
-            let Some(Some(row)) = slot_state else {
-                let cleared = slot_state.is_some();
+            let state = one_based(slot).and_then(|s| slot_of(window.as_ref(), s as usize));
+            let Some(Some(row)) = state else {
+                let coins_taken = slot == 1 && window.as_ref().is_some_and(|l| l.coin_slot);
+                let quality = if state.is_some() && !coins_taken {
+                    CACHE_MISS_QUALITY
+                } else {
+                    NO_SLOT_QUALITY
+                };
                 return Ok(MultiValue::from_vec(vec![
                     Value::Nil,
                     Value::String(lua.create_string(CACHE_MISS_NAME)?),
                     Value::Integer(0),
-                    Value::Integer(if cleared {
-                        CACHE_MISS_QUALITY
-                    } else {
-                        NO_SLOT_QUALITY
-                    }),
+                    Value::Integer(quality),
                     Value::Nil,
                 ]));
             };
             let texture =
                 Value::String(lua.create_string(row.texture.as_deref().unwrap_or(MISSING_ICON))?);
-            let item =
-                Value::String(lua.create_string(row.name.as_deref().unwrap_or(CACHE_MISS_NAME))?);
+            // The coin row's text: each denomination through its global string, newline-joined
+            // (`0x588430` -> `0x7e7d80`).
+            let item = if row.is_coin {
+                super::cursor::money::currency_text(lua, row.coins as i32, "\n")
+            } else {
+                row.name.clone().unwrap_or_else(|| CACHE_MISS_NAME.into())
+            };
+            let item = Value::String(lua.create_string(item)?);
             let quality = Value::Integer(row.quality.map_or(CACHE_MISS_QUALITY, i64::from));
             Ok(MultiValue::from_vec(vec![
                 texture,
@@ -214,21 +260,21 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // GetLootSlotLink(slot): nil out of range, for the coin row and while the template is in
-    // flight. The stock row click hands it to `DressUpItemLink` (`LootFrame.lua:149`) and
-    // `ChatFrameEditBox:Insert` (`:152`), both of which take a nil.
+    // GetLootSlotLink(slot) (`0x5886d0` → `0x5884a0`): nil out of range, for the coin row and while
+    // the record is in flight, which it reads with no callback. The stock row click hands it to
+    // `DressUpItemLink` (`LootFrame.lua:149`) and `ChatFrameEditBox:Insert` (`:152`), both of which
+    // take a nil.
     g.set(
         "GetLootSlotLink",
-        lua.create_function(|lua, slot: usize| {
+        lua.create_function(|lua, slot: Value| {
+            let slot = super::binding_abi::number_arg(lua, slot, "Usage: GetLootSlotLink(slot)")?;
             let link = {
-                let model = lua
-                    .app_data_ref::<crate::script::ModelCell>()
-                    .expect("model app_data");
-                model
-                    .loot
-                    .as_ref()
-                    .and_then(|l| slot.checked_sub(1).and_then(|n| l.rows.get(n)))
-                    .and_then(|r| r.as_ref()?.link.clone())
+                let model = crate::script::model_mut_of(lua);
+                let window = window(&model);
+                one_based(slot)
+                    .and_then(|s| slot_of(window.as_ref(), s as usize))
+                    .flatten()
+                    .and_then(|r| r.link.clone())
             };
             match link {
                 Some(link) => Ok(Value::String(lua.create_string(&link)?)),
@@ -237,111 +283,125 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
+    // LootSlotIsItem(slot) (`0x588750`): a table row holding an item.
     g.set(
         "LootSlotIsItem",
-        lua.create_function(|lua, slot: usize| {
-            let model = lua
-                .app_data_ref::<crate::script::ModelCell>()
-                .expect("model app_data");
-            Ok(super::binding_abi::flag(
-                slot.checked_sub(1)
-                    .and_then(|n| model.loot.as_ref()?.rows.get(n)?.as_ref())
+        lua.create_function(|lua, slot: Value| {
+            let slot = super::binding_abi::number_arg(lua, slot, "Usage: LootSlotIsItem(slot)")?;
+            let model = crate::script::model_mut_of(lua);
+            let window = window(&model);
+            Ok(flag(
+                one_based(slot)
+                    .and_then(|s| slot_of(window.as_ref(), s as usize))
+                    .flatten()
                     .is_some_and(|r| !r.is_coin),
             ))
         })?,
     )?;
 
+    // LootSlotIsCoin(slot) (`0x588810`): slot 1 while the coins are there.
     g.set(
         "LootSlotIsCoin",
-        lua.create_function(|lua, slot: usize| {
-            let model = lua
-                .app_data_ref::<crate::script::ModelCell>()
-                .expect("model app_data");
-            Ok(super::binding_abi::flag(
-                slot.checked_sub(1)
-                    .and_then(|n| model.loot.as_ref()?.rows.get(n)?.as_ref())
+        lua.create_function(|lua, slot: Value| {
+            let slot = super::binding_abi::number_arg(lua, slot, "Usage: LootSlotIsCoin(slot)")?;
+            let model = crate::script::model_mut_of(lua);
+            let window = window(&model);
+            Ok(flag(
+                one_based(slot)
+                    .and_then(|s| slot_of(window.as_ref(), s as usize))
+                    .flatten()
                     .is_some_and(|r| r.is_coin),
             ))
         })?,
     )?;
 
+    // IsFishingLoot() (`0x5888e0`): the last window's loot type (`[0xbfa68c]`), which a close
+    // leaves in place.
     g.set(
         "IsFishingLoot",
         lua.create_function(|lua, ()| {
-            let model = lua
-                .app_data_ref::<crate::script::ModelCell>()
-                .expect("model app_data");
-            Ok(flag(model.loot.as_ref().is_some_and(|l| l.fishing)))
+            if let Some(Some(fishing)) = super::read_live(|l| l.loot_fishing()) {
+                return Ok(flag(fishing));
+            }
+            let model = crate::script::model_mut_of(lua);
+            Ok(flag(window(&model).is_some_and(|l| l.fishing)))
         })?,
     )?;
 
     // LootSlot(slot): the take (`0x589520`: a number check, the truncating `fistp`, `sub eax,1`,
-    // then `0x589140`). The dispatcher bounds-checks the decremented slot, so below 1 takes nothing.
+    // then `0x589140`), run inside the call: code after it reads what it did.
     g.set(
         "LootSlot",
-        lua.create_function(|lua, slot: f64| {
-            if let Some(slot) = loot_slot_arg(slot) {
-                let mut model = crate::script::model_mut_of(lua);
-                model.loot_picks.push(slot);
+        lua.create_function(|lua, slot: Value| {
+            let slot = super::binding_abi::number_arg(lua, slot, LOOT_SLOT_USAGE)?;
+            if let Some(slot) = one_based(slot) {
+                run_loot(lua, super::LootVerb::Slot(slot));
             }
             Ok(())
         })?,
     )?;
 
     // ConfirmLootSlot(slot): the `LOOT_BIND` popup's accept (`StaticPopup.lua:1519`). `0x589590`
-    // converts as `LootSlot` does and calls `0x589300`, which sends only for the pending slot.
+    // converts as `LootSlot` does, with its usage line, and calls `0x589300` inside the call, which
+    // sends only for the pending slot.
     g.set(
         "ConfirmLootSlot",
-        lua.create_function(|lua, slot: f64| {
-            if let Some(slot) = loot_slot_arg(slot) {
-                let mut model = crate::script::model_mut_of(lua);
-                model.loot_confirms.push(slot);
+        lua.create_function(|lua, slot: Value| {
+            let slot = super::binding_abi::number_arg(lua, slot, LOOT_SLOT_USAGE)?;
+            if let Some(slot) = one_based(slot) {
+                run_loot(lua, super::LootVerb::Confirm(slot));
             }
             Ok(())
         })?,
     )?;
 
-    // CloseLoot([noUI]) (`0x5888b0` → the internal close with `(1, 0, noUI)`): `noUI` through the
-    // bool-or-default read with false, `LootFrame.lua:21`'s "unable to open the UI".
+    // CloseLoot([noUI]) (`0x5888b0` -> the close chain with `(1, 0, noUI)`, inside the call, up to
+    // `LOOT_CLOSED`): `noUI` through the bool-or-default read with false, `LootFrame.lua:21`'s
+    // "unable to open the UI".
     g.set(
         "CloseLoot",
         lua.create_function(|lua, args: MultiValue| {
             let no_ui = super::binding_abi::bool_or_default(args.front(), false);
-            let mut model = crate::script::model_mut_of(lua);
-            model.loot_close = Some(no_ui);
+            run_loot(lua, super::LootVerb::Close { no_ui });
             Ok(())
         })?,
     )?;
 
-    // GetMasterLootCandidate(index): nil, never an error, out of range or on an empty slot, since
+    // GetMasterLootCandidate(index) (`0x588920`): the candidate list's guid at `index - 1`
+    // (`0x6fa770`) and its name read off the name cache, which leaves its callback on a miss
+    // (`0x58899d`, `0x588150`); nil, never an error, out of range or on an empty slot, since
     // `GroupLootDropDown_Initialize` probes slots 1-5 in a party and 1-40 in a raid and reads nil
     // as nobody (`LootFrame.lua:168-232`).
     g.set(
         "GetMasterLootCandidate",
-        lua.create_function(|lua, index: u32| {
-            let model = lua
-                .app_data_ref::<crate::script::ModelCell>()
-                .expect("model app_data");
-            let name = index.checked_sub(1).and_then(|i| {
-                model
-                    .loot
-                    .as_ref()?
-                    .master_candidates
-                    .get(i as usize)?
-                    .clone()
-            });
-            Ok(name)
+        lua.create_function(|lua, index: Value| {
+            let index =
+                super::binding_abi::number_arg(lua, index, "Usage: GetMasterLootCandidate(index)")?;
+            let Some(index) = one_based(index).map(|i| i - 1) else {
+                return Ok(None);
+            };
+            if let Some(Some(name)) = super::write_live(|l| l.master_loot_candidate(index)) {
+                return Ok(name);
+            }
+            let model = crate::script::model_mut_of(lua);
+            Ok(window(&model)
+                .and_then(|l| l.master_candidates.get(index as usize).cloned())
+                .flatten())
         })?,
     )?;
 
     // GiveMasterLoot(slot, candidateIndex): from the dropdown below the quality threshold, and from
     // the `CONFIRM_LOOT_DISTRIBUTION` popup above it (`LootFrame.lua:234-244`,
-    // `StaticPopup.lua:85-94`).
+    // `StaticPopup.lua:85-94`). Both are number-checked and truncated (`0x589617`, `0x589626`); a
+    // candidate that resolves to no guid sends nothing (`0x589680`); the send runs inside the call.
     g.set(
         "GiveMasterLoot",
-        lua.create_function(|lua, (slot, candidate): (u32, u32)| {
-            let mut model = crate::script::model_mut_of(lua);
-            model.loot_master_gives.push((slot, candidate));
+        lua.create_function(|lua, (slot, candidate): (Value, Value)| {
+            let slot = super::binding_abi::number_arg(lua, slot, GIVE_MASTER_LOOT_USAGE)?;
+            let candidate = super::binding_abi::number_arg(lua, candidate, GIVE_MASTER_LOOT_USAGE)?;
+            if let (Some(slot), Some(candidate)) = (one_based(slot), one_based(candidate)) {
+                run_loot(lua, super::LootVerb::MasterGive { slot, candidate });
+            }
             Ok(())
         })?,
     )?;
@@ -352,7 +412,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{LootRow, LootState};
-    use crate::script::UiScript;
+    use crate::script::{LootVerb, UiScript};
 
     /// The region data behind a named texture: its portrait key and file.
     fn portrait_of(s: &UiScript, name: &str) -> (Option<String>, Option<String>) {
@@ -408,17 +468,19 @@ mod tests {
 
     fn loot() -> LootState {
         LootState {
+            coin_slot: false,
             source_unit: false,
             source_level: 0,
             master_candidates: Vec::new(),
             rows: vec![
                 Some(LootRow {
                     item_id: 0,
-                    name: Some("1g 23s 45c".into()),
+                    name: None,
                     texture: Some("Interface\\Icons\\INV_Misc_Coin_01".into()),
                     quantity: 1,
                     quality: Some(1),
                     is_coin: true,
+                    coins: 12_345,
                     link: None,
                     random_property_id: 0,
                     locked: false,
@@ -430,6 +492,7 @@ mod tests {
                     quantity: 3,
                     quality: Some(1),
                     is_coin: false,
+                    coins: 0,
                     link: Some("|cffffffff|Hitem:2589:0:0:0|h[Wool Cloth]|h|r".into()),
                     random_property_id: 0,
                     locked: false,
@@ -442,6 +505,7 @@ mod tests {
                     quantity: 1,
                     quality: None,
                     is_coin: false,
+                    coins: 0,
                     link: None,
                     random_property_id: 0,
                     locked: false,
@@ -454,6 +518,8 @@ mod tests {
     #[test]
     fn loot_snapshot_reads() {
         let mut s = UiScript::new().unwrap();
+        s.run(r#"GOLD_AMOUNT = "%d Gold" SILVER_AMOUNT = "%d Silver" COPPER_AMOUNT = "%d Copper""#)
+            .unwrap();
         assert_eq!(s.eval::<i64>("return GetNumLootItems()").unwrap(), 0);
         assert!(s.eval::<bool>("return GetLootSlotInfo(1) == nil").unwrap());
 
@@ -466,7 +532,10 @@ mod tests {
             .eval::<(String, String, i64, i64)>("return GetLootSlotInfo(1)")
             .unwrap();
         assert_eq!(texture, "Interface\\Icons\\INV_Misc_Coin_01");
-        assert_eq!(item, "1g 23s 45c");
+        assert_eq!(
+            item, "1 Gold\n23 Silver\n45 Copper",
+            "`0x588430` -> `0x7e7d80`"
+        );
         assert_eq!((quantity, quality), (1, 1));
 
         assert!(s.eval::<bool>("return LootSlotIsItem(2)").unwrap());
@@ -526,6 +595,45 @@ mod tests {
         assert!(s.eval::<bool>("return not LootSlotIsItem(1)").unwrap());
         assert!(s.eval::<bool>("return not LootSlotIsCoin(1)").unwrap());
         assert!(s.eval::<bool>("return LootSlotIsItem(2)").unwrap());
+    }
+
+    /// `GetNumLootItems` counts through the last row with an item, plus the coin slot
+    /// (`0x588190`); taken coins answer `nil, "", 0, 0` (`0x5883a7`, `0x588459`, `0x588329`)
+    /// where a looted item row answers -1 (`0x588310` on item 0).
+    #[test]
+    fn the_count_stops_at_the_last_item_and_taken_coins_read_quality_0() {
+        let mut s = UiScript::new().unwrap();
+        let mut l = loot();
+        l.coin_slot = true;
+        l.rows.extend([None, None]);
+        s.set_loot(Some(l.clone()));
+        assert_eq!(
+            s.eval::<i64>("return GetNumLootItems()").unwrap(),
+            3,
+            "trailing empty rows are not counted"
+        );
+        l.rows[2] = None;
+        s.set_loot(Some(l.clone()));
+        assert_eq!(s.eval::<i64>("return GetNumLootItems()").unwrap(), 2);
+        assert_eq!(
+            s.eval::<i64>("return select(4, GetLootSlotInfo(3))")
+                .unwrap(),
+            -1,
+            "a looted item row inside the table"
+        );
+        l.rows[1] = None;
+        l.rows[0] = None;
+        s.set_loot(Some(l));
+        assert_eq!(
+            s.eval::<i64>("return GetNumLootItems()").unwrap(),
+            1,
+            "the coin slot still counts once its coins are taken"
+        );
+        let (name, count, quality) = s
+            .eval::<(String, i64, i64)>("local _, n, c, q = GetLootSlotInfo(1) return n, c, q")
+            .unwrap();
+        assert_eq!((name.as_str(), count, quality), ("", 0, 0));
+        assert!(s.eval::<bool>("return not LootSlotIsCoin(1)").unwrap());
     }
 
     #[test]
@@ -607,39 +715,47 @@ mod tests {
         );
     }
 
+    /// `GiveMasterLoot` resolves both arguments as numbers, raising its own usage line otherwise
+    /// (`0x589697`), and names nothing below 1.
     #[test]
-    fn give_master_loot_queues_the_assignment() {
+    fn give_master_loot_runs_the_assignment() {
         let mut s = UiScript::new().unwrap();
         let mut ml = loot();
         ml.master_candidates = vec![Some("Thrall".into())];
         s.set_loot(Some(ml));
-        assert!(s.take_loot_master_gives().is_empty());
-        s.run("GiveMasterLoot(2, 1)").unwrap();
-        assert_eq!(s.take_loot_master_gives(), vec![(2, 1)]);
-        assert!(s.take_loot_master_gives().is_empty(), "drained");
-        assert!(s.take_loot_picks().is_empty());
+        s.run("GiveMasterLoot(2, 1) GiveMasterLoot(2.9, '1') GiveMasterLoot(0, 1) GiveMasterLoot(2, 0)")
+            .unwrap();
+        let give = LootVerb::MasterGive {
+            slot: 2,
+            candidate: 1,
+        };
+        assert_eq!(s.take_loot_verbs(), vec![give, give]);
+        let err = s.run("GiveMasterLoot(2)").unwrap_err().to_string();
+        assert!(err.contains("Usage: GiveMasterLoot(slot, index)"), "{err}");
+        assert!(s.take_loot_verbs().is_empty());
     }
 
     /// `LootSlot` is the take (`0x589520` → `0x589140`); `ConfirmLootSlot` the confirm
-    /// (`0x589590` → `0x589300`).
+    /// (`0x589590` → `0x589300`), raising `LootSlot`'s usage line (`0x5895a9`).
     #[test]
     fn loot_slot_takes_and_confirm_loot_slot_confirms() {
         let mut s = UiScript::new().unwrap();
         s.set_loot(Some(loot()));
-        s.run("LootSlot(2)").unwrap();
-        assert_eq!(s.take_loot_picks(), vec![2], "LootSlot is the take");
-        assert!(s.take_loot_confirms().is_empty());
-        assert!(s.take_loot_picks().is_empty(), "drained");
-
-        s.run("ConfirmLootSlot(3)").unwrap();
-        assert_eq!(s.take_loot_confirms(), vec![3]);
-        assert!(s.take_loot_picks().is_empty(), "a confirm is not a take");
+        s.run("LootSlot(2) ConfirmLootSlot(3)").unwrap();
+        assert_eq!(
+            s.take_loot_verbs(),
+            vec![LootVerb::Slot(2), LootVerb::Confirm(3)],
+            "in call order"
+        );
 
         // The `fistp` truncates, and a decremented slot below 0 takes nothing.
         s.run("LootSlot(2.9) LootSlot(0) LootSlot(-1) ConfirmLootSlot(0.5)")
             .unwrap();
-        assert_eq!(s.take_loot_picks(), vec![2]);
-        assert!(s.take_loot_confirms().is_empty());
+        assert_eq!(s.take_loot_verbs(), vec![LootVerb::Slot(2)]);
+        for verb in ["LootSlot", "ConfirmLootSlot"] {
+            let err = s.run(&format!("{verb}('x')")).unwrap_err().to_string();
+            assert!(err.contains("Usage: LootSlot(slot)"), "{verb}: {err}");
+        }
     }
 
     /// The fifth return is 1 for a `LOCKED` row and nil otherwise, never the item id.
@@ -673,13 +789,11 @@ mod tests {
 
     /// `CloseLoot(noUI)`: stock `CloseLoot(autoLoot == 0)` passes a boolean (`LootFrame.lua:21`).
     #[test]
-    fn close_loot_flags_the_intent_with_its_no_ui_argument() {
+    fn close_loot_runs_with_its_no_ui_argument() {
         let mut s = UiScript::new().unwrap();
         s.set_loot(Some(loot()));
-        assert_eq!(s.take_loot_close(), None);
         s.run("CloseLoot()").unwrap();
-        assert_eq!(s.take_loot_close(), Some(false));
-        assert_eq!(s.take_loot_close(), None, "drained");
+        assert_eq!(s.take_loot_verbs(), vec![LootVerb::Close { no_ui: false }]);
         for (arg, no_ui) in [
             ("1", true),
             ("true", true),
@@ -688,7 +802,11 @@ mod tests {
             ("nil", false),
         ] {
             s.run(&format!("CloseLoot({arg})")).unwrap();
-            assert_eq!(s.take_loot_close(), Some(no_ui), "CloseLoot({arg})");
+            assert_eq!(
+                s.take_loot_verbs(),
+                vec![LootVerb::Close { no_ui }],
+                "CloseLoot({arg})"
+            );
         }
     }
 

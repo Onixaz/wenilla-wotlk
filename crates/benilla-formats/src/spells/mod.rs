@@ -75,10 +75,11 @@ const COL_MANA_PER_SECOND_PER_LEVEL: usize = 45;
 const COL_RANGE_INDEX: usize = 46;
 /// `modalNextSpell` (`+0xc0`): 52 of its 57 nonzero rows are hunter shots naming Auto Shot.
 const COL_MODAL_NEXT_SPELL: usize = 48;
-/// `StartRecoveryCategory` (`+0x334`) and `StartRecoveryTime` (`+0x338`): the global cooldown the
+/// `StartRecoveryCategory` (`+0x234`) and `StartRecoveryTime` (`+0x238`): the global cooldown the
 /// client starts at the cast send.
 const COL_START_RECOVERY_CATEGORY: usize = 205;
 const COL_START_RECOVERY_TIME: usize = 206;
+const COL_DMG_CLASS: usize = 213;
 const COL_PREVENTION_TYPE: usize = 214;
 const COL_SPELL_FAMILY_NAME: usize = 208;
 const COL_SPELL_FAMILY_FLAGS_LOW: usize = 209;
@@ -102,6 +103,7 @@ const COL_EXCLUDE_CASTER_AURA_SPELL: usize = 26;
 const COL_EXCLUDE_TARGET_AURA_SPELL: usize = 27;
 const COL_SPELL_DIFFICULTY: usize = 233;
 const COL_TARGET_AURA_STATE: usize = 21;
+const COL_EXCLUDE_TARGET_AURA_STATE: usize = 23;
 const COL_TOTEM_1: usize = 50;
 const COL_REAGENT_1: usize = 52;
 const COL_REAGENT_COUNT_1: usize = 60;
@@ -194,6 +196,8 @@ const AURA_VISION_INVISIBILITY: u8 = 0x40;
 const COL_ICON_ID: usize = 133;
 /// `ActiveIconID` (`+0x218`): druid forms carry 122, the dismiss paw.
 const COL_ACTIVE_ICON_ID: usize = 134;
+/// `SpellPriority` (`+0x21c`, signed): the applied core's stored-slot priority (`0x72490a`).
+const COL_SPELL_PRIORITY: usize = 135;
 /// `StanceBarOrder` (`+0x35c`, signed): the reference sorts ascending, -1 last, ties by spell id;
 /// Stealth is -1.
 const COL_STANCE_BAR_ORDER: usize = 215;
@@ -412,6 +416,12 @@ impl SpellCatalog {
             .find_map(|i| self.fizzle_sounds[i])
     }
 
+    /// The catalog with `declared` as its spell-to-language pairs, for tests.
+    pub fn with_declared_languages(mut self, declared: HashMap<u32, u32>) -> Self {
+        Self::tables_mut(&mut self).declared_language = declared;
+        self
+    }
+
     /// The catalog with `icons` as its `SpellIcon.dbc` rows, for tests.
     pub fn with_icons(mut self, icons: HashMap<u32, String>) -> Self {
         Self::tables_mut(&mut self).icons = icons;
@@ -454,6 +464,11 @@ impl SpellCatalog {
     /// when `SpellDispelType.dbc`'s `[+0x28]` gate withholds it.
     pub fn dispel_name(&self, display: &SpellDisplay) -> Option<&str> {
         self.dispel_types.name(display.dispel)
+    }
+
+    /// `SpellDispelType.dbc`'s mask for a dispel class, else its bit.
+    pub fn dispel_mask(&self, dispel: u32) -> u32 {
+        self.dispel_types.mask(dispel)
     }
 
     /// Every loaded spell, unordered.
@@ -678,6 +693,7 @@ pub fn load_spell_catalog(chain: &mut Chain) -> Result<SpellCatalog> {
                     u32_at(r, COL_EFFECT_MECHANIC_1 + i).unwrap_or(0)
                 }),
                 prevention_type: u32_at(r, COL_PREVENTION_TYPE).unwrap_or(0),
+                dmg_class: u32_at(r, COL_DMG_CLASS).unwrap_or(0),
                 spell_family: u32_at(r, COL_SPELL_FAMILY_NAME).unwrap_or(0),
                 // Low dword first: the reference reads bit i in dword `i >> 5` (`0x7fd970`).
                 spell_family_flags: (0..3).fold(0u128, |mask, i| {
@@ -739,6 +755,7 @@ pub fn load_spell_catalog(chain: &mut Chain) -> Result<SpellCatalog> {
                 exclude_target_aura_spell: u32_at(r, COL_EXCLUDE_TARGET_AURA_SPELL).unwrap_or(0),
                 difficulty_id: u32_at(r, COL_SPELL_DIFFICULTY).unwrap_or(0),
                 target_aura_state: u32_at(r, COL_TARGET_AURA_STATE).unwrap_or(0),
+                exclude_target_aura_state: u32_at(r, COL_EXCLUDE_TARGET_AURA_STATE).unwrap_or(0),
                 totems: std::array::from_fn(|i| u32_at(r, COL_TOTEM_1 + i).unwrap_or(0)),
                 reagents: std::array::from_fn(|i| {
                     (
@@ -760,6 +777,7 @@ pub fn load_spell_catalog(chain: &mut Chain) -> Result<SpellCatalog> {
                 }),
                 stance_bar_order: u32_at(r, COL_STANCE_BAR_ORDER).unwrap_or(0) as i32,
                 active_icon_id: u32_at(r, COL_ACTIVE_ICON_ID).unwrap_or(0),
+                priority: i32_at(r, COL_SPELL_PRIORITY).unwrap_or(0),
                 active_icon: u32_at(r, COL_ACTIVE_ICON_ID)
                     .filter(|&i| i != 0)
                     .and_then(|i| icons.get(&i).cloned()),

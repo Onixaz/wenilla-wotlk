@@ -47,7 +47,16 @@ pub fn format_g16(n: f64) -> String {
     }
 }
 
+/// Reads one saved-variables file; an absent one is `ErrorKind::NotFound`.
+pub type SavedFileReader = fn(&std::path::Path) -> std::io::Result<Vec<u8>>;
+
 impl super::UiScript {
+    /// Read a load-on-demand addon's saved variables through `reader`: a host whose state files
+    /// are not on a file system (the browser's) keeps them behind its own.
+    pub fn set_saved_file_reader(&mut self, reader: SavedFileReader) {
+        self.model_mut().saved_file_reader = reader;
+    }
+
     /// Hold a saved-variables file that failed to load, so the shutdown write leaves it alone.
     /// Deviation: the reference rewrites it from the live defaults, which would cost the player the
     /// whole file for one typo in a hand edit.
@@ -207,7 +216,7 @@ fn print_table(out: &mut Vec<u8>, t: &Table, depth: usize, seen: &mut HashSet<*c
 }
 
 /// Register `RegisterForSave` and `RegisterForSavePerCharacter` (`0x52b470`, `0x52b4e0`), with no
-/// taint gate: the reference refuses them outside Blizzard code, and benilla has no taint model.
+/// taint gate: the reference refuses them outside Blizzard code, which is not asked yet (#1227).
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     lua.globals().set(
         "RegisterForSave",

@@ -20,11 +20,9 @@ use bevy::camera::visibility::RenderLayers;
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{save_to_disk, Screenshot};
 
-use benilla_ui::script::UiScript;
-
 use super::probes::ProbeClock;
 use crate::net::SelfPlayer;
-use crate::ui_models::{TilePerspectiveCamera, TileRoot, UiModelTiles};
+use crate::ui_models::{TileFrameCamera, TileRoot, UiModelTiles};
 
 /// The file framed. `Creature\Wolf\Wolf.m2` carries two cameras (`benilla-extract m2cam`: index
 /// 0 type 0, eye `(1.6927, 0.7238, 0.8837)`, fov `0.95002`; index 1 type 1, eye
@@ -56,7 +54,13 @@ pub(crate) struct ProbeModelCameraPlugin;
 impl Plugin for ProbeModelCameraPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<ModelCameraProbe>()
-            .add_systems(Update, model_camera_probe);
+            .init_resource::<super::probes::ProbeChunks>()
+            .add_systems(
+                Update,
+                (model_camera_probe, super::probes::run_probe_chunks)
+                    .chain()
+                    .in_set(crate::game_loop::Probe::Act),
+            );
     }
 }
 
@@ -137,13 +141,12 @@ fn probe_points() -> [Vec3; 3] {
 /// Projects the points through the active perspective camera and the tile root on its layer;
 /// `None` with no perspective camera aimed, the orthographic leg.
 fn read_leg(
-    cams: &Query<
-        (&Camera, &GlobalTransform, &Projection, &RenderLayers),
-        With<TilePerspectiveCamera>,
-    >,
+    cams: &Query<(&Camera, &GlobalTransform, &Projection, &RenderLayers), With<TileFrameCamera>>,
     roots: &Query<(&GlobalTransform, &RenderLayers), With<TileRoot>>,
 ) -> Option<Reading> {
-    let (_, cam_tf, proj, layers) = cams.iter().find(|(c, _, _, _)| c.is_active)?;
+    let (_, cam_tf, proj, layers) = cams
+        .iter()
+        .find(|(c, _, p, _)| c.is_active && !matches!(p, Projection::Orthographic(_)))?;
     // The root on the camera's own layer: other tiles (the minimap ping, the map arrow) are up.
     let (root, _) = roots.iter().find(|(_, l)| *l == layers)?;
     let clip = proj.get_clip_from_view() * cam_tf.to_matrix().inverse() * root.to_matrix();
@@ -171,31 +174,27 @@ fn model_camera_probe(
     mut commands: Commands,
     time: ProbeClock,
     mut probe: ResMut<ModelCameraProbe>,
-    script: Option<NonSendMut<UiScript>>,
+    mut chunks: ResMut<super::probes::ProbeChunks>,
     tiles: Res<UiModelTiles>,
     self_player: Query<(), With<SelfPlayer>>,
-    cams: Query<
-        (&Camera, &GlobalTransform, &Projection, &RenderLayers),
-        With<TilePerspectiveCamera>,
-    >,
+    cams: Query<(&Camera, &GlobalTransform, &Projection, &RenderLayers), With<TileFrameCamera>>,
     roots: Query<(&GlobalTransform, &RenderLayers), With<TileRoot>>,
     mut exit: MessageWriter<AppExit>,
 ) {
     if self_player.is_empty() {
         return; // not in-world yet
     }
-    let Some(script) = script else { return };
     let now = time.elapsed_secs_f64();
 
     match probe.phase {
         Phase::Start => {
             info!("PROBE_MODEL_CAMERA: building a {PANE_W}x{PANE_H} <Model> on {FILE}, camera 0");
-            if let Err(e) = script.run(BUILD) {
+            chunks.run(BUILD, |world, e| {
                 error!("PROBE_MODEL_CAMERA: FAIL building the pane: {e}");
+                let mut probe = world.resource_mut::<ModelCameraProbe>();
                 probe.fails += 1;
                 probe.phase = Phase::Done;
-                return;
-            }
+            });
             probe.phase = Phase::Await { since: now };
         }
         Phase::Await { since } => {
@@ -282,12 +281,12 @@ fn model_camera_probe(
             }
             match leg.next() {
                 Some(next) => {
-                    if let Err(e) = script.run(next.setup()) {
+                    chunks.run(next.setup(), move |world, e| {
                         error!("PROBE_MODEL_CAMERA: FAIL setting up {next:?}: {e}");
+                        let mut probe = world.resource_mut::<ModelCameraProbe>();
                         probe.fails += 1;
                         probe.phase = Phase::Done;
-                        return;
-                    }
+                    });
                     probe.phase = Phase::Settle {
                         frames: 0,
                         leg: next,

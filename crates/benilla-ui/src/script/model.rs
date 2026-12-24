@@ -1,19 +1,17 @@
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 // `web-time`'s `Instant`: std's re-export on native; std's own panics on wasm32.
 use web_time::Instant;
 
 use crate::layout::{LayoutInput, LayoutSolver, Rect};
-use crate::widget::{FrameHandle, RegionHandle, WidgetArena};
+use crate::widget::{FrameHandle, HandleMap, HandleSet, RegionHandle, WidgetArena};
 
 use super::{
-    auction, backdrop, bank, bind_confirm, calendar, camera_view, char_stats, chat_window,
-    colorselect, combat_log, container, cursor, death, duel, follow, gossip, guild, inspect,
-    item_text, lfg, loot, loot_roll, macros, mail, merchant, mirror_timer, parse_unit_token, party,
-    petition, pvp, quest, quest_log, reputation, session, simplehtml, skills, slider, social,
-    spellbook, stable, taxi, trade, tradeskill, trainer, unit_menu, weapon_enchant, ActionSlot,
-    AuraState, FontObject, ItemTemplateView, MusicRequest, PlayerReqState, RegionData, ScriptValue,
-    SoundRequest, UnitState, UnitTokenParse,
+    auction, backdrop, calendar, char_stats, chat_window, colorselect, container, cursor, guild,
+    inspect, lfg, macros, parse_unit_token, party, petition, pvp, quest, quest_log, simplehtml,
+    skills, slider, social, stable, trade, unit_menu, weapon_enchant, FontObject, RegionData,
+    ScriptValue, UnitState, UnitTokenParse,
 };
 
 // ── The Rust-side model ──
@@ -26,6 +24,9 @@ pub type TextureSizeProbe = Box<dyn Fn(&str) -> Option<(u32, u32)>>;
 
 /// The host's answer to whether a font path loads.
 pub type FontProbe = Box<dyn Fn(&str) -> bool>;
+
+/// A cached expanded FrameXML template tree plus any warnings emitted while expanding it.
+pub(crate) type ExpandedTemplateEntry = (std::sync::Arc<crate::framexml::Element>, Vec<String>);
 
 /// The host's builder for the macro icon chooser's list, run by the first `GetNumMacroIcons`.
 pub type MacroIconSource = Box<dyn Fn() -> Vec<String>>;
@@ -111,6 +112,10 @@ pub(crate) struct Model {
     /// bare `&Lua`, which lets `LoadAddOn` load inside a binding.
     pub(crate) framexml_templates:
         std::cell::RefCell<std::collections::HashMap<String, crate::framexml::Element>>,
+    /// Cached expanded template trees keyed by `(tag, inherits)`, cleared whenever a template or
+    /// font is registered so repeated `CreateFrame(..., inherits)` calls reuse one `Arc<Element>`.
+    pub(crate) framexml_expanded_cache:
+        std::cell::RefCell<std::collections::HashMap<(String, String), ExpandedTemplateEntry>>,
     /// `FrameXML_Debug`'s flag (boots 0); the loader's trace lines print while it is greater than
     /// 0, so it is signed.
     pub(crate) framexml_debug: std::cell::Cell<i32>,
@@ -141,7 +146,7 @@ pub(crate) struct Model {
     pub(crate) measure_dirty: Option<Vec<crate::widget::RegionHandle>>,
     /// Per message frame, `(lines_gen, env hash)` at its last request-free sweep; a match skips it.
     /// A destroyed frame's entry is inert: generational handles never match again.
-    pub(crate) msg_swept: std::collections::HashMap<crate::widget::FrameHandle, (u64, u64)>,
+    pub(crate) msg_swept: HandleMap<FrameHandle, (u64, u64)>,
     /// Lines the message sweep hashed; a settled second sweep hashes none.
     pub(crate) msg_lines_hashed: u64,
     /// Under `WOW_LAYOUT_VERIFY`, the resolve just taken was incremental and owes a full re-run.
@@ -195,7 +200,7 @@ pub(crate) struct Model {
     pub(crate) region_name_by_id: HashMap<u32, String>,
 
     /// Which handlers each frame has; the closures themselves live in Lua's `REG_SCRIPTS` table.
-    pub(crate) scripts: HashMap<FrameHandle, HashSet<&'static str>>,
+    pub(crate) scripts: HandleMap<FrameHandle, HashSet<&'static str>>,
     /// Frames with an `OnUpdate` script and their ids, kept by `SetScript`.
     pub(crate) on_update_frames: Vec<(FrameHandle, u32)>,
     /// Bumped when a frame gains or loses an `OnUpdate` or an animation group starts: the update
@@ -207,20 +212,29 @@ pub(crate) struct Model {
     pub(crate) on_update_model_frames: Vec<FrameHandle>,
     /// Frames inside their XML load, from its start to their `<Frames>` (`+0x130`, set at
     /// `0x4903b2`, cleared at `0x490421`): their show, hide and enable scripts stay quiet.
-    pub(crate) xml_loading: HashSet<FrameHandle>,
-    /// Frames whose XML explicitly sets protection; dependencies are derived on demand.
-    pub(crate) protected_frames: HashSet<FrameHandle>,
+    pub(crate) xml_loading: HandleSet<FrameHandle>,
+    /// Frames whose XML explicitly sets protection; dependencies are derived on demand. Written
+    /// through [`Self::mark_protected`], which moves `protection_epoch`.
+    pub(crate) protected_frames: HandleSet<FrameHandle>,
     pub(crate) protection_cache: std::cell::RefCell<super::object::protection::Cache>,
+    /// Moves on every write that can change which ids are protected: an explicit mark, an anchor
+    /// retarget, a reparent, or a layout write that names nothing. Size, offset and show writes
+    /// leave it, so the protected gate in combat does not rebuild the set per layout call.
+    pub(crate) protection_epoch: u64,
     /// Per model file, a pane clock's sequences and bounds, read by the host off the `MD20`.
     pub(crate) model_facts: HashMap<String, std::sync::Arc<crate::widget::ModelFileFacts>>,
-    /// Model files still waiting for their facts, for the host to load; deduplicated.
-    pub(crate) model_facts_wanted: Vec<String>,
+    /// Model files a pane named that are still loading: the host hands their facts over as each lands.
+    pub(crate) model_files_loading: HashSet<String>,
     /// The model instances `SetModel` has made in this state, the last one's number.
     pub(crate) model_instances: u64,
     /// Event name to its frames in registration order, never a set: the event signal dispatches in
     /// that order across frames. Re-registering keeps a frame's position.
     pub(crate) event_to_frames: HashMap<String, Vec<FrameHandle>>,
-    pub(crate) frame_events: HashMap<FrameHandle, HashSet<String>>,
+    /// Events signalled since the VM began or `ResetCPUUsage`, every event counted with
+    /// profiling on or off (`0x81aa00` bumps the event's count before its listeners run);
+    /// `GetEventCPUUsage` answers the sum. A cell, so counting is no model mutation.
+    pub(crate) event_signals: std::cell::Cell<u32>,
+    pub(crate) frame_events: HandleMap<FrameHandle, HashSet<String>>,
     /// `RegisterAllEvents` frames in registration order, dispatched after an event's own list and
     /// cleared only by `UnregisterAllEvents`. Deviation: a flag, not the reference's append to
     /// every event's list (which orders by registration time and lets `UnregisterEvent` drop one
@@ -234,9 +248,10 @@ pub(crate) struct Model {
 
     /// The mouse-enabled frame under the cursor, for the next move's `OnLeave`/`OnEnter`.
     pub(crate) mouseover: Option<FrameHandle>,
-    /// A frame under a still cursor hid or showed, so the tick re-runs the hover walk at the saved
-    /// position and a newly exposed frame gets `OnEnter` without a mouse move: the reference's
-    /// `[root+0x1100]` flag.
+    /// A frame showed, hid, took or left the mouse, or moved or resized, so the tick re-runs the
+    /// hover walk at the saved position and a newly exposed frame gets `OnEnter` without a mouse
+    /// move: the reference's repick flag, set at `0x495871`, `0x4958e9` and `0x4959c2` and read by
+    /// the layer update (`0x4953db` -> `0x4953f8`).
     pub(crate) hover_repick: bool,
     /// Per button, the frame its press landed on, for `OnClick`'s same-frame release test.
     pub(crate) mouse_down_on: HashMap<String, FrameHandle>,
@@ -246,10 +261,13 @@ pub(crate) struct Model {
     /// capture, else the hovered frame, so a chorded press keeps the capture; cleared once no
     /// button is down. A title-region press captures nothing.
     pub(crate) mouse_capture: Option<FrameHandle>,
+    /// The button of the mouse event the top keeps (`[top+0x1210]`): a press's, stored as its
+    /// handler takes it (`0x4954cc`), `None` once a move to a new place replaces it (`0x49462c`).
+    pub(crate) stored_press: Option<String>,
     /// Per frame, when its last single `OnClick` fired: the client's button `[+0x334]`, the whole
     /// double-click state. It has no button identity (left then right makes a double), is zeroed
     /// when a double fires, and nothing else clears it, not hide, disable or the cursor leaving.
-    pub(crate) last_click: HashMap<FrameHandle, f64>,
+    pub(crate) last_click: HandleMap<FrameHandle, f64>,
 
     /// Frames the last resolve resized, `(id, width, height)`, owed `OnSizeChanged` outside it.
     pub(crate) pending_size_changed: Vec<(u32, f32, f32)>,
@@ -271,56 +289,60 @@ pub(crate) struct Model {
     /// addon's own `UIParent:SetScale` stands until the dial moves.
     pub(crate) ui_scale: Option<f32>,
 
-    /// Each unit token's state as pushed this frame, keyed lowercased because 1.12's resolver
-    /// matches case-insensitively: read it only through `unit`, where the fold lives.
+    /// Each unit token's state as pushed this frame, keyed by its ASCII fold as the resolver's compares fold (`0x60abf0`): read it only through `unit`, where the fold lives.
     pub(crate) units_by_lower: HashMap<String, UnitState>,
-    /// The snapshot of each unit a `target` chain can end on, by guid, which the app pushes for
-    /// [`super::UnitGuids::chain_ends`]: a token with a hop that no push names reads its
-    /// resolved guid's entry here.
+    /// A fixture's snapshot of each unit a `target` chain can end on, by guid, read where no view
+    /// holds units.
+    #[cfg(any(test, feature = "fixtures"))]
     pub(crate) units_by_guid: HashMap<u64, UnitState>,
-    /// The player's auras in the reference cache's insertion order, durations joined: the
-    /// `GetPlayerBuff` family's list, and any token naming the player's.
-    pub(crate) player_auras: Vec<AuraState>,
-    /// Every other unit's auras by guid, ascending aura slot: one list per unit, whatever token
-    /// names it.
-    pub(crate) unit_auras: HashMap<u64, Vec<AuraState>>,
-    /// The unit-token resolver's inputs, which the aura bindings resolve through.
-    pub(crate) unit_guids: super::UnitGuids,
-    /// Each unit's running cast and channel, for `UnitCastingInfo` and `UnitChannelInfo`.
-    pub(crate) unit_casts: super::unit_cast::UnitCasts,
-    /// Spell ids the cancel verbs queued (`CancelUnitBuff`, `SetTracking`, …), one
-    /// `CMSG_CANCEL_AURA` each.
-    pub(crate) cancel_aura_requests: Vec<u32>,
+    /// The selection `PLAYER_TARGET_CHANGED` last announced to this VM
+    /// ([`super::UiScript::set_target_signalled`]).
+    pub(crate) target_signalled: Option<u64>,
+    /// The player's auras a call reads while no view lends the game's: a test's or a capture
+    /// fixture's ([`super::UiScript::set_player_auras`]).
+    #[cfg(any(test, feature = "fixtures"))]
+    pub(crate) player_auras: Vec<super::AuraState>,
+    /// Every other unit's fixture auras by guid ([`super::UiScript::set_unit_auras`]).
+    #[cfg(any(test, feature = "fixtures"))]
+    pub(crate) unit_auras: HashMap<u64, Vec<super::AuraState>>,
+    /// The focus `[0xbd07d0]`, which `FocusUnit` and `ClearFocus` set through the setter
+    /// (`0x51ff20`); 0 for none.
+    pub(crate) focus: u64,
+    /// The resolver's tables a call reads while no view lends the game's: a test's or a capture
+    /// fixture's ([`super::UiScript::set_unit_guids`]).
+    #[cfg(any(test, feature = "fixtures"))]
+    pub(crate) unit_fixture: Option<super::UnitGuids>,
     /// The minimap's tracking spell and town type, behind the tracking verbs.
     pub(crate) minimap_tracking: super::tracking::TrackingModel,
-    /// The calls that touch the selection, the cast or the targeting cursor, in call order.
-    pub(crate) script_calls: Vec<super::calls::ScriptCall>,
+    /// A fixture's record of the calls made where no host took them, in call order ([`super::calls::unlent`]).
+    #[cfg(any(test, feature = "fixtures"))]
+    pub(crate) unlent_calls: Vec<super::calls::ScriptCall>,
+    /// The client's report of a verb that ran with nothing lent, where it lends into every call
+    /// ([`super::UiScript::report_lost_verbs`]); `None` in a fixture, which records the call instead.
+    pub(crate) lost_verb: Option<fn(&str)>,
+    /// The CVar rows written under the model's current borrow, `(registered name, value)`: each
+    /// reaches the engine table as that borrow ends, inside the call (`0x7668c0`); empty between borrows.
+    pub(crate) cvar_writes: Vec<(String, String)>,
     /// The binding functions' queue, gate depth and mouselook state.
     pub(crate) input: super::input_verbs::InputState,
-    /// `DropItemOnUnit` tokens, gated by the app; a refusal silently keeps the item.
-    pub(crate) drop_item_on_unit: Vec<String>,
 
-    /// Channels the server confirmed, in join order: the numbers `GetChannelName` answers.
-    pub(crate) joined_channels: Vec<Option<String>>,
-    /// The channel pane's display list, selection and roster.
-    pub(crate) channel_pane: super::channel_pane::ChannelPane,
-    /// The party or raid roster the app pushes; the default is not in a group.
-    pub(crate) party: party::PartyState,
-    /// The instance difficulties the app pushes, `GetDungeonDifficulty`'s and `GetRaidDifficulty`'s.
-    pub(crate) difficulty: unit_menu::DifficultyState,
-    /// The group list's LFG-restricted bit `[0xbd19a8]`, `HasLFGRestrictions`.
-    pub(crate) lfg_restricted: bool,
-    /// What `CanGrantLevel` and `CanSummonFriend` read beside the unit: the app's push.
-    pub(crate) refer_a_friend: unit_menu::ReferAFriendState,
-    /// Party and loot-method calls (`AcceptGroup`, `InviteUnit`, `SetLootMethod`, …) queued.
-    pub(crate) party_requests: Vec<party::PartyRequest>,
-    /// System chat lines the bindings composed (`SendSystemMessage`, the party verbs), drained by
-    /// the app.
-    pub(crate) party_lines: Vec<String>,
+    /// The channel pane's state where no lent game state holds it (a VM outside the app, the
+    /// addon harness); the app's game state holds it otherwise.
+    pub(crate) unlent_channel_pane: super::channel_pane::ChannelPane,
+    /// A fixture's party or raid roster, read where no view is lent ([`Self::party`]).
+    pub(crate) fixture_party: party::PartyState,
+    /// A fixture's instance difficulties, read where no view is lent ([`Self::difficulty`]).
+    pub(crate) fixture_difficulty: unit_menu::DifficultyState,
+    /// A fixture's LFG-restricted bit, read where no view is lent ([`Self::lfg_restricted`]).
+    pub(crate) fixture_lfg_restricted: bool,
+    /// A fixture's Refer-a-Friend state, read where no view is lent ([`Self::refer_a_friend`]).
+    pub(crate) fixture_refer_a_friend: unit_menu::ReferAFriendState,
     /// The ready-check deadline and the unanswered flags the timeout tick reads.
     pub(crate) ready_check: party::ReadyCheckState,
-    /// Saved raid lockouts from `SMSG_RAID_INSTANCE_INFO`, which outlive any roster change.
-    pub(crate) saved_instances: Vec<party::SavedInstanceInfo>,
+    /// A fixture's saved lockouts, read where no view is lent ([`Self::saved_instances`]).
+    pub(crate) fixture_saved_instances: Vec<party::SavedInstanceInfo>,
+    /// A fixture's raid-target board, read where no view is lent ([`Self::raid_targets`]).
+    pub(crate) fixture_raid_targets: [u64; 8],
     /// `SetRaidRosterSelection`'s raid row index, client-side only.
     pub(crate) raid_selection: i64,
     /// `GetTime()`'s session seconds, which only the host moves ([`super::UiScript::tick`],
@@ -332,179 +354,109 @@ pub(crate) struct Model {
     pub(crate) clock_live: Cell<bool>,
     /// The latest `GetTime()` answered; the clock never reads below it.
     pub(crate) clock_floor: Cell<f64>,
-    /// `GetGameTime()`'s `(hour, minute)`, pushed by the host as the game clock ticks.
-    pub(crate) game_time: (u32, u32),
     /// The zone caches the four zone-text getters and `GetZonePVPInfo` read.
     pub(crate) zone: super::ZoneTexts,
-    /// The current map's `Map.dbc` `InstanceType`, all `IsInInstance()` reads; `None` for no row.
-    pub(crate) instance_type: Option<u32>,
-    /// `CanShowResetInstances()`, the reference's four-term predicate, app-computed.
-    pub(crate) can_reset_instances: bool,
-    /// `ResetInstances()` calls queued.
-    pub(crate) reset_instance_asks: u32,
-    /// The instance lock clock (`0x513b90`), app-pushed each frame.
-    pub(crate) instance_lock: super::instance::InstanceLock,
-    /// `RespondInstanceLock(accept)` answers queued.
-    pub(crate) instance_lock_responses: Vec<bool>,
-    /// The `Map.dbc` ids whose `Flags` hold `0x100`, the dynamic-difficulty maps.
-    pub(crate) dynamic_difficulty_maps: Vec<i32>,
-    /// Friends, ignores and the last `/who`, display-resolved as the reference resolves them.
-    pub(crate) social: social::SocialState,
-    /// Social calls (`AddFriend`, `RemoveFriend`, `SendWho`, …) queued.
-    pub(crate) social_requests: Vec<social::SocialRequest>,
-    /// Guild roster, ranks, MOTD and info, sorted and filtered by the app, which holds the toggles.
-    pub(crate) guild: guild::GuildState,
-    /// The rank editor's unsaved edits, apart from `guild` so a push cannot discard them.
+    /// A test's friends, ignores and last `/who`, read where no view is lent.
+    pub(crate) fixture_social: social::SocialState,
+    /// A test's guild, read where no view is lent.
+    pub(crate) fixture_guild: guild::GuildState,
+    /// The rank editor's control rank and staged flags (`0xad07a8`, `0xad07b8`).
     pub(crate) guild_control: guild::GuildRankEdit,
-    /// Guild calls (`GuildInvite`, `GuildSetMOTD`, `GuildControlSaveRank`, …) queued.
-    pub(crate) guild_requests: Vec<guild::GuildRequest>,
-    /// The guild event log as the app pushes it, oldest first.
-    pub(crate) guild_event_log: Vec<guild::GuildEventView>,
-    /// The guild bank as the app pushes it.
-    pub(crate) guild_bank: super::guild_bank::GuildBankView,
-    /// The current bank tab, 0-based (`0xc1dc0d`).
-    pub(crate) guild_bank_tab: u8,
-    /// Locked bank slots as `(tab, slot, item id)`, the reference's per-slot lock (`0x5a4c90`).
-    pub(crate) guild_bank_locks: Vec<(u8, u8, u32)>,
-    /// Guild bank sends, queued for the app.
-    pub(crate) guild_bank_requests: Vec<super::guild_bank::GuildBankRequest>,
-    /// The charter price and open petition, names resolved from caches as the reference does.
+    /// A test's charter window, read where the lent view does not answer it.
+    #[cfg(any(test, feature = "fixtures"))]
     pub(crate) petition: petition::PetitionState,
-    /// Charter calls (`BuyGuildCharter`, `SignPetition`, `TurnInGuildCharter`, …) queued.
-    pub(crate) petition_requests: Vec<petition::PetitionRequest>,
-    /// The arena registrar's petition vendor, as pushed.
+    /// A test's petition vendor, read where the lent view does not answer it.
+    #[cfg(any(test, feature = "fixtures"))]
     pub(crate) petition_vendor: petition::PetitionVendorState,
+    /// The charter the petition vendor's button holds (`0xc0f7d8`), engine-side like the cursor.
+    pub(crate) petition_button: Option<petition::PetitionButtonItem>,
     /// Per chat window from `ChatFrame1`, the tint, alpha and font size its tab menu can change.
     /// One per frame the target's FrameXML builds (`NUM_CHAT_WINDOWS`).
     pub(crate) chat_window_looks: Vec<chat_window::ChatWindowLook>,
-    /// 0-based windows whose look Lua changed, the persist cue.
-    pub(crate) chat_window_changes: HashSet<usize>,
     /// Chat-type colours: 94 fixed and 10 `CHANNELn`, overlaid by `chat-cache.txt`.
     pub(crate) chat_colors: Vec<super::chat_types::ChatTypeColor>,
-    pub(crate) chat_colors_changed: bool,
-    /// The zone channel ids `ResetChatWindows` put back in the auto-join mask.
-    pub(crate) zone_mask_additions: Vec<u32>,
-    /// A trade enchant slot ask: `false` the slot's click, `true` the replace popup's Accept.
-    pub(crate) trade_enchant_targets: Vec<bool>,
-    /// The languages this character knows, in `Languages.dbc` row order.
-    pub(crate) known_languages: Vec<String>,
     /// `ChrClasses.dbc`'s rows in record order, which `FillLocalizedClassList` walks.
     pub(crate) class_names: Vec<super::class_list::ClassNames>,
     /// `Languages.dbc`'s `(ID, Name_lang)` rows in file order, whatever the character knows.
     pub(crate) language_table: Vec<(u32, String)>,
-    pub(crate) zone_channel_catalog: Vec<super::channel::ZoneChannelRow>,
     pub(crate) channel_commands: Vec<super::channel::ChannelCommand>,
     /// The recruitment auto-join latch, the chat's guild-recruitment mode: 0 `STANDARD`, 1 `AUTO`.
     /// Boots at 1, as the reference writes `AUTO` for an untouched option.
-    pub(crate) guild_recruitment_mode: u8,
-    /// The recruitment mode moved: the chat cache's dirty signal.
-    pub(crate) guild_recruitment_changed: bool,
-    /// `DoEmote` calls queued.
-    pub(crate) emote_requests: Vec<super::chat_misc::EmoteRequest>,
-    /// `SetTaxiBenchmarkMode` calls queued.
-    pub(crate) taxi_benchmark_requests: Vec<bool>,
-    /// `CancelItemTempEnchantment` calls queued, as inventory slots.
-    pub(crate) temp_enchant_cancels: Vec<u32>,
+    pub(crate) guild_recruitment_mode: i32,
     /// The override bindings (`[0xbeadd8]`), filed by frame.
     pub(crate) override_bindings: super::binding_commands::OverrideBindings,
     /// A macro is running (`[0xbeaf4c]`); `StopMacro` clears it.
     pub(crate) macro_running: bool,
+    /// The 1-based index of the running stored macro (`[0xbeaf4c]->id`, `0x564c10`), `None` for
+    /// `RunMacroText` or when no macro is running.
+    pub(crate) running_macro: Option<usize>,
+    /// The button string passed to the running macro (`[0xbeaf48]`, `0x564c70`).
+    pub(crate) running_macro_button: Option<String>,
+    /// The actions the running macro may still take (`[0xbeaf44]`), each a bit, all set as an
+    /// outermost run starts: a nearest-target cycle clears
+    /// [`MACRO_TARGET_NEAREST`](super::binding_commands::MACRO_TARGET_NEAREST).
+    pub(crate) macro_actions: u32,
     /// The addons that hold a GC owner tag, a tag being the position here plus one.
     pub(crate) addon_owners: Vec<String>,
     /// The running tag, restored as a nested load ends.
     pub(crate) addon_owner: u8,
+    /// Protected actions are allowed (`[+0x124c]`): set before `PLAYER_REGEN_ENABLED`, cleared
+    /// after `PLAYER_REGEN_DISABLED` (`0x524600`); `InCombatLockdown` reads it.
+    pub(crate) protected_actions_allowed: bool,
+    /// The blocked-action feedback is running (`[0xbd0c68]`), so a nested refusal is silent.
+    pub(crate) blocked_feedback_showing: bool,
+    /// Taint events queued for `Logs\taint.log` (`0x518920`).
+    pub(crate) taint_log: Vec<super::taint::TaintLogEvent>,
+    /// `taintLog` >= 1: the taint callback is set (`0x52a930`), so a refusal is queued for the log.
+    pub(crate) taint_log_on: bool,
+    /// The taint each tainted handler was set under, by frame id and script kind.
+    pub(crate) script_taint: HashMap<u32, Vec<(&'static str, u8)>>,
+    /// Frames whose attributes stay open to any code until the next layer update (`0x48ecf0`).
+    pub(crate) attribute_changes_allowed: HandleSet<FrameHandle>,
+    /// Frames with `EnableJoystick` on.
+    pub(crate) joystick_enabled: HandleSet<FrameHandle>,
     /// Bytes per tag at the last `UpdateAddOnMemoryUsage`.
     pub(crate) addon_memory: Vec<usize>,
-    /// `RandomRoll` calls queued.
-    pub(crate) roll_requests: Vec<(u32, u32)>,
     /// The recorded chat lines and the complaints filed from them.
     pub(crate) chat_records: super::chat_record::ChatRecords,
-    /// `ConsoleExec` lines that were not CVar writes.
-    pub(crate) console_lines: Vec<String>,
-    /// `ConsoleAddMessage` lines for the console.
-    pub(crate) console_prints: Vec<String>,
-    /// `LoggingChat` and `LoggingCombat`'s flags, and their change cue.
+    /// `LoggingChat` and `LoggingCombat`'s flags (`0xb759d0`).
     pub(crate) logging_chat: bool,
     pub(crate) logging_combat: bool,
-    pub(crate) logging_changed: bool,
-    /// The default chat language; `None` is no player, so `GetDefaultLanguage()` returns nothing.
-    pub(crate) default_language: Option<String>,
-    /// `AcceptDuel`, `CancelDuel` and `StartDuel` calls; Lua sees duels only through events.
-    pub(crate) duel_requests: Vec<duel::DuelRequest>,
-    /// The three mirror-timer records (`0xbd0b80`); `None` is an empty one.
-    pub(crate) mirror_timers: [Option<mirror_timer::MirrorTimer>; 3],
-    /// `FollowUnit` and follow-by-name calls; Lua sees following only as `AUTOFOLLOW_*` events.
-    pub(crate) follow_requests: Vec<follow::FollowRequest>,
-    /// `SetView`, `SaveView`, `ResetView`, `NextView`, `PrevView` and `FlipCameraYaw` calls; the
-    /// views reach Lua only as CVars, `cameraView` and `camera{Distance,Pitch,Yaw}{,A..D}`.
-    pub(crate) camera_view_requests: Vec<camera_view::CameraViewRequest>,
-    /// `Logout`, `Quit`, `CancelLogout`, `ForceQuit` calls; Lua sees the countdown only as events.
-    pub(crate) session_requests: Vec<session::SessionRequest>,
     /// The glue core's slots and request queue; empty in an in-game VM.
     pub(crate) glue: super::glue_core::GlueCore,
-    /// `TogglePVP` calls, a count because `CMSG_TOGGLE_PVP` has no body.
-    pub(crate) pvp_toggles: u32,
-    /// `SetPVP` calls, each the byte its `CMSG_TOGGLE_PVP` carries.
-    pub(crate) pvp_sets: Vec<u8>,
-    /// The player's PvP toggle timer (`0x6de7a0`) as the app computed it this frame, ms.
-    pub(crate) pvp_toggle_timer: i32,
-    /// The inspected player's arena teams by slot, resolved by the app.
-    pub(crate) inspect_arena_teams: [Option<pvp::InspectArenaTeamView>; 3],
-    /// The arena-team mirror: the three teams, the roster's sort and selection.
+    /// The frame each held key's press went to (`0x4943c0`), which its release
+    /// goes to alone (`0x494490`); by key name.
+    pub(crate) key_capture: std::collections::HashMap<String, FrameHandle>,
+    /// The app's movie player, which the MovieFrame verbs open and close movies through.
+    pub(crate) movie_host: Option<std::rc::Rc<dyn super::movieframe::MovieHost>>,
+    /// A test's inspected unit and honor reply, read where no view is lent.
+    pub(crate) fixture_inspect: Option<inspect::InspectView>,
+    pub(crate) fixture_inspect_honor: Option<pvp::InspectHonorData>,
+    /// The arena-team state the VM owns: the roster's sort, offline filter, selection and sends.
     pub(crate) arena_teams: super::arena_team::ArenaTeams,
-    /// The player's private honor fields; before the first push the six self getters read zeros.
-    pub(crate) honor: Option<pvp::HonorState>,
-    /// The last `MSG_INSPECT_HONOR_STATS` reply; its presence is `HasInspectHonorData`'s answer.
-    pub(crate) inspect_honor: Option<pvp::InspectHonorData>,
-    /// `RequestInspectHonorData` calls; the pending gate keeps this at 0 or 1.
-    pub(crate) inspect_honor_requests: u32,
-    /// An inspect-honor query is out; `RequestInspectHonorData` refuses while set. Cleared by a
-    /// reply or by the app clearing the slot.
-    pub(crate) inspect_honor_pending: bool,
-    /// `ShowingHelm()`: `PLAYER_FLAGS`' `HIDE_HELM` bit as pushed, set ahead on `ShowHelm` because
-    /// the wire verb is a blind toggle. Starts shown, as a fresh character's flags are 0.
-    pub(crate) helm_shown: bool,
-    /// `ShowingCloak()`, the same for `HIDE_CLOAK`.
-    pub(crate) cloak_shown: bool,
-    /// Flips from `ShowHelm`/`ShowCloak`, one `CMSG_TOGGLE_HELM`/`CMSG_TOGGLE_CLOAK` each.
-    pub(crate) worn_display_toggles: Vec<super::worn_display::WornDisplay>,
+    /// A test's `PLAYER_FLAGS`, read by the worn-display verbs where no view is lent.
+    #[cfg(any(test, feature = "fixtures"))]
+    pub(crate) fixture_player_flags: u32,
+    /// A test's engine device cache, read by the driver verbs where no view is lent.
+    #[cfg(any(test, feature = "fixtures"))]
+    pub(crate) fixture_sound_drivers: Option<Vec<String>>,
 
     /// `PLAYER_FIELD_BYTES` byte 2 (descriptor `+0x102a`), which extra action bars are on. Only
     /// the server moves it, as in the reference: `SetActionBarToggles` leaves it a round trip late.
+    #[cfg(any(test, feature = "fixtures"))]
     pub(crate) action_bar_toggles: Option<u8>,
-    /// One `CMSG_SET_ACTIONBAR_TOGGLES` payload per `SetActionBarToggles` call, ungated.
-    pub(crate) action_bar_toggle_sends: Vec<u8>,
-
-    /// `PlaySound` and `PlaySoundFile` calls queued.
-    pub(crate) sound_queue: Vec<SoundRequest>,
-
-    /// `PlayMusic` and `StopMusic` calls in call order, for the Lua music stream.
-    pub(crate) music_queue: Vec<MusicRequest>,
 
     /// The UI-load sound-suppression depth, the reference's suppression counter, held across the
     /// whole UI load, so login and `/reloadui` are silent. Only name-keyed `PlaySound` reads it:
-    /// the call is dropped before any lookup yet answers `(willPlay, handle)` as usual.
+    /// the call is dropped before any lookup.
     /// `PlaySound(kitId)`, `PlaySoundFile` and music play normally.
     pub(crate) sound_suppression: u32,
 
-    /// The output devices the engine cached at its last init, after the "System Default" entry
-    /// the verbs add; `None` with no engine.
-    pub(crate) sound_output_drivers: Option<Vec<String>>,
-
-    /// `Sound_GameSystem_RestartSoundSystem` was called since the host's last drain.
-    pub(crate) sound_restart: bool,
-
     /// The CVar table, by lowercased name.
     pub(crate) cvars: HashMap<String, super::cvars::CvarSlot>,
-    /// The current map's `MapName_lang` and dynamic-difficulty bit, `GetInstanceInfo`'s.
-    pub(crate) map_info: Option<(String, bool)>,
     /// Saved CVar values, set before any registration so a CVar starts at its saved value: the
     /// reference's table outlives `ReloadUI`, while ours is per VM.
     pub(crate) cvars_saved_base: HashMap<String, String>,
-    /// `(registered name, new value)` per Lua `SetCVar`, the app's sync and save cue.
-    pub(crate) cvar_changes: Vec<(String, String)>,
-    /// `(name, default)` per addon `RegisterCVar` that created a slot.
-    pub(crate) cvar_registrations: Vec<(String, String)>,
     pub(crate) cvars_warned: HashSet<String>,
     /// The lowercased names a Lua `SetCVar` refuses, the reference's read-only flag bit2
     /// (`rec+0x1c & 4`). Kept beside the rows, so a host re-seed never clears it.
@@ -521,8 +473,6 @@ pub(crate) struct Model {
     pub(crate) current_resolution: Option<usize>,
     /// What this device and presentation path offer, behind `GetVideoCaps`.
     pub(crate) video_caps: super::cvars::VideoCaps,
-    /// `RestartGx()` calls, the video window's apply button.
-    pub(crate) restart_gx_asks: u32,
 
     /// Globals `RegisterForSave` declared, in order: written at logout and re-run at load.
     pub(crate) saved_names: Vec<String>,
@@ -530,52 +480,43 @@ pub(crate) struct Model {
     pub(crate) saved_names_per_character: Vec<String>,
     /// Saved-variables files that failed to load; the shutdown write leaves them untouched.
     pub(crate) held_saved_files: Vec<std::path::PathBuf>,
+    /// How a saved-variables file is read: `std::fs::read` unless the host keeps them elsewhere
+    /// ([`super::UiScript::set_saved_file_reader`]).
+    pub(crate) saved_file_reader: super::saved::SavedFileReader,
 
     /// The key-binding table the Key Bindings window edits, with its account and character sets.
     pub(crate) keybinds: super::keybind::KeybindState,
 
-    /// Action slots by Lua action id, 1..120.
-    pub(crate) actions: HashMap<u32, ActionSlot>,
-    /// The saved equipment sets by id, their names, which a set slot answers.
-    pub(crate) equipment_sets: HashMap<u32, String>,
-    /// `CurrencyTypes.dbc` and `CurrencyCategory.dbc`.
-    pub(crate) currency_catalog: super::currency::CurrencyCatalogView,
-    /// The player's currencies, `None` with no player.
-    pub(crate) currency_holdings: Option<super::currency::CurrencyHoldings>,
-    /// Categories closed by `ExpandCurrencyList`; every one starts open (`0x5afd90`).
+    /// The stand-in bar by Lua action id, 1..144, which the slot verbs read with no view lent.
+    #[cfg(any(test, feature = "fixtures"))]
+    pub(crate) actions: HashMap<u32, super::ActionSlot>,
+    /// The currency display list as its last build left it (`0x5b06dd`, its count zeroed at `0x5b0044`).
+    pub(crate) currency_list: Vec<super::currency::Entry>,
+    /// The items whose record a build asked for with its landing callback (`0x5b01d7`, `0x5b0260`).
+    pub(crate) currency_waiting: HashSet<u32>,
+    /// The token slots, player slots `0x76..=0x95` as slots 1..=32; `None` with no player.
+    pub(crate) token_slots: Option<container::ContainerState>,
+    /// Each category's open flag, all open at a world entry from the character screen (`0x5afde2`).
     pub(crate) currency_collapsed: HashMap<u32, bool>,
     /// The equipment manager's saved sets and swap state.
     pub(crate) equipment_manager: super::equipment_manager::EquipmentManager,
-    /// Equipment set sends, for the app.
-    pub(crate) equipment_set_requests: Vec<super::equipment_manager::EquipmentSetRequest>,
-    /// Per action, its usable, range, current and cooldown state; an absent one reads cold.
+    /// Every line the display showed, for the tests.
+    #[cfg(any(test, feature = "fixtures"))]
+    pub(crate) shown_lines: Vec<(&'static str, Option<String>)>,
+    /// Per action, the stand-in usable, range, current and cooldown state, read with no view lent; absent reads cold.
+    #[cfg(any(test, feature = "fixtures"))]
     pub(crate) action_states: HashMap<u32, super::action::StoredActionState>,
+    /// The bonus offset a test or fixture pushed, with no view lent.
+    #[cfg(any(test, feature = "fixtures"))]
     pub(crate) bonus_bar_offset: u8,
-    /// The temporary bar's owners (`CGActionBar::m_tempPageActiveFlags`).
+    /// The temporary bar's owners a test or fixture pushed, with no view lent.
+    #[cfg(any(test, feature = "fixtures"))]
     pub(crate) temp_action_bar: u32,
     /// The main bar's page, 0-based (`[0xc1e598]`): `GetActionBarPage` answers it plus one.
     pub(crate) action_bar_page: u8,
-    /// `(action id, packed)` per slot `PickupAction`/`PlaceAction` changed, 0 clearing it: one
-    /// `CMSG_SET_ACTION_BUTTON` each, so a drag swap is two sends.
-    pub(crate) action_sets: Vec<(u32, u32)>,
-    /// GlobalStrings keys of refusals this crate raises, fired by the app as `UI_ERROR_MESSAGE`
-    /// (the reference's error display), each a literal from its table (stride `0x14`).
-    pub(crate) ui_errors: Vec<&'static str>,
-
-    pub(crate) spellbook: spellbook::SpellBookState,
-    /// The book's highest-rank view, rebuilt with every [`Self::spellbook`] push.
-    pub(crate) spellbook_highest_rank: spellbook::HighestRankView,
-    /// The full known-spell set, a superset of [`Self::spellbook`], and the rank table the item tests walk.
-    pub(crate) known_spells: spellbook::KnownSpells,
-    /// The pet's spellbook, a second array as in the reference.
-    pub(crate) pet_book: spellbook::PetBookState,
-    /// The critter and mount lists (`0xbe8df4`).
-    pub(crate) companions: super::companion::CompanionState,
-    /// `DismissCompanion` and `SummonRandomCritter` asks, in call order, for the app.
-    pub(crate) companion_intents: Vec<super::companion::CompanionIntent>,
     /// The player's macros, owned here as 1.12 macros have no server side; the app persists them.
     pub(crate) macros: macros::MacroState,
-    /// A script changed the macros: the save and `UPDATE_MACROS` cue.
+    /// A script changed the macros: the UI shutdown owes their save (`0x566a30`).
     pub(crate) macros_dirty: bool,
     /// Bumped by every seed and change, for readers that must not drain `macros_dirty`.
     pub(crate) macros_generation: u64,
@@ -589,161 +530,37 @@ pub(crate) struct Model {
     pub(crate) macro_item_icons: Vec<String>,
     /// Builds [`Self::macro_item_icons`] on first use, then is spent.
     pub(crate) macro_item_icon_source: Option<MacroIconSource>,
-    /// `ToggleSpellAutocast` ids for `CMSG_PET_SPELL_AUTOCAST` (`0x2F3`), which names a spell.
-    pub(crate) pet_spell_autocasts: Vec<u32>,
-    /// `EnableSpellAutocast` and `DisableSpellAutocast` calls queued.
-    pub(crate) pet_spell_autocast_sets: Vec<(u32, bool)>,
-    /// An auto-repeat or cast that `SpellStopCasting()` can stop, not a channel. Its 1 or nil
-    /// matters: the ESC chain (`UIParent.lua:1489`) reaches `CloseAllWindows()` on nil.
-    pub(crate) casting: bool,
-    /// Spell targeting is on (`SpellIsTargeting`); it gates `SpellStopTargeting()`, whose nil the
-    /// ESC chain falls through on (`UIParent.lua:1490`).
-    pub(crate) spell_targeting: bool,
-    /// The units, by guid, for which `SpellCanTargetUnit`'s armed unit word clears fully, which
-    /// stock unit frames ask before they call `SpellTargetUnit`; a token resolves to its guid
-    /// through [`Self::unit_guids`].
-    pub(crate) spell_targetable_units: HashSet<u64>,
 
-    pub(crate) talents: super::talent::TalentUiState,
     /// The achievement tables, lists and tracked set.
     pub(crate) achievement: super::achievement::AchievementModel,
-    /// The preview ranks per group, tab and talent, 0-based with -1 for none; reset to the learned
-    /// ranks by every push.
-    pub(crate) talent_preview: Vec<Vec<Vec<i32>>>,
-    /// `LearnTalent` sends queued, `(talentId, rank)`.
-    pub(crate) talent_learns: Vec<(u32, u32)>,
-    /// `LearnPreviewTalents` sends queued, one `(talentId, rank)` list each.
-    pub(crate) talent_preview_learns: Vec<Vec<(u32, u32)>>,
-    /// The pet's talent snapshot: its family's tree and at most one group.
-    pub(crate) pet_talents: super::talent::TalentUiState,
-    /// The pet group's preview ranks, as [`Self::talent_preview`].
-    pub(crate) pet_talent_preview: Vec<Vec<Vec<i32>>>,
-    /// `LearnTalent(.., true)` sends queued, `(talentId, rank)`.
-    pub(crate) pet_talent_learns: Vec<(u32, u32)>,
-    /// The inspected player's talent snapshot: its class's tabs and the inspect packet's groups.
-    pub(crate) inspect_talents: super::talent::TalentUiState,
-    /// The inspected groups' preview ranks, which the packet sets to the learned ones.
-    pub(crate) inspect_talent_preview: Vec<Vec<Vec<i32>>>,
-    /// `LearnPreviewTalents(true)` sends queued.
-    pub(crate) pet_talent_preview_learns: Vec<Vec<(u32, u32)>>,
-    /// `ConfirmTalentWipe()` calls, one `MSG_TALENT_WIPE_CONFIRM` each; the app holds the trainer.
-    pub(crate) talent_wipe_confirms: u32,
-    /// `CheckTalentMasterDist()`: the respec question is live and in range; false hides its dialog.
-    pub(crate) talent_master_pending: bool,
     // ── The dialog engine's verbs ──
-    /// `ConfirmPetUnlearn()` calls; the app holds the trainer and the money gate.
-    pub(crate) pet_unlearn_confirms: u32,
-    /// `CheckPetUntrainerDist()`: the pet trainer's question is pending and in reach.
-    pub(crate) pet_untrainer_pending: bool,
-    /// `GetInstanceBootTimeRemaining()` in whole seconds, from the `SMSG_RAID_GROUP_ONLY` deadline.
-    pub(crate) instance_boot_secs: u32,
-    /// A cached area spirit healer and seconds to its wave.
-    pub(crate) area_spirit_healer_cached: bool,
-    pub(crate) area_spirit_secs: u32,
-    /// `AcceptAreaSpiritHeal()` calls, one `CMSG_AREA_SPIRIT_HEALER_QUEUE` each.
-    pub(crate) area_spirit_accepts: u32,
     /// The battleground scoreboard: pushed rows, faction filter, sort order.
     pub(crate) battlefield_board: super::battlefield_score::ScoreBoard,
-    /// `RequestBattlefieldScoreData()` calls.
-    pub(crate) battlefield_score_requests: u32,
-    /// The battlefield queue mirror: types, list, selection, slots and the sends.
+    /// The battlefield queue mirror: types, list, selection and the battlemaster.
     pub(crate) battlefield: super::battlefield_queue::BattlefieldInfo,
-    /// Teammates' map positions, the flag carriers, the icon scale and position requests.
-    pub(crate) battlefield_positions: Vec<super::battlefield_positions::BattlefieldPositionView>,
-    pub(crate) battlefield_flags: Vec<super::battlefield_positions::BattlefieldFlagView>,
-    pub(crate) battlefield_icon_scale: f32,
-    /// A `Cell`: the stock `UIParent` OnUpdate calls the verb every frame and the app drains it
-    /// every frame, and neither is anything drawn (`ModelCell`).
-    pub(crate) battlefield_position_requests: std::cell::Cell<u32>,
-    /// Acknowledged tutorials, `None` before `SMSG_TUTORIAL_FLAGS`; all `TutorialsEnabled()` reads.
-    pub(crate) tutorial_bank: Option<Vec<u8>>,
-    /// The completed tutorials, in completion order, `id + 1` each.
-    pub(crate) tutorials_completed: Vec<u32>,
-    /// `FlagTutorial(n)` calls, 0-based and in range.
-    pub(crate) tutorial_flag_requests: Vec<u32>,
-    /// `TriggerTutorial(n)` calls, 0-based and in range.
-    pub(crate) tutorial_triggers: Vec<u32>,
-    pub(crate) tutorial_clears: u32,
-    pub(crate) tutorial_resets: u32,
 
-    /// The stance bar's forms, in bar order.
+    /// The stand-in stance bar, in bar order, and form byte, for a VM with no live view.
+    #[cfg(any(test, feature = "fixtures"))]
     pub(crate) shapeshift_forms: Vec<super::shapeshift::StoredShapeshiftForm>,
-    /// The player's raw shapeshift form byte, 0 unshifted or no player.
+    #[cfg(any(test, feature = "fixtures"))]
     pub(crate) shapeshift_form_byte: u8,
-    /// The rune table `GetRuneType` reads.
-    pub(crate) runes: super::rune::RuneState,
-    /// `GlyphProperties.dbc` and `GlyphSlot.dbc`.
-    pub(crate) glyph_catalog: super::glyph::GlyphCatalogView,
-    /// The player's glyph fields.
-    pub(crate) glyph_sockets: super::glyph::GlyphSockets,
-    /// The targeting cast's glyph reading, `None` while nothing targets.
-    pub(crate) glyph_targeting: Option<super::glyph::GlyphTargeting>,
-    /// `RemoveGlyphFromSocket` sends, 0-based sockets, for the app to send.
-    pub(crate) glyph_removes: Vec<u32>,
     /// The socketing window's engine.
     pub(crate) socket_info: super::socket::SocketInfo,
-    /// `AcceptSockets` sends, the item and a gem guid per socket, for the app.
-    pub(crate) socket_sends: Vec<(u64, [u64; 3])>,
     /// The purchase refund records by item guid, the reference's `item+0x3d4`.
     pub(crate) refund_records: HashMap<u64, super::refund::RefundView>,
     /// A bound-but-tradeable item's `ITEM_FIELD_CREATE_PLAYED_TIME`, by guid, for an item the player
     /// owns with `ITEM_FIELD_FLAGS & 0x100` and no binding enchant.
     pub(crate) bound_trade_stamps: HashMap<u64, u32>,
-    /// The played clock (`player+0x194c`, `+0x1950`): the total seconds the server last said and
-    /// the `GetTime` second it arrived; `None` until then, when the clock reads 0 (`0x6cf440`).
-    pub(crate) played_time: Option<(u32, f64)>,
-    /// `ContainerRefundItemPurchase` sends, item guids, for the app.
-    pub(crate) refund_sends: Vec<u64>,
-    /// The open loot window's object (`[0xbfa8d8]`), 0 with none.
+    /// A fixture's looted object, 0 with none, read where no view is lent.
+    #[cfg(any(test, feature = "fixtures"))]
     pub(crate) loot_source: u64,
-    /// `CharTitles.dbc`'s rows in file order.
-    pub(crate) title_rows: Vec<super::title::TitleRow>,
-    /// The active player's title fields, `None` with no player.
-    pub(crate) player_titles: Option<super::title::PlayerTitles>,
-    /// `SetCurrentTitle` sends, `CMSG_SET_TITLE` bodies, for the app to send.
-    pub(crate) title_sets: Vec<i32>,
+    /// `SetCurrentTitle`'s send count and window (`[0xacc600]`, `[0xbd0cb8]`).
     pub(crate) title_throttle: super::title::TitleThrottle,
     /// What `GetSpellInfo` asks; absent before the app installs it.
     pub(crate) spell_info: Option<std::rc::Rc<dyn super::spell_info::SpellInfoSource>>,
-    /// Each held unit's threat list.
-    pub(crate) threat: super::threat::ThreatView,
-    /// Each unit's passenger state and seat.
+    /// A fixture's vehicle state, read where no view is lent.
+    #[cfg(any(test, feature = "fixtures"))]
     pub(crate) vehicles: super::vehicle::VehicleView,
-    /// The seat indicators by id.
-    pub(crate) vehicle_indicators:
-        std::sync::Arc<HashMap<u32, super::vehicle::VehicleIndicatorView>>,
-    /// The `PowerDisplay.dbc` rows by id.
-    pub(crate) power_displays: std::sync::Arc<HashMap<u32, super::vehicle::PowerDisplayView>>,
-    /// The vehicle verbs' requests, for the app to send.
-    pub(crate) vehicle_requests: Vec<super::vehicle::VehicleRequest>,
-    /// `s_vehicleAimNormPower`, 0..1.
-    pub(crate) vehicle_aim_power: f32,
-    /// The four totem slots and their tools.
-    pub(crate) totems: super::totem::TotemSlots,
-    /// `DestroyTotem` calls on live slots, 0-based, for the app to send.
-    pub(crate) totem_destroys: Vec<u8>,
-    /// The totem bar's element lists and the tables its slot test reads.
-    pub(crate) multicast: super::multicast::MultiCastView,
-    /// Keyed refusals with one `%s`, shown by the app like [`Self::ui_errors`].
-    pub(crate) ui_errors_s: Vec<(&'static str, String)>,
-
-    /// The pet bar's ten slots and two bar-wide bits, replaced whole by every `SMSG_PET_SPELLS`.
-    pub(crate) pet_bar: super::pet::PetBarState,
-    /// 1-based slot indices `TogglePetAutocast` queued.
-    pub(crate) pet_autocast_toggles: Vec<u32>,
-    /// `PetStopAttack()` calls.
-    pub(crate) pet_stop_attacks: u32,
-    /// `HasFullControl`, the reference's control flag: set by `SMSG_CLIENT_CONTROL_UPDATE` for the
-    /// player, boots 1, and every cast, item and cursor gate refuses at 0.
-    pub(crate) player_control: bool,
-    /// One `CMSG_PET_SET_ACTION` per entry, its one or two `(position, packed word)` pairs: the
-    /// server tells the forms apart by body size, so a move's two pairs must not be flattened.
-    pub(crate) pet_set_actions: Vec<Vec<(u32, u32)>>,
-    /// `PetAbandon()` and `PetDismiss()` calls, counted apart though both end at one opcode.
-    pub(crate) pet_abandons: u32,
-    pub(crate) pet_dismisses: u32,
-    /// Names `PetRename` queued, from the `PETRENAMECONFIRM` popup.
-    pub(crate) pet_renames: Vec<String>,
 
     /// Bag contents by API bag id (0 is the backpack).
     pub(crate) containers: HashMap<i64, container::ContainerState>,
@@ -753,46 +570,36 @@ pub(crate) struct Model {
     pub(crate) has_key: bool,
     /// What the cursor carries; nothing moves locally, the server's updates settle the bags.
     pub(crate) cursor: Option<cursor::CursorPayload>,
-    /// The action bar's drop grid: shown on the cursor's empty-to-held edge for any payload but a
-    /// pet action or a vendor row (mode 5; the grab setter shows it for mode 7 only).
+    /// A cursor setter showed a drop grid, the action bar's or the pet bar's (`0xbd074c`): the clear hides it.
     pub(crate) cursor_grid_shown: bool,
-    /// The pet bar's grid, lit only by a pet-action pickup; never both grids at once.
-    pub(crate) pet_grid_shown: bool,
-    /// The world pick under the cursor (`[this+0x350]`): a world click drops no payload on an
-    /// object, only an item on terrain, and anything over nothing.
-    /// Held-item bag moves, sent as `CMSG_SWAP_INV_ITEM` or `CMSG_SPLIT_ITEM`.
-    pub(crate) container_moves: Vec<container::ContainerMove>,
-    /// `(bag, slot)` clicks made in repair mode.
-    pub(crate) container_repairs: Vec<(i64, u32)>,
-    /// Targeting wants an item: a bag or paper-doll click becomes a pick.
-    pub(crate) item_pick_armed: bool,
-    /// Picked `(bag, slot)`s; a paper-doll click is `EQUIPMENT_BAG` and its 1-based inventory slot.
-    pub(crate) item_picks: Vec<(i64, u32)>,
-    /// `BindEnchant()` and `ReplaceEnchant()`, the enchant popups' answers.
-    pub(crate) enchant_confirms: Vec<cursor::EnchantConfirm>,
-    /// `DeleteCursorItem`'s `(bag, slot, count)`, 0 for the whole stack, as `CMSG_DESTROYITEM`.
-    pub(crate) container_destroys: Vec<(i64, u32, u32)>,
+    /// The payload mode (`0xbd0748`) standing over zeroed fields, 0 for none: the clear zeroes the fields first and the mode after its grid hide (`0x519301`..`0x519470`).
+    pub(crate) cursor_standing: u8,
+    /// The item lock bit (`item+0x394` bit 0) by `(bag, slot)`, kept here only while no item store is lent.
+    pub(crate) item_locks: Vec<(i64, u32)>,
+    /// A fixture's stand-in for the swap gate, by the put-down's `(bag, slot)`.
+    #[cfg(any(test, feature = "fixtures"))]
+    pub(crate) swap_gates: HashMap<(i64, u32), container::SwapGate>,
     /// The wrapping paper a right-click armed (cursor mode 2, no packet). Not a cursor payload: the
     /// reference sets only the cursor mode, so `CursorHasItem()` stays nil.
     pub(crate) pending_wrap: Option<container::PendingWrap>,
-    /// `(giftBag, giftSlot, itemBag, itemSlot)` per completed wrap, in `CMSG_WRAP_ITEM`'s order.
-    pub(crate) container_wraps: Vec<(i64, u32, i64, u32)>,
-    /// The cursor mode Lua set; `ResetCursor` returns it to the world's mode.
+    /// The cursor mode Lua last set, `None` after a reset; the host's cell takes each write in the call.
     pub(crate) ui_cursor: Option<container::UiCursorMode>,
-    /// A FrameXML cursor call ran. The mode is a write, not a level: the reference keeps its value
-    /// until the world or a hover handler writes it, so a handler-less frame leaves it be.
-    pub(crate) ui_cursor_dirty: bool,
-    /// `AutoEquipCursorItem`'s `(bag, slot)` sources, sent as `CMSG_AUTOEQUIP_ITEM`.
-    pub(crate) container_autoequips: Vec<(i64, u32)>,
-    /// `PutItemInBag` and `PutItemInBackpack` stores, sent as `CMSG_AUTOSTORE_BAG_ITEM`, or
-    /// `CMSG_SPLIT_ITEM` for a split stack.
-    pub(crate) bag_autostores: Vec<container::BagAutoStore>,
 
     /// `RegisterForDrag` buttons per frame, compared case-insensitively. Nothing destroys a frame,
     /// so this, `scripts` and `frame_events` are never pruned; a destroy path must prune all three.
-    pub(crate) drag_registered: HashMap<FrameHandle, HashSet<String>>,
-    /// The drag gesture, armed by a press on a drag-registered frame, started past the threshold.
-    pub(crate) drag: Option<cursor::DragGesture>,
+    pub(crate) drag_registered: HandleMap<FrameHandle, HashSet<String>>,
+    /// The indented word wrap (style bit `0x20000`) of a message frame's, edit box's or SimpleHTML's
+    /// own font, by frame and font slot (SimpleHTML's `P`, `H1`, `H2`, `H3` are 0 to 3; every other
+    /// frame has slot 0). A message frame's rows narrow and step in by it
+    /// ([`super::LineMeasureRequest::indented`]); an edit box's and a SimpleHTML's are read by
+    /// their getter alone (#1468).
+    pub(crate) frame_indented_wrap: HandleSet<(FrameHandle, u8)>,
+    /// The minimap art every minimap shares, by the setter that replaced it (`SetBlipTexture`,
+    /// `SetIconTexture`, ...); an absent key is the stock file.
+    pub(crate) minimap_art: HashMap<&'static str, String>,
+    /// Each frame's drag record ([`cursor::DragRecord`]), armed by a press of a button it
+    /// registered for drag, started past the threshold; a frame with none is not armed.
+    pub(crate) drag: HandleMap<FrameHandle, cursor::DragRecord>,
     /// The one `StartMoving()` in flight, the client's `root+0xcfc` slot, apart from `drag` as in
     /// the reference: a move outlives the button, since mouse-up's auto-stop skips a Lua drag.
     pub(crate) moving: Option<super::object::FrameMove>,
@@ -803,114 +610,61 @@ pub(crate) struct Model {
     /// A ColorSelect wheel or value-bar drag, press to release.
     pub(crate) color_drag: Option<colorselect::ColorDrag>,
 
-    /// The open gossip menu, the `SelectGossipOption` calls (position, code) and whether
-    /// `CloseGossip` ran.
-    pub(crate) gossip: Option<gossip::GossipMenu>,
-    pub(crate) gossip_selects: Vec<(u32, Option<String>)>,
-    pub(crate) gossip_close: bool,
-    /// The open menu's greeting query is out: selects do nothing.
-    pub(crate) gossip_pending: bool,
-    /// `SelectGossipQuest` 1-based rows, each sent as `CMSG_QUESTGIVER_QUERY_QUEST` for its quest.
-    pub(crate) gossip_quest_selects: Vec<u32>,
-
-    /// The open vendor's stock, the `BuyMerchantItem` calls and whether `CloseMerchant` ran.
-    pub(crate) merchant: Option<merchant::MerchantState>,
-    /// `GetRepairAllCost`'s total; 0 unless a repairer is open.
+    /// A test's vendor, read where the lent view does not answer it.
+    #[cfg(any(test, feature = "fixtures"))]
+    pub(crate) merchant: Option<super::merchant::MerchantState>,
+    /// A test's `GetRepairAllCost` total, read where no view is lent.
+    #[cfg(any(test, feature = "fixtures"))]
     pub(crate) repair_all_cost: u32,
-    /// `GetRepairAllCost`'s second return: a swept item is damaged.
+    /// A test's `GetRepairAllCost` second return: a swept item is damaged.
+    #[cfg(any(test, feature = "fixtures"))]
     pub(crate) repair_all_damaged: bool,
-    /// The repair costs `SetInventoryItem` and `SetBagItem` return.
-    pub(crate) repair_costs: merchant::RepairCosts,
-    pub(crate) merchant_buys: Vec<(u32, u32)>,
-    /// The held `(bag, slot)` when `PickupMerchantItem` sells, sent as `CMSG_SELL_ITEM`.
-    pub(crate) merchant_cursor_sells: Vec<(i64, u32)>,
-    /// A held vendor row dropped in a bag, `(bag, slot, 1-based row)`, for `CMSG_BUY_ITEM_IN_SLOT`.
-    pub(crate) merchant_slot_buys: Vec<(i64, u32, u32)>,
-    pub(crate) merchant_close: bool,
-    /// `BuybackItem` 1-based slots, the `RepairAllItems` flag and repair mode (`InRepairMode`).
-    pub(crate) merchant_buybacks: Vec<u32>,
-    pub(crate) repair_all: Option<bool>,
+    /// A test's repair costs `SetInventoryItem` and `SetBagItem` return.
+    #[cfg(any(test, feature = "fixtures"))]
+    pub(crate) repair_costs: super::merchant::RepairCosts,
+    /// Repair mode (`InRepairMode`): a bag or equipment click repairs the item.
     pub(crate) repair_mode: bool,
+    /// The targeting cursor's arm count when repair mode armed: a later arm writes the Cast base
+    /// mode over Repair (`0x80d7f7`), ending it.
+    pub(crate) repair_armed_at: u32,
 
-    /// The stable window: snapshot, selection, drag and queued calls, reset together on close.
+    /// The stable selection.
     pub(crate) stable: stable::StableModel,
 
-    /// The open bank's slot-purchase row and calls; its contents are bags -1 and 5..=11.
-    pub(crate) bank: Option<bank::BankState>,
-    pub(crate) bank_purchase: bool,
-    pub(crate) bank_close: bool,
+    /// A test's trainer window, read where the lent view does not answer it.
+    #[cfg(any(test, feature = "fixtures"))]
+    pub(crate) trainer: Option<super::trainer::TrainerWindow>,
 
-    /// The open trainer, its buys, selection and close. The selection is a spell id, since
-    /// filters, collapses and re-lists all move row numbers.
-    pub(crate) trainer: Option<trainer::TrainerState>,
-    pub(crate) trainer_buys: Vec<u32>,
-    pub(crate) trainer_selection: Option<u32>,
-    pub(crate) trainer_close: bool,
-    /// Collapsed skill-line ids (the complement of the expanded set), reset per list.
-    pub(crate) trainer_collapsed: HashSet<u32>,
-    /// Skill-line ids `SetTrainerSkillLineFilter` turned off, reset per list.
-    pub(crate) trainer_lines_off: HashSet<u32>,
+    /// A test's taxi map, read where the lent view does not answer it.
+    #[cfg(any(test, feature = "fixtures"))]
+    pub(crate) taxi: Option<super::taxi::TaxiUiState>,
 
-    /// The open taxi map, the `TakeTaxiNode` calls, whether `CloseTaxiMap` ran and whether we ride.
-    pub(crate) taxi: Option<taxi::TaxiUiState>,
-    pub(crate) taxi_takes: Vec<usize>,
-    pub(crate) taxi_close: bool,
-    pub(crate) taxi_riding: bool,
+    /// A test's tradeskill window and the recipes it answers, read where the lent view does not
+    /// hold the list.
+    #[cfg(any(test, feature = "fixtures"))]
+    pub(crate) trade_skill: Option<Box<super::tradeskill::TradeSkillFixture>>,
 
-    /// The open tradeskill window, its filters and repeat.
-    pub(crate) trade_skill: tradeskill::TradeSkillModel,
-
-    /// The dungeon finder.
-    pub(crate) lfg: lfg::LfgModel,
+    /// A test's dungeon finder, read where no view is lent.
+    pub(crate) fixture_lfg: lfg::LfgModel,
+    /// The dungeon tables (`LfgDungeons.dbc` and its siblings), seeded with the VM.
+    pub(crate) lfg_catalog: lfg::Catalog,
 
     /// The calendar.
     pub(crate) calendar: calendar::CalendarModel,
 
-    /// `EquipPendingItem`/`CancelPendingEquip` answers in order, and `ConfirmBindOnUse()` calls.
-    pub(crate) pending_equip_answers: Vec<bind_confirm::PendingEquipAnswer>,
-    pub(crate) bind_on_use_confirms: u32,
+    /// A fixture's open loot, read where no view is lent.
+    #[cfg(any(test, feature = "fixtures"))]
+    pub(crate) loot: Option<super::loot::LootState>,
 
-    /// The open loot, the `LootSlot` takes and whether `CloseLoot` ran, with its `noUI` flag.
-    pub(crate) loot: Option<loot::LootState>,
-    pub(crate) loot_picks: Vec<u32>,
-    /// `ConfirmLootSlot(slot)` rows, 1-based, for its pending-slot gate (`0x589300`).
-    pub(crate) loot_confirms: Vec<u32>,
-    pub(crate) loot_close: Option<bool>,
-    /// `GiveMasterLoot(slot, candidateIndex)`, both 1-based display positions the app translates.
-    pub(crate) loot_master_gives: Vec<(u32, u32)>,
+    /// The open group-loot rolls, read where no view is lent.
+    #[cfg(any(test, feature = "fixtures"))]
+    pub(crate) loot_rolls: super::loot_roll::LootRollsState,
 
-    /// The open group-loot rolls, and the `RollOnLoot` `(roll_id, roll_type)` votes.
-    pub(crate) loot_rolls: loot_roll::LootRollsState,
-    /// The combat log's entries, cursor and filters.
-    pub(crate) combat_log: combat_log::CombatLogStore,
-    pub(crate) loot_roll_votes: Vec<(u32, u8)>,
-    /// Need or Greed on a bind-on-pickup roll: a `CONFIRM_LOOT_ROLL` popup ask, not a vote.
-    pub(crate) loot_roll_confirms: Vec<(u32, u8)>,
-    /// `AcceptLevelGrant` (true) and `DeclineLevelGrant` (false) calls.
-    pub(crate) level_grant_answers: Vec<bool>,
-    /// The grant, summon and PvP AFK verbs' sends and refusals, in call order.
-    pub(crate) unit_requests: Vec<super::level_grant::UnitRequest>,
-    /// The answered player name records, by guid.
-    pub(crate) name_records: std::collections::HashMap<u64, super::name_records::NameRecord>,
-    /// Guids `GetPlayerInfoByGUID` asked the name cache for.
-    pub(crate) name_asks: Vec<u64>,
-    /// The loot opt-out flag `[0xbd19a0]`, kept for the process.
-    pub(crate) opt_out_of_loot: bool,
-    /// The server's UI clock less the local clock, seconds; 0 until it is read.
-    pub(crate) ui_time_offset: i32,
-    /// The message of the day, `KBSystem_GetMOTD`.
-    pub(crate) kb_motd: String,
-
-    /// The item-text reader: the pushed page, then the close and page-turn calls.
-    pub(crate) item_text: Option<item_text::ItemTextState>,
-    pub(crate) item_text_close: bool,
-    pub(crate) item_text_page_turns: Vec<i32>,
-    /// The inbox, rows 1-based, kept past the window's close as the reference's inbox is.
-    pub(crate) mail: mail::MailState,
+    #[cfg(any(test, feature = "fixtures"))]
+    /// A fixture's inbox, rows 1-based, read where no view is lent.
+    pub(crate) mail: super::mail::MailState,
     /// A mailbox is open.
     pub(crate) mail_mailbox: bool,
-    /// The mail verbs' packets, in call order.
-    pub(crate) mail_commands: Vec<mail::MailCommand>,
     /// A mail command awaits its result; most verbs wait it out.
     pub(crate) mail_command_pending: bool,
     /// A send awaits its result.
@@ -925,173 +679,149 @@ pub(crate) struct Model {
     pub(crate) mail_send_showing: bool,
     /// The refund-lock prompt is up.
     pub(crate) mail_lock_send_items: bool,
+    #[cfg(any(test, feature = "fixtures"))]
     /// `GetLatestThreeSenders`' answer, one entry per delivered sender.
     pub(crate) mail_latest_senders: Vec<Option<String>>,
+    #[cfg(any(test, feature = "fixtures"))]
     /// The usable stationery, in the picker's order.
-    pub(crate) mail_stationeries: Vec<mail::StationeryView>,
+    pub(crate) mail_stationeries: Vec<super::mail::StationeryView>,
     /// `SelectStationery`'s `Stationery.dbc` id; 0 is none, which silences `SendMail`.
     pub(crate) mail_stationery: u32,
+    #[cfg(any(test, feature = "fixtures"))]
     /// `Package.dbc`'s rows in file order, `GetPackageInfo`'s list.
-    pub(crate) mail_packages: Vec<mail::PackageView>,
+    pub(crate) mail_packages: Vec<super::mail::PackageView>,
     /// `SelectPackage`'s `Package.dbc` id; 0 is none.
     pub(crate) mail_package: u32,
+    #[cfg(any(test, feature = "fixtures"))]
     /// `HasNewMail()` (`0x56f350`), from `MSG_QUERY_NEXT_MAIL_TIME` and `SMSG_RECEIVED_MAIL`.
     pub(crate) has_new_mail: bool,
 
-    /// The open auction house and the auction calls. `auction_selected` is each list's selected
-    /// auction id, 0 for none (`0x59b2e0`); `auction_sort` each list's criteria, front first.
+    /// A fixture's auction house, its criteria (front first) and its query gates, where no view
+    /// lends the house; the sends its verbs made, and its multi-sell.
+    #[cfg(any(test, feature = "fixtures"))]
     pub(crate) auction: Option<auction::AuctionState>,
+    #[cfg(any(test, feature = "fixtures"))]
+    pub(crate) auction_sort: [Vec<(u8, bool)>; 3],
+    #[cfg(any(test, feature = "fixtures"))]
+    pub(crate) auction_can_query: [bool; 3],
+    #[cfg(any(test, feature = "fixtures"))]
+    pub(crate) auction_can_get_all: bool,
     /// The Browse tab's class tree, pushed once per login.
     pub(crate) auction_item_classes: Vec<auction::AuctionCategory>,
+    /// Each list's selected auction id, 0 for none (`0x59b2e0`).
     pub(crate) auction_selected: [u32; 3],
-    pub(crate) auction_sort: [Vec<(u8, bool)>; 3],
-    /// The query gate per list and the get-all gate, the app's throttle.
-    pub(crate) auction_can_query: [bool; 3],
-    pub(crate) auction_can_get_all: bool,
-    /// `SetAuctionsTabShowing`, which routes a bag right-click to the sell slot.
+    /// `SetAuctionsTabShowing` (`[0xc0f3f5]`), which routes a bag right-click to the sell slot.
     pub(crate) auction_tab_showing: bool,
-    /// The slots a multi-sell holds locked.
+    /// The slots a multi-sell holds locked (`0x59aaa0`).
     pub(crate) auction_locked: Vec<(i64, u32)>,
-    pub(crate) auction_query: Option<auction::AuctionQuery>,
-    pub(crate) auction_owner_query: bool,
-    pub(crate) auction_bidder_query: Option<u32>,
-    pub(crate) auction_bids: Vec<auction::AuctionBid>,
-    pub(crate) auction_cancels: Vec<u32>,
-    pub(crate) auction_start: Option<auction::AuctionStartRequest>,
-    pub(crate) auction_cancel_sell: bool,
-    pub(crate) auction_close: bool,
-    /// The sell slot's item, resolved to its guid when `StartAuction` fires.
+    /// The sell slot's item (`[0xc0f3f8]`), resolved to its guid when `StartAuction` sends.
     pub(crate) auction_sell_item: Option<cursor::CursorItem>,
 
-    /// The open trade and its calls: `InitiateTrade` tokens, the accept, unaccept and cancel flags,
-    /// and `SetTradeMoney` copper (`CMSG_SET_TRADE_GOLD`).
-    pub(crate) trade: Option<trade::TradeState>,
-    pub(crate) trade_initiates: Vec<String>,
-    pub(crate) trade_accept: bool,
-    pub(crate) trade_unaccept: bool,
-    pub(crate) trade_close: bool,
-    /// `BeginTrade()` and `CancelTrade()` calls.
-    pub(crate) trade_begin: bool,
-    pub(crate) trade_cancel: bool,
-    pub(crate) trade_set_money: Option<u32>,
-    /// Items dropped on our slots, `(1-based trade slot, bag, slot)`, and the slots clicks cleared.
-    pub(crate) trade_set_items: Vec<(u32, i64, u32)>,
-    pub(crate) trade_clear_items: Vec<u32>,
+    /// The trade partner (`0xbfa658`), set by the partner setter's open (`0x58713d`) and zeroed by
+    /// its close (`0x587102`) and `CloseTrade` (`0x5879b0`).
+    pub(crate) trade_partner: Option<u64>,
+    /// The partner's offer as the window keeps it (`0xbfa400`-`0xbfa5c0`), copied at each offer
+    /// update (`0x586dc0`); the open zeroes only each slot's id, count and enchant (`0x58716d`-`0x5871d1`).
+    pub(crate) trade_target: [trade::TradeTargetItem; trade::TRADE_SLOTS],
+    /// The enchant spells last signalled, our window's then the partner's (`0xbfa668`, `0xbfa66c`).
+    pub(crate) trade_last_enchants: [u32; 2],
+    /// The coins last signalled, ours then the partner's (`0xbfa670`, `0xbfa674`).
+    pub(crate) trade_last_money: [u32; 2],
+    /// A fixture's stand-in for the trade's network cells, read where no view is lent.
+    #[cfg(any(test, feature = "fixtures"))]
+    pub(crate) trade_cells: trade::TradeCells,
+    /// Our accept flag and the partner's (`0xbfa660`, `0xbfa664`).
+    pub(crate) trade_accepts: (bool, bool),
+    /// Our offered coins (`0xca0b74`), kept whether a window stands or not.
+    pub(crate) trade_offer_gold: u32,
+    /// Our offer's slots as the clicks wrote them (`0xbfa620`), zeroed at the window's open.
+    pub(crate) trade_own_items: [Option<trade::TradeOwnItem>; trade::TRADE_SLOTS],
+    /// The enchanting item, locked while it aims at the partner's seventh slot (`0xbfa680`).
+    pub(crate) trade_enchanting_item: Option<(u64, i64, u32)>,
+    /// The last close was a completed trade (`0xbfa678`), which `CloseTrade` reads.
+    pub(crate) trade_completed: bool,
+    /// A fixture's stand-in for the offer gates' item reads, by `(bag, slot)`.
+    #[cfg(any(test, feature = "fixtures"))]
+    pub(crate) trade_item_facts: HashMap<(i64, u32), trade::TradeItemFacts>,
 
     /// The open questgiver panel, its greeting-row selects and its button calls.
     pub(crate) quest: Option<quest::QuestState>,
-    pub(crate) quest_selects: Vec<quest::QuestSelect>,
-    pub(crate) quest_actions: Vec<quest::QuestAction>,
-
-    /// Death countdowns and offers, and the release, reclaim and resurrect calls.
-    pub(crate) death: death::DeathUiState,
-    pub(crate) death_actions: Vec<death::DeathAction>,
 
     /// The quest log, selection (1-based), abandon mark (a quest id) and abandons.
-    pub(crate) quest_log: quest_log::QuestLogState,
+    pub(crate) quest_log: Vec<quest_log::QuestLogRow>,
     pub(crate) quest_log_selection: u32,
     /// The reward-faction list, refilled by a quest panel's publish or
     /// `ProcessQuestLogRewardFactions` (`0x58d050`).
     pub(crate) quest_reward_factions: Vec<(u32, i32)>,
     pub(crate) quest_log_abandon_mark: u32,
-    pub(crate) quest_log_abandons: Vec<u32>,
-    /// `QuestLogPushQuest()` quest ids, resolved at the click so a log change cannot retarget one.
-    pub(crate) quest_log_pushes: Vec<u32>,
-    /// `ConfirmAcceptQuest()` calls, the escort confirm; the app holds the pending quest.
-    pub(crate) quest_confirms: u32,
     /// The world map's quest POI lines and icon spacing.
     pub(crate) quest_poi: super::quest_poi::QuestPoiState,
-    /// `QueryQuestsCompleted()` calls, one `CMSG_QUERY_QUESTS_COMPLETED` each.
-    pub(crate) quests_completed_queries: u32,
     /// The last `SMSG_QUERY_QUESTS_COMPLETED_RESPONSE`'s ids, which `GetQuestsCompleted` keys.
     pub(crate) quests_completed: Vec<u32>,
-    /// Item id to its tooltip view.
-    pub(crate) item_templates: HashMap<u32, ItemTemplateView>,
-    /// Item ids asked for and missing, for the app to answer.
+    /// A test's or a capture fixture's item records, read where the cache misses one.
+    #[cfg(any(test, feature = "fixtures"))]
+    pub(crate) item_templates: HashMap<u32, super::ItemTemplateView>,
+    /// A test's record asks, made where no view is lent.
+    #[cfg(any(test, feature = "fixtures"))]
     pub(crate) item_stat_asks: HashSet<u32>,
-    /// Set id to its tooltip set block, and the misses asked for.
+    /// A test's record callbacks, left where no view is lent, in ask order.
+    #[cfg(any(test, feature = "fixtures"))]
+    pub(crate) item_record_waits: Vec<(u32, super::ItemRecordWait)>,
+    /// A test's or a capture fixture's set blocks, read where no view is lent.
+    #[cfg(any(test, feature = "fixtures"))]
     pub(crate) item_sets: HashMap<u32, super::ItemSetView>,
-    pub(crate) item_set_asks: HashSet<u32>,
-    /// `ItemRandomProperties` id to its view, pushed whole at startup: a clicked tooltip cannot
-    /// repaint on a late answer. The reference reads its loaded store.
-    pub(crate) random_properties: HashMap<u32, super::RandomPropertyView>,
-    /// `ItemRandomSuffix.dbc`, what a negative random-property id takes.
-    pub(crate) random_suffixes: HashMap<u32, super::RandomSuffixView>,
-    /// `ScalingStatDistribution` and `ScalingStatValues`, pushed whole at startup.
-    pub(crate) scaling: super::ScalingTables,
-    /// `SpellItemEnchantment.dbc`, pushed whole at startup: a link names any row.
-    pub(crate) enchant_rows: HashMap<u32, super::EnchantRowView>,
     /// Quest tooltips by quest id, the quests a tooltip asked for, and the tooltips waiting.
-    pub(crate) quest_tooltips: HashMap<u32, super::QuestTooltipView>,
-    pub(crate) quest_tooltip_asks: HashSet<u32>,
-    pub(crate) quest_tooltip_waits: HashMap<FrameHandle, u32>,
+    pub(crate) quest_tooltip_waits: HandleMap<FrameHandle, Vec<super::QuestRecord>>,
     /// A waiting item setter is running again, which `SetHyperlink`'s toggle must not read.
     pub(crate) item_setter_again: bool,
     /// The player's level, class, race and skills, for a tooltip's red requirement lines.
-    pub(crate) player_req: PlayerReqState,
-    /// Spell id to its tooltip view, and the misses asked for.
+    /// Stand-in spell tooltip views by spell id, the player's and its pet's, for a VM with no
+    /// live view: the live view builds each at the hover.
+    #[cfg(any(test, feature = "fixtures"))]
     pub(crate) spell_tooltips: HashMap<u32, super::SpellTooltipView>,
-    pub(crate) spell_tooltip_asks: HashSet<u32>,
-    /// The same for the views built against the player's pet, which the spell builder's unit
-    /// selector asks for (the spell builder's fourth argument).
+    #[cfg(any(test, feature = "fixtures"))]
     pub(crate) pet_spell_tooltips: HashMap<u32, super::SpellTooltipView>,
-    pub(crate) pet_spell_tooltip_asks: HashSet<u32>,
-    /// The tooltips whose spell render missed its view, re-rendered when the app answers.
-    pub(crate) spell_tooltip_waits: HashMap<FrameHandle, super::tooltip_spell::SpellWait>,
     /// The tooltips whose item setter missed a record, re-run when it lands.
-    pub(crate) item_tooltip_waits: HashMap<FrameHandle, super::tooltip_item::ItemWait>,
+    pub(crate) item_tooltip_waits: HandleMap<FrameHandle, super::tooltip_item::ItemWait>,
     /// The item setter call running, collecting what it misses.
     pub(crate) item_render: Option<super::tooltip_item::ItemRender>,
     /// The collapse filter where no `questLogCollapseFilter` CVar is registered; -1, every header
     /// open, as the register site sets it (`0x51df3d`).
     pub(crate) quest_log_collapse_filter: i32,
-    /// Quests `GetQuestTimers` marked expired, for the app to keep, announce and re-ask.
-    pub(crate) quest_log_expiries: Vec<u32>,
     /// The quest watches, the POI store and the special items the objective tracker reads.
     pub(crate) quest_watch: super::quest_watch::QuestWatchState,
     /// The animation groups and animations, and the translation each region draws at.
     pub(crate) anims: super::anim::AnimStore,
-    /// The server's clock in Unix seconds, `None` before `SMSG_QUERY_TIME_RESPONSE`. A quest
-    /// deadline is a stamp in it, and `GetQuestTimers` subtracts per call, as the reference does.
-    /// A `Cell`: pushed every frame, read by the quest timer verbs alone (`ModelCell`).
-    pub(crate) server_unix_time: std::cell::Cell<Option<f64>>,
-    /// The daily quest reset in server unix seconds (`0x5dff40`).
-    pub(crate) quest_reset_unix: std::cell::Cell<Option<f64>>,
     /// `GetMoney()` in copper, from `PLAYER_FIELD_COINAGE`.
     pub(crate) money: u64,
 
-    /// `GetNetStats`'s third return, the average round trip in ms; 0 before any sample.
-    pub(crate) net_latency_ms: u32,
-
     /// `UnitXP("player")` and `UnitXPMax("player")`, from the private `PLAYER_XP` fields.
+    #[cfg(any(test, feature = "fixtures"))]
     pub(crate) player_xp: u32,
+    #[cfg(any(test, feature = "fixtures"))]
     pub(crate) player_next_level_xp: u32,
-
-    /// Our combo points and the unit they sit on (`SMSG_UPDATE_COMBO_POINTS`), ungated: a warrior
-    /// banks them too (Overpower); `GetComboPoints` (`0x611670`) applies the class gate.
-    pub(crate) combo_points: u8,
-    pub(crate) combo_target: u64,
-    /// The pet's, from `SMSG_PET_UPDATE_COMBO_POINTS`.
-    pub(crate) pet_combo_points: u8,
-    pub(crate) pet_combo_target: u64,
 
     /// `PLAYER_BYTES_2` byte 3 (1 rested, 2 normal), defaulting to 2 as every 1.12 character has
     /// it: a 0 has no Exhaustion row, and `GetRestState()`'s nil would raise at the unguarded
     /// `>= 3` of `MainMenuBar.lua:25`. `rest_pool` is in base kill-XP units, and `resting` is
     /// `PLAYER_FLAGS_RESTING` (0x20).
+    #[cfg(any(test, feature = "fixtures"))]
     pub(crate) rest_state: u8,
+    #[cfg(any(test, feature = "fixtures"))]
     pub(crate) rest_pool: u32,
+    #[cfg(any(test, feature = "fixtures"))]
     pub(crate) resting: bool,
 
     /// `PLAYER_FLAGS` bit 12, `PartialPlayTime()` (`0x51cb30`), an anti-addiction regime's flag.
+    #[cfg(any(test, feature = "fixtures"))]
     pub(crate) partial_play_time: bool,
 
     /// `PLAYER_FLAGS` bit 13, `NoPlayTime()` (`0x51cba0`), the same regime's harsher half.
+    #[cfg(any(test, feature = "fixtures"))]
     pub(crate) no_play_time: bool,
 
-    /// `GetBillingTimeRested()` (`0x511c40`) in minutes from `SMSG_AUTH_RESPONSE`, unconverted.
-    pub(crate) billing_time_rested: u32,
     /// `PLAYER_FLAGS` bit 25, the server's no-XP flag, `IsXPUserDisabled()` (`0x614140`).
+    #[cfg(any(test, feature = "fixtures"))]
     pub(crate) xp_user_disabled: bool,
     /// The account's expansion byte from `SMSG_AUTH_RESPONSE`, `GetAccountExpansionLevel()`.
     pub(crate) account_expansion: u8,
@@ -1105,6 +835,7 @@ pub(crate) struct Model {
     /// The paper doll's combat stats, `None` until the first push.
     pub(crate) player_combat_stats: Option<char_stats::UnitCombatStats>,
     /// The pet's combat stats, which the reference's pet sheet reads as `UnitStat("pet", …)`.
+    #[cfg(any(test, feature = "fixtures"))]
     pub(crate) pet_combat_stats: Option<char_stats::UnitCombatStats>,
     pub(crate) inventory_slots: char_stats::InventorySlots,
     pub(crate) paperdoll_item_frame: Vec<char_stats::PaperDollSlotInfo>,
@@ -1112,66 +843,28 @@ pub(crate) struct Model {
     pub(crate) bank_bag_slots: char_stats::BankBagSlots,
     /// `GetInventoryAlertStatus` in `0xa1ce4c` order; a change fires `UPDATE_INVENTORY_ALERTS`.
     pub(crate) inventory_alerts: [u8; 12],
-    /// Equipped slot ids clicked while the merchant repair cursor is armed.
-    pub(crate) inventory_repairs: Vec<u32>,
     /// Main- and off-hand temporary enchants in `GetWeaponEnchantInfo`'s order, pushed each frame.
     pub(crate) weapon_enchants: [Option<weapon_enchant::WeaponEnchant>; 2],
 
-    /// The inspected unit's gear, from its public `PLAYER_VISIBLE_ITEM_*` fields.
-    pub(crate) inspect: Option<inspect::InspectView>,
-    /// `NotifyInspect` unit tokens, sent as `CMSG_INSPECT`.
-    pub(crate) inspect_notifies: Vec<String>,
-    /// `ClearInspectPlayer` ran, after this many of [`Self::inspect_notifies`]: the app drops its
-    /// inspect target there, keeping the call order.
-    pub(crate) inspect_clear: Option<usize>,
-    /// `DressUpModel` `SetUnit`, `Dress`, `Undress` and `TryOn` calls, applied in call order.
-    pub(crate) dressup_intents: Vec<super::dressup::DressUpIntent>,
     /// Tabard designs per `TabardModel`, the app's preview five, the host facts and queued calls.
-    pub(crate) tabard_designs: HashMap<crate::widget::FrameHandle, [i32; 5]>,
+    pub(crate) tabard_designs: HandleMap<FrameHandle, [i32; 5]>,
     pub(crate) tabard_preview: Option<[i32; 5]>,
-    pub(crate) tabard_host: super::tabard::TabardHost,
-    pub(crate) tabard_intents: Vec<super::tabard::TabardIntent>,
-    /// The barber shop's host facts, preview dials and queued calls.
-    pub(crate) barber: super::barber::BarberState,
     /// The `WorldFrame` type's one-shot record: true once the first is made.
     pub(crate) world_frame_made: bool,
-    /// Per live-unit guid, reach for `CanInspect`/`CheckInteractDistance`; absent: nil.
+    /// A test's reach per guid, read where no view holds units; absent: nil.
+    #[cfg(any(test, feature = "fixtures"))]
     pub(crate) unit_reach: HashMap<u64, super::UnitReach>,
 
-    /// The skills pane's snapshot and the display tree built from it.
-    pub(crate) skills: skills::SkillsState,
-    pub(crate) skills_groups: Vec<skills::SkillGroup>,
-    /// Collapsed skill categories by id, kept across a re-push.
-    pub(crate) skills_collapsed: HashSet<u32>,
-    /// The selection as a skill id, not a row.
-    pub(crate) skills_selected: Option<u32>,
-    /// `AbandonSkill` ids for `CMSG_UNLEARN_SKILL`; nothing changes until the server's update.
-    pub(crate) skill_abandons: Vec<u32>,
-    /// `AddSkillUp`'s pending points by skill line.
-    pub(crate) skill_ups: HashMap<u32, u32>,
-    /// The cost of the pending points (`[0xc22b00]`).
-    pub(crate) skill_up_points: i32,
-    pub(crate) skill_requests: Vec<super::skills::SkillRequest>,
-
-    /// The reputation pane's snapshot, and the client's faction list and header tree over it.
-    pub(crate) reputation: reputation::ReputationState,
-    pub(crate) reputation_tree: reputation::FactionTree,
-    /// Reputation calls queued, applied locally first because none of the three sends is acked.
-    pub(crate) reputation_sends: Vec<reputation::ReputationSend>,
-
-    /// Lines for the app's slash-command parser: a probe's, or a host `SlashCmdList` row's.
-    pub(crate) chat_input: Vec<String>,
+    /// The skill list the verbs read where no view lends the game's, a test's rebuild.
+    pub(crate) skill_list: skills::SkillList,
 
     /// The world map's pushed catalog and feed, and its selection.
     pub(crate) worldmap: super::worldmap::WorldMapState,
-    /// `GetPlayerFacing`'s camera-target facing, pushed by the host; `None` with no camera.
-    pub(crate) camera_facing: std::cell::Cell<Option<f32>>,
     /// Nameplate `Button`s under `WorldFrame`, never shrunk, visible to `GetChildren()`.
     pub(crate) nameplates: super::nameplate::NamePlates,
     /// The world-state readout's rows, gated and resolved by the app.
     pub(crate) worldstate: super::worldstate::WorldStateUiState,
-    /// Events bindings raise. Deviation: fired at the next tick, not synchronously as in the
-    /// reference, because a binding runs inside Lua and cannot re-enter handler dispatch.
+    /// Events deferred to the next tick ([`Model::defer_event`]).
     pub(crate) pending_events: Vec<(String, Vec<ScriptValue>)>,
     /// The event tap: every event `fire_event` dispatches, copied for a host-side observer that
     /// is not a frame (the web bridge). `None` is off, the default; the host drains it once per
@@ -1179,97 +872,193 @@ pub(crate) struct Model {
     pub(crate) event_tap: Option<Vec<(String, Vec<ScriptValue>)>>,
     /// The last cursor position in UI space (logical px, y-up), behind `GetCursorPosition()`.
     pub(crate) cursor_pos: (f32, f32),
+    /// Whether the mouse walk has run at least once, so a first move at `(0.0, 0.0)` still walks.
+    pub(crate) cursor_walked: bool,
 
-    /// A `Minimap:PingLocation(x, y)`, drained the same frame: centre-relative offsets in UI units,
-    /// `GetCursorPosition`'s space, not the window pixels of the app's minimap geometry.
-    pub(crate) minimap_ping_request: Option<(f32, f32)>,
-    /// The ping's offsets as fractions of the minimap's side, updated by the app every frame.
-    /// `GetPingPosition()` always answers both, from statics never cleared.
-    pub(crate) minimap_ping: (f32, f32),
-    /// `SendChatMessage` lines, apart from chat-box input, whose drain runs the slash grammar.
-    pub(crate) chat_sends: Vec<super::chat_send::ChatSend>,
-    /// `SendAddonMessage` broadcasts: `LANG_ADDON`, four distributions, `prefix` TAB `message`.
-    pub(crate) addon_sends: Vec<super::addon_message::AddonSend>,
-    /// `RequestTimePlayed()` calls, one empty `CMSG_PLAYED_TIME` each.
-    pub(crate) played_time_asks: u32,
-    /// `OpeningCinematic()` calls, one empty `CMSG_OPENING_CINEMATIC` each.
-    pub(crate) opening_cinematic_asks: u32,
-    /// `GameMovieFinished()` calls, each a `StopMovie` (`0x51d590`).
-    pub(crate) game_movie_finished_calls: u32,
-    /// `Screenshot()` calls, one capture each.
-    pub(crate) screenshot_asks: u32,
+    /// The facing the minimap's layer update last turned it to (`0x57bcc0` writes `0xbeba70`).
+    pub(crate) minimap_facing: f32,
+    /// The live zoom indices `[outdoor, indoor]` where no lent view holds them (a bare VM): the
+    /// statics' stand-in, 3 as in `.data` (`0xaf4e4c`, `0xaf4e50`).
+    pub(crate) minimap_zoom: [u8; 2],
     /// `GetRealmName()`: `""` until pushed, never nil, since addons index tables with it at load.
     pub(crate) realm_name: String,
     /// The local player record, seeded at world entry before addons load, then kept by `"player"`
     /// pushes that carry it: corrected, never blanked. A per-login rebuild is unseen, as its verbs
     /// exist only in game, not at the glue screen.
     pub(crate) player_record: super::PlayerRecord,
-    /// `GetBindLocation()`, the bind point's area name: `""` before it lands, never nil.
+    /// A test's or a capture fixture's bind point name, read where no view is lent.
+    #[cfg(any(test, feature = "fixtures"))]
     pub(crate) bind_location: String,
-    /// `GMTicketCategory.dbc` `(id, name)` rows in file order; the ids are wire values.
-    pub(crate) gm_ticket_categories: Vec<(u32, String)>,
-    /// GM ticket calls in call order, so a delete then a get reach the wire in that order.
-    pub(crate) gm_ticket_intents: Vec<super::gm_ticket::GmTicketIntent>,
-    /// `Stuck()` calls, each a cast of spell 7355, the Help window's Auto-Unstuck.
-    pub(crate) stuck_casts: u32,
-    /// The GM survey's tables and the answers given since the last submit.
-    pub(crate) gm_survey: super::gm_ticket::SurveyState,
-    /// `ConfirmBinder()` calls, one `CMSG_BINDER_ACTIVATE` each; the app holds the innkeeper.
-    pub(crate) binder_confirms: u32,
-    /// `CheckBinderDist()`: the innkeeper's question is live and in range; false hides its dialog.
-    pub(crate) binder_pending: bool,
-    /// The summon getters' answers, defaulting to the reference's `""`, `""`, 0 with none pending.
-    pub(crate) summon_confirm: super::summon::SummonConfirmUiState,
-    /// `ConfirmSummon()` (true) and `CancelSummon()` (false) calls in order, one
-    /// `CMSG_SUMMON_RESPONSE` each; the app holds the summoner.
-    pub(crate) summon_answers: Vec<bool>,
-    /// `GetFramerate()`, pushed each tick.
-    /// A `Cell`: pushed every frame, read by `GetFramerate()` alone (`ModelCell`).
-    pub(crate) framerate: std::cell::Cell<f64>,
     /// `(shift, ctrl, alt)` for `Is*KeyDown`, pushed before the frame's mouse events.
     pub(crate) modifiers: (bool, bool, bool),
+    /// The six modifier keys by side, for `IsLeft*KeyDown`/`IsRight*KeyDown`: the reference's key
+    /// word bits (`[0xbeadd8]+0x130`), left shift `0x1`, right shift `0x2`, left control `0x4`,
+    /// right control `0x8`, left alt `0x10`, right alt `0x20`.
+    pub(crate) modifier_keys: u8,
     /// The button of the click whose `PreClick`/`OnClick`/`PostClick` is running, which a
-    /// button-qualified modified click compares (`[0xb499a8]+0x1234`).
+    /// button-qualified modified click compares (`[0xb499a8]+0x1234`). It also stands for the
+    /// running macro or binding's button (`[0xbeaf48]`), which 12340 keeps in a cell of its own.
     pub(crate) click_button: Option<String>,
-    /// The player state `SecureCmdOptionParse`'s conditions read beside the unit snapshots.
-    pub(crate) option_state: super::OptionState,
-    /// `flyable`'s Northrend training, from the spell book.
-    pub(crate) knows_cold_weather_flying: bool,
-    /// What the macro conditions `equipped` and `worn` read.
-    pub(crate) equipped_for_macros: super::EquippedForMacros,
-    /// Whispered names by folded name: the spelling and the time last used, for autocomplete.
-    pub(crate) autocomplete_contacts: std::collections::HashMap<String, (String, f64)>,
-    /// Condition names `SecureCmdOptionParse` did not know, for `ERR_UNKNOWN_MACRO_OPTION_S`.
-    pub(crate) unknown_macro_options: Vec<String>,
+    /// Whispered contacts by guid (`0x57ae80`): the name, empty until one is passed, and the time
+    /// last used, for autocomplete.
+    pub(crate) autocomplete_contacts: std::collections::HashMap<u64, (String, f64)>,
+    /// The condition groups `SecureCmdOptionParse` has parsed, by text (`0x5f0ed2`): a group's
+    /// first parse posts its unknown names' lines; the VM's end clears them (`0x566530`).
+    pub(crate) macro_condition_groups: std::collections::HashSet<String>,
 }
 
 impl Model {
-    /// The selected quest-log row's detail, resolved per call as the reference's bindings do.
-    pub(crate) fn selected_quest_detail(&self) -> Option<&quest_log::QuestLogDetail> {
-        let index = usize::try_from(self.quest_log_selection.checked_sub(1)?).ok()?;
-        self.quest_log.entries.get(index)?.detail.as_ref()
+    /// Hold `event` for the next tick's head: the one door for an event that does not fire at its step, a unique signal with no queue lent (`0x615020`, sent at `0x614760`) or a host lane's.
+    pub(crate) fn defer_event(&mut self, event: &str, args: Vec<ScriptValue>) {
+        self.pending_events.push((event.to_string(), args));
     }
-}
 
-impl Model {
-    /// A named font object, matched case-insensitively (ASCII) as the client's compare does.
-    pub(crate) fn font_object(&self, name: &str) -> Option<&FontObject> {
-        if name.bytes().any(|b| b.is_ascii_uppercase()) {
-            self.font_objects_by_lower.get(&name.to_ascii_lowercase())
-        } else {
-            self.font_objects_by_lower.get(name)
+    /// The selected quest-log row's detail, resolved per call as the reference's bindings do.
+    pub(crate) fn selected_quest_detail(&self) -> Option<quest_log::QuestLogDetail> {
+        let index = usize::try_from(self.quest_log_selection.checked_sub(1)?).ok()?;
+        quest_log::quest_detail(self.quest_log.get(index)?)
+    }
+
+    /// The group's scalar cells at the call (`0x52bd10`, `[0xbeb608]`); with no view lent, a fixture's.
+    pub(crate) fn group_cells(&self) -> party::GroupCells {
+        super::read_live(|l| l.group_cells())
+            .flatten()
+            .unwrap_or_else(|| self.fixture_party.cells())
+    }
+
+    /// The stored loot cells at the call (`0x52cd90`); with no view lent, a fixture's.
+    pub(crate) fn party_loot(&self) -> party::PartyLoot {
+        super::read_live(|l| l.party_loot())
+            .flatten()
+            .unwrap_or_else(|| self.fixture_party.loot())
+    }
+
+    /// The 0-based party slot at the call (`0x52bc50`); with no view lent, a fixture's.
+    pub(crate) fn party_slot(&self, index: usize) -> Option<party::PartyMemberInfo> {
+        match super::read_live(|l| l.party_slot(index)) {
+            Some(Some(live)) => live,
+            _ => self.fixture_party.members.get(index).cloned(),
         }
     }
 
-    /// Records a caught Lua error: the decorated text for the host and the retained log, the bare
-    /// message for the Lua error handler ([`Self::record_script_error`]).
-    pub(crate) fn record_lua_error(&mut self, e: &mlua::Error) {
-        self.record_script_error(e.to_string(), super::stdlib::lua_message(e));
+    /// The guid's party slot and raid row at the call; with no view lent, a fixture's.
+    pub(crate) fn group_membership(&self, guid: u64) -> party::GroupMembership {
+        super::read_live(|l| l.group_membership(guid))
+            .flatten()
+            .unwrap_or_else(|| self.fixture_party.membership(guid))
     }
 
-    /// Records a caught script error: `host` for the host and the retained log, `bare` for the Lua
-    /// error handler, which never sees a decoration; an error raised by the handler itself goes
-    /// back to the handler alone, never through here.
+    /// The 0-based raid row, built alone at the call (`0x573690`); with no view lent, a fixture's.
+    pub(crate) fn raid_row(&self, index: usize) -> Option<party::RaidMemberInfo> {
+        match super::read_live(|l| l.raid_row(index)) {
+            Some(Some(live)) => live,
+            _ => self.fixture_party.raid.get(index).cloned(),
+        }
+    }
+
+    /// The raid-target board at the call (`0x5728c0`); with no view lent, a fixture's.
+    pub(crate) fn raid_targets(&self) -> [u64; 8] {
+        super::read_live(|l| l.raid_targets())
+            .flatten()
+            .unwrap_or(self.fixture_raid_targets)
+    }
+
+    /// The current and the player's difficulties at the call (`0x5138d0`, `0x513900`); with no view lent, a fixture's.
+    pub(crate) fn difficulty(&self) -> unit_menu::DifficultyState {
+        super::read_live(|l| l.difficulty())
+            .flatten()
+            .unwrap_or(self.fixture_difficulty)
+    }
+
+    /// The list's LFG-restricted bit `[0xbd19a8]` at the call; with no view lent, a fixture's.
+    pub(crate) fn lfg_restricted(&self) -> bool {
+        super::read_live(|l| l.lfg_restricted())
+            .flatten()
+            .unwrap_or(self.fixture_lfg_restricted)
+    }
+
+    /// The Refer-a-Friend state at the call (the summon spell `[0xbe7d88]`, the grantable levels); with no view lent, a fixture's.
+    pub(crate) fn refer_a_friend(&self) -> unit_menu::ReferAFriendState {
+        super::read_live(|l| l.refer_a_friend())
+            .flatten()
+            .unwrap_or(self.fixture_refer_a_friend)
+    }
+
+    /// The saved lockouts at the call (count `[0xbcf014]`, `0x4ff2c0`); with no view lent, a fixture's.
+    pub(crate) fn saved_instances(
+        &self,
+        lua: &mlua::Lua,
+    ) -> std::borrow::Cow<'_, [party::SavedInstanceInfo]> {
+        // The difficulty row's string through `GetText` (`0x4ff2c0`).
+        let text = |token: &str| {
+            super::get_text::get_text(lua, token, -1, 0)
+                .map(|s| s.to_string_lossy())
+                .unwrap_or_default()
+        };
+        match super::read_live(|l| l.saved_instances(&text)).flatten() {
+            Some(live) => std::borrow::Cow::Owned(live),
+            None => std::borrow::Cow::Borrowed(&self.fixture_saved_instances),
+        }
+    }
+}
+
+impl Model {
+    /// The wrap style bits FontString data `d` lays out by: its own, the indent and the non-space
+    /// wrap falling back to its font object's, which a dependent inherits until it sets its own
+    /// (inherit mask `0x2107f`, `0x485317`, merged at `0x487090`). The measure sweep asks it of
+    /// every FontString every frame, so the font resolves once and without allocating.
+    pub(crate) fn text_wrap(&self, d: &super::RegionData) -> super::TextWrap {
+        let font = match (d.non_space_wrap, d.indented_word_wrap) {
+            (Some(_), Some(_)) => None,
+            _ => d.font_object.as_deref().and_then(|n| self.font_object(n)),
+        };
+        super::TextWrap {
+            word_wrap: !d.no_word_wrap,
+            non_space_wrap: d
+                .non_space_wrap
+                .unwrap_or_else(|| font.is_some_and(|fo| fo.non_space_wrap)),
+            indented: d
+                .indented_word_wrap
+                .unwrap_or_else(|| font.is_some_and(|fo| fo.indented_word_wrap)),
+        }
+    }
+
+    /// A named font object, matched case-insensitively (ASCII) as the client's compare does. A
+    /// mixed-case name up to 128 bytes lowercases on the stack: the hot reads allocate nothing.
+    pub(crate) fn font_object(&self, name: &str) -> Option<&FontObject> {
+        if !name.bytes().any(|b| b.is_ascii_uppercase()) {
+            return self.font_objects_by_lower.get(name);
+        }
+        let mut buf = [0u8; 128];
+        match buf.get_mut(..name.len()) {
+            Some(lower) => {
+                lower.copy_from_slice(name.as_bytes());
+                lower.make_ascii_lowercase();
+                // ASCII lowercasing keeps the bytes valid UTF-8.
+                let lower = std::str::from_utf8(lower).ok()?;
+                self.font_objects_by_lower.get(lower)
+            }
+            None => self.font_objects_by_lower.get(&name.to_ascii_lowercase()),
+        }
+    }
+
+    /// Records a caught Lua error from `protected_call` / `update_fire`, whose `xpcall` handler
+    /// (`0x819730`) already invoked the Lua error handler synchronously: keeps the decorated text
+    /// for the host and the retained log without queuing a second dispatch.
+    pub(crate) fn record_lua_error(&mut self, e: &mlua::Error) {
+        self.record_host_error(e.to_string());
+    }
+
+    /// Records a decorated error for the host and retained log alone, without queuing a deferred
+    /// Lua error-handler dispatch.
+    pub(crate) fn record_host_error(&mut self, host: String) {
+        self.diagnostics
+            .record(super::diagnostics::DiagnosticKind::Error, &host);
+        self.errors.push(host);
+    }
+
+    /// Records a caught script error that did not pass through `protected_call`: `host` for the
+    /// host and the retained log, `bare` queued for the Lua error handler.
     pub(crate) fn record_script_error(&mut self, host: String, bare: String) {
         self.diagnostics
             .record(super::diagnostics::DiagnosticKind::Error, &host);
@@ -1290,52 +1079,127 @@ impl Model {
         self.warnings.push(msg);
     }
 
-    /// The state of the unit `token` names, as the `Unit*` getters read it: the snapshot the app
-    /// pushed under the token, else, for a token with a `target` hop, the chain's end.
-    pub(crate) fn unit(&self, token: &str) -> Option<&UnitState> {
+    /// The resolver over the state at the call: the game's through the lent view, else a
+    /// fixture's.
+    pub(crate) fn tokens(&self) -> super::unit::Tokens<'_> {
+        #[cfg(any(test, feature = "fixtures"))]
+        let fixture = self.unit_fixture.as_ref();
+        #[cfg(not(any(test, feature = "fixtures")))]
+        let fixture = None;
+        super::unit::Tokens::new(fixture, self.focus)
+    }
+
+    /// Our guid at the call, 0 without the player object.
+    pub(crate) fn player_guid(&self) -> u64 {
+        self.tokens().player()
+    }
+
+    /// The target global at the call, 0 for none.
+    pub(crate) fn target_guid(&self) -> u64 {
+        self.tokens().target()
+    }
+
+    /// The state of the unit `token` names, as the `Unit*` getters read it: the token resolved at
+    /// the call (`0x60c1c0`), then that guid's object read at the call through the lent view
+    /// (`0x60c1f0`). Where no view serves units, a fixture's push under the token, else, for a token
+    /// with a `target` hop, the chain's end.
+    pub(crate) fn unit(&self, token: &str) -> Option<Cow<'_, UnitState>> {
+        if let Some(resolved) = self.tokens().resolve_live(token, |ask| self.unit_name(ask)) {
+            let guid = resolved.ok().flatten()?;
+            if let Some(live) = super::world_loan::read_unit_state(guid).flatten() {
+                return live.map(Cow::Owned);
+            }
+            return self.unit_named(token, guid).map(Cow::Borrowed);
+        }
+        self.fixture_unit(token).map(Cow::Borrowed)
+    }
+
+    /// The state of `guid` itself, no token involved: its object read at the call through the lent
+    /// view, else its group record (`0x62109d`, `0x621153`); where no view serves units, a push
+    /// holding the guid.
+    pub(crate) fn unit_of_guid(&self, guid: u64) -> Option<Cow<'_, UnitState>> {
+        if guid == 0 {
+            return None;
+        }
+        if let Some(live) = super::world_loan::read_unit_state(guid).flatten() {
+            return live.map(Cow::Owned);
+        }
+        self.unit_by_guid(guid).map(Cow::Borrowed)
+    }
+
+    /// [`Self::unit`] where no view serves units: a fixture's pushes.
+    fn fixture_unit(&self, token: &str) -> Option<&UnitState> {
         if token.eq_ignore_ascii_case("focus") {
             return self.focus_unit();
         }
         if token.eq_ignore_ascii_case("vehicle") {
             return self.vehicle_unit();
         }
+        if token.eq_ignore_ascii_case("npc") {
+            return self.npc_unit();
+        }
         self.pushed_unit(token).or_else(|| self.chained_unit(token))
+    }
+
+    /// The snapshot of `guid`, which `token` resolved to: the token's own push first.
+    pub(crate) fn unit_named(&self, token: &str, guid: u64) -> Option<&UnitState> {
+        self.pushed_unit(token)
+            .filter(|u| u.guid == guid)
+            .or_else(|| self.unit_by_guid(guid))
+    }
+
+    /// Whichever snapshot holds `guid`: a fixture's per-guid push, else the token push first in
+    /// token order.
+    fn unit_by_guid(&self, guid: u64) -> Option<&UnitState> {
+        #[cfg(any(test, feature = "fixtures"))]
+        if let Some(u) = self.units_by_guid.get(&guid) {
+            return Some(u);
+        }
+        self.units_by_lower
+            .iter()
+            .filter(|(_, u)| u.exists && u.guid == guid)
+            .min_by(|a, b| a.0.cmp(b.0))
+            .map(|(_, u)| u)
+    }
+
+    /// The `"npc"` unit by the interact target read at the call (`0xbd07a8`), as the getters look its object up; with none held, nil (`0x60af67`).
+    fn npc_unit(&self) -> Option<&UnitState> {
+        let pushed = self.pushed_unit("npc");
+        // No view lent (a bare harness): the pushed snapshot.
+        let Some(target) = super::live::read_live(|l| l.interact_target()) else {
+            return pushed;
+        };
+        let guid = target?;
+        pushed
+            .filter(|u| u.guid == guid)
+            .or_else(|| self.unit_by_guid(guid))
     }
 
     /// The focus's unit by guid, as the getters look its object up: the app's `focus` push while it
     /// names that guid, else whichever snapshot holds it, so `FocusUnit` resolves the frame it
     /// runs.
     fn focus_unit(&self) -> Option<&UnitState> {
-        let guid = self.unit_guids.focus;
+        let guid = self.focus;
         if guid == 0 || guid == super::focus::NOBODY {
             return None;
         }
         self.units_by_lower
             .get("focus")
             .filter(|u| u.guid == guid)
-            .or_else(|| self.units_by_guid.get(&guid))
-            .or_else(|| {
-                self.units_by_lower
-                    .values()
-                    .find(|u| u.exists && u.guid == guid)
-            })
+            .or_else(|| self.unit_by_guid(guid))
     }
 
     /// The seated player's vehicle by guid, as the getters look its object up (`0x468460`):
-    /// whichever snapshot holds it, the per-guid feed's ([`super::UnitGuids::chain_ends`]) first.
+    /// whichever snapshot holds it, the per-guid feed's first.
     fn vehicle_unit(&self) -> Option<&UnitState> {
-        let guid = self.unit_guids.vehicle;
+        let guid = self.tokens().base_guid(super::UnitBase::Vehicle);
         if guid == 0 {
             return None;
         }
-        self.units_by_guid.get(&guid).or_else(|| {
-            self.units_by_lower
-                .values()
-                .find(|u| u.exists && u.guid == guid)
-        })
+        self.unit_by_guid(guid)
     }
 
-    /// The snapshot pushed under `token` itself, folded as 1.12's resolver folds (`_strnicmp`:
+    /// The snapshot pushed under `token` itself, folded as the resolver folds (`_strnicmp`:
     /// `A`..`Z` only, never a byte of 0x80 or more), so `to_ascii_lowercase`, never `to_lowercase`.
     pub(crate) fn pushed_unit(&self, token: &str) -> Option<&UnitState> {
         if token.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -1345,17 +1209,130 @@ impl Model {
         }
     }
 
-    /// The unit a token with a `target` hop and no push of its own names: the resolver's guid
-    /// (which the getters call before their own object lookup), then that guid's snapshot. A token
-    /// without a hop is the app's to push, base by base, and reads nothing here.
+    /// The unit a token with a hop, or a name, and no push of its own names: the resolver's guid
+    /// (which the getters call before their own object lookup), then that guid's snapshot. A base
+    /// token alone is the app's to push, base by base, and reads nothing here.
     fn chained_unit(&self, token: &str) -> Option<&UnitState> {
         match parse_unit_token(token) {
-            UnitTokenParse::Unit { base, hops } if hops > 0 => {
-                let guid = self.unit_guids.resolve_unit(base, hops)?;
-                self.units_by_guid.get(&guid)
-            }
-            _ => None,
+            UnitTokenParse::Unit { hops, .. } if !hops.is_empty() => {}
+            UnitTokenParse::Name => {}
+            _ => return None,
         }
+        let guid = self.resolve_token(token).ok().flatten()?;
+        self.unit_by_guid(guid)
+    }
+
+    /// The guid `token` names (`0x60abf0`, with no target default), the name lookup reading the
+    /// names the units' snapshots go by: `None` for nobody, `Err` where the reference answers
+    /// false.
+    pub(crate) fn resolve_token(&self, token: &str) -> Result<Option<u64>, ()> {
+        self.tokens()
+            .resolve_named(token, |ask| self.unit_name(ask))
+    }
+
+    /// Whether the resolver refuses `token` whatever units the host holds now: the empty token, or
+    /// one no base reads and no group member's or pet's name matches. A base token the host
+    /// resolves where its call takes effect, after the calls before it moved the target, so its
+    /// refusal is the host's.
+    pub(crate) fn token_unknown(&self, token: &str) -> bool {
+        match parse_unit_token(token) {
+            UnitTokenParse::Empty => true,
+            UnitTokenParse::Name => self
+                .tokens()
+                .by_name(token, |ask| self.unit_name(ask))
+                .is_none(),
+            UnitTokenParse::Nobody | UnitTokenParse::Unit { .. } => false,
+        }
+    }
+
+    /// [`Self::resolve_token`], a token the reference refuses naming nobody.
+    pub(crate) fn token_guid(&self, token: &str) -> Option<u64> {
+        self.resolve_token(token).unwrap_or(None)
+    }
+
+    /// The name a base token's unit goes by (`0x60a360`): ours from the local name buffer, any
+    /// other unit's from its snapshot, else, for a unit out of view, the name cache's record or the
+    /// roster's; with the realm asked for, a player of another realm's as `Name-Realm`.
+    pub(crate) fn unit_name(&self, ask: super::unit::NameAsk<'_>) -> Option<String> {
+        // The lent view's cache, read only where the tables are the view's: a host's own step
+        // holds the `World` and hands its read through [`Self::unit_name_with`].
+        let record = if ask.live {
+            super::read_live(|l| l.name_record(ask.guid)).flatten()
+        } else {
+            None
+        };
+        self.unit_name_with(ask, record)
+    }
+
+    /// [`Self::unit_name`] with the name cache's record for the unit read by the caller.
+    pub(crate) fn unit_name_with(
+        &self,
+        ask: super::unit::NameAsk<'_>,
+        record: Option<super::NameRecord>,
+    ) -> Option<String> {
+        let super::unit::NameAsk {
+            token,
+            guid,
+            ours,
+            with_realm,
+            live,
+        } = ask;
+        // The unit's own name, its object read at the call where a view holds units (`0x60a360`).
+        let snapshot = || -> Option<std::borrow::Cow<'_, str>> {
+            if live {
+                if let Some(name) = super::read_live(|l| l.unit_name(guid)).flatten() {
+                    return name.map(Into::into);
+                }
+            }
+            self.pushed_unit(token)
+                .filter(|u| u.guid == guid)
+                .and_then(|u| u.name.as_deref())
+                .map(Into::into)
+        };
+        let roster = || {
+            let name = if live {
+                let at = self.group_membership(guid);
+                at.raid_row
+                    .and_then(|i| self.raid_row(i))
+                    .map(|m| m.name)
+                    .or_else(|| Some(self.party_slot(at.party_slot?)?.name))
+            } else {
+                let party = &self.fixture_party;
+                party
+                    .raid
+                    .iter()
+                    .find(|m| m.guid == guid)
+                    .map(|m| m.name.clone())
+                    .or_else(|| {
+                        let m = party.members.iter().find(|m| m.guid == guid)?;
+                        Some(m.name.clone())
+                    })
+            };
+            name.filter(|n| !n.is_empty())
+        };
+        let name: std::borrow::Cow<'_, str> = if ours && !self.player_record.name.is_empty() {
+            self.player_record.name.as_str().into()
+        } else {
+            match snapshot().or_else(|| {
+                record
+                    .as_ref()
+                    .map(|r| r.name.as_str())
+                    .filter(|n| !n.is_empty())
+                    .map(Into::into)
+            }) {
+                Some(name) => name,
+                None => roster()?.into(),
+            }
+        };
+        let realm = record
+            .as_ref()
+            .filter(|_| with_realm)
+            .map(|r| r.realm.as_str())
+            .filter(|r| !r.is_empty());
+        Some(match realm {
+            Some(realm) => format!("{name}-{realm}"),
+            None => name.to_string(),
+        })
     }
 
     pub(crate) fn new() -> Model {
@@ -1379,6 +1356,7 @@ impl Model {
             addons_saved_account: None,
             addons_saved_character: None,
             framexml_templates: Default::default(),
+            framexml_expanded_cache: Default::default(),
             framexml_debug: Default::default(),
             load_log: Default::default(),
             framexml_fonts: Default::default(),
@@ -1389,7 +1367,7 @@ impl Model {
             layout_epoch: 0,
             layout_touched: None,
             measure_dirty: None,
-            msg_swept: std::collections::HashMap::new(),
+            msg_swept: HandleMap::default(),
             msg_lines_hashed: 0,
             layout_verify_recheck: false,
             layout_derives: 0,
@@ -1404,7 +1382,7 @@ impl Model {
             region_data: Default::default(),
             backdrops: Default::default(),
             backdrop_slots: Default::default(),
-            simple_html: simplehtml::SimpleHtmlStates::new(),
+            simple_html: simplehtml::SimpleHtmlStates::default(),
             font_objects_by_lower: HashMap::new(),
             region_resolved: Default::default(),
             next_id: 1,
@@ -1414,19 +1392,21 @@ impl Model {
             region_to_id: Default::default(),
             region_names: HashMap::new(),
             region_name_by_id: HashMap::new(),
-            scripts: HashMap::new(),
+            scripts: HandleMap::default(),
             on_update_frames: Vec::new(),
             walk_roster: 0,
             on_size_changed_frames: Vec::new(),
             on_update_model_frames: Vec::new(),
-            xml_loading: HashSet::new(),
-            protected_frames: HashSet::new(),
+            xml_loading: HandleSet::default(),
+            protected_frames: HandleSet::default(),
             protection_cache: Default::default(),
+            protection_epoch: 0,
             model_facts: HashMap::new(),
-            model_facts_wanted: Vec::new(),
+            model_files_loading: HashSet::new(),
             model_instances: 0,
             event_to_frames: HashMap::new(),
-            frame_events: HashMap::new(),
+            event_signals: std::cell::Cell::new(0),
+            frame_events: HandleMap::default(),
             all_event_frames: Vec::new(),
             focused_editbox: None,
             window_focused: true,
@@ -1435,7 +1415,8 @@ impl Model {
             mouse_down_on: HashMap::new(),
             mouse_buttons_down: 0,
             mouse_capture: None,
-            last_click: HashMap::new(),
+            stored_press: None,
+            last_click: HandleMap::default(),
             pending_size_changed: Vec::new(),
             errors: Vec::new(),
             pending_error_dispatch: Vec::new(),
@@ -1446,144 +1427,113 @@ impl Model {
             screen: Rect::new(0.0, 0.0, 768.0, 1024.0),
             ui_scale: None,
             units_by_lower: HashMap::new(),
+            #[cfg(any(test, feature = "fixtures"))]
             units_by_guid: HashMap::new(),
+            target_signalled: None,
+            #[cfg(any(test, feature = "fixtures"))]
             player_auras: Vec::new(),
+            #[cfg(any(test, feature = "fixtures"))]
             unit_auras: HashMap::new(),
-            unit_guids: Default::default(),
-            unit_casts: Default::default(),
-            cancel_aura_requests: Vec::new(),
+            focus: 0,
+            #[cfg(any(test, feature = "fixtures"))]
+            unit_fixture: None,
             minimap_tracking: Default::default(),
-            script_calls: Vec::new(),
+            #[cfg(any(test, feature = "fixtures"))]
+            unlent_calls: Vec::new(),
+            lost_verb: None,
+            cvar_writes: Vec::new(),
             input: Default::default(),
-            drop_item_on_unit: Vec::new(),
-            joined_channels: Vec::new(),
-            channel_pane: Default::default(),
-            party: party::PartyState::default(),
-            difficulty: Default::default(),
-            lfg_restricted: false,
-            refer_a_friend: Default::default(),
-            party_requests: Vec::new(),
-            party_lines: Vec::new(),
+            unlent_channel_pane: Default::default(),
+            fixture_party: party::PartyState::default(),
+            fixture_difficulty: Default::default(),
+            fixture_lfg_restricted: false,
+            fixture_refer_a_friend: Default::default(),
             ready_check: party::ReadyCheckState::default(),
-            saved_instances: Vec::new(),
+            fixture_saved_instances: Vec::new(),
+            fixture_raid_targets: [0; 8],
             raid_selection: 0,
             now: 0.0,
             clock_wall: Cell::new(Instant::now()),
             clock_live: Cell::new(false),
             clock_floor: Cell::new(0.0),
-            game_time: (0, 0),
             zone: Default::default(),
-            instance_type: None,
-            can_reset_instances: false,
-            reset_instance_asks: 0,
-            instance_lock: Default::default(),
-            instance_lock_responses: Vec::new(),
-            dynamic_difficulty_maps: Vec::new(),
-            social: social::SocialState::default(),
-            social_requests: Vec::new(),
-            guild: guild::GuildState::default(),
+            fixture_social: social::SocialState::default(),
+            fixture_guild: guild::GuildState::default(),
             guild_control: guild::GuildRankEdit::default(),
-            guild_requests: Vec::new(),
-            guild_event_log: Vec::new(),
-            guild_bank: Default::default(),
-            guild_bank_tab: 0,
-            guild_bank_locks: Vec::new(),
-            guild_bank_requests: Vec::new(),
+            #[cfg(any(test, feature = "fixtures"))]
             petition: petition::PetitionState::default(),
-            petition_requests: Vec::new(),
+            #[cfg(any(test, feature = "fixtures"))]
             petition_vendor: Default::default(),
+            petition_button: None,
             // Per window, as the stock dock differs: 1 and 2 are the dock, the rest undocked.
             chat_window_looks: (0..chat_window::ENGINE_CHAT_WINDOW_SLOTS)
                 .map(chat_window::ChatWindowLook::stock)
                 .collect(),
-            chat_window_changes: HashSet::new(),
             chat_colors: super::chat_types::seed(),
-            chat_colors_changed: false,
-            zone_mask_additions: Vec::new(),
-            trade_enchant_targets: Vec::new(),
-            known_languages: Vec::new(),
             class_names: Vec::new(),
             language_table: Vec::new(),
-            zone_channel_catalog: Vec::new(),
             channel_commands: Vec::new(),
             guild_recruitment_mode: 1,
-            guild_recruitment_changed: false,
-            emote_requests: Vec::new(),
-            roll_requests: Vec::new(),
             override_bindings: Default::default(),
             macro_running: false,
+            running_macro: None,
+            running_macro_button: None,
+            macro_actions: u32::MAX,
             addon_owners: Vec::new(),
             addon_owner: 0,
+            protected_actions_allowed: true,
+            blocked_feedback_showing: false,
+            taint_log: Vec::new(),
+            taint_log_on: false,
+            script_taint: HashMap::new(),
+            attribute_changes_allowed: HandleSet::default(),
+            joystick_enabled: HandleSet::default(),
             addon_memory: Vec::new(),
-            taxi_benchmark_requests: Vec::new(),
-            temp_enchant_cancels: Vec::new(),
-            console_lines: Vec::new(),
-            console_prints: Vec::new(),
             chat_records: Default::default(),
             logging_chat: false,
             logging_combat: false,
-            logging_changed: false,
-            default_language: None,
-            duel_requests: Vec::new(),
-            mirror_timers: Default::default(),
-            follow_requests: Vec::new(),
-            camera_view_requests: Vec::new(),
-            session_requests: Vec::new(),
             glue: Default::default(),
-            pvp_toggles: 0,
-            pvp_sets: Vec::new(),
-            pvp_toggle_timer: 0,
-            inspect_arena_teams: Default::default(),
+            movie_host: None,
+            key_capture: Default::default(),
+            fixture_inspect: None,
+            fixture_inspect_honor: None,
             arena_teams: Default::default(),
-            honor: None,
-            inspect_honor: None,
-            inspect_honor_requests: 0,
-            inspect_honor_pending: false,
-            helm_shown: true,
-            cloak_shown: true,
-            worn_display_toggles: Vec::new(),
+            #[cfg(any(test, feature = "fixtures"))]
+            fixture_player_flags: 0,
+            #[cfg(any(test, feature = "fixtures"))]
+            fixture_sound_drivers: None,
+            #[cfg(any(test, feature = "fixtures"))]
             action_bar_toggles: None,
-            action_bar_toggle_sends: Vec::new(),
-            sound_queue: Vec::new(),
-            music_queue: Vec::new(),
             sound_suppression: 0,
-            sound_output_drivers: None,
-            sound_restart: false,
             cvars: HashMap::new(),
-            map_info: None,
             cvars_saved_base: HashMap::new(),
-            cvar_changes: Vec::new(),
-            cvar_registrations: Vec::new(),
             cvars_warned: HashSet::new(),
             cvars_read_only: HashSet::new(),
             multisample_formats: Vec::new(),
             screen_modes: Vec::new(),
             current_resolution: None,
             video_caps: super::cvars::VideoCaps::default(),
-            restart_gx_asks: 0,
             saved_names: Vec::new(),
             saved_names_per_character: Vec::new(),
             held_saved_files: Vec::new(),
+            saved_file_reader: |path| std::fs::read(path),
             keybinds: super::keybind::KeybindState::default(),
+            #[cfg(any(test, feature = "fixtures"))]
             actions: HashMap::new(),
-            equipment_sets: HashMap::new(),
-            currency_catalog: Default::default(),
-            currency_holdings: None,
+            currency_list: Vec::new(),
+            currency_waiting: HashSet::new(),
+            token_slots: None,
             currency_collapsed: HashMap::new(),
             equipment_manager: Default::default(),
-            equipment_set_requests: Vec::new(),
+            #[cfg(any(test, feature = "fixtures"))]
+            shown_lines: Vec::new(),
+            #[cfg(any(test, feature = "fixtures"))]
             action_states: HashMap::new(),
+            #[cfg(any(test, feature = "fixtures"))]
             bonus_bar_offset: 0,
+            #[cfg(any(test, feature = "fixtures"))]
             temp_action_bar: 0,
             action_bar_page: 0,
-            action_sets: Vec::new(),
-            ui_errors: Vec::new(),
-            spellbook: spellbook::SpellBookState::default(),
-            known_spells: spellbook::KnownSpells::default(),
-            spellbook_highest_rank: spellbook::HighestRankView::default(),
-            pet_book: spellbook::PetBookState::default(),
-            companions: super::companion::CompanionState::default(),
-            companion_intents: Vec::new(),
             macros: macros::MacroState::default(),
             macros_dirty: false,
             macros_generation: 0,
@@ -1592,161 +1542,68 @@ impl Model {
             macro_icon_source: None,
             macro_item_icons: Vec::new(),
             macro_item_icon_source: None,
-            pet_spell_autocasts: Vec::new(),
-            pet_spell_autocast_sets: Vec::new(),
-            casting: false,
-            spell_targeting: false,
-            spell_targetable_units: HashSet::new(),
-            talents: super::talent::TalentUiState::default(),
             achievement: Default::default(),
-            talent_preview: Vec::new(),
-            talent_learns: Vec::new(),
-            talent_preview_learns: Vec::new(),
-            pet_talents: Default::default(),
-            pet_talent_preview: Vec::new(),
-            pet_talent_learns: Vec::new(),
-            inspect_talents: Default::default(),
-            inspect_talent_preview: Vec::new(),
-            pet_talent_preview_learns: Vec::new(),
-            talent_wipe_confirms: 0,
-            talent_master_pending: false,
-            pet_unlearn_confirms: 0,
-            pet_untrainer_pending: false,
-            instance_boot_secs: 0,
-            area_spirit_healer_cached: false,
-            area_spirit_secs: 0,
-            area_spirit_accepts: 0,
             battlefield_board: Default::default(),
-            battlefield_score_requests: 0,
             battlefield: Default::default(),
-            battlefield_positions: Vec::new(),
-            battlefield_flags: Vec::new(),
-            battlefield_icon_scale: 1.0,
-            battlefield_position_requests: std::cell::Cell::new(0),
-            tutorial_bank: None,
-            tutorials_completed: Vec::new(),
-            tutorial_flag_requests: Vec::new(),
-            tutorial_triggers: Vec::new(),
-            tutorial_clears: 0,
-            tutorial_resets: 0,
+            #[cfg(any(test, feature = "fixtures"))]
             shapeshift_forms: Vec::new(),
+            #[cfg(any(test, feature = "fixtures"))]
             shapeshift_form_byte: 0,
-            runes: Default::default(),
-            glyph_catalog: Default::default(),
-            glyph_sockets: Default::default(),
-            glyph_targeting: None,
-            glyph_removes: Vec::new(),
             socket_info: Default::default(),
-            socket_sends: Vec::new(),
             refund_records: HashMap::new(),
             bound_trade_stamps: HashMap::new(),
-            played_time: None,
-            refund_sends: Vec::new(),
+            #[cfg(any(test, feature = "fixtures"))]
             loot_source: 0,
-            title_rows: Vec::new(),
-            player_titles: None,
-            title_sets: Vec::new(),
             title_throttle: Default::default(),
             spell_info: None,
-            threat: Default::default(),
+            #[cfg(any(test, feature = "fixtures"))]
             vehicles: Default::default(),
-            vehicle_indicators: Default::default(),
-            power_displays: Default::default(),
-            vehicle_requests: Vec::new(),
-            vehicle_aim_power: 0.0,
-            totems: Default::default(),
-            totem_destroys: Vec::new(),
-            multicast: Default::default(),
-            ui_errors_s: Vec::new(),
-            pet_bar: super::pet::PetBarState::default(),
-            pet_autocast_toggles: Vec::new(),
-            pet_stop_attacks: 0,
-            player_control: true,
-            pet_set_actions: Vec::new(),
-            pet_abandons: 0,
-            pet_dismisses: 0,
-            pet_renames: Vec::new(),
             containers: HashMap::new(),
             container_cooldowns: HashMap::new(),
             has_key: false,
             cursor: None,
             cursor_grid_shown: false,
-            pet_grid_shown: false,
-            container_moves: Vec::new(),
-            container_repairs: Vec::new(),
-            item_pick_armed: false,
-            item_picks: Vec::new(),
-            enchant_confirms: Vec::new(),
-            container_destroys: Vec::new(),
+            cursor_standing: 0,
+            item_locks: Vec::new(),
+            #[cfg(any(test, feature = "fixtures"))]
+            swap_gates: HashMap::new(),
             pending_wrap: None,
-            container_wraps: Vec::new(),
             ui_cursor: None,
-            ui_cursor_dirty: false,
-            container_autoequips: Vec::new(),
-            bag_autostores: Vec::new(),
-            drag_registered: HashMap::new(),
-            drag: None,
+            drag_registered: HandleMap::default(),
+            frame_indented_wrap: HandleSet::default(),
+            minimap_art: HashMap::new(),
+            drag: HandleMap::default(),
             moving: None,
             sizing: None,
             slider_drag: None,
             color_drag: None,
-            gossip: None,
-            gossip_selects: Vec::new(),
-            gossip_close: false,
-            gossip_pending: false,
-            gossip_quest_selects: Vec::new(),
+            #[cfg(any(test, feature = "fixtures"))]
             merchant: None,
+            #[cfg(any(test, feature = "fixtures"))]
             repair_all_cost: 0,
+            #[cfg(any(test, feature = "fixtures"))]
             repair_all_damaged: false,
+            #[cfg(any(test, feature = "fixtures"))]
             repair_costs: Default::default(),
-            merchant_buys: Vec::new(),
-            merchant_cursor_sells: Vec::new(),
-            merchant_slot_buys: Vec::new(),
-            merchant_close: false,
-            merchant_buybacks: Vec::new(),
-            repair_all: None,
             repair_mode: false,
+            repair_armed_at: 0,
             stable: Default::default(),
-            bank: None,
-            bank_purchase: false,
-            bank_close: false,
+            #[cfg(any(test, feature = "fixtures"))]
             trainer: None,
-            trainer_buys: Vec::new(),
-            trainer_selection: None,
-            trainer_close: false,
-            trainer_collapsed: HashSet::new(),
-            trainer_lines_off: HashSet::new(),
+            #[cfg(any(test, feature = "fixtures"))]
             taxi: None,
-            taxi_takes: Vec::new(),
-            taxi_close: false,
-            taxi_riding: false,
-            trade_skill: Default::default(),
-            lfg: Default::default(),
+            #[cfg(any(test, feature = "fixtures"))]
+            trade_skill: None,
+            fixture_lfg: Default::default(),
+            lfg_catalog: Default::default(),
             calendar: Default::default(),
+            #[cfg(any(test, feature = "fixtures"))]
             loot: None,
-            pending_equip_answers: Vec::new(),
-            bind_on_use_confirms: 0,
-            loot_picks: Vec::new(),
-            loot_confirms: Vec::new(),
-            loot_close: None,
-            loot_master_gives: Vec::new(),
-            loot_rolls: loot_roll::LootRollsState::default(),
-            combat_log: combat_log::CombatLogStore::default(),
-            loot_roll_votes: Vec::new(),
-            loot_roll_confirms: Vec::new(),
-            level_grant_answers: Vec::new(),
-            unit_requests: Vec::new(),
-            name_records: Default::default(),
-            name_asks: Vec::new(),
-            opt_out_of_loot: false,
-            ui_time_offset: 0,
-            kb_motd: String::new(),
-            item_text: None,
-            item_text_close: false,
-            item_text_page_turns: Vec::new(),
-            mail: mail::MailState::default(),
+            #[cfg(any(test, feature = "fixtures"))]
+            loot_rolls: super::loot_roll::LootRollsState::default(),
+            #[cfg(any(test, feature = "fixtures"))]
+            mail: super::mail::MailState::default(),
             mail_mailbox: false,
-            mail_commands: Vec::new(),
             mail_command_pending: false,
             mail_send_pending: false,
             mail_next_update: None,
@@ -1755,129 +1612,103 @@ impl Model {
             mail_send_items: Default::default(),
             mail_send_showing: false,
             mail_lock_send_items: false,
+            #[cfg(any(test, feature = "fixtures"))]
             mail_latest_senders: Vec::new(),
+            #[cfg(any(test, feature = "fixtures"))]
             mail_stationeries: Vec::new(),
             mail_stationery: 0,
+            #[cfg(any(test, feature = "fixtures"))]
             mail_packages: Vec::new(),
             mail_package: 0,
+            #[cfg(any(test, feature = "fixtures"))]
             has_new_mail: false,
+            #[cfg(any(test, feature = "fixtures"))]
             auction: None,
+            #[cfg(any(test, feature = "fixtures"))]
+            auction_sort: auction::initial_sort_criteria(),
+            #[cfg(any(test, feature = "fixtures"))]
+            auction_can_query: [true; 3],
+            #[cfg(any(test, feature = "fixtures"))]
+            auction_can_get_all: true,
             auction_item_classes: Vec::new(),
             auction_selected: [0; 3],
-            auction_sort: auction::initial_sort_criteria(),
-            auction_can_query: [true; 3],
-            auction_can_get_all: true,
             auction_tab_showing: false,
             auction_locked: Vec::new(),
-            auction_query: None,
-            auction_owner_query: false,
-            auction_bidder_query: None,
-            auction_bids: Vec::new(),
-            auction_cancels: Vec::new(),
-            auction_start: None,
-            auction_cancel_sell: false,
-            auction_close: false,
             auction_sell_item: None,
-            trade: None,
-            trade_initiates: Vec::new(),
-            trade_accept: false,
-            trade_unaccept: false,
-            trade_close: false,
-            trade_begin: false,
-            trade_cancel: false,
-            trade_set_money: None,
-            trade_set_items: Vec::new(),
-            trade_clear_items: Vec::new(),
+            trade_partner: None,
+            trade_target: Default::default(),
+            trade_last_enchants: [0; 2],
+            trade_last_money: [0; 2],
+            #[cfg(any(test, feature = "fixtures"))]
+            trade_cells: Default::default(),
+            trade_accepts: (false, false),
+            trade_offer_gold: 0,
+            trade_own_items: Default::default(),
+            trade_enchanting_item: None,
+            trade_completed: false,
+            #[cfg(any(test, feature = "fixtures"))]
+            trade_item_facts: HashMap::new(),
             quest: None,
-            quest_selects: Vec::new(),
-            quest_actions: Vec::new(),
-            death: death::DeathUiState::default(),
-            death_actions: Vec::new(),
-            quest_log: quest_log::QuestLogState::default(),
+            quest_log: Vec::new(),
             quest_log_selection: 0,
             quest_reward_factions: Vec::new(),
             quest_log_abandon_mark: 0,
-            quest_log_abandons: Vec::new(),
-            quest_log_pushes: Vec::new(),
-            quest_confirms: 0,
             quest_poi: Default::default(),
-            quests_completed_queries: 0,
             quests_completed: Vec::new(),
+            #[cfg(any(test, feature = "fixtures"))]
             item_templates: HashMap::new(),
+            #[cfg(any(test, feature = "fixtures"))]
             item_sets: HashMap::new(),
-            item_set_asks: HashSet::new(),
-            random_properties: HashMap::new(),
             hovered_link: None,
-            random_suffixes: HashMap::new(),
-            scaling: Default::default(),
-            enchant_rows: HashMap::new(),
-            quest_tooltips: HashMap::new(),
-            quest_tooltip_asks: HashSet::new(),
-            quest_tooltip_waits: HashMap::new(),
+            quest_tooltip_waits: HandleMap::default(),
             item_setter_again: false,
+            #[cfg(any(test, feature = "fixtures"))]
             item_stat_asks: HashSet::new(),
-            player_req: PlayerReqState::default(),
+            #[cfg(any(test, feature = "fixtures"))]
+            item_record_waits: Vec::new(),
+            #[cfg(any(test, feature = "fixtures"))]
             spell_tooltips: HashMap::new(),
-            spell_tooltip_asks: HashSet::new(),
+            #[cfg(any(test, feature = "fixtures"))]
             pet_spell_tooltips: HashMap::new(),
-            pet_spell_tooltip_asks: HashSet::new(),
-            spell_tooltip_waits: HashMap::new(),
-            item_tooltip_waits: HashMap::new(),
+            item_tooltip_waits: HandleMap::default(),
             item_render: None,
             quest_log_collapse_filter: -1,
-            quest_log_expiries: Vec::new(),
             quest_watch: Default::default(),
             anims: Default::default(),
-            server_unix_time: std::cell::Cell::new(None),
-            quest_reset_unix: std::cell::Cell::new(None),
             worldmap: super::worldmap::WorldMapState::default(),
-            camera_facing: std::cell::Cell::new(None),
             nameplates: super::nameplate::NamePlates::default(),
             worldstate: super::worldstate::WorldStateUiState::default(),
             pending_events: Vec::new(),
             event_tap: None,
             cursor_pos: (0.0, 0.0),
-            minimap_ping_request: None,
-            minimap_ping: (0.0, 0.0),
-            chat_sends: Vec::new(),
-            addon_sends: Vec::new(),
-            played_time_asks: 0,
-            opening_cinematic_asks: 0,
-            game_movie_finished_calls: 0,
-            screenshot_asks: 0,
+            cursor_walked: false,
+            minimap_facing: 0.0,
+            minimap_zoom: [crate::widget::MINIMAP_DEFAULT_ZOOM; 2],
             realm_name: String::new(),
             player_record: super::PlayerRecord::default(),
+            #[cfg(any(test, feature = "fixtures"))]
             bind_location: String::new(),
-            gm_ticket_categories: Vec::new(),
-            gm_ticket_intents: Vec::new(),
-            stuck_casts: 0,
-            gm_survey: Default::default(),
-            binder_confirms: 0,
-            binder_pending: false,
-            summon_confirm: super::summon::SummonConfirmUiState::default(),
-            summon_answers: Vec::new(),
-            framerate: std::cell::Cell::new(0.0),
             modifiers: (false, false, false),
+            modifier_keys: 0,
             click_button: None,
-            option_state: Default::default(),
-            knows_cold_weather_flying: false,
-            equipped_for_macros: Default::default(),
             autocomplete_contacts: Default::default(),
-            unknown_macro_options: Vec::new(),
+            macro_condition_groups: Default::default(),
             money: 0,
-            net_latency_ms: 0,
+            #[cfg(any(test, feature = "fixtures"))]
             player_xp: 0,
+            #[cfg(any(test, feature = "fixtures"))]
             player_next_level_xp: 0,
-            combo_points: 0,
-            combo_target: 0,
-            pet_combo_points: 0,
-            pet_combo_target: 0,
+            #[cfg(any(test, feature = "fixtures"))]
             rest_state: 2,
+            #[cfg(any(test, feature = "fixtures"))]
             rest_pool: 0,
+            #[cfg(any(test, feature = "fixtures"))]
             resting: false,
+            #[cfg(any(test, feature = "fixtures"))]
             partial_play_time: false,
+            #[cfg(any(test, feature = "fixtures"))]
             no_play_time: false,
-            billing_time_rested: 0,
+            #[cfg(any(test, feature = "fixtures"))]
             xp_user_disabled: false,
             account_expansion: 0,
             in_cinematic: false,
@@ -1891,36 +1722,19 @@ impl Model {
             .into_iter()
             .collect(),
             player_combat_stats: None,
+            #[cfg(any(test, feature = "fixtures"))]
             pet_combat_stats: None,
             inventory_slots: Default::default(),
             paperdoll_item_frame: Vec::new(),
             bank_bag_slots: Default::default(),
             inventory_alerts: [0; 12],
-            inventory_repairs: Vec::new(),
             weapon_enchants: [None; 2],
-            inspect: None,
-            inspect_notifies: Vec::new(),
-            inspect_clear: None,
-            dressup_intents: Vec::new(),
-            tabard_designs: HashMap::new(),
+            tabard_designs: HandleMap::default(),
             tabard_preview: None,
-            tabard_host: Default::default(),
-            tabard_intents: Vec::new(),
-            barber: Default::default(),
             world_frame_made: false,
+            #[cfg(any(test, feature = "fixtures"))]
             unit_reach: HashMap::new(),
-            chat_input: Vec::new(),
-            skills: skills::SkillsState::default(),
-            skills_groups: Vec::new(),
-            skills_collapsed: HashSet::new(),
-            skills_selected: None,
-            skill_abandons: Vec::new(),
-            skill_ups: HashMap::new(),
-            skill_up_points: 0,
-            skill_requests: Vec::new(),
-            reputation: reputation::ReputationState::default(),
-            reputation_tree: reputation::FactionTree::default(),
-            reputation_sends: Vec::new(),
+            skill_list: skills::SkillList::default(),
         }
     }
 
@@ -1963,8 +1777,42 @@ impl Model {
         id
     }
 
+    /// Marks frame `h` explicitly protected.
+    pub(crate) fn mark_protected(&mut self, h: FrameHandle) {
+        if self.protected_frames.insert(h) {
+            self.touch_protection();
+        }
+    }
+
+    /// A write that may change which ids are protected: protection climbs parents and anchor
+    /// targets, so every retarget and reparent passes here, as does a layout write naming nothing.
+    pub(crate) fn touch_protection(&mut self) {
+        self.protection_epoch = self.protection_epoch.wrapping_add(1);
+    }
+
+    /// A write to node `id`'s own parent or anchor targets. Protection flows from a node to its
+    /// parent and targets, and a node's own comes only from its children and dependents, so moving
+    /// a node the current set holds unprotected changes no id's protection.
+    fn touch_protection_of(&mut self, id: Option<u32>) {
+        let unprotected = id.is_some_and(|id| {
+            self.protection_cache
+                .borrow()
+                .unprotected_at(self.protection_epoch, id)
+        });
+        if !unprotected {
+            self.touch_protection();
+        }
+    }
+
     /// A layout write that names no node; a missed call is caught by `WOW_LAYOUT_VERIFY`.
     pub(crate) fn touch_layout(&mut self) {
+        // It may be any write, an anchor's among them.
+        self.touch_protection();
+        self.touch_layout_unnamed();
+    }
+
+    /// [`Self::touch_layout`] for a write whose effect on protection its caller accounted for.
+    fn touch_layout_unnamed(&mut self) {
         // Naming nothing, the next resolve derives the graph in full: slow, never wrong.
         self.give_up_naming();
         self.bump_layout_epoch();
@@ -2002,6 +1850,7 @@ impl Model {
     /// A `SetParent` under `root`: only the subtree's scale moves, as anchor targets are ids fixed
     /// at `SetPoint`. Addon pools reparent hundreds of frames a redraw, so this stays precise.
     pub(crate) fn touch_layout_reparent(&mut self, root: FrameHandle) {
+        self.touch_protection_of(self.frame_to_id.get(&root).copied());
         let mut subtree = vec![root];
         let mut at = 0;
         while at < subtree.len() {
@@ -2024,6 +1873,7 @@ impl Model {
     /// A write changed frame `h`'s anchor targets; `old` and `new` are its full target lists, so
     /// the cached edges are re-pointed. Falls back to `touch_layout` when the scope refuses.
     pub(crate) fn touch_layout_retarget_frame(&mut self, h: FrameHandle, old: &[u32], new: &[u32]) {
+        self.touch_protection_of(self.frame_to_id.get(&h).copied());
         match self.frame_to_id.get(&h).copied() {
             // Not in the graph yet: adopting it takes its current anchors' edges whole.
             Some(id) if self.layout_touched.is_some() && !self.layout_scope.has_node(id) => {
@@ -2035,7 +1885,7 @@ impl Model {
             {
                 self.touch_layout_node(id);
             }
-            _ => self.touch_layout(),
+            _ => self.touch_layout_unnamed(),
         }
     }
 
@@ -2046,6 +1896,7 @@ impl Model {
         old: &[u32],
         new: &[u32],
     ) {
+        self.touch_protection_of(self.region_to_id.get(&rh).copied());
         match self.region_to_id.get(&rh).copied() {
             Some(id) if self.layout_touched.is_some() && !self.layout_scope.has_node(id) => {
                 self.touch_layout_node(id);
@@ -2055,8 +1906,44 @@ impl Model {
             {
                 self.touch_layout_node(id);
             }
-            _ => self.touch_layout(),
+            _ => self.touch_layout_unnamed(),
         }
+    }
+
+    /// Writes frame `h`'s anchors when they differ, naming the move to the ledger (the targets'
+    /// edges re-pointed), so a host-side placement keeps the next resolve incremental.
+    pub(crate) fn write_frame_anchors(
+        &mut self,
+        h: FrameHandle,
+        anchors: Vec<crate::layout::Anchor>,
+    ) {
+        // An id first, so the ledger can name the node: one with none falls back to a full touch.
+        self.frame_id(h);
+        let input = self.layout_inputs.entry(h).or_default();
+        if anchors_eq(&input.anchors, &anchors) {
+            return;
+        }
+        let old: Vec<u32> = input.anchors.iter().map(|a| a.relative_to).collect();
+        let new: Vec<u32> = anchors.iter().map(|a| a.relative_to).collect();
+        input.anchors = anchors;
+        self.touch_layout_retarget_frame(h, &old, &new);
+    }
+
+    /// [`Self::write_frame_anchors`] for a region.
+    pub(crate) fn write_region_anchors(
+        &mut self,
+        rh: RegionHandle,
+        anchors: Vec<crate::layout::Anchor>,
+    ) {
+        self.region_id(rh);
+        let data = self.region_data.entry(rh).or_default();
+        if anchors_eq(&data.anchors, &anchors) {
+            return;
+        }
+        let old: Vec<u32> = data.anchors.iter().map(|a| a.relative_to).collect();
+        let new: Vec<u32> = anchors.iter().map(|a| a.relative_to).collect();
+        data.anchors = anchors;
+        self.touch_layout_retarget_region(rh, &old, &new);
     }
 
     /// Stores a region's text and names it on the measure ledger; on the layout ledger too when
@@ -2226,7 +2113,7 @@ impl Model {
         if let Some((t0, delay, left)) = spec {
             if t0.elapsed().as_secs_f64() >= *delay
                 && left
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1))
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1))
                     .is_ok()
             {
                 eprintln!(
@@ -2249,6 +2136,14 @@ enum Adopt {
     Refused,
 }
 
+/// Two anchor lists equal bit for bit, in order.
+fn anchors_eq(a: &[crate::layout::Anchor], b: &[crate::layout::Anchor]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| super::object::layout_methods::anchor_bits_eq(x, y))
+}
+
 /// `WOW_LAYOUT_DERIVE_TRACE=<secs>:<n>`: armed after `secs`, past the UI load, then `n` prints.
 fn derive_trace_armed() -> bool {
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -2267,7 +2162,7 @@ fn derive_trace_armed() -> bool {
     };
     t0.elapsed().as_secs_f64() >= *delay
         && left
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1))
             .is_ok()
 }
 
@@ -2346,7 +2241,13 @@ impl ModelCell {
     }
 
     /// Put the count back to `epoch`, by a caller that took a mutable borrow since and changed
-    /// nothing the extract reads.
+    /// nothing the extract reads. The count then runs backwards, so equal counts mean an equal
+    /// model only if nothing read the count in between: take `epoch` under the same borrow, run no
+    /// Lua before this (no `raise`, `call` or other release of the borrow), and key no cache on the
+    /// count under it (the protection cache, the extract index). Minting an id under it is safe for
+    /// the protection cache: only engine-made frames (the plates, the minimap's model) mint late,
+    /// a protected frame takes one as parent or anchor only once Lua holds its wrapper, and that
+    /// write moves the count.
     pub(crate) fn set_epoch(&mut self, epoch: u64) {
         self.epoch = epoch;
     }
@@ -2380,5 +2281,32 @@ impl std::ops::DerefMut for ModelCell {
     fn deref_mut(&mut self) -> &mut Model {
         self.epoch = self.epoch.wrapping_add(1);
         &mut self.inner
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A guid several token pushes hold, with no per-guid entry, reads the same push every time:
+    /// the first in token order, whatever the map's order.
+    #[test]
+    fn a_guid_held_by_several_pushes_reads_the_first_token() {
+        const GUID: u64 = 0x21;
+        for _ in 0..32 {
+            let mut m = Model::new();
+            for token in ["target", "raid2", "party1", "mouseover"] {
+                let unit = UnitState {
+                    exists: true,
+                    guid: GUID,
+                    name: Some(token.into()),
+                    ..Default::default()
+                };
+                m.units_by_lower.insert(token.into(), unit);
+            }
+            m.focus = GUID;
+            let name = m.unit("focus").and_then(|u| u.name.clone());
+            assert_eq!(name.as_deref(), Some("mouseover"));
+        }
     }
 }

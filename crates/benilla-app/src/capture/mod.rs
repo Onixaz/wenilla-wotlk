@@ -1,7 +1,7 @@
 //! Deterministic capture mode: with `$WOW_CAPTURE=<scenario>` the app boots server-less, pins the
 //! game clock and the camera to a named viewpoint, waits for the rendered image to stop changing,
-//! writes one PNG of the primary window to `$WOW_CAPTURE_OUT` and exits. `scripts/visual.sh`
-//! drives it and `benilla-visual` diffs the shots against baselines.
+//! writes one PNG of the primary window to `$WOW_CAPTURE_OUT` and exits; `benilla-visual` diffs
+//! two shots.
 //!
 //! Captures are rendered game art: they live under the gitignored `target/visual/`.
 //!
@@ -22,13 +22,12 @@
 //! ## Running one capture by hand
 //! Run through Cargo, never a bare `target/debug/benilla`, which may be stale:
 //! ```text
-//! WOW_CAPTURE=ui-unitframes \
+//! WOW_CAPTURE=water-noon \
 //!     WOW_CAPTURE_OUT=/tmp/shot.png cargo run -q -p benilla
 //! ```
 //! `WOW_DATA` is needed only for an install the client does not find on its own
-//! (`benilla_formats::wow_data`). A `ui-*` scenario opts the player UI in by declaring a `ui:`
-//! fixture ([`scenarios::ui_opted_in`]); `WOW_CAPTURE_UI=1` paints the UI over a world scenario,
-//! whose baselines are UI-free by default. `WOW_CAPTURE=list` prints the scenario names.
+//! (`benilla_formats::wow_data`). A capture loads no player UI. `WOW_CAPTURE=list` prints the
+//! scenario names.
 
 use bevy::platform::time::Instant;
 use std::path::Path;
@@ -46,12 +45,11 @@ use benilla_world::schedule::WorldStage;
 use benilla_world::terrain_stream::WorldLoadProgress;
 use benilla_world::view::WorldCamera;
 
-mod depth_probe;
-mod fixtures;
+pub(crate) mod depth_probe;
 mod glue_create;
 mod glue_press;
 mod live_shot;
-mod phase_probe;
+pub(crate) mod phase_probe;
 mod pick_probe;
 mod probe_auction;
 mod probe_bank;
@@ -70,6 +68,7 @@ mod probe_gm_ticket;
 mod probe_goquest;
 mod probe_guard_poi;
 mod probe_interact;
+mod probe_loot;
 mod probe_mail;
 mod probe_melee;
 mod probe_model_camera;
@@ -82,9 +81,9 @@ mod probes;
 mod realm_list;
 mod realm_walk;
 mod scenarios;
+mod subject;
 use crate::run_mode::CaptureMode;
 pub(crate) use depth_probe::DepthProbePlugin;
-use fixtures::seed_ui_fixture;
 pub(crate) use live_shot::LiveShotPlugin;
 pub(crate) use phase_probe::PhaseProbePlugin;
 pub(crate) use pick_probe::PickProbePlugin;
@@ -104,6 +103,7 @@ pub(crate) use probe_gm_ticket::ProbeGmTicketPlugin;
 pub(crate) use probe_goquest::ProbeGoQuestPlugin;
 pub(crate) use probe_guard_poi::ProbeGuardPoiPlugin;
 pub(crate) use probe_interact::ProbeInteractPlugin;
+pub(crate) use probe_loot::ProbeLootPlugin;
 pub(crate) use probe_mail::ProbeMailPlugin;
 pub(crate) use probe_melee::ProbeMeleePlugin;
 pub(crate) use probe_model_camera::ProbeModelCameraPlugin;
@@ -114,16 +114,15 @@ pub(crate) use probe_taxi::ProbeTaxiPlugin;
 pub(crate) use probe_vendor_swap::ProbeVendorSwapPlugin;
 pub(crate) use probes::stretch::{active as stretch_active, StretchPlugin};
 pub(crate) use probes::{
-    fx_draw_census_plugin, DressCensusPlugin, EntityCensusPlugin, GroundCensusPlugin,
-    JitterMeterPlugin, LiftCensusPlugin, LiveFpsPlugin, NodeProbePlugin, ParticleCensusPlugin,
-    ProbeChatPlugin, ProbeClock, ProbeDragPlugin, ProbeExitPlugin, ProbeFocusPlugin,
-    ProbeGlueLuaPlugin, ProbeHoverPlugin, ProbeKeyPlugin, ProbeLuaPlugin, ProbeResizePlugin,
-    RevealAuditPlugin, SchedCensusPlugin, StallPlugin, TrailCensusPlugin, UnitVisualsPlugin,
+    fx_draw_census_plugin, DressCensusPlugin, EntityCensusPlugin, JitterMeterPlugin,
+    LiftCensusPlugin, LiveFpsPlugin, ParticleCensusPlugin, ProbeChatPlugin, ProbeClock,
+    ProbeDragPlugin, ProbeExitPlugin, ProbeFocusPlugin, ProbeGlueLuaPlugin, ProbeHoverPlugin,
+    ProbeKeyPlugin, ProbeLuaPlugin, ProbeResizePlugin, RevealAuditPlugin, SameFramePlugin,
+    SchedCensusPlugin, StallPlugin, TrailCensusPlugin, UnitVisualsPlugin,
 };
 pub(crate) use realm_walk::RealmWalkPlugin;
-pub(crate) use scenarios::ui_opted_in;
 use scenarios::GlueScreen;
-use scenarios::{Scenario, SubjectKind, UiFixture, GLUE_SCENARIOS, GROUND_EYE, SCENARIOS};
+use scenarios::{Scenario, SubjectKind, GLUE_SCENARIOS, GROUND_EYE, SCENARIOS};
 
 pub(crate) mod fxview;
 // The scripted aim, swim-pitch and camera-rig drivers order themselves before `player::control`:
@@ -235,8 +234,8 @@ pub(crate) const FXVIEW_POS: [f32; 3] = [-8960.0, -145.0, 90.0];
 /// camera pivot, so a `.go xyz` off the debug panel frames what a player there saw.
 const VISTA_EYE_HEIGHT: f32 = 2.0;
 
-/// Print the baseline scenario names, one per line, for `WOW_CAPTURE=list`; `scripts/visual.sh`
-/// reads its sweep from this. On-demand fixtures are not listed.
+/// Print the baseline scenario names, one per line, for `WOW_CAPTURE=list`. On-demand viewpoints
+/// are not listed.
 pub(crate) fn print_scenario_names() {
     for s in SCENARIOS {
         println!("{}", s.name);
@@ -352,8 +351,8 @@ struct CaptureCtx {
     name: &'static str,
     out: String,
     phase: Phase,
-    /// The UI fixture is seeded ([`seed_ui_fixture`]).
-    ui_seeded: bool,
+    /// The lighting-matrix subject is spawned ([`subject::seed_subject`]).
+    subject_seeded: bool,
     /// `$WOW_FPS_PROBE`: sample this many frames, vsync off, and print frame-time stats and scene
     /// counts instead of screenshotting; 0 is a normal capture.
     probe_frames: u32,
@@ -364,6 +363,8 @@ struct CaptureCtx {
     /// `$WOW_RESIZE` is applied (once, at first settle).
     resized: bool,
     probe_samples: Vec<f32>,
+    /// Whole-frame GPU samples in ms when `WOW_GPU_MS=1`.
+    probe_gpu_samples: Vec<f32>,
     /// Process CPU seconds at the first sample, the baseline for the probe line's `cpu_ms`.
     probe_cpu_start: Option<f64>,
     /// Wall-clock start of the run ([`capture_deadline`]). A real [`Instant`]: under the frozen
@@ -401,29 +402,50 @@ pub(crate) fn probe_uncap_mode() -> bevy::window::PresentMode {
 
 pub(crate) struct CapturePlugin;
 
+/// The capture's per-frame systems, each in its loop slot; the slot census reads them through
+/// this, with no scenario armed.
+pub(crate) fn capture_systems(app: &mut App) {
+    // The capture's stand-ins for the server write what the poll's packets would (`0x47dc20` at
+    // `0x47f149`), ahead of the stream's passes and the handlers that read them: the realm list,
+    // the character screens, then the world's subject and the `waterfx` dummy, a session's order;
+    // one scenario arms per run.
+    app.add_systems(
+        Update,
+        (
+            realm_list::seed_realm_list,
+            glue_create::seed_char_create,
+            subject::seed_subject,
+            waterfx::spawn,
+            waterfx::drive,
+        )
+            .chain()
+            .in_set(crate::game_loop::NetStep::Packets)
+            .before(WorldStage::Net),
+    );
+    // The `fxview` driver creates the subject's display-cache entry, so it runs before the
+    // frame's display build.
+    app.add_systems(
+        Update,
+        fxview::drive_fx_view
+            .in_set(crate::entities::EntityVisualsSet)
+            .before(crate::entities::DisplayBuildSet),
+    );
+    app.add_systems(PostUpdate, pin_scene.in_set(WorldStage::Present))
+        .init_resource::<probes::ProbeChunks>()
+        // A chunk runs as a typed line does, ahead of the frame's feeds.
+        .add_systems(
+            Update,
+            probes::run_probe_chunks.in_set(crate::game_loop::Probe::Act),
+        );
+}
+
 impl Plugin for CapturePlugin {
     fn build(&self, app: &mut App) {
-        // The `waterfx` dummy moves before the foam emitter reads its motion.
-        app.add_systems(
-            Update,
-            (waterfx::spawn, waterfx::drive)
-                .chain()
-                .before(benilla_world::water_fx::WaterFoamSet)
-                .in_set(benilla_world::schedule::WorldStage::Present),
-        );
-        // The `fxview` driver creates the subject's display-cache entry, so it runs before the
-        // frame's display build, after the net stage.
-        app.add_systems(
-            Update,
-            fxview::drive_fx_view
-                .in_set(crate::entities::EntityVisualsSet)
-                .before(crate::entities::DisplayBuildSet)
-                .after(benilla_world::schedule::WorldStage::Net),
-        );
+        capture_systems(app);
         let name = std::env::var("WOW_CAPTURE").unwrap_or_default();
         // A glue capture has no map, viewpoint or fixture; only the shutter is shared.
         let glue = GLUE_SCENARIOS.iter().find(|g| g.name == name).copied();
-        // `fxview`, `waterfx`, `vista` and `name-close` are built from knobs, not the tables, and
+        // `fxview`, `waterfx` and `vista` are built from knobs, not the tables, and
         // are never in the golden sweep.
         let scenario: Option<Scenario> = if glue.is_some() {
             None
@@ -483,7 +505,7 @@ impl Plugin for CapturePlugin {
                     eye: GROUND_EYE, // overridden per frame by the orbit in `pin_scene`
                     look: at.unwrap_or(FXVIEW_POS),
                     minute: knob("WOW_FX_MINUTE", 720.0) as u32,
-                    ui: None,
+                    subject: None,
                 }
             } else if name == "waterfx" {
                 // The water-foam viewer: a wading unit over a synthetic lattice, or in real
@@ -534,7 +556,7 @@ impl Plugin for CapturePlugin {
                     eye,
                     look: center,
                     minute: 720,
-                    ui: None,
+                    subject: None,
                 }
             } else if name == "vista" {
                 // The arbitrary-viewpoint instrument: any position, heading and clock, e.g.
@@ -575,35 +597,7 @@ impl Plugin for CapturePlugin {
                         eye[2] + d * pitch.sin(),
                     ],
                     minute: knob("WOW_VISTA_MIN", 720.0) as u32,
-                    ui: None,
-                }
-            } else if name == "name-close" {
-                // The magnified overhead-name instrument ([`scenarios::NAME_CLOSE_AT`]).
-                let knob = |k: &str, d: f32| {
-                    std::env::var(k)
-                        .ok()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(d)
-                };
-                let at = scenarios::NAME_CLOSE_AT;
-                // The camera orbits and aims at the name, `WOW_NAME_H` above the unit's feet.
-                let name_at = [at[0], at[1], at[2] + knob("WOW_NAME_H", 1.4)];
-                let (dist, az, el) = (
-                    knob("WOW_NAME_DIST", 4.0),
-                    knob("WOW_NAME_AZ", 124.0).to_radians(),
-                    knob("WOW_NAME_EL", 8.0).to_radians(),
-                );
-                Scenario {
-                    name: "name-close",
-                    map: Some(scenarios::MAP_AZEROTH),
-                    eye: [
-                        name_at[0] + dist * el.cos() * az.cos(),
-                        name_at[1] + dist * el.cos() * az.sin(),
-                        name_at[2] + dist * el.sin(),
-                    ],
-                    look: name_at,
-                    minute: 720,
-                    ui: Some(UiFixture::NameWater),
+                    subject: None,
                 }
             } else if let Some(&s) = SCENARIOS
                 .iter()
@@ -619,7 +613,7 @@ impl Plugin for CapturePlugin {
                     .map(|s| s.name)
                     .collect();
                 eprintln!(
-                "WOW_CAPTURE={name:?} is not a known scenario; choose one of: {known:?}, {glue_known:?} (or fxview, waterfx, name-close)"
+                "WOW_CAPTURE={name:?} is not a known scenario; choose one of: {known:?}, {glue_known:?} (or fxview, waterfx, vista)"
             );
                 std::process::exit(2);
             })
@@ -661,25 +655,18 @@ impl Plugin for CapturePlugin {
                 name: shot_name,
                 out,
                 phase: Phase::Building(0),
-                ui_seeded: false,
+                subject_seeded: false,
                 probe_frames,
                 frozen_clock: true,
                 resized: false,
                 probe_samples: Vec::new(),
+                probe_gpu_samples: Vec::new(),
                 probe_cpu_start: None,
                 started: Instant::now(),
                 deadline: capture_deadline(),
                 frames: 0,
                 bailed: false,
             })
-            .add_systems(Update, pin_scene.in_set(WorldStage::Present))
-            // Before `UnitFeed`: the seed stands in for wire data live play delivers on earlier
-            // frames, so the same frame's feeds and the one-shot `MERCHANT_SHOW` paint must see it.
-            .add_systems(Update, seed_ui_fixture.before(crate::ui_unit::UnitFeed))
-            .add_systems(
-                Update,
-                (realm_list::seed_realm_list, glue_create::seed_char_create),
-            )
             .add_systems(Last, drive_capture);
     }
 }
@@ -694,7 +681,8 @@ fn pin_scene(
     fx_state: Option<Res<FxViewState>>,
     mut player: ResMut<crate::player::Player>,
     roots: Query<&Transform, Without<WorldCamera>>,
-    mut cam: Query<&mut Transform, With<WorldCamera>>,
+    mut cam: Query<(Entity, &mut Transform), With<WorldCamera>>,
+    mut views: crate::pass_now::ViewNow<With<WorldCamera>>,
 ) {
     perf.visible = false;
     // A glue screen has no world, clock or camera to pin.
@@ -716,9 +704,8 @@ fn pin_scene(
         player.detached = false;
         // Off to the side: straight down degenerates `looking_at` with Y up.
         let eye = wow_to_bevy([p[0] - 25.0, p[1] - 25.0, p[2] + 40.0]);
-        for mut t in &mut cam {
-            *t = Transform::from_translation(eye).looking_at(wow_to_bevy(p), Vec3::Y);
-        }
+        let pinned = Transform::from_translation(eye).looking_at(wow_to_bevy(p), Vec3::Y);
+        pin_camera(&mut cam, &mut views, pinned);
         return;
     }
 
@@ -738,8 +725,22 @@ fn pin_scene(
         }
         _ => (wow_to_bevy(scenario.eye), wow_to_bevy(scenario.look)),
     };
-    for mut t in &mut cam {
-        *t = Transform::from_translation(eye).looking_at(look, Vec3::Y);
+    let pinned = Transform::from_translation(eye).looking_at(look, Vec3::Y);
+    pin_camera(&mut cam, &mut views, pinned);
+}
+
+/// Pins the world camera: the render draws after Bevy's passes, so a moved pin takes its pose
+/// and frustum here, drawn in this paint (`0x4a8720`).
+fn pin_camera(
+    cam: &mut Query<(Entity, &mut Transform), With<WorldCamera>>,
+    views: &mut crate::pass_now::ViewNow<With<WorldCamera>>,
+    pinned: Transform,
+) {
+    for (entity, mut t) in cam.iter_mut() {
+        if *t != pinned {
+            *t = pinned;
+            views.refresh(entity, Some(&pinned), None);
+        }
     }
 }
 
@@ -759,6 +760,8 @@ pub(crate) struct ProbeCensus<'w, 's> {
     particles: Query<'w, 's, &'static benilla_world::particles::ParticleEmitter>,
     parts: Query<'w, 's, &'static ViewVisibility, With<benilla_world::model_render::ModelPart>>,
     entities: Query<'w, 's, ()>,
+    gpu: Option<Res<'w, crate::perf::GpuMsShared>>,
+    wgpu_census: Option<Res<'w, crate::perf::WgpuCensusShared>>,
 }
 
 /// Drive the capture lifecycle: settle, age, screenshot or probe, exit.
@@ -946,6 +949,12 @@ fn drive_capture(
         Phase::Probing(n) => {
             let ms = time.delta_secs() * 1000.0;
             ctx.probe_samples.push(ms);
+            if let Some(gpu) = &census.gpu {
+                let ns = gpu.0.load(std::sync::atomic::Ordering::Relaxed);
+                if ns > 0 {
+                    ctx.probe_gpu_samples.push(ns as f32 / 1.0e6);
+                }
+            }
             // `==`, not `>=`: `AppExit` takes a frame or two to drain, and `>=` would print twice.
             if n + 1 == ctx.probe_frames {
                 let mut v = ctx.probe_samples.clone();
@@ -989,9 +998,38 @@ fn drive_capture(
                     .single()
                     .map(|w| format!(" present={:?}", w.present_mode))
                     .unwrap_or_default();
+                let gpu_line = if ctx.probe_gpu_samples.is_empty() {
+                    String::new()
+                } else {
+                    let mut g = ctx.probe_gpu_samples.clone();
+                    g.sort_by(f32::total_cmp);
+                    let gat = |q: f32| g[(((g.len() - 1) as f32) * q).round() as usize];
+                    let wgpu_part = census
+                        .wgpu_census
+                        .as_ref()
+                        .map(|c| {
+                            let ld = |a: &std::sync::atomic::AtomicU64| {
+                                a.load(std::sync::atomic::Ordering::Relaxed)
+                            };
+                            format!(
+                                " draws=o{}/t{}/s{}/ui{}",
+                                ld(&c.0.draws_opaque),
+                                ld(&c.0.draws_transparent),
+                                ld(&c.0.draws_shadow),
+                                ld(&c.0.draws_ui),
+                            )
+                        })
+                        .unwrap_or_default();
+                    format!(
+                        " gpu_p50={:.2} gpu_p99={:.2} gpu_max={:.2}{wgpu_part}",
+                        gat(0.50),
+                        gat(0.99),
+                        g[g.len() - 1]
+                    )
+                };
                 // One greppable line on stdout, clear of log filtering.
                 println!(
-                    "FPS_PROBE scenario={} frames={} mean_ms={mean:.2} p50_ms={:.2} p95_ms={:.2} p99_ms={:.2} max_ms={:.2} fps={:.1} emitters={emitters} active={active} particles={live} submeshes={submeshes} drawn={drawn} entities={entity_count} px={}x{}{world_px}{cpu}{present}",
+                    "FPS_PROBE scenario={} frames={} mean_ms={mean:.2} p50_ms={:.2} p95_ms={:.2} p99_ms={:.2} max_ms={:.2} fps={:.1} emitters={emitters} active={active} particles={live} submeshes={submeshes} drawn={drawn} entities={entity_count} px={}x{}{world_px}{cpu}{present}{gpu_line}",
                     ctx.name,
                     v.len(),
                     at(0.50),
@@ -1021,7 +1059,7 @@ fn drive_capture(
         Phase::Done(n) => {
             if n + 1 >= EXIT_GRACE_FRAMES {
                 // Exit on what is on disk: a save that timed out without a file is a failed
-                // capture, so `scripts/visual.sh`'s `set -e` stops the sweep at it.
+                // capture, so a script running captures in a row stops at it.
                 if Path::new(&ctx.out).is_file() {
                     info!("capture: saved {}, exiting", ctx.out);
                     exit.write(AppExit::Success);
@@ -1053,5 +1091,65 @@ fn drive_capture(
             (true, false) => clock.pause(),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bevy::prelude::*;
+
+    /// Initialize every system a plugin adds, in every schedule, on an empty world: a system whose
+    /// parameters conflict (B0001/B0002, a `Res<X>` beside a live view that lends `X` mutably)
+    /// panics here, as it would at the probe's first frame.
+    fn initialize_all(plugin: impl Plugin) {
+        let mut app = App::new();
+        app.add_plugins(plugin);
+        let world = app.world_mut();
+        let mut schedules = std::mem::take(&mut *world.resource_mut::<Schedules>());
+        for (_, schedule) in schedules.iter_mut() {
+            schedule.graph_mut().systems.initialize(world);
+        }
+    }
+
+    /// Every live probe's systems initialize: none borrows what its live view lends.
+    #[test]
+    fn every_probe_plugin_initializes_without_an_access_conflict() {
+        initialize_all(super::ProbeAuctionPlugin);
+        initialize_all(super::ProbeBankPlugin);
+        initialize_all(super::ProbeBgPlugin);
+        initialize_all(super::ProbeBgQueuePlugin);
+        initialize_all(super::ProbeBinderPlugin);
+        initialize_all(super::ProbeBookPlugin);
+        initialize_all(super::ProbeCamPlugin);
+        initialize_all(super::ProbeCastCancelPlugin);
+        initialize_all(super::ProbeCharCreatePlugin);
+        initialize_all(super::ProbeCharterPlugin);
+        initialize_all(super::ProbeChatPlugin);
+        initialize_all(super::ProbeChestPlugin);
+        initialize_all(super::ProbeClamPlugin);
+        initialize_all(super::ProbeCrossingPlugin);
+        initialize_all(super::ProbeDragPlugin);
+        initialize_all(super::ProbeExitPlugin);
+        initialize_all(super::ProbeFocusPlugin);
+        initialize_all(super::ProbeGlueLuaPlugin);
+        initialize_all(super::ProbeGmTicketPlugin);
+        initialize_all(super::ProbeGoQuestPlugin);
+        initialize_all(super::ProbeGuardPoiPlugin);
+        initialize_all(super::ProbeHoverPlugin);
+        initialize_all(super::ProbeInteractPlugin);
+        initialize_all(super::ProbeLootPlugin);
+        initialize_all(super::ProbeKeyPlugin);
+        initialize_all(super::ProbeLookPlugin);
+        initialize_all(super::ProbeLuaPlugin);
+        initialize_all(super::ProbeMailPlugin);
+        initialize_all(super::ProbeMeleePlugin);
+        initialize_all(super::ProbeModelCameraPlugin);
+        initialize_all(super::ProbePartnerPlugin);
+        initialize_all(super::ProbePitchPlugin);
+        initialize_all(super::ProbeResizePlugin);
+        initialize_all(super::ProbeRigPlugin);
+        initialize_all(super::ProbeServicePlugin);
+        initialize_all(super::ProbeTaxiPlugin);
+        initialize_all(super::ProbeVendorSwapPlugin);
     }
 }

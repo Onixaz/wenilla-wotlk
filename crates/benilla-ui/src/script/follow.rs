@@ -1,61 +1,39 @@
-//! `FollowUnit` and `FollowByName`; each call queues a [`FollowRequest`] the app drains.
-//! `FollowUnit("target")` is a bare `/follow` and the `FOLLOWTARGET` binding. `FollowByName` calls
-//! the by-name resolver for players (`0x10`) who pass the assist check and are alive, with its
-//! second argument as the exact-only flag: `UnitPopup.lua:623` passes 1, so the menu never
-//! prefix-matches someone else, while `/follow rag` may. benilla parses `/follow` in Rust, so these
-//! globals serve the stock UI and addons.
+//! `FollowUnit(nameOrUnit [, exactMatch])` (`0x5224c0`): the whole follow arm runs inside the call
+//! ([`super::ScriptCall::Follow`]), its lines and `AUTOFOLLOW_END`/`AUTOFOLLOW_BEGIN` fired in it.
+//! It takes a unit token or a name: the stock `/follow` passes its text (`""` bare, which names the
+//! target) and the unit popup the unit's name with `1` (`UnitPopup.lua:1325`). 12340 has no
+//! `FollowByName`.
 
 use mlua::Lua;
 
-/// A follow intent queued by the globals.
+/// A follow call: the first argument as given, and the second as the resolver's exact-only flag.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum FollowRequest {
-    /// `FollowUnit(unit)`: whoever the token names, of any type; the reference applies no
-    /// typemask here.
-    ByUnit(String),
-    /// `FollowByName(name, exactMatch)`: with `exact`, the resolver skips its longest-prefix tier
-    /// and takes only a whole-name, case-insensitive match.
-    ByName { name: String, exact: bool },
-}
-
-impl super::UiScript {
-    /// Drain the follow intents queued since the last call.
-    pub fn take_follow_requests(&mut self) -> Vec<FollowRequest> {
-        drain_field!(self, follow_requests)
-    }
+pub struct FollowRequest {
+    pub name: String,
+    pub exact: bool,
 }
 
 /// Register the follow globals.
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
-    let g = lua.globals();
-
-    g.set(
-        "FollowUnit",
-        lua.create_function(|lua, unit: String| {
-            let mut model = crate::script::model_mut_of(lua);
-            model.follow_requests.push(FollowRequest::ByUnit(unit));
-            Ok(())
-        })?,
-    )?;
-
-    g.set(
-        "FollowByName",
-        lua.create_function(|lua, (name, exact): (String, Option<mlua::Value>)| {
-            // The reference reads this as a boolean with default false; here nil, false and 0 are
-            // false and any other value is true.
-            let exact = match exact {
-                None | Some(mlua::Value::Nil) | Some(mlua::Value::Boolean(false)) => false,
-                Some(mlua::Value::Integer(n)) => n != 0,
-                Some(mlua::Value::Number(n)) => n != 0.0,
-                Some(_) => true,
-            };
-            let mut model = crate::script::model_mut_of(lua);
-            model
-                .follow_requests
-                .push(FollowRequest::ByName { name, exact });
-            Ok(())
-        })?,
-    )?;
-
+    // Argument 2 as a boolean, default false (`0x5224eb`); a nil first argument reads as the empty
+    // string, the target.
+    let follow = |lua: &Lua, args: mlua::MultiValue| {
+        let mut args = args.into_iter();
+        let name = match args.next() {
+            Some(v) => lua.coerce_string(v)?.map(|s| s.to_string_lossy()),
+            None => None,
+        };
+        let exact = super::binding_abi::bool_or_default(args.next().as_ref(), false);
+        super::calls::make(
+            lua,
+            super::ScriptCall::Follow(FollowRequest {
+                name: name.unwrap_or_default(),
+                exact,
+            }),
+        );
+        Ok(())
+    };
+    lua.globals()
+        .set("FollowUnit", lua.create_function(follow)?)?;
     Ok(())
 }

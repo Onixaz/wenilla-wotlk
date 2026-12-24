@@ -56,6 +56,30 @@ fn back_dated(full: i32, left: i32, now: Instant) -> Timer {
     }
 }
 
+/// The standard GCD (category 133, 1500 ms) of a spell that is neither melee nor ranged and has
+/// neither `Attributes` bit 0x2 nor 0x10, after op 21, scaled by the caster's cast speed and held
+/// to 1000..=1500 ms (`0x805dd3`-`0x805e3e`); any other GCD is `gcd_ms` as it stands.
+fn hasted_gcd(spell: &SpellDisplay, gcd_ms: i32, cast_speed: f32) -> i32 {
+    if spell.start_recovery_category != 133
+        || spell.start_recovery_ms != 1500
+        || matches!(spell.dmg_class, 2 | 3)
+        || spell.attributes & 0x12 != 0
+    {
+        return gcd_ms;
+    }
+    // The product is stored as an `f32`, then `x − 0.5` rounds to nearest even (`0x805e00`).
+    let scaled = (f64::from(gcd_ms) * f64::from(cast_speed)) as f32;
+    #[allow(clippy::cast_possible_truncation)] // a GCD-sized product fits i32
+    let ms = (f64::from(scaled) - 0.5).round_ties_even() as i32;
+    if (ms.wrapping_sub(1000) as u32) <= 500 {
+        ms
+    } else if ms < 1000 {
+        1000
+    } else {
+        1500
+    }
+}
+
 /// One timer; a zero duration is untracked.
 #[derive(Clone, Copy, Debug)]
 struct Timer {
@@ -92,8 +116,6 @@ struct Record {
     on_hold: bool,
     gcd_category: u32,
     gcd: Timer,
-    /// Every timer has run out: the record reads cold and stays until [`Cooldowns::collect`].
-    spent: bool,
     /// When the record was inserted, the stamp the recent-cast test reads.
     time: Instant,
 }
@@ -133,18 +155,14 @@ impl CooldownInfo {
 
 /// One cooldown list, the client's spell history: the player's is this resource, the pet's is
 /// [`crate::ui_pet::PetBar::cooldowns`], which the pet bar, the pet book and the pet's
-/// `SMSG_SPELL_GO` leg read and write. Each list's edge feeds its own events: the player's
-/// `feed_action_state`, the pet's `ui_pet::bar::fire_pet_cooldown_events`.
-#[derive(Resource, Default)]
+/// `SMSG_SPELL_GO` leg read and write. Each site that writes a list signals it
+/// ([`crate::ui_action::signals`]).
+#[derive(Resource, Default, Clone)]
 pub(crate) struct Cooldowns {
     records: Vec<Record>,
     /// Bumped on every mutation the reference flushes, the flush's edge. Only counts up, across
     /// [`Self::clear_silent`] too, so a watcher reads a reset as no mutation.
     pub(crate) generation: u64,
-    /// Bumped when [`Self::prune`] marks records spent or [`Self::collect`] drops them. Kept
-    /// apart from [`Self::generation`]: gated feeds must see an expiry, but the reference never
-    /// fires the event for one.
-    expiry_epoch: u64,
     /// When the next spell go collects both lists (`0xd3f608`), `None` before the first.
     next_collect: Option<Instant>,
 }
@@ -171,33 +189,10 @@ impl Cooldowns {
         self.records.len()
     }
 
-    /// How many records [`Self::prune`] has not marked spent.
-    #[cfg(test)]
-    pub(crate) fn live_count(&self) -> usize {
-        self.records.iter().filter(|r| !r.spent).count()
-    }
-
-    /// The counter a gated feed watches: moves on any mutation or pruned expiry.
-    pub(crate) fn feed_epoch(&self) -> u64 {
-        self.generation.wrapping_add(self.expiry_epoch)
-    }
-
-    /// An elapsed record awaits its prune. The feeds run before `feed_action_state`'s prune, so
-    /// on the frame a timer crosses zero the read changes a frame before [`Self::feed_epoch`].
-    pub(crate) fn sweep_pending(&self, now: Instant) -> bool {
-        self.records.iter().any(|r| {
-            !r.spent
-                && !r.on_hold
-                && r.recovery.remaining(now).is_zero()
-                && r.category_recovery.remaining(now).is_zero()
-                && r.gcd.remaining(now).is_zero()
-        })
-    }
-
     /// The cooldown add: always appends, never matching by id, so one spell holds separate nodes
     /// for its cast-send GCD and its SPELL_GO recovery. Replacing by id would let the GO insert
-    /// wipe the running GCD. Spent records stay until [`Self::collect`]; whether the insert stored
-    /// anything is returned.
+    /// wipe the running GCD. Elapsed records stay until [`Self::collect`]; whether the insert
+    /// stored anything is returned.
     fn add(
         &mut self,
         now: Instant,
@@ -219,7 +214,6 @@ impl Cooldowns {
         {
             return false;
         }
-        self.prune(now);
         self.records.push(Record {
             spell_id,
             item_id,
@@ -230,7 +224,6 @@ impl Cooldowns {
             on_hold,
             gcd_category,
             gcd,
-            spent: false,
             time: now,
         });
         self.bump();
@@ -247,39 +240,15 @@ impl Cooldowns {
         })
     }
 
-    /// Mark the fully elapsed records that are not on hold spent; invisible to reads, it is the
-    /// expiry edge the gated feeds watch. Bumps [`Self::expiry_epoch`], not [`Self::generation`],
-    /// so it flushes no event. [`Self::add`] runs it at every insert, and the player's feed each
-    /// frame, which the gated feeds need to see an expiry with no insert.
-    pub(crate) fn prune(&mut self, now: Instant) {
-        let mut ran_out = false;
-        for r in self.records.iter_mut().filter(|r| !r.spent && !r.on_hold) {
-            if r.recovery.remaining(now).is_zero()
-                && r.category_recovery.remaining(now).is_zero()
-                && r.gcd.remaining(now).is_zero()
-            {
-                r.spent = true;
-                ran_out = true;
-            }
-        }
-        if ran_out {
-            self.expiry_epoch = self.expiry_epoch.wrapping_add(1);
-        }
-    }
-
     /// The history sweep (`0x802b00`): drop every record not on hold whose own and category
     /// recoveries have run out. The GCD is not read, so a record holding only a running GCD goes
     /// too.
     pub(crate) fn collect(&mut self, now: Instant) {
-        let before = self.records.len();
         self.records.retain(|r| {
             r.on_hold
                 || !r.recovery.remaining(now).is_zero()
                 || !r.category_recovery.remaining(now).is_zero()
         });
-        if self.records.len() != before {
-            self.expiry_epoch = self.expiry_epoch.wrapping_add(1);
-        }
     }
 
     /// Whether a spell go collects the history now: the first one does, then one every 120 s
@@ -389,21 +358,27 @@ impl Cooldowns {
     /// press (into the pet's list), unless `startRecoveryCategory` and `startRecoveryTime` are both
     /// 0, then with op 21 applied and nothing armed for a zero result. A negative one arms nothing
     /// either, where the reference inserts a record no reader shows. `on_hold` is Attributes
-    /// bit 25.
+    /// bit 25. `cast_speed` is the caster's `UNIT_MOD_CAST_SPEED`, which scales the standard GCD.
+    /// Answers whether it armed: an on-hold start runs the usable update only then (`0x805e42`).
     pub(crate) fn start_gcd(
         &mut self,
         spell_id: u32,
         spell: &SpellDisplay,
         now: Instant,
         mods: &SpellModifiers,
-    ) {
+        cast_speed: f32,
+    ) -> bool {
         if spell.start_recovery_category == 0 && spell.start_recovery_ms == 0 {
-            return;
+            return false;
         }
         // The GCD start: op 21 before the zero-duration exit.
-        let duration_ms = mods.apply(spell, OP_GCD, spell.start_recovery_ms as i32);
+        let duration_ms = hasted_gcd(
+            spell,
+            mods.apply(spell, OP_GCD, spell.start_recovery_ms as i32),
+            cast_speed,
+        );
         if duration_ms <= 0 {
-            return;
+            return false;
         }
         if benilla_assets::trace::enabled() {
             benilla_assets::trace::line(
@@ -429,15 +404,15 @@ impl Cooldowns {
                 duration: Duration::from_millis(duration_ms as u64),
             },
         );
+        true
     }
 
-    /// Clear the GCD of a spell's records on a failed cast, then collect the history (`0x804720`,
-    /// `0x804768`).
-    pub(crate) fn clear_gcd(&mut self, spell_id: u32, now: Instant) {
+    /// Clear the GCD of a spell's records on a failed cast and, when one matched, collect the history and answer true for the spellbook's flush (`0x804748`-`0x80476d`).
+    pub(crate) fn clear_gcd(&mut self, spell_id: u32, now: Instant) -> bool {
         let mut touched = false;
         for r in &mut self.records {
-            if r.spell_id == spell_id && !r.gcd.duration.is_zero() {
-                // The reference zeroes both the category and the time.
+            // Any record of the spell matches, its start cooldown armed or not (`0x804748`, `0x804756`).
+            if r.spell_id == spell_id {
                 r.gcd_category = 0;
                 r.gcd = Timer::none(now);
                 touched = true;
@@ -453,6 +428,12 @@ impl Cooldowns {
             self.collect(now);
             self.bump();
         }
+        touched
+    }
+
+    /// Whether any record names `spell_id`, which [`Self::clear_gcd`] would clear.
+    pub(crate) fn has_spell(&self, spell_id: u32) -> bool {
+        self.records.iter().any(|r| r.spell_id == spell_id)
     }
 
     /// `SMSG_COOLDOWN_EVENT` (force 0): an on-hold record's timers start now.
@@ -483,7 +464,7 @@ impl Cooldowns {
     /// `SMSG_MODIFY_COOLDOWN` (`0x802a10`): every record of the spell has its recovery and category
     /// starts moved by `delay_ms`, negative sooner; the GCD stays. Its wrapper (`0x802bf0`) flushes
     /// whether or not a record matched.
-    pub(crate) fn delay(&mut self, spell_id: u32, delay_ms: i32, now: Instant) {
+    pub(crate) fn delay(&mut self, spell_id: u32, delay_ms: i32) {
         let by = Duration::from_millis(u64::from(delay_ms.unsigned_abs()));
         let shift = |t: &mut Timer| {
             if delay_ms >= 0 {
@@ -498,10 +479,6 @@ impl Cooldowns {
         for r in self.records.iter_mut().filter(|r| r.spell_id == spell_id) {
             shift(&mut r.recovery);
             shift(&mut r.category_recovery);
-            // A later start can bring a spent record back.
-            r.spent &= r.recovery.remaining(now).is_zero()
-                && r.category_recovery.remaining(now).is_zero()
-                && r.gcd.remaining(now).is_zero();
         }
         self.bump();
     }
@@ -893,14 +870,45 @@ mod tests {
         mods.set(false, 5, OP_GCD, -50);
         let now = Instant::now();
         let mut cds = Cooldowns::default();
-        cds.start_gcd(133, &d, now, &mods);
+        cds.start_gcd(133, &d, now, &mods, 1.0);
+        // The standard GCD is held to 1000 ms past op 21; a melee one is not.
+        assert_eq!(cds.info(133, 0, Some(&d), now).duration_ms, 1000);
+        d.dmg_class = 2;
+        let mut cds = Cooldowns::default();
+        cds.start_gcd(133, &d, now, &mods, 1.0);
         assert_eq!(cds.info(133, 0, Some(&d), now).duration_ms, 750);
 
         d.start_recovery_ms = 0;
         mods.set(true, 5, OP_GCD, 1000);
         let mut cds = Cooldowns::default();
-        cds.start_gcd(133, &d, now, &mods);
+        cds.start_gcd(133, &d, now, &mods, 1.0);
         assert_eq!(cds.info(133, 0, Some(&d), now).duration_ms, 500);
+    }
+
+    #[test]
+    fn the_standard_gcd_scales_by_cast_speed_within_one_to_one_and_a_half_seconds() {
+        let gcd = |d: &SpellDisplay, speed: f32| {
+            let now = Instant::now();
+            let mut cds = Cooldowns::default();
+            cds.start_gcd(133, d, now, &SpellModifiers::default(), speed);
+            cds.info(133, 0, Some(d), now).duration_ms
+        };
+        let d = fireball();
+        // `x · speed − 0.5`, rounded to nearest even: 1200 − 0.5 ties down to 1200.
+        assert_eq!(gcd(&d, 0.8), 1200);
+        assert_eq!(gcd(&d, 1.0 / 1.3), 1153);
+        assert_eq!(gcd(&d, 0.5), 1000, "held at one second");
+        assert_eq!(gcd(&d, 1.2), 1500, "a slowed cast never lengthens it");
+        // Melee, ranged, `Attributes` 0x2 or 0x10, or another pair: unscaled.
+        for (class, attrs) in [(2, 0), (3, 0), (1, 0x2), (1, 0x10)] {
+            let mut e = fireball();
+            e.dmg_class = class;
+            e.attributes |= attrs;
+            assert_eq!(gcd(&e, 0.8), 1500, "class {class} attrs {attrs:#x}");
+        }
+        let mut cat_form = fireball();
+        cat_form.start_recovery_ms = 1000;
+        assert_eq!(gcd(&cat_form, 0.8), 1000);
     }
 
     #[test]
@@ -942,7 +950,7 @@ mod tests {
     fn the_gcd_spreads_to_every_spell_sharing_the_start_recovery_category() {
         let t0 = Instant::now();
         let mut cds = Cooldowns::default();
-        cds.start_gcd(133, &fireball(), t0, &super::SpellModifiers::default());
+        cds.start_gcd(133, &fireball(), t0, &super::SpellModifiers::default(), 1.0);
 
         // Any spell with the same startRecoveryCategory reads the GCD; Charge has none.
         let mid = t0 + Duration::from_millis(500);
@@ -969,7 +977,7 @@ mod tests {
         let mut cds = Cooldowns::default();
         // Frost-Nova-shaped: own 25 s recovery, category 35, the ordinary 133/1500 GCD pair.
         let frost_nova = spell(35, 25_000, 0, (133, 1500), 0);
-        cds.start_gcd(122, &frost_nova, t0, &super::SpellModifiers::default()); // the cast-send arm
+        cds.start_gcd(122, &frost_nova, t0, &super::SpellModifiers::default(), 1.0); // the cast-send arm
         cds.start_spell(122, &frost_nova, 0, t0 + Duration::from_millis(100), None); // the GO insert
 
         let mid = t0 + Duration::from_millis(200);
@@ -994,7 +1002,7 @@ mod tests {
         let t0 = Instant::now();
         let mut cds = Cooldowns::default();
         let fd = spell(0, 30_000, 0, (133, 1500), 0); // Feign-Death-shaped minus on-event
-        cds.start_gcd(5384, &fd, t0, &super::SpellModifiers::default());
+        cds.start_gcd(5384, &fd, t0, &super::SpellModifiers::default(), 1.0);
         cds.start_spell(5384, &fd, 0, t0, None);
         let mid = t0 + Duration::from_millis(100);
         assert!(cds.not_ready(5384, 0, Some(&fd), mid));
@@ -1290,27 +1298,6 @@ mod tests {
         assert_eq!(other.remaining_ms, 45_000);
     }
 
-    #[test]
-    fn prune_marks_only_fully_elapsed_records_spent() {
-        let t0 = Instant::now();
-        let mut cds = Cooldowns::default();
-        cds.start_gcd(133, &fireball(), t0, &super::SpellModifiers::default());
-        cds.start_spell(100, &charge(), 0, t0, None);
-        assert_eq!(cds.live_count(), 2);
-
-        // Past the 1.5 s GCD, inside Charge's 15 s.
-        cds.prune(t0 + Duration::from_secs(5));
-        assert_eq!(cds.live_count(), 1);
-        assert!(!cds.records[1].spent, "Charge runs");
-
-        cds.prune(t0 + Duration::from_secs(20));
-        assert_eq!(
-            (cds.live_count(), cds.record_count()),
-            (0, 2),
-            "kept until a collection"
-        );
-    }
-
     /// The history sweep (`0x802b00`) keeps a running recovery and a parked record, and drops the
     /// rest, a record holding only a running GCD among them.
     #[test]
@@ -1323,16 +1310,14 @@ mod tests {
         cds.start_spell(300, &parked(), 0, t0, None);
         cds.start_spell(400, &spell(0, 2_000, 0, (0, 0), 0), 0, t0, None);
         let later = t0 + Duration::from_secs(5);
-        cds.start_gcd(133, &fireball(), later, &mods);
-        let epoch = cds.feed_epoch();
+        cds.start_gcd(133, &fireball(), later, &mods, 1.0);
         cds.collect(later);
         let kept: Vec<u32> = cds.records.iter().map(|r| r.spell_id).collect();
         assert_eq!(
             kept,
             [100, 300],
-            "the spent recovery and the GCD-only record go"
+            "the elapsed recovery and the GCD-only record go"
         );
-        assert_ne!(cds.feed_epoch(), epoch, "the gated feeds see the drop");
     }
 
     /// The first spell go collects, then one every 120 s (`0x80fe50`).
@@ -1392,12 +1377,10 @@ mod tests {
         ]));
         let mods = SpellModifiers::default();
         // Both frost runes spent, at 50.0 s and 52.0 s, ten seconds a rune.
-        let mut state = RuneState {
-            regen: [0.1; RUNE_KINDS],
-            ..Default::default()
-        };
-        state.set_predicted(0x3f, 0x2f, None, 50_000);
-        state.set_predicted(0x2f, 0x0f, None, 52_000);
+        let mut state = RuneState::default();
+        let regen = [0.1; RUNE_KINDS];
+        state.set_predicted(0x3f, 0x2f, None, 50_000, &regen);
+        state.set_predicted(0x2f, 0x0f, None, 52_000, &regen);
         let leg = RuneLeg {
             runes: super::super::usable::RuneCheck {
                 state: &state,
@@ -1418,6 +1401,7 @@ mod tests {
             catalog.get(PLAGUE_STRIKE).unwrap(),
             Instant::now(),
             &mods,
+            1.0,
         );
         assert_eq!(
             read(&cds, ICY_TOUCH),
@@ -1429,6 +1413,7 @@ mod tests {
             catalog.get(HOWLING_BLAST).unwrap(),
             Instant::now(),
             &mods,
+            1.0,
         );
         // The first frost rune is due at 59.999 s.
         assert_eq!(read(&cds, ICY_TOUCH), Some((49_999, 10_000, true)));
@@ -1462,27 +1447,26 @@ mod tests {
         let before = at(&cds);
         let generation = cds.generation;
 
-        cds.delay(100, -5_000, t0);
+        cds.delay(100, -5_000);
         let sooner = at(&cds);
         assert_eq!(sooner.duration_ms, before.duration_ms);
         assert_eq!(sooner.remaining_ms, before.remaining_ms - 5_000);
         assert!(cds.generation > generation);
 
-        cds.delay(100, 5_000, t0);
+        cds.delay(100, 5_000);
         assert_eq!(at(&cds).remaining_ms, before.remaining_ms);
 
         let generation = cds.generation;
-        cds.delay(999, 1_000, t0);
+        cds.delay(999, 1_000);
         assert!(
             cds.generation > generation,
             "an unmatched spell still flushes"
         );
     }
 
-    /// Spent records stay until a collection: a GCD every 2 s for a minute leaves every record,
-    /// the live ones being Charge while it runs and the newest GCD.
+    /// Elapsed records stay until a collection: a GCD every 2 s for a minute leaves every record.
     #[test]
-    fn spent_records_stay_until_a_collection() {
+    fn elapsed_records_stay_until_a_collection() {
         let t0 = Instant::now();
         let mut cds = Cooldowns::default();
         let mods = super::SpellModifiers::default();
@@ -1490,21 +1474,15 @@ mod tests {
         cds.start_spell(100, &charge(), 0, t0, None);
         for i in 0..30u64 {
             let now = t0 + Duration::from_secs(2 * i);
-            cds.start_gcd(133, &fireball(), now, &mods);
-            let charge_live = usize::from(2 * i < 15);
-            assert_eq!(
-                cds.live_count(),
-                1 + charge_live,
-                "insert {i}: Charge if it still runs, and the new GCD"
-            );
+            cds.start_gcd(133, &fireball(), now, &mods, 1.0);
         }
         assert_eq!(cds.record_count(), 31);
         cds.collect(t0 + Duration::from_secs(58));
         assert_eq!(cds.record_count(), 0, "nothing but a running GCD was left");
     }
 
-    /// An insert marks the records that have run out and only those: a running timer and a parked
-    /// record stay live, no read changes, and the insert is the one mutation.
+    /// An insert changes no other read: a running timer and a parked record answer as before, and
+    /// the insert is the one mutation.
     #[test]
     fn an_insert_keeps_a_running_and_a_parked_record_and_changes_no_read() {
         let t0 = Instant::now();
@@ -1513,7 +1491,7 @@ mod tests {
         let brief = || spell(7, 2_000, 0, (0, 0), 0);
         // Parked: `Attributes` bit 25, its timers wait for `SMSG_COOLDOWN_EVENT`.
         let parked = || spell(9, 1_000, 0, (0, 0), 1 << 25);
-        cds.start_gcd(133, &fireball(), t0, &mods);
+        cds.start_gcd(133, &fireball(), t0, &mods, 1.0);
         cds.start_spell(100, &brief(), 0, t0, None);
         cds.start_spell(200, &charge(), 0, t0, None);
         cds.start_spell(300, &parked(), 0, t0, None);
@@ -1543,12 +1521,6 @@ mod tests {
         cds.start_spell(500, &spell(99, 5_000, 0, (0, 0), 0), 0, now, None);
 
         assert_eq!(
-            cds.live_count(),
-            3,
-            "Charge, the parked record and the new one"
-        );
-        assert!(!cds.sweep_pending(now), "nothing that ran out is left");
-        assert_eq!(
             reads(&cds),
             before,
             "the records that stay read as they did"
@@ -1560,94 +1532,12 @@ mod tests {
         );
     }
 
-    /// An elapsed record answers no read, so a prune cannot change one: what it keeps, a running
-    /// timer and a parked record whose own timers have run down, answers as before.
-    #[test]
-    fn a_prune_changes_no_read() {
-        let t0 = Instant::now();
-        let mut cds = Cooldowns::default();
-        let mods = super::SpellModifiers::default();
-        let brief = || spell(7, 2_000, 0, (0, 0), 0);
-        // Parked: `Attributes` bit 25, its timers wait for `SMSG_COOLDOWN_EVENT`.
-        let parked = || spell(9, 1_000, 0, (0, 0), 1 << 25);
-        cds.start_gcd(133, &fireball(), t0, &mods);
-        cds.start_spell(100, &brief(), 0, t0, None);
-        cds.start_spell(200, &charge(), 0, t0, None);
-        cds.start_spell(300, &parked(), 0, t0, None);
-        assert_eq!(cds.records.len(), 4);
-
-        let now = t0 + Duration::from_secs(5);
-        let asks = [
-            (133, fireball()),
-            (100, brief()),
-            (200, charge()),
-            // Another spell of Charge's category, and one of the parked spell's.
-            (201, spell(44, 0, 0, (0, 0), 0)),
-            (300, parked()),
-            (301, spell(9, 0, 0, (0, 0), 0)),
-            (999, spell(0, 0, 0, (0, 0), 0)),
-        ];
-        let reads = |cds: &Cooldowns| {
-            asks.iter()
-                .map(|(id, d)| cds.info(*id, 0, Some(d), now))
-                .collect::<Vec<_>>()
-        };
-        let before = reads(&cds);
-        assert!(cds.sweep_pending(now), "the GCD and Brief have run out");
-        assert_eq!(before[2].remaining_ms, 10_000, "Charge runs");
-        assert!(!before[4].enabled, "and the parked spell reads disabled");
-
-        cds.prune(now);
-
-        assert_eq!(cds.live_count(), 2, "the GCD and Brief are spent");
-        assert!(!cds.sweep_pending(now));
-        assert_eq!(reads(&cds), before);
-    }
-
-    /// A prune that removes nothing must not move the epoch, or the per-frame prune would hold
-    /// every gated feed open.
-    #[test]
-    fn the_feed_epoch_moves_on_expiry_but_an_empty_prune_is_silent() {
-        let t0 = Instant::now();
-        let mut cds = Cooldowns::default();
-        let e0 = cds.feed_epoch();
-        cds.start_gcd(133, &fireball(), t0, &super::SpellModifiers::default());
-        let armed = cds.feed_epoch();
-        assert_ne!(e0, armed, "a mutation moves the epoch (generation)");
-
-        cds.prune(t0 + Duration::from_millis(100));
-        assert_eq!(
-            cds.feed_epoch(),
-            armed,
-            "nothing elapsed — the prune is silent"
-        );
-
-        cds.prune(t0 + Duration::from_secs(5));
-        let expired = cds.feed_epoch();
-        assert_ne!(
-            armed, expired,
-            "the expiry IS a feed edge (the triple flips to None)"
-        );
-        assert_eq!(
-            cds.generation,
-            {
-                let mut probe = Cooldowns::default();
-                probe.start_gcd(133, &fireball(), t0, &super::SpellModifiers::default());
-                probe.generation
-            },
-            "…but the event-edge generation never saw it (the reference is silent on expiry)"
-        );
-
-        cds.prune(t0 + Duration::from_secs(6));
-        assert_eq!(cds.feed_epoch(), expired, "an empty prune stays silent");
-    }
-
     /// A fail-clear and re-arm between two feeds must still read as a new start.
     #[test]
     fn the_ui_triple_is_stable_per_arm_and_distinct_across_arms() {
         let t0 = Instant::now();
         let mut cds = Cooldowns::default();
-        cds.start_gcd(772, &fireball(), t0, &super::SpellModifiers::default());
+        cds.start_gcd(772, &fireball(), t0, &super::SpellModifiers::default(), 1.0);
 
         // Two reads of one arm, frames apart, with both clocks in lockstep.
         let read1 = cds
@@ -1666,6 +1556,7 @@ mod tests {
             &fireball(),
             t0 + Duration::from_millis(200),
             &super::SpellModifiers::default(),
+            1.0,
         );
         let rearmed = cds
             .info(772, 0, Some(&fireball()), t0 + Duration::from_millis(216))
@@ -1689,6 +1580,7 @@ mod tests {
             &fireball(),
             anchor0 + Duration::from_millis(4),
             &super::SpellModifiers::default(),
+            1.0,
         );
 
         // Frame 1 converts through the pre-arm pair, frames 2 and 3 through the next ones.
@@ -1719,7 +1611,7 @@ mod tests {
             "no GCD running — nothing locks"
         );
 
-        cds.start_gcd(772, &fireball(), t0, &super::SpellModifiers::default());
+        cds.start_gcd(772, &fireball(), t0, &super::SpellModifiers::default(), 1.0);
         let mid = t0 + Duration::from_millis(200);
         assert!(
             cds.not_ready(133, 0, Some(&fireball()), mid),
@@ -1740,7 +1632,7 @@ mod tests {
     fn attack_and_tradeskill_reads_are_always_cold() {
         let t0 = Instant::now();
         let mut cds = Cooldowns::default();
-        cds.start_gcd(772, &fireball(), t0, &super::SpellModifiers::default());
+        cds.start_gcd(772, &fireball(), t0, &super::SpellModifiers::default(), 1.0);
         let mid = t0 + Duration::from_millis(200);
         let attack = SpellDisplay {
             effects: [78, 0, 0], // SPELL_EFFECT_ATTACK
@@ -1781,7 +1673,7 @@ mod tests {
         cds.wipe();
         assert_eq!(cds.generation, g0);
 
-        cds.start_gcd(133, &fireball(), t0, &super::SpellModifiers::default());
+        cds.start_gcd(133, &fireball(), t0, &super::SpellModifiers::default(), 1.0);
         assert_ne!(cds.generation, g0);
         let g1 = cds.generation;
         cds.wipe();

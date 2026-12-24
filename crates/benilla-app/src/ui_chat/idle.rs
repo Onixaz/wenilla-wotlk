@@ -16,8 +16,7 @@ use bevy::input::mouse::{AccumulatedMouseMotion, MouseButtonInput, MouseWheel};
 use bevy::prelude::*;
 use bevy::time::Real;
 
-use super::away::{afk_line, push_system, AfkMirror};
-use super::feed::ChatLog;
+use super::away::{add_system, AfkMirror};
 
 /// The last-input stamp: elapsed real time on the one clock both its writers and the handler read.
 /// Process-global, zero at start and never reset, not even at world entry, so a client untouched
@@ -119,27 +118,21 @@ pub(crate) fn idle_action(idle: Duration, gates: IdleGates) -> IdleAction {
     }
 }
 
-/// The handler, in-world only: the reference runs it in the world frame's render.
-pub(crate) fn idle_handler(
+/// What the handler reads ahead of its legs.
+#[allow(clippy::too_many_arguments)]
+fn idle_reads(
     time: Res<Time<Real>>,
     last: Res<LastInput>,
-    script: Option<NonSendMut<benilla_ui::script::UiScript>>,
     self_q: Query<&crate::net::ObjectStore, With<crate::net::SelfPlayer>>,
-    mut mirror: ResMut<AfkMirror>,
-    mut chat: ResMut<ChatLog>,
-    commands: Res<crate::net::NetCommands>,
-    mut stand: MessageWriter<crate::player::StandStateRequest>,
+    mirror: Res<AfkMirror>,
     follow: Res<crate::player::FollowState>,
     approach: Res<crate::player::Approach>,
     logout: Res<crate::ui_logout::LogoutState>,
-) {
+) -> (IdleAction, bool) {
     let idle = time.elapsed().saturating_sub(last.0);
     if idle < AUTO_AFK_AFTER {
-        return;
+        return (IdleAction::default(), logout.pending());
     }
-    let Some(mut script) = script else {
-        return;
-    };
     let gates = self_q.iter().next().map(|store| {
         let flags = store.0.unit_flags();
         IdleGates {
@@ -160,39 +153,42 @@ pub(crate) fn idle_handler(
             ..IdleAction::default()
         },
     };
+    (action, logout.pending())
+}
 
-    if action.sit {
-        // Through the one setter, like the reference: `player::posture` refuses a swimmer and
-        // drops a request equal to its pending state, so one `CMSG_STANDSTATECHANGE` goes out.
-        stand.write(crate::player::StandStateRequest { state: 1 });
-    }
-
-    let strings = |key: &str| crate::ui_chat::combat::global_string(&script, key);
-    if action.afk {
-        // The AFK mark with no message is `/afk` with an empty message and a clear mirror, so it
-        // shares that path: the `DEFAULT_AFK_MESSAGE` echo and body, and the optimistic mirror.
-        let out = afk_line("", *mirror, &strings);
-        if let Some(line) = out.line {
-            push_system(&mut chat, line);
-        }
-        if let Some(v) = out.mirror {
-            mirror.0 = v;
-        }
-        let _ = commands.0.send(crate::net::ClientCommand::Chat {
-            kind: crate::net::ChatKind::Afk,
-            target: None,
-            text: out.body,
-            language: None,
-        });
+/// The UI idle's logout, sit and AFK legs (`0x52af40`), in-world only, each leg's line added in its
+/// own turn.
+pub(crate) fn idle_handler(world: &mut World) {
+    let Ok((action, logout_pending)) = world.run_system_cached(idle_reads) else {
+        return;
+    };
+    if world
+        .get_non_send_resource::<benilla_ui::script::UiScript>()
+        .is_none()
+    {
+        return;
     }
     // While a logout is pending the whole leg is skipped, the line with the request, so it runs
-    // once per logout and again after a cancel.
-    if action.camp && !logout.pending() {
-        if let Some(line) = strings("IDLE_MESSAGE") {
-            push_system(&mut chat, line);
+    // once per logout and again after a cancel (`0x52b273`).
+    if action.camp && !logout_pending {
+        let line = world
+            .get_non_send_resource::<benilla_ui::script::UiScript>()
+            .and_then(|s| crate::ui_chat::combat::global_string(s, "IDLE_MESSAGE"));
+        if let Some(line) = line {
+            add_system(world, line);
         }
-        // The logout request with the game menu's arguments; `crate::ui_logout` owns the rest.
-        script.queue_session_request(benilla_ui::script::SessionRequest::Logout);
+        // The logout request with the game menu's arguments, in its turn (`0x52b2b7`).
+        crate::ui_logout::character_logout(world, false, false);
+    }
+    if action.sit {
+        // The setter inside the idle's call (`0x52b31b` -> `0x6dcb40`): it refuses a swimmer, and
+        // past its gate one `CMSG_STANDSTATECHANGE` goes out, now.
+        crate::player::set_stand(world, 1);
+    }
+    if action.afk {
+        // The AFK mark with no message (`0x52b349`), reached only with the mirror clear
+        // (`0x52b338`): the same mark `/afk` runs, `CLEARED_DND` and all.
+        super::input::set_afk(world, b"");
     }
 }
 
@@ -202,12 +198,12 @@ mod tests {
     use bevy::ecs::system::RunSystemOnce;
 
     use super::*;
-    use crate::net::{ClientCommand, NetCommands, ObjectStore, SelfPlayer};
+    use crate::net::{ClientCommand, ObjectStore, SelfPlayer};
 
     /// Descriptor indices, spelled here so a fixture reads like the field it sets.
-    const UNIT_FLAGS: u16 = 46;
-    const MOUNT_DISPLAY_ID: u16 = 133;
-    const BYTES_1: u16 = 138;
+    const UNIT_FLAGS: u16 = benilla_protocol::field::FIELD_UNIT_FLAGS;
+    const MOUNT_DISPLAY_ID: u16 = benilla_protocol::field::FIELD_UNIT_MOUNTDISPLAYID;
+    const BYTES_1: u16 = benilla_protocol::field::FIELD_UNIT_BYTES_1;
 
     const FIVE_MIN: Duration = Duration::from_millis(300_000);
     const THIRTY_MIN: Duration = Duration::from_millis(1_800_000);
@@ -494,17 +490,18 @@ mod tests {
         idle_ms: u64,
         fields: &[(u16, u32)],
     ) -> (App, crossbeam_channel::Receiver<ClientCommand>) {
-        let (tx, rx) = crossbeam_channel::unbounded();
         let mut app = App::new();
         app.init_resource::<Time<Real>>()
             .init_resource::<AfkMirror>()
-            .init_resource::<ChatLog>()
             .init_resource::<LastInput>()
             .init_resource::<crate::player::FollowState>()
             .init_resource::<crate::player::Approach>()
-            .init_resource::<crate::ui_logout::LogoutState>()
-            .add_message::<crate::player::StandStateRequest>()
-            .insert_resource(NetCommands(tx));
+            .insert_resource(crate::ui_logout::LogoutState::in_game())
+            .init_resource::<crate::ui_script::live::UiEvents>()
+            .init_resource::<crate::player::Player>()
+            .add_message::<crate::creature_anim::SheathRequest>();
+        // The chat add the handler's lines go through, in the world.
+        let rx = crate::ui_chat::feed::insert_add_resources(app.world_mut());
         // `LastInput` stays at zero and the clock walks forward, so "idle" is just the elapsed.
         app.world_mut()
             .resource_mut::<Time<Real>>()
@@ -513,6 +510,11 @@ mod tests {
             .spawn((SelfPlayer, ObjectStore(ObjectFields::from_pairs(fields))));
 
         let script = benilla_ui::script::UiScript::new().unwrap();
+        script
+            .run(
+                "Seen = {} local f = CreateFrame('Frame') f:RegisterEvent('CHAT_MSG_SYSTEM')                  f:SetScript('OnEvent', function(_, _, t) Seen[#Seen + 1] = t end)",
+            )
+            .unwrap();
         // The three GlobalStrings this handler reaches for, exactly as the install ships them.
         script
             .run(
@@ -528,10 +530,24 @@ mod tests {
     }
 
     fn lines(app: &App) -> Vec<String> {
-        app.world().resource::<ChatLog>().pending_lines()
+        app.world()
+            .non_send_resource::<benilla_ui::script::UiScript>()
+            .eval::<Vec<String>>("return Seen")
+            .unwrap()
     }
 
-    /// The sit is a [`crate::player::StandStateRequest`]; the mark, the `/afk` line and packet.
+    /// The `CMSG_STANDSTATECHANGE`s the handler sent, by state.
+    fn sits(sent: &[ClientCommand]) -> Vec<u32> {
+        sent.iter()
+            .filter_map(|c| match c {
+                ClientCommand::StandStateChange { state } => Some(*state),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The sit goes out through the setter inside the handler's call (`0x52b31b` -> `0x6dcb40`),
+    /// ahead of the mark's `/afk` packet (`0x52b349`).
     #[test]
     fn five_minutes_idle_sits_you_down_and_marks_you_afk() {
         let (mut app, rx) = world(300_000, &[]);
@@ -544,18 +560,13 @@ mod tests {
         assert!(
             matches!(
                 sent.as_slice(),
-                [ClientCommand::Chat { kind: crate::net::ChatKind::Afk, target: None, text, .. }]
-                    if text == "Away from Keyboard"
+                [
+                    ClientCommand::StandStateChange { state: 1 },
+                    ClientCommand::Chat { kind: crate::net::ChatKind::Afk, target: None, text, .. },
+                ] if text == b"Away from Keyboard"
             ),
             "{sent:?}"
         );
-        let sat = app
-            .world_mut()
-            .resource_mut::<bevy::ecs::message::Messages<crate::player::StandStateRequest>>()
-            .drain()
-            .map(|r| r.state)
-            .collect::<Vec<_>>();
-        assert_eq!(sat, vec![1], "one sit, through the one setter");
     }
 
     #[test]
@@ -567,7 +578,8 @@ mod tests {
         assert!(rx.try_iter().next().is_none());
     }
 
-    /// The logout request is the game menu's Logout: a session request and nothing else.
+    /// The logout request is the game menu's Logout (`0x52b2b7` -> `0x6b1930`), sent in the
+    /// handler's turn, and nothing else.
     #[test]
     fn thirty_minutes_idle_camps_instead_of_marking_afk() {
         let (mut app, rx) = world(1_800_000, &[]);
@@ -588,130 +600,82 @@ mod tests {
             !app.world().resource::<AfkMirror>().is_afk(),
             "the camp leg pointedly does NOT mark AFK"
         );
-        assert!(rx.try_iter().next().is_none(), "and sends no chat packet");
+        let sent = rx.try_iter().collect::<Vec<_>>();
         assert!(
-            app.world_mut()
-                .non_send_resource_mut::<benilla_ui::script::UiScript>()
-                .take_session_requests()
-                == vec![benilla_ui::script::SessionRequest::Logout],
+            matches!(sent.as_slice(), [ClientCommand::Logout]),
+            "CMSG_LOGOUT_REQUEST, no chat packet and no sit: {sent:?}"
         );
-        assert!(app
-            .world_mut()
-            .resource_mut::<bevy::ecs::message::Messages<crate::player::StandStateRequest>>()
-            .drain()
-            .next()
-            .is_none());
     }
 
-    /// The whole leg, line and request, is skipped while the logout it asked for is pending, and
-    /// arms again once a cancel clears the byte. The pending byte is the real drain's, run after
-    /// the handler as the app orders it and before it as well, so the gate holds whichever frame
-    /// the byte is set in.
+    /// The whole leg, line and request, is skipped while the logout it asked for is pending
+    /// (`0x52b273`), and arms again once a cancel clears the byte. The request sets the byte in
+    /// the handler's own turn (`0x6b1988`), so the next frame's gate sees it.
     #[test]
     fn thirty_minutes_idle_prints_and_asks_once_per_logout() {
-        use benilla_ui::script::{SessionRequest, UiScript};
+        let (mut app, rx) = world(1_800_000, &[]);
+        let requests = |rx: &crossbeam_channel::Receiver<ClientCommand>| {
+            rx.try_iter()
+                .filter(|c| matches!(c, ClientCommand::Logout))
+                .count()
+        };
 
-        for idle_first in [true, false] {
-            let (mut app, rx) = world(1_800_000, &[]);
-            app.init_resource::<crate::ui_script::ReloadUiPending>()
-                .init_resource::<crate::cinematic::Cinematic>()
-                .add_message::<AppExit>()
-                .insert_resource(crate::net::SelfGuid(Some(0x4000_0000_0000_0009)));
-            // One schedule for every frame, so any state a system keeps between frames persists.
-            let mut schedule = Schedule::default();
-            if idle_first {
-                schedule.add_systems((idle_handler, crate::ui_logout::drain_logout).chain());
-            } else {
-                schedule.add_systems((crate::ui_logout::drain_logout, idle_handler).chain());
-            }
-            let mut frame = |app: &mut App| schedule.run(app.world_mut());
-            let requests = |rx: &crossbeam_channel::Receiver<ClientCommand>| {
-                rx.try_iter()
-                    .filter(|c| matches!(c, ClientCommand::Logout))
-                    .count()
-            };
-
-            for _ in 0..60 {
-                frame(&mut app);
-            }
-            assert_eq!(
-                lines(&app).len(),
-                1,
-                "one IDLE_MESSAGE for sixty frames while the request is pending (idle first: \
-                 {idle_first})"
-            );
-            assert_eq!(requests(&rx), 1, "and one CMSG_LOGOUT_REQUEST");
-
-            // The CAMP dialog's cancel: `CancelLogout` clears the byte, and idle continues.
-            app.world_mut()
-                .non_send_resource_mut::<UiScript>()
-                .queue_session_request(SessionRequest::CancelLogout);
-            app.world_mut()
-                .run_system_once(crate::ui_logout::drain_logout)
-                .unwrap();
-            assert!(!app
-                .world()
-                .resource::<crate::ui_logout::LogoutState>()
-                .pending());
-            for _ in 0..60 {
-                frame(&mut app);
-            }
-            assert_eq!(
-                lines(&app).len(),
-                2,
-                "the leg arms again after the cancel, and again only once"
-            );
-            assert_eq!(requests(&rx), 1, "one more request");
+        for _ in 0..60 {
+            app.world_mut().run_system_once(idle_handler).unwrap();
         }
+        assert_eq!(
+            lines(&app).len(),
+            1,
+            "one IDLE_MESSAGE for sixty frames while the request is pending"
+        );
+        assert_eq!(requests(&rx), 1, "and one CMSG_LOGOUT_REQUEST");
+
+        // The CAMP dialog's cancel: `CancelLogout` clears the byte, and idle continues.
+        crate::ui_logout::run_request(
+            app.world_mut(),
+            benilla_ui::script::SessionRequest::CancelLogout,
+        );
+        assert!(!app
+            .world()
+            .resource::<crate::ui_logout::LogoutState>()
+            .pending());
+        for _ in 0..60 {
+            app.world_mut().run_system_once(idle_handler).unwrap();
+        }
+        assert_eq!(
+            lines(&app).len(),
+            2,
+            "the leg arms again after the cancel, and again only once"
+        );
+        assert_eq!(requests(&rx), 1, "one more request");
     }
 
     /// Through the real system, so the descriptor decode is under test too.
     #[test]
     fn the_descriptor_bits_reach_the_gates() {
         // In combat (`UNIT_FIELD_FLAGS` bit 19): marked, not seated.
-        let (mut app, _rx) = world(300_000, &[(UNIT_FLAGS, 0x0008_0000)]);
+        let (mut app, rx) = world(300_000, &[(UNIT_FLAGS, 0x0008_0000)]);
         app.world_mut().run_system_once(idle_handler).unwrap();
         assert!(app.world().resource::<AfkMirror>().is_afk());
-        assert!(app
-            .world_mut()
-            .resource_mut::<bevy::ecs::message::Messages<crate::player::StandStateRequest>>()
-            .drain()
-            .next()
-            .is_none());
+        assert!(sits(&rx.try_iter().collect::<Vec<_>>()).is_empty());
 
         // On a taxi (bit 20): seated, not marked.
         let (mut app, rx) = world(300_000, &[(UNIT_FLAGS, 0x0010_0000)]);
         app.world_mut().run_system_once(idle_handler).unwrap();
         assert!(!app.world().resource::<AfkMirror>().is_afk());
-        assert!(rx.try_iter().next().is_none());
-        assert_eq!(
-            app.world_mut()
-                .resource_mut::<bevy::ecs::message::Messages<crate::player::StandStateRequest>>()
-                .drain()
-                .count(),
-            1
-        );
+        let sent = rx.try_iter().collect::<Vec<_>>();
+        assert_eq!(sits(&sent), [1]);
+        assert_eq!(sent.len(), 1, "the sit alone: {sent:?}");
 
         // Mounted: marked, not seated.
-        let (mut app, _rx) = world(300_000, &[(MOUNT_DISPLAY_ID, 6080)]);
+        let (mut app, rx) = world(300_000, &[(MOUNT_DISPLAY_ID, 6080)]);
         app.world_mut().run_system_once(idle_handler).unwrap();
         assert!(app.world().resource::<AfkMirror>().is_afk());
-        assert!(app
-            .world_mut()
-            .resource_mut::<bevy::ecs::message::Messages<crate::player::StandStateRequest>>()
-            .drain()
-            .next()
-            .is_none());
+        assert!(sits(&rx.try_iter().collect::<Vec<_>>()).is_empty());
 
         // Already sitting (`UNIT_FIELD_BYTES_1` byte 0 = 1): marked, no second ask.
-        let (mut app, _rx) = world(300_000, &[(BYTES_1, 1)]);
+        let (mut app, rx) = world(300_000, &[(BYTES_1, 1)]);
         app.world_mut().run_system_once(idle_handler).unwrap();
         assert!(app.world().resource::<AfkMirror>().is_afk());
-        assert!(app
-            .world_mut()
-            .resource_mut::<bevy::ecs::message::Messages<crate::player::StandStateRequest>>()
-            .drain()
-            .next()
-            .is_none());
+        assert!(sits(&rx.try_iter().collect::<Vec<_>>()).is_empty());
     }
 }

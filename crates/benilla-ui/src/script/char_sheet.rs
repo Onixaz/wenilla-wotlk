@@ -21,22 +21,31 @@ fn player_stats<T>(lua: &Lua, absent: T, f: impl FnOnce(&UnitCombatStats) -> T) 
     let model = lua
         .app_data_ref::<crate::script::ModelCell>()
         .expect("model app_data");
-    model.player_combat_stats.as_ref().map_or(absent, f)
+    super::char_stats::player_combat_stats(&model)
+        .as_ref()
+        .map_or(absent, f)
 }
 
-/// The player's or the pet's snapshot behind a unit-taking verb; any other token is absent.
+/// The player's or the pet's figures read at the call behind a unit-taking verb; resolves the
+/// token to a guid first so `"target"` naming us or our pet matches (`0x60e130`).
 fn unit_stats<T>(lua: &Lua, token: &str, absent: T, f: impl FnOnce(&UnitCombatStats) -> T) -> T {
     let model = lua
         .app_data_ref::<crate::script::ModelCell>()
         .expect("model app_data");
-    let pushed = if token.eq_ignore_ascii_case("player") {
-        model.player_combat_stats.as_ref()
-    } else if token.eq_ignore_ascii_case("pet") {
-        model.pet_combat_stats.as_ref()
-    } else {
-        None
-    };
-    pushed.map_or(absent, f)
+    let guid = model.token_guid(token);
+    let player_guid = model.player_guid();
+    let pet_guid = model.token_guid("pet").unwrap_or(0);
+    if (player_guid != 0 && guid == Some(player_guid)) || token.eq_ignore_ascii_case("player") {
+        return super::char_stats::player_combat_stats(&model)
+            .as_ref()
+            .map_or(absent, f);
+    }
+    if (pet_guid != 0 && guid == Some(pet_guid)) || token.eq_ignore_ascii_case("pet") {
+        return super::char_stats::pet_combat_stats(&model)
+            .as_ref()
+            .map_or(absent, f);
+    }
+    absent
 }
 
 /// A 1-based rating index as `GetCombatRating` takes it: a number rounded by `fistp`, then range
@@ -226,6 +235,20 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 s.mana_regen.map_or((0.0, 0.0), |[base, casting]| {
                     (f64::from(base) + 0.001, f64::from(casting) + 0.001)
                 })
+            }))
+        })?,
+    )?;
+
+    // GetPowerRegen() (`0x612b40`): the player's own power type's regen, out of casting and while
+    // casting, each + 0.001; 0 and 0 with no player.
+    g.set(
+        "GetPowerRegen",
+        lua.create_function(|lua, _: mlua::MultiValue| {
+            Ok(player_stats(lua, (0.0, 0.0), |s| {
+                (
+                    f64::from(s.power_regen[0]) + 0.001,
+                    f64::from(s.power_regen[1]) + 0.001,
+                )
             }))
         })?,
     )?;

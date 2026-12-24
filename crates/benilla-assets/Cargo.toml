@@ -3,7 +3,7 @@ name = "benilla-assets"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Bevy AssetSource + AssetLoaders over the WoW 1.12.1 MPQ patch chain"
+description = "Bevy AssetSource + AssetLoaders over the WoW 3.3.5a (build 12340) MPQ patch chain"
 
 [lints]
 workspace = true
@@ -18,6 +18,8 @@ dev = ["benilla-formats/dev"]
 anyhow.workspace = true
 bevy.workspace = true
 benilla-formats = { path = "../benilla-formats", default-features = false }
+benilla-movement = { path = "../benilla-movement" }
+benilla-wmo = { path = "../benilla-wmo" }
 # Nearest-neighbour resize of layer BLPs smaller than `LAYER_TEX_SIZE`: texel replication in gamma
 # bytes, with no averaging to darken mid-tones.
 image = { version = "0.25", default-features = false }

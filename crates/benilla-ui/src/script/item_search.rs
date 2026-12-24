@@ -125,15 +125,16 @@ impl ItemQuery {
     }
 }
 
-/// The items in Lua container `bag`, in slot order.
+/// The items in Lua container `bag`, in slot order; the currency container reads the token slots.
 fn contents(model: &Model, bag: i64, out: &mut Vec<Held>) {
-    let Some(c) = model.containers.get(&bag) else {
+    let Some(c) = super::container::live_bag(model, bag) else {
         return;
     };
     for slot in 1..=c.num_slots {
         let Some(s) = c.slots.get(&slot).filter(|s| s.item_id != 0) else {
             continue;
         };
+        let wrapped = s.flags & 8 != 0;
         out.push(Held {
             bag,
             slot,
@@ -142,14 +143,15 @@ fn contents(model: &Model, bag: i64, out: &mut Vec<Held>) {
             link: s.link.clone(),
             count: s.count.max(1),
             locked: s.locked,
-            broken: s.durability.is_some_and(|(now, _)| now == 0),
+            broken: s.flags & 0x10 != 0
+                || (!wrapped && s.durability.is_some_and(|(now, _)| now == 0)),
         });
     }
 }
 
 /// The item in doll id `id`.
 fn worn(model: &Model, id: usize, out: &mut Vec<Held>) {
-    let Some(Some(s)) = model.inventory_slots.get(id) else {
+    let Some(s) = model.worn_slot(id) else {
         return;
     };
     if s.item_id == 0 {
@@ -216,107 +218,87 @@ pub(super) fn find_item(model: &Model, query: &ItemQuery, flags: u32) -> Option<
     walk(model, flags).into_iter().find(|h| query.matches(h))
 }
 
-/// An item id by a Lua number, link or name (`0x709de0`): a name a held item or a cached template
-/// carries.
+/// An item id by a Lua number, link or name (`0x709de0`): a name only a held item carries.
 fn item_id_of(lua: &Lua, model: &Model, v: &Value) -> mlua::Result<u32> {
     Ok(match ItemQuery::of(lua, v, ItemQuery::Name)? {
         Some(ItemQuery::Id(id)) => id,
         Some(ItemQuery::Link(fields)) => fields[0] as u32,
-        Some(ItemQuery::Name(name)) => super::socket::item_id_by_name(model, &name)
-            .or_else(|| {
-                model
-                    .item_templates
-                    .iter()
-                    .find(|(_, t)| t.name.eq_ignore_ascii_case(&name))
-                    .map(|(&id, _)| id)
-            })
-            .unwrap_or(0),
+        Some(ItemQuery::Name(name)) => super::socket::item_id_by_name(model, &name).unwrap_or(0),
         _ => 0,
     })
 }
 
-/// `PickupItem(item)` (`0x522fb0`): the cursor clears, then holds the id as an action-bar item, no
-/// bag slot behind it.
-fn pickup_item(model: &mut Model, id: u32) {
-    let texture = model.item_templates.get(&id).and_then(|t| t.icon.clone());
-    super::cursor::clear_cursor(model);
+/// `PickupItem(item)` (`0x522fb0`): the cursor clears (`0x523024`), then holds the id as an action-bar item, no
+/// bag slot behind it, the grid shown and `CURSOR_UPDATE` signalled (`0x52305a`, `0x52307e`).
+/// The cursor art is the `Item.dbc` row's display, display 0 with no row (`0x523019`); without a
+/// live view, the cached template's icon.
+fn pickup_item(model: &mut crate::script::ModelGuard<'_>, id: u32) {
+    let texture = super::read_live(|l| l.item_dbc_art(id))
+        .flatten()
+        .or_else(|| super::item_stats::item_record(model, id).and_then(|t| t.icon));
     if id == 0 {
+        super::cursor::clear_cursor(model);
         return;
     }
-    model.cursor = Some(super::cursor::CursorPayload::Action(
-        super::cursor::CursorAction {
+    super::cursor::set_cursor(
+        model,
+        super::cursor::CursorPayload::Action(super::cursor::CursorAction {
             src_slot: 0,
             kind: super::action::ACTION_KIND_ITEM,
             action: id,
             texture,
-        },
-    ));
-    super::cursor::queue_cursor_update(model);
+        }),
+    );
 }
 
-/// The first on-use spell a template names (`0x706b90`).
-fn use_spell(model: &Model, item_id: u32) -> Option<u32> {
-    let view = model.item_templates.get(&item_id)?;
-    let spells = view.spell_triggers.iter();
-    spells
-        .filter(|(t, _, _)| *t == 0)
-        .map(|(_, s, _)| *s)
-        .next()
+/// The first on-use spell a template names (`0x706b90`): the first block with a spell and trigger 0, its text unread (`0x706bc8`-`0x706bd1`).
+pub(super) fn use_spell(model: &Model, item_id: u32) -> Option<u32> {
+    let view = super::item_stats::item_record(model, item_id)?;
+    view.item_spells
+        .iter()
+        .find(|s| s.trigger == 0)
+        .map(|s| s.spell)
 }
 
-/// The item's use spell, as `GetItemSpell` picks it, and the VM's spell source.
-#[allow(clippy::type_complexity)]
-fn item_range_spell(
-    lua: &Lua,
-    item: &Value,
-) -> mlua::Result<(
-    Option<u32>,
-    Option<std::rc::Rc<dyn super::spell_info::SpellInfoSource>>,
-)> {
+/// The item's use spell, as `GetItemSpell` picks it.
+fn item_range_spell(lua: &Lua, item: &Value) -> mlua::Result<Option<u32>> {
     let model = lua
         .app_data_ref::<crate::script::ModelCell>()
         .expect("model app_data");
     let id = item_id_of(lua, &model, item)?;
-    let spell = use_spell(&model, id).or_else(|| enchant_use_spell(&model, id));
-    Ok((spell, model.spell_info.clone()))
+    Ok(use_spell(&model, id).or_else(|| enchant_use_spell(&model, id)))
 }
 
 /// With no on-use spell, the use spell of an enchant on the worn item (`0x5a86b0`, `0x707c60`).
-fn enchant_use_spell(model: &Model, item_id: u32) -> Option<u32> {
+pub(super) fn enchant_use_spell(model: &Model, item_id: u32) -> Option<u32> {
     let query = ItemQuery::Id(item_id);
     let item = find_item(model, &query, IN_EQUIPMENT | IGNORE_STATE)?;
-    let slot = model.inventory_slots.get(item.slot as usize)?.as_ref()?;
+    let slot = model.worn_slot(item.slot as usize)?;
     slot.enchants
         .iter()
         .map(|e| e.use_spell)
         .find(|&spell| spell != 0)
 }
 
-/// `EquipItemByName`'s target, 0-based: a number less one, or a slot name's doll id with nothing
-/// taken off, one slot higher (`0x51cfb4` against `0x51cf23`), as 12340 runs it.
+/// `EquipItemByName`'s target, 0-based: a number less one (`0x51cf23`), and a slot name's doll id
+/// less one too, where 12340 keeps the id and lands a slot higher (`0x51cfb4`, docs/DEVIATIONS.md).
 fn equip_slot(lua: &Lua, model: &Model, slot: &Value) -> mlua::Result<u32> {
     const INVALID: &str = "EquipItemByName(): Invalid inventory dstSlot";
-    let dst = match lua.coerce_number(slot.clone())? {
-        Some(n) => ftol(n).wrapping_sub(1) as u32,
+    let id = match lua.coerce_number(slot.clone())? {
+        Some(n) => ftol(n),
         None => {
             let name = super::binding_abi::optional_string(lua, slot).unwrap_or_default();
             match super::char_stats::slot_id_by_name(model, &name) {
-                Some(id) => id as u32,
+                Some(id) => id as i32,
                 None => return Err(mlua::Error::runtime(INVALID)),
             }
         }
     };
+    let dst = id.wrapping_sub(1) as u32;
     if dst > 18 {
         return Err(mlua::Error::runtime(INVALID));
     }
     Ok(dst)
-}
-
-impl super::UiScript {
-    /// Drain the inventory slots `CancelItemTempEnchantment` named.
-    pub fn take_temp_enchant_cancels(&mut self) -> Vec<u32> {
-        drain_field!(self, temp_enchant_cancels)
-    }
 }
 
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
@@ -332,16 +314,20 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let Some(at) = super::calls::cast_at_arg(lua, Some(&unit)) else {
                 return Ok(());
             };
-            let mut model = crate::script::model_mut_of(lua);
-            if model.unit_guids.player == 0 {
+            let model = crate::script::model_mut_of(lua);
+            if model.player_guid() == 0 {
                 return Ok(());
             }
             if let Some(held) = find_item(&model, &query, 0) {
-                model.script_calls.push(ScriptCall::UseItemAt {
-                    bag: held.bag,
-                    slot: held.slot,
-                    at,
-                });
+                drop(model);
+                super::calls::make(
+                    lua,
+                    ScriptCall::UseItemAt {
+                        bag: held.bag,
+                        slot: held.slot,
+                        at,
+                    },
+                );
             }
             Ok(())
         })?,
@@ -352,8 +338,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "EquipItemByName",
         lua.create_function(|lua, (item, slot): (Value, Value)| {
-            let mut model = crate::script::model_mut_of(lua);
-            if model.unit_guids.player == 0 {
+            let model = crate::script::model_mut_of(lua);
+            if model.player_guid() == 0 {
                 return Ok(());
             }
             let dst = match slot {
@@ -373,11 +359,15 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 None => worn,
             };
             if !stays {
-                model.script_calls.push(ScriptCall::EquipItem {
-                    bag: held.bag,
-                    slot: held.slot,
-                    dst: dst.map(|d| d as u8),
-                });
+                drop(model);
+                super::calls::make(
+                    lua,
+                    ScriptCall::EquipItem {
+                        bag: held.bag,
+                        slot: held.slot,
+                        dst: dst.map(|d| d as u8),
+                    },
+                );
             }
             Ok(())
         })?,
@@ -426,10 +416,11 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "ItemHasRange",
         lua.create_function(|lua, item: Value| {
-            let (spell, source) = item_range_spell(lua, &item)?;
-            let has = spell
-                .zip(source)
-                .is_some_and(|(id, s)| s.spell_has_range(id, false));
+            let spell = item_range_spell(lua, &item)?;
+            let has = spell.is_some_and(|id| {
+                super::spell_info::with_spell_source(lua, |s| s.spell_has_range(id, false))
+                    == Some(true)
+            });
             Ok(if has { Value::Integer(1) } else { Value::Nil })
         })?,
     )?;
@@ -438,12 +429,12 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "IsItemInRange",
         lua.create_function(|lua, (item, unit): (Value, Value)| {
-            let (spell, source) = item_range_spell(lua, &item)?;
+            let spell = item_range_spell(lua, &item)?;
             let target = super::spell_info::range_unit(lua, &unit);
-            let near = spell
-                .zip(source)
-                .zip(target)
-                .and_then(|((id, s), guid)| s.spell_in_range(id, false, guid));
+            let near = spell.zip(target).and_then(|(id, guid)| {
+                super::spell_info::with_spell_source(lua, |s| s.spell_in_range(id, false, guid))
+                    .flatten()
+            });
             Ok(super::spell_info::range_answer(near))
         })?,
     )?;
@@ -457,10 +448,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 .expect("model app_data");
             let id = item_id_of(lua, &model, &item)?;
             Ok(flag(
-                model
-                    .item_templates
-                    .get(&id)
-                    .is_some_and(|t| t.inventory_type != 0),
+                super::item_stats::item_record(&model, id).is_some_and(|t| t.inventory_type != 0),
             ))
         })?,
     )?;
@@ -480,7 +468,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
 
     // CancelItemTempEnchantment(slot) (`0x8021d0`): 1 the main hand, 2 the off hand, each with a
-    // temporary enchant.
+    // temporary enchant, whose cancel goes out inside the call (`0x80224a`).
     g.set(
         "CancelItemTempEnchantment",
         lua.create_function(|lua, slot: Value| {
@@ -490,14 +478,14 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 return Err(mlua::Error::runtime(USAGE));
             }
             let inv_slot = n as u32 - 1 + 15;
-            let mut model = crate::script::model_mut_of(lua);
-            let enchanted = model
-                .inventory_slots
-                .get(inv_slot as usize + 1)
-                .and_then(Option::as_ref)
+            let enchanted = crate::script::model_mut_of(lua)
+                .worn_slot(inv_slot as usize + 1)
                 .is_some_and(|s| s.enchants.iter().any(|e| e.slot == 1 && e.id != 0));
             if enchanted {
-                model.temp_enchant_cancels.push(inv_slot);
+                crate::script::calls::make(
+                    lua,
+                    crate::script::ScriptCall::CancelTempEnchant(inv_slot),
+                );
             }
             Ok(())
         })?,
@@ -516,13 +504,14 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
-            if model.unit_guids.player == 0
+            if model.player_guid() == 0
                 || !(-1..=11).contains(&bag)
-                || (bag == BANK as i32 && model.bank.is_none())
+                || (bag == BANK as i32 && !super::bank::bank_open())
             {
                 return Ok(Value::Nil);
             }
-            let held = model.containers.get(&i64::from(bag));
+            let held = super::container::index_bag(&model, i64::from(bag));
+            let held = held.as_ref();
             let size = match bag {
                 0 => 16,
                 -1 => 28,
@@ -587,26 +576,30 @@ mod tests {
             .collect()
     }
 
-    /// `0x51cf23` against `0x51cfb4`: a number takes one off; a name lands a slot higher.
+    /// A name equips to the slot it names, as its number does (`0x51cf23`); 12340 keeps a name's
+    /// id and lands a slot higher (`0x51cfb4`, docs/DEVIATIONS.md).
     #[test]
-    fn a_slot_name_lands_one_slot_past_its_number() {
+    fn a_slot_name_equips_to_the_slot_its_number_does() {
         let mut s = carrying(25);
-        s.run("EquipItemByName(25, 13)").unwrap();
-        let by_number = ScriptCall::EquipItem {
-            bag: 0,
-            slot: 3,
-            dst: Some(12),
-        };
-        assert_eq!(equips(&mut s), vec![by_number]);
-        s.run("EquipItemByName('Worn', 'Trinket0Slot')").unwrap();
-        let by_name = ScriptCall::EquipItem {
-            bag: 0,
-            slot: 3,
-            dst: Some(13),
-        };
-        assert_eq!(equips(&mut s), vec![by_name]);
-        assert!(s.run("EquipItemByName(25, 'TabardSlot')").is_err());
-        assert!(s.run("EquipItemByName(25, 'NoSuchSlot')").is_err());
+        for (number, name, dst) in [
+            ("1", "'HeadSlot'", 0),
+            ("13", "'Trinket0Slot'", 12),
+            ("19", "'TabardSlot'", 18),
+        ] {
+            let to = ScriptCall::EquipItem {
+                bag: 0,
+                slot: 3,
+                dst: Some(dst),
+            };
+            s.run(&format!("EquipItemByName(25, {number})")).unwrap();
+            assert_eq!(equips(&mut s), vec![to.clone()], "{number}");
+            s.run(&format!("EquipItemByName('Worn', {name})")).unwrap();
+            assert_eq!(equips(&mut s), vec![to], "{name}");
+        }
+        for refused in ["0", "'AmmoSlot'", "20", "'Bag0Slot'", "'NoSuchSlot'"] {
+            let call = format!("EquipItemByName(25, {refused})");
+            assert!(s.run(&call).is_err(), "{refused}");
+        }
     }
 
     /// `0x5d7820`: the free slots in order, into a given table.
@@ -621,6 +614,37 @@ mod tests {
             .eval("local t = {} GetContainerFreeSlots(0, t) return t[2]")
             .unwrap();
         assert_eq!(kept, 2);
+    }
+
+    /// The search's default places take the token slots (`0x7546ff`, `0x753a50`), which count 32
+    /// as container -4 (`0x5d7529`) though no container verb resolves a slot there (`0x5d7380`).
+    #[test]
+    fn the_token_slots_count_in_a_search_and_as_container_minus_four() {
+        let mut s = carrying(25);
+        assert_eq!(s.eval::<i64>("return GetContainerNumSlots(-4)").unwrap(), 0);
+        let mut tokens = ContainerState {
+            num_slots: 32,
+            ..Default::default()
+        };
+        tokens.slots.insert(
+            2,
+            ContainerSlot {
+                item_id: 29434,
+                count: 12,
+                link: Some("|Hitem:29434|h[Badge of Justice]|h".into()),
+                ..Default::default()
+            },
+        );
+        s.set_token_slots(Some(tokens));
+        assert_eq!(s.eval::<i64>("return GetItemCount(29434)").unwrap(), 12);
+        assert_eq!(
+            s.eval::<i64>("return GetContainerNumSlots(-4)").unwrap(),
+            32
+        );
+        assert!(s
+            .eval::<Option<String>>("return GetContainerItemLink(-4, 2)")
+            .unwrap()
+            .is_none());
     }
 
     /// `0x7545d0`: a zero link field is unread; the set ones must match.

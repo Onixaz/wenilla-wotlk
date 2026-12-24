@@ -127,6 +127,8 @@ fn kit_columns_read_the_3_3_5a_layout() {
     let kits = parse_kits(&bytes).unwrap();
 
     assert_eq!(kits[&38].anim_id, Some(53));
+    assert_eq!(kits[&285].anim_id, None, "-1 plays nothing");
+    assert_eq!(kits[&1].anim_id, Some(0), "0 is Stand (`0x73b216`)");
     assert_eq!(kits[&38].sound, Some(1484));
     assert_eq!(
         kits[&38].effects().collect::<Vec<_>>(),
@@ -152,8 +154,20 @@ fn kit_columns_read_the_3_3_5a_layout() {
         start_anim: Some(0),
         ..Default::default()
     };
-    assert_eq!(kits[&1], bare(1), "plain 0 = none");
-    assert_eq!(kits[&2], bare(2), "0xFFFFFFFF = none too");
+    assert_eq!(
+        kits[&1],
+        VisualKit {
+            anim_id: Some(0),
+            ..bare(1)
+        },
+        "plain 0 = none, but the anim's"
+    );
+    let rearming = VisualKit {
+        rearms_base: true,
+        ..bare(2)
+    };
+    assert_eq!(kits[&2], rearming, "0xFFFFFFFF = none too, yet not 0");
+    assert!(kits[&38].rearms_base, "a -1 start is not 0");
     assert_eq!(kits[&38].start_anim, None, "-1 starts nothing");
     assert_eq!(
         kits[&3].effects().count(),
@@ -941,4 +955,32 @@ fn an_attached_effect_is_held_to_its_bounds_by_its_world_size() {
     assert_eq!(row.attached(1.0, 1.0), 2.0);
     assert_eq!(row.attached(1.0, 4.0), 0.5 * 2.0);
     assert_eq!(row.attached(1.0, 0.25), 1.0 / 0.5 * 2.0);
+}
+
+/// No missile targeting kit swaps an item: the 17 visuals that author one carry no CharProc 17, so
+/// a launch that plays one inside the render's key handlers has nothing for the dress to resolve.
+#[test]
+fn no_missile_targeting_kit_swaps_an_item() {
+    let data = crate::wow_data_or_skip!();
+    let mut chain = crate::open_chain(&data).expect("open chain");
+    let catalog = crate::load_spell_visual_catalog(&mut chain).expect("spell visuals");
+    let (mut targeting, mut swaps) = (0usize, Vec::new());
+    for (id, stages) in catalog.visuals() {
+        if stages.missile_targeting_kit == 0 {
+            continue;
+        }
+        targeting += 1;
+        let swapping = catalog.kit(stages.missile_targeting_kit).is_some_and(|k| {
+            k.char_procs()
+                .any(|p| p.ty == crate::char_proc_type::ITEM_SWAP)
+        });
+        if swapping {
+            swaps.push(id);
+        }
+    }
+    assert!(targeting >= 17, "the targeting visuals: {targeting}");
+    assert!(
+        swaps.is_empty(),
+        "targeting kits swapping an item: {swaps:?}"
+    );
 }

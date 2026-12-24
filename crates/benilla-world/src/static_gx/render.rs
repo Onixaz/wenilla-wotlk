@@ -32,7 +32,11 @@ use bevy::shader::ShaderDefVal;
 use std::ops::Range;
 
 use bevy::core_pipeline::core_3d::graph::{Core3d, Node3d};
-use bevy::core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT;
+use bevy::core_pipeline::core_3d::{AlphaMask3d, Opaque3d, Transparent3d, CORE_3D_DEPTH_FORMAT};
+use bevy::render::camera::ExtractedCamera;
+use bevy::render::render_phase::{
+    TrackedRenderPass, ViewBinnedRenderPhases, ViewSortedRenderPhases,
+};
 
 /// One baked item's draw facts, in bake order: the vertex word's low bits index its record.
 #[derive(Clone)]
@@ -122,6 +126,8 @@ pub(crate) struct GxWorld {
     pub props: HashMap<Entity, std::sync::Arc<GxCellDraw>>,
     /// This frame's per-group admission per WMO region; the node draws only admitted runs.
     pub visible_wmos: Vec<(Entity, GxSel)>,
+    /// The active `farclip` in yards, for choosing wall-free opaque pipelines (`GX_FAR_WALL`).
+    pub farclip: f32,
 }
 
 use super::pool::GxTexturePool;
@@ -160,6 +166,9 @@ struct GxCellGpu {
     killed_applied: u32,
     /// The [`GxSel::fog`] the records were last written from; empty until the first sync.
     fog_applied: Vec<bool>,
+    /// The pool slots this region's items hold, one entry per textured item, given back when
+    /// the region leaves the cache.
+    held: Vec<(u16, u16)>,
 }
 
 #[derive(Resource, Default)]
@@ -167,6 +176,36 @@ struct GxGpuCache {
     cells: HashMap<(i32, i32), GxCellGpu>,
     wmos: HashMap<Entity, GxCellGpu>,
     props: HashMap<Entity, GxCellGpu>,
+}
+
+impl GxGpuCache {
+    /// Drop the entries `keep` rejects, giving their pool slots back.
+    fn retain(
+        &mut self,
+        pool: &mut GxTexturePool,
+        mut keep: impl FnMut(GxRegion, &GxCellGpu) -> bool,
+    ) {
+        let mut release = |kept: bool, gpu: &GxCellGpu| {
+            if !kept {
+                gpu.held.iter().for_each(|&s| pool.release(s));
+            }
+            kept
+        };
+        self.cells
+            .retain(|&c, gpu| release(keep(GxRegion::Cell(c), gpu), gpu));
+        self.wmos
+            .retain(|&e, gpu| release(keep(GxRegion::Wmo(e), gpu), gpu));
+        self.props
+            .retain(|&e, gpu| release(keep(GxRegion::Prop(e), gpu), gpu));
+    }
+}
+
+/// A cached region's key, for [`GxGpuCache::retain`].
+#[derive(Clone, Copy)]
+enum GxRegion {
+    Cell((i32, i32)),
+    Wmo(Entity),
+    Prop(Entity),
 }
 
 #[derive(Resource)]
@@ -177,8 +216,10 @@ struct GxPipelines {
     sampler_clamp: Sampler,
     /// The texture-policy generation the samplers were built at.
     policy_generation: u32,
-    /// Keyed `(cutout, two_sided)`, re-specialized if the world view's (samples, format) changes.
-    pipelines: HashMap<(bool, bool), CachedRenderPipelineId>,
+    /// Keyed `(cutout, two_sided, far_wall)`, re-specialized if the world view's (samples, format)
+    /// changes. Opaque runs wholly inside `farclip` use `far_wall = false` (no `discard`, keeping
+    /// tile-GPU hidden-surface removal).
+    pipelines: HashMap<(bool, bool, bool), CachedRenderPipelineId>,
     specialized_for: Option<(u32, TextureFormat)>,
     /// The shadow-map caster pass's group 0, the cascade's view uniform alone.
     shadow_view_layout: BindGroupLayoutDescriptor,
@@ -333,9 +374,7 @@ fn prepare_static_gx(
     if pipes.policy_generation != generation {
         pipes.policy_generation = generation;
         (pipes.sampler, pipes.sampler_clamp) = policy_samplers(&render_device);
-        cache.cells.clear();
-        cache.wmos.clear();
-        cache.props.clear();
+        cache.retain(&mut pool, |_, _| false);
     }
     let Some((view, msaa, _, _)) = views.iter().next() else {
         return;
@@ -352,59 +391,72 @@ fn prepare_static_gx(
         pipes.pipelines.clear();
         for cutout in [false, true] {
             for two_sided in [false, true] {
-                // The mesh view types' array sizes, which the shadow-map receive's lights take.
-                let mut defs = vec![
-                    ShaderDefVal::UInt(
-                        "MAX_DIRECTIONAL_LIGHTS".into(),
-                        bevy::pbr::MAX_DIRECTIONAL_LIGHTS as u32,
-                    ),
-                    ShaderDefVal::UInt(
-                        "MAX_CASCADES_PER_LIGHT".into(),
-                        bevy::pbr::MAX_CASCADES_PER_LIGHT as u32,
-                    ),
-                ];
-                if cutout {
-                    defs.push(ShaderDefVal::from("GX_CUTOUT"));
+                // Cutout already discards, so only opaque needs the wall-free HSR variant.
+                let far_walls: &[bool] = if cutout { &[true] } else { &[false, true] };
+                for &far_wall in far_walls {
+                    // The mesh view types' array sizes, which the shadow-map receive's lights take.
+                    let mut defs = vec![
+                        ShaderDefVal::UInt(
+                            "MAX_DIRECTIONAL_LIGHTS".into(),
+                            bevy::pbr::MAX_DIRECTIONAL_LIGHTS as u32,
+                        ),
+                        ShaderDefVal::UInt(
+                            "MAX_CASCADES_PER_LIGHT".into(),
+                            bevy::pbr::MAX_CASCADES_PER_LIGHT as u32,
+                        ),
+                    ];
+                    if cutout {
+                        defs.push(ShaderDefVal::from("GX_CUTOUT"));
+                    }
+                    if far_wall {
+                        defs.push(ShaderDefVal::from("GX_FAR_WALL"));
+                    }
+                    let id = pipeline_cache.queue_render_pipeline(RenderPipelineDescriptor {
+                        label: Some(
+                            format!(
+                                "static_gx c{} t{} f{}",
+                                u8::from(cutout),
+                                u8::from(two_sided),
+                                u8::from(far_wall)
+                            )
+                            .into(),
+                        ),
+                        layout: vec![pipes.view_layout.clone(), pipes.cell_layout.clone()],
+                        vertex: VertexState {
+                            shader: shader.clone(),
+                            shader_defs: defs.clone(),
+                            entry_point: Some("vertex".into()),
+                            buffers: vec![vertex_layout()],
+                        },
+                        fragment: Some(FragmentState {
+                            shader: shader.clone(),
+                            shader_defs: defs,
+                            entry_point: Some("fragment".into()),
+                            targets: vec![Some(ColorTargetState {
+                                format,
+                                blend: None,
+                                write_mask: ColorWrites::ALL,
+                            })],
+                        }),
+                        primitive: PrimitiveState {
+                            cull_mode: (!two_sided).then_some(Face::Back),
+                            ..Default::default()
+                        },
+                        depth_stencil: Some(DepthStencilState {
+                            format: CORE_3D_DEPTH_FORMAT,
+                            depth_write_enabled: true,
+                            depth_compare: CompareFunction::GreaterEqual,
+                            stencil: StencilState::default(),
+                            bias: DepthBiasState::default(),
+                        }),
+                        multisample: MultisampleState {
+                            count: msaa.samples(),
+                            ..Default::default()
+                        },
+                        ..default()
+                    });
+                    pipes.pipelines.insert((cutout, two_sided, far_wall), id);
                 }
-                let id = pipeline_cache.queue_render_pipeline(RenderPipelineDescriptor {
-                    label: Some(
-                        format!("static_gx c{} t{}", u8::from(cutout), u8::from(two_sided)).into(),
-                    ),
-                    layout: vec![pipes.view_layout.clone(), pipes.cell_layout.clone()],
-                    vertex: VertexState {
-                        shader: shader.clone(),
-                        shader_defs: defs.clone(),
-                        entry_point: Some("vertex".into()),
-                        buffers: vec![vertex_layout()],
-                    },
-                    fragment: Some(FragmentState {
-                        shader: shader.clone(),
-                        shader_defs: defs,
-                        entry_point: Some("fragment".into()),
-                        targets: vec![Some(ColorTargetState {
-                            format,
-                            blend: None,
-                            write_mask: ColorWrites::ALL,
-                        })],
-                    }),
-                    primitive: PrimitiveState {
-                        cull_mode: (!two_sided).then_some(Face::Back),
-                        ..Default::default()
-                    },
-                    depth_stencil: Some(DepthStencilState {
-                        format: CORE_3D_DEPTH_FORMAT,
-                        depth_write_enabled: true,
-                        depth_compare: CompareFunction::GreaterEqual,
-                        stencil: StencilState::default(),
-                        bias: DepthBiasState::default(),
-                    }),
-                    multisample: MultisampleState {
-                        count: msaa.samples(),
-                        ..Default::default()
-                    },
-                    ..default()
-                });
-                pipes.pipelines.insert((cutout, two_sided), id);
             }
         }
         pipes.specialized_for = Some(key);
@@ -455,16 +507,15 @@ fn prepare_static_gx(
         return;
     }
 
-    // Drop cache entries whose region vanished or re-baked.
-    cache
-        .cells
-        .retain(|c, gpu| gx.cells.get(c).is_some_and(|d| d.mesh.id() == gpu.mesh));
-    cache
-        .wmos
-        .retain(|e, gpu| gx.wmos.get(e).is_some_and(|d| d.mesh.id() == gpu.mesh));
-    cache
-        .props
-        .retain(|e, gpu| gx.props.get(e).is_some_and(|d| d.mesh.id() == gpu.mesh));
+    // Drop cache entries whose region vanished or re-baked, giving their pool slots back.
+    cache.retain(&mut pool, |region, gpu| {
+        let draw = match region {
+            GxRegion::Cell(c) => gx.cells.get(&c),
+            GxRegion::Wmo(e) => gx.wmos.get(&e),
+            GxRegion::Prop(e) => gx.props.get(&e),
+        };
+        draw.is_some_and(|d| d.mesh.id() == gpu.mesh)
+    });
 
     for vis in &gx.visible {
         match vis {
@@ -528,6 +579,11 @@ fn prepare_static_gx(
         }
     }
     pool.drain_pending(&render_device, &render_queue);
+    if super::gx_perf_enabled() {
+        let (used, free) = pool.layer_census();
+        super::GX_LAYERS[0].store(used, std::sync::atomic::Ordering::Relaxed);
+        super::GX_LAYERS[1].store(free, std::sync::atomic::Ordering::Relaxed);
+    }
 
     // The kill-bit sync: on a new bitmap revision, rewrite the kill column, re-upload and rebuild
     // the runs. A cell that changed out of view syncs on re-entry.
@@ -581,7 +637,7 @@ fn prepare_static_gx(
 }
 
 /// Assemble one region's GPU state against the shared pool; `None`, and undrawn this frame, while
-/// any member texture is not resident (slots already assigned stay assigned).
+/// any member texture is not resident (the slots it took are given back).
 fn assemble_region(
     draw: &GxCellDraw,
     pool: &mut GxTexturePool,
@@ -594,9 +650,20 @@ fn assemble_region(
     // Each item's pool slot, deduped by texture id; untextured items take the white class.
     let mut white: Option<u16> = None;
     let mut item_class_layer: Vec<(u16, u16)> = Vec::with_capacity(draw.draws.len());
+    let mut held: Vec<(u16, u16)> = Vec::new();
     for item in &draw.draws {
         item_class_layer.push(match item.texture {
-            Some(tex) => pool.assign(tex, images.get(tex)?, render_device),
+            Some(tex) => {
+                // A texture not yet resident gives back what this attempt took; the next
+                // frame's attempt takes it again.
+                let Some(g) = images.get(tex) else {
+                    held.iter().for_each(|&s| pool.release(s));
+                    return None;
+                };
+                let slot = pool.assign(tex, &g.texture, render_device);
+                held.push(slot);
+                slot
+            }
             None => {
                 let w = *white.get_or_insert_with(|| pool.white(render_device, render_queue));
                 (w, 0)
@@ -670,6 +737,7 @@ fn assemble_region(
         killed_applied: draw.killed_rev,
         // Empty, so the first fog sync always writes.
         fog_applied: Vec::new(),
+        held,
     })
 }
 
@@ -724,7 +792,7 @@ struct GxShadowViewBind(BindGroup);
 #[derive(Resource)]
 struct GxViewBind(BindGroup);
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn prepare_view_bind(
     mut commands: Commands,
     pipes: Res<GxPipelines>,
@@ -735,15 +803,36 @@ fn prepare_view_bind(
     shadow_samplers: Res<bevy::pbr::ShadowSamplers>,
     views: Query<&bevy::pbr::ViewShadowBindings, With<StaticGxView>>,
     light: Option<Res<crate::lighting::SharedLightBuffer>>,
+    mut last_ids: Local<Option<(BufferId, BufferId, TextureViewId, BufferId)>>,
 ) {
-    let (Some(view_binding), Some(lights_binding), Some(light), Some(shadows)) = (
+    let (
+        Some(view_buf),
+        Some(lights_buf),
+        Some(view_binding),
+        Some(lights_binding),
+        Some(light),
+        Some(shadows),
+    ) = (
+        view_uniforms.uniforms.buffer(),
+        light_meta.view_gpu_lights.buffer(),
         view_uniforms.uniforms.binding(),
         light_meta.view_gpu_lights.binding(),
         light,
         views.iter().next(),
-    ) else {
+    )
+    else {
         return;
     };
+    let ids = (
+        view_buf.id(),
+        lights_buf.id(),
+        shadows.directional_light_depth_texture_view.id(),
+        light.0.id(),
+    );
+    if *last_ids == Some(ids) {
+        return;
+    }
+    *last_ids = Some(ids);
     commands.insert_resource(GxShadowViewBind(render_device.create_bind_group(
         "static_gx_shadow_view",
         &pipeline_cache.get_bind_group_layout(&pipes.shadow_view_layout),
@@ -763,125 +852,288 @@ fn prepare_view_bind(
     )));
 }
 
-#[derive(Debug, Hash, PartialEq, Eq, Clone, RenderLabel)]
-struct StaticGxLabel;
+/// Whether a depth readback (`WOW_DEPTH`) needs `MainOpaquePass` to store depth and leave
+/// `MainTransparentPass` separate so `DepthReadbackNode` can sit between them.
+fn keep_depth_pass_split() -> bool {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| std::env::var_os("WOW_DEPTH").is_some())
+}
 
+/// Draw the retained static-world geometry into an already-open 3D render pass.
+fn draw_static_gx<'w>(
+    pass: &mut TrackedRenderPass<'w>,
+    extracted_view: &ExtractedView,
+    view_offset: &ViewUniformOffset,
+    lights_offset: &bevy::pbr::ViewLightsUniformOffset,
+    world: &'w World,
+) {
+    let _t = super::gx_perf_guard(4);
+    let Some(gx) = world.get_resource::<GxWorld>() else {
+        return;
+    };
+    if gx.visible.is_empty() && gx.visible_wmos.is_empty() {
+        return;
+    }
+    let cache = world.resource::<GxGpuCache>();
+    let pipes = world.resource::<GxPipelines>();
+    let pipeline_cache = world.resource::<PipelineCache>();
+    let Some(view_bind) = world.get_resource::<GxViewBind>() else {
+        return;
+    };
+    let meshes = world.resource::<RenderAssets<RenderMesh>>();
+    let allocator = world.resource::<MeshAllocator>();
+    // WMO regions first, then the doodad phase near-first, the 1.12 client's WMO-then-doodad
+    // drain order. Cells draw whole; a region draws only its admitted runs.
+    let mut resolved: Vec<(&GxCellGpu, &GxCellDraw, Option<&GxSel>)> = Vec::new();
+    for (entity, sel) in &gx.visible_wmos {
+        if let (Some(gpu), Some(draw)) = (cache.wmos.get(entity), gx.wmos.get(entity)) {
+            resolved.push((gpu, draw, Some(sel)));
+        }
+    }
+    for vis in &gx.visible {
+        match vis {
+            GxDoodadVis::Cell(cell) => {
+                if let (Some(gpu), Some(draw)) = (cache.cells.get(cell), gx.cells.get(cell)) {
+                    resolved.push((gpu, draw, None));
+                }
+            }
+            GxDoodadVis::Prop(entity, sel) => {
+                if let (Some(gpu), Some(draw)) = (cache.props.get(entity), gx.props.get(entity)) {
+                    resolved.push((gpu, draw, Some(sel)));
+                }
+            }
+        }
+    }
+    if resolved.is_empty() {
+        return;
+    }
+    // All six pipelines or none: a region drawing only its opaque half would flash its
+    // cutout content off for a frame. Indexed by `(cutout << 2) | (two_sided << 1) | far_wall`.
+    let pipe_slot = |cutout: bool, two_sided: bool, far_wall: bool| -> usize {
+        (usize::from(cutout) << 2) | (usize::from(two_sided) << 1) | usize::from(far_wall)
+    };
+    let mut ready: [Option<&RenderPipeline>; 8] = [None; 8];
+    for (&(cutout, two_sided, far_wall), id) in &pipes.pipelines {
+        match pipeline_cache.get_render_pipeline(*id) {
+            Some(p) => ready[pipe_slot(cutout, two_sided, far_wall)] = Some(p),
+            None => return,
+        }
+    }
+    let cam_pos = extracted_view.world_from_view.translation();
+    let cam_fwd = Vec3::from(extracted_view.world_from_view.forward());
+    // Rigid geometry never skins past its AABB; a 1 yd slack covers f32 rounding.
+    let wall_limit = gx.farclip - 1.0;
+    let inside_far_wall = |origin: Vec3, aabb: &Aabb| -> bool {
+        if gx.farclip <= 0.0 {
+            return true;
+        }
+        let center = origin + Vec3::from(aabb.center);
+        let radius = Vec3::from(aabb.half_extents).length();
+        (center - cam_pos).dot(cam_fwd) + radius <= wall_limit
+    };
+    pass.set_bind_group(0, &view_bind.0, &[view_offset.offset, lights_offset.offset]);
+    let mut group_inside: Vec<bool> = Vec::new();
+    for (gpu, draw, sel) in &resolved {
+        let Some(mesh) = meshes.get(draw.mesh.id()) else {
+            continue;
+        };
+        let (Some(vslice), Some(islice)) = (
+            allocator.mesh_vertex_slice(&draw.mesh.id()),
+            allocator.mesh_index_slice(&draw.mesh.id()),
+        ) else {
+            continue;
+        };
+        let index_format = match &mesh.buffer_info {
+            bevy::render::mesh::RenderMeshBufferInfo::Indexed { index_format, .. } => *index_format,
+            bevy::render::mesh::RenderMeshBufferInfo::NonIndexed => continue,
+        };
+        let region_inside = inside_far_wall(draw.origin, &draw.aabb);
+        group_inside.clear();
+        if !region_inside && !draw.groups.is_empty() {
+            for &(g, aabb) in &draw.groups {
+                let idx = usize::from(g);
+                if group_inside.len() <= idx {
+                    group_inside.resize(idx + 1, false);
+                }
+                group_inside[idx] = inside_far_wall(draw.origin, &aabb);
+            }
+        }
+        pass.set_vertex_buffer(0, vslice.buffer.slice(..));
+        pass.set_index_buffer(islice.buffer.slice(..), index_format);
+        for run in &gpu.runs {
+            // A region's run draws only if its selection key is admitted; a cell run always.
+            if let (Some(sel), Some(group)) = (sel, run.group) {
+                if !sel.drawn.get(usize::from(group)).copied().unwrap_or(false) {
+                    continue;
+                }
+            }
+            let run_inside = region_inside
+                || run
+                    .group
+                    .is_some_and(|g| group_inside.get(usize::from(g)).copied().unwrap_or(false));
+            let far_wall = run.cutout || !run_inside;
+            let Some(pipe) = ready[pipe_slot(run.cutout, run.two_sided, far_wall)] else {
+                continue;
+            };
+            pass.set_render_pipeline(pipe);
+            pass.set_bind_group(1, &gpu.bind_groups[run.slot].1, &[]);
+            pass.draw_indexed(
+                (islice.range.start + run.index_range.start)
+                    ..(islice.range.start + run.index_range.end),
+                i32::try_from(vslice.range.start).unwrap_or(0),
+                0..1,
+            );
+        }
+    }
+}
+
+/// Replaces `Node3d::MainOpaquePass`: runs `static_gx`, `Opaque3d`, `AlphaMask3d` and (unless
+/// `WOW_DEPTH` needs the split) `Transparent3d` in one render pass, eliminating tile-memory
+/// store/load flushes and letting MSAA resolve directly from tile memory with `StoreOp::Discard`.
 #[derive(Default)]
-struct StaticGxNode;
+struct MergedMainOpaque3dNode;
 
-impl ViewNode for StaticGxNode {
+impl ViewNode for MergedMainOpaque3dNode {
     type ViewQuery = (
+        &'static ExtractedCamera,
+        &'static ExtractedView,
         &'static ViewTarget,
         &'static ViewDepthTexture,
-        &'static ViewUniformOffset,
-        &'static bevy::pbr::ViewLightsUniformOffset,
-        &'static StaticGxView,
+        Option<&'static ViewUniformOffset>,
+        Option<&'static bevy::pbr::ViewLightsUniformOffset>,
+        Option<&'static StaticGxView>,
     );
 
     fn run<'w>(
         &self,
-        _graph: &mut RenderGraphContext,
+        graph: &mut RenderGraphContext,
         render_context: &mut RenderContext<'w>,
-        (target, depth, view_offset, lights_offset, _marker): QueryItem<'w, '_, Self::ViewQuery>,
+        (camera, extracted_view, target, depth, view_offset, lights_offset, static_gx_view): QueryItem<
+            'w,
+            '_,
+            Self::ViewQuery,
+        >,
         world: &'w World,
     ) -> Result<(), NodeRunError> {
-        let _t = super::gx_perf_guard(4);
-        let gx = world.resource::<GxWorld>();
-        if gx.visible.is_empty() && gx.visible_wmos.is_empty() {
-            return Ok(());
+        let view_entity = graph.view_entity();
+        let keep_depth = keep_depth_pass_split();
+        let opaque_phase = world
+            .get_resource::<ViewBinnedRenderPhases<Opaque3d>>()
+            .and_then(|p| p.get(&extracted_view.retained_view_entity));
+        let alpha_mask_phase = world
+            .get_resource::<ViewBinnedRenderPhases<AlphaMask3d>>()
+            .and_then(|p| p.get(&extracted_view.retained_view_entity));
+        let transparent_phase = (!keep_depth)
+            .then(|| {
+                world
+                    .get_resource::<ViewSortedRenderPhases<Transparent3d>>()
+                    .and_then(|p| p.get(&extracted_view.retained_view_entity))
+            })
+            .flatten();
+
+        let mut color_attachment = target.get_color_attachment();
+        // When Transparent3d runs in this same pass, no later pass reads the MSAA colour or depth
+        // textures: discard both so tile GPUs resolve straight from on-chip memory without DRAM
+        // writeback.
+        if !keep_depth && color_attachment.resolve_target.is_some() {
+            color_attachment.ops.store = StoreOp::Discard;
         }
-        let cache = world.resource::<GxGpuCache>();
-        let pipes = world.resource::<GxPipelines>();
-        let pipeline_cache = world.resource::<PipelineCache>();
-        let Some(view_bind) = world.get_resource::<GxViewBind>() else {
-            return Ok(());
-        };
-        let meshes = world.resource::<RenderAssets<RenderMesh>>();
-        let allocator = world.resource::<MeshAllocator>();
-        // WMO regions first, then the doodad phase near-first, the 1.12 client's WMO-then-doodad
-        // drain order. Cells draw whole; a region draws only its admitted runs.
-        let mut resolved: Vec<(&GxCellGpu, &GxCellDraw, Option<&GxSel>)> = Vec::new();
-        for (entity, sel) in &gx.visible_wmos {
-            if let (Some(gpu), Some(draw)) = (cache.wmos.get(entity), gx.wmos.get(entity)) {
-                resolved.push((gpu, draw, Some(sel)));
-            }
-        }
-        for vis in &gx.visible {
-            match vis {
-                GxDoodadVis::Cell(cell) => {
-                    if let (Some(gpu), Some(draw)) = (cache.cells.get(cell), gx.cells.get(cell)) {
-                        resolved.push((gpu, draw, None));
-                    }
-                }
-                GxDoodadVis::Prop(entity, sel) => {
-                    if let (Some(gpu), Some(draw)) = (cache.props.get(entity), gx.props.get(entity))
-                    {
-                        resolved.push((gpu, draw, Some(sel)));
-                    }
-                }
-            }
-        }
-        if resolved.is_empty() {
-            return Ok(());
-        }
-        // All four pipelines or none: a region drawing only its opaque half would flash its
-        // cutout content off for a frame.
-        let mut ready: HashMap<(bool, bool), &RenderPipeline> = HashMap::default();
-        for (k, id) in &pipes.pipelines {
-            match pipeline_cache.get_render_pipeline(*id) {
-                Some(p) => {
-                    ready.insert(*k, p);
-                }
-                None => return Ok(()),
-            }
-        }
-        let depth_attachment = depth.get_attachment(StoreOp::Store);
-        let color_attachment = target.get_color_attachment();
-        // `render/static_gx/elapsed_gpu` on Vulkan and DX12: the perf journal's `gpu_static`.
+        let depth_attachment = depth.get_attachment(if keep_depth {
+            StoreOp::Store
+        } else {
+            StoreOp::Discard
+        });
+
         let diagnostics = render_context.diagnostic_recorder();
         let mut pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
-            label: Some("static_gx"),
+            label: Some("main_opaque_pass_3d"),
             color_attachments: &[Some(color_attachment)],
             depth_stencil_attachment: Some(depth_attachment),
             timestamp_writes: None,
             occlusion_query_set: None,
         });
-        let span = diagnostics.pass_span(&mut pass, "static_gx");
-        pass.set_bind_group(0, &view_bind.0, &[view_offset.offset, lights_offset.offset]);
-        for (gpu, draw, sel) in &resolved {
-            let Some(mesh) = meshes.get(draw.mesh.id()) else {
-                continue;
-            };
-            let (Some(vslice), Some(islice)) = (
-                allocator.mesh_vertex_slice(&draw.mesh.id()),
-                allocator.mesh_index_slice(&draw.mesh.id()),
-            ) else {
-                continue;
-            };
-            let index_format = match &mesh.buffer_info {
-                bevy::render::mesh::RenderMeshBufferInfo::Indexed { index_format, .. } => {
-                    *index_format
-                }
-                bevy::render::mesh::RenderMeshBufferInfo::NonIndexed => continue,
-            };
-            pass.set_vertex_buffer(0, vslice.buffer.slice(..));
-            pass.set_index_buffer(islice.buffer.slice(..), index_format);
-            for run in &gpu.runs {
-                // A region's run draws only if its selection key is admitted; a cell run always.
-                if let (Some(sel), Some(group)) = (sel, run.group) {
-                    if !sel.drawn.get(usize::from(group)).copied().unwrap_or(false) {
-                        continue;
-                    }
-                }
-                pass.set_render_pipeline(ready[&(run.cutout, run.two_sided)]);
-                pass.set_bind_group(1, &gpu.bind_groups[run.slot].1, &[]);
-                pass.draw_indexed(
-                    (islice.range.start + run.index_range.start)
-                        ..(islice.range.start + run.index_range.end),
-                    i32::try_from(vslice.range.start).unwrap_or(0),
-                    0..1,
-                );
+        let span = diagnostics.pass_span(&mut pass, "main_opaque_pass_3d");
+        if let Some(viewport) = camera.viewport.as_ref() {
+            pass.set_camera_viewport(viewport);
+        }
+        if static_gx_view.is_some() {
+            if let (Some(vo), Some(lo)) = (view_offset, lights_offset) {
+                draw_static_gx(&mut pass, extracted_view, vo, lo, world);
             }
+        }
+        if let Some(phase) = opaque_phase {
+            if !phase.is_empty() {
+                if let Err(err) = phase.render(&mut pass, world, view_entity) {
+                    error!("Error encountered while rendering the opaque phase {err:?}");
+                }
+            }
+        }
+        if let Some(phase) = alpha_mask_phase {
+            if !phase.is_empty() {
+                if let Err(err) = phase.render(&mut pass, world, view_entity) {
+                    error!("Error encountered while rendering the alpha mask phase {err:?}");
+                }
+            }
+        }
+        if let Some(phase) = transparent_phase {
+            if !phase.items.is_empty() {
+                if let Err(err) = phase.render(&mut pass, world, view_entity) {
+                    error!("Error encountered while rendering the transparent phase {err:?}");
+                }
+            }
+        }
+        span.end(&mut pass);
+        Ok(())
+    }
+}
+
+/// Replaces `Node3d::MainTransparentPass`: a no-op when `MergedMainOpaque3dNode` already drew
+/// `Transparent3d`; runs it normally when `WOW_DEPTH` keeps the passes split.
+#[derive(Default)]
+struct MergedMainTransparent3dNode;
+
+impl ViewNode for MergedMainTransparent3dNode {
+    type ViewQuery = (
+        &'static ExtractedCamera,
+        &'static ExtractedView,
+        &'static ViewTarget,
+        &'static ViewDepthTexture,
+    );
+
+    fn run<'w>(
+        &self,
+        graph: &mut RenderGraphContext,
+        render_context: &mut RenderContext<'w>,
+        (camera, extracted_view, target, depth): QueryItem<'w, '_, Self::ViewQuery>,
+        world: &'w World,
+    ) -> Result<(), NodeRunError> {
+        if !keep_depth_pass_split() {
+            return Ok(());
+        }
+        let Some(transparent_phase) = world
+            .get_resource::<ViewSortedRenderPhases<Transparent3d>>()
+            .and_then(|p| p.get(&extracted_view.retained_view_entity))
+        else {
+            return Ok(());
+        };
+        if transparent_phase.items.is_empty() {
+            return Ok(());
+        }
+        let view_entity = graph.view_entity();
+        let diagnostics = render_context.diagnostic_recorder();
+        let mut pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
+            label: Some("main_transparent_pass_3d"),
+            color_attachments: &[Some(target.get_color_attachment())],
+            depth_stencil_attachment: Some(depth.get_attachment(StoreOp::Store)),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        let span = diagnostics.pass_span(&mut pass, "main_transparent_pass_3d");
+        if let Some(viewport) = camera.viewport.as_ref() {
+            pass.set_camera_viewport(viewport);
+        }
+        if let Err(err) = transparent_phase.render(&mut pass, world, view_entity) {
+            error!("Error encountered while rendering the transparent phase {err:?}");
         }
         span.end(&mut pass);
         Ok(())
@@ -1050,13 +1302,57 @@ impl ViewNode for StaticGxShadowNode {
                 };
                 pass.set_vertex_buffer(0, vslice.buffer.slice(..));
                 pass.set_index_buffer(islice.buffer.slice(..), *index_format);
+                let base_vertex = i32::try_from(vslice.range.start).unwrap_or(0);
+                // Opaque shadow casters only read cell_uniform and record_table (shared by every
+                // bind group in this region), so contiguous opaque runs coalesce across texture
+                // slots and culling modes into one draw call.
+                let mut pending_opaque: Option<Range<u32>> = None;
                 for run in gpu.runs.iter().filter(|r| drawn(r)) {
-                    pass.set_render_pipeline(if run.cutout { cutout } else { opaque });
+                    if !run.cutout {
+                        match pending_opaque.as_mut() {
+                            Some(r) if r.end == run.index_range.start => {
+                                r.end = run.index_range.end;
+                            }
+                            _ => {
+                                if let Some(range) = pending_opaque.replace(run.index_range.clone())
+                                {
+                                    pass.set_render_pipeline(opaque);
+                                    pass.set_bind_group(1, &gpu.bind_groups[0].1, &[]);
+                                    pass.draw_indexed(
+                                        (islice.range.start + range.start)
+                                            ..(islice.range.start + range.end),
+                                        base_vertex,
+                                        0..1,
+                                    );
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some(range) = pending_opaque.take() {
+                        pass.set_render_pipeline(opaque);
+                        pass.set_bind_group(1, &gpu.bind_groups[0].1, &[]);
+                        pass.draw_indexed(
+                            (islice.range.start + range.start)..(islice.range.start + range.end),
+                            base_vertex,
+                            0..1,
+                        );
+                    }
+                    pass.set_render_pipeline(cutout);
                     pass.set_bind_group(1, &gpu.bind_groups[run.slot].1, &[]);
                     pass.draw_indexed(
                         (islice.range.start + run.index_range.start)
                             ..(islice.range.start + run.index_range.end),
-                        i32::try_from(vslice.range.start).unwrap_or(0),
+                        base_vertex,
+                        0..1,
+                    );
+                }
+                if let Some(range) = pending_opaque.take() {
+                    pass.set_render_pipeline(opaque);
+                    pass.set_bind_group(1, &gpu.bind_groups[0].1, &[]);
+                    pass.draw_indexed(
+                        (islice.range.start + range.start)..(islice.range.start + range.end),
+                        base_vertex,
                         0..1,
                     );
                 }
@@ -1075,7 +1371,11 @@ pub(super) fn build(app: &mut App) {
         ExtractComponentPlugin::<StaticGxView>::default(),
     ));
     app.init_resource::<GxWorld>();
-    app.add_systems(Update, mark_world_camera);
+    app.add_systems(
+        PostUpdate,
+        // The render's camera (`0x4f8ea0`).
+        mark_world_camera.in_set(crate::schedule::WorldWork::Render),
+    );
     let Some(render_app) = app.get_sub_app_mut(bevy::render::RenderApp) else {
         return;
     };
@@ -1099,13 +1399,15 @@ pub(super) fn build(app: &mut App) {
                 Node3d::StartMainPass,
             ),
         )
-        .add_render_graph_node::<ViewNodeRunner<StaticGxNode>>(Core3d, StaticGxLabel)
-        // Before bevy's opaque pass, as early-z occluders for terrain. This pass takes the depth
-        // and colour clear (attachments clear on first use); with nothing visible it returns
-        // untouched and the opaque pass clears.
-        .add_render_graph_edges(
+        // Replace Bevy's opaque and transparent 3D nodes so static_gx, Opaque3d, AlphaMask3d and
+        // Transparent3d share one render pass with no tile-memory flush between them.
+        .add_render_graph_node::<ViewNodeRunner<MergedMainOpaque3dNode>>(
             Core3d,
-            (Node3d::StartMainPass, StaticGxLabel, Node3d::MainOpaquePass),
+            Node3d::MainOpaquePass,
+        )
+        .add_render_graph_node::<ViewNodeRunner<MergedMainTransparent3dNode>>(
+            Core3d,
+            Node3d::MainTransparentPass,
         );
 }
 
@@ -1137,6 +1439,9 @@ pub(super) fn publish_gx_world(gx: Res<super::StaticGx>, mut out: ResMut<GxWorld
     }
     if out.visible_wmos != w.visible_wmos {
         out.visible_wmos.clone_from(&w.visible_wmos);
+    }
+    if out.farclip != w.farclip {
+        out.farclip = w.farclip;
     }
 }
 

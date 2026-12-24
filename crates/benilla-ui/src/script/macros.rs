@@ -1,18 +1,22 @@
 //! Player macros. The reference keeps them client-side with no opcode (`macros-cache.txt`), and
 //! `CreateMacro` must return the new index at once, so the table lives here: the app seeds it
-//! ([`UiScript::set_macros`]), saves it when [`UiScript::take_macros_dirty`] says, and pushes the
+//! ([`UiScript::load_macro_set`]), saves it when [`UiScript::take_macros_dirty`] says, and pushes the
 //! icon list ([`UiScript::set_macro_icons`]).
 //!
 //! Indices 1..=36 are the account macros and 37..=54 the character macros, each list dense from its
 //! base (`MacroFrame.macroBase`): 12340 sorts each set into 36 slots (read at `36 * set + i`), the
-//! account set holding 36 and the character set 18 (its per-set maximum). A macro's bound spell
+//! account set holding 36 and the character set 18 (its per-set maximum). What a macro is bound to
 //! (the reference's macro arm returns `[rec+0x564]`) is the app's to derive: it needs the spell
-//! catalog and the player's book.
+//! catalog, the player's book and the player's items.
 
 use mlua::{Lua, MultiValue, Value};
 
-use super::cursor::{queue_cursor_update, CursorMacro, CursorPayload};
+use super::cursor::{set_cursor, CursorMacro, CursorPayload};
 use super::Model;
+
+/// The stored icon's file name that stands for the bound spell's or item's own (`0x566ac0`),
+/// compared with case.
+const QUESTION_MARK_ICON: &str = "INV_Misc_QuestionMark";
 
 /// Account macros (`MAX_ACCOUNT_MACROS`), and so the character set's base.
 pub const MAX_ACCOUNT_MACROS: usize = 36;
@@ -50,6 +54,28 @@ pub struct MacroBinding {
     pub pet_book: bool,
 }
 
+/// What a macro's action tooltip reads off its record (`0x630d20`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MacroTooltip {
+    /// The body has a `#showtooltip` line (`[rec+0x570]`); without one only the name shows.
+    pub show_tooltip: bool,
+    /// Resolved again every frame (`[rec+0x574]`), which the setter answers 1 for.
+    pub dynamic: bool,
+    /// The bound item (`[rec+0x568]`), 0 for none; it comes before the spell.
+    pub item: u32,
+    /// The bound spell (`[rec+0x564]`): 0 for none, -1 for a command that names nothing.
+    pub spell: i32,
+}
+
+/// A macro verb's table change: a body set parses that macro alone (`0x5663a0` -> `0x565c40`), a delete shifts its set's later bindings (`0x566d50`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MacroChange {
+    /// The 1-based index whose body was set.
+    Parsed(u32),
+    /// The 1-based index deleted.
+    Deleted(u32),
+}
+
 /// The macro table: the account and character lists.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MacroState {
@@ -65,6 +91,17 @@ pub(crate) struct MacroIndex {
     /// True for 37..=54.
     per_character: bool,
     pos: usize,
+}
+
+impl MacroState {
+    /// The 1-based index of the first slot holding no macro, as the id lookup finds id 0 (`0x564ab0`): the account list's end, else the character list's.
+    pub(crate) fn first_empty_index(&self) -> u32 {
+        if self.account.len() < MAX_ACCOUNT_MACROS {
+            self.account.len() as u32 + 1
+        } else {
+            (MAX_ACCOUNT_MACROS + self.character.len()) as u32 + 1
+        }
+    }
 }
 
 impl MacroIndex {
@@ -142,11 +179,23 @@ fn clamp_chars(s: &str, max: usize) -> String {
 
 impl super::UiScript {
     /// Seed the whole table from the app's load. It does not mark the table dirty, or the load
-    /// would trigger a save.
+    /// would trigger a save. The load's end signals the whole bar, 0 (`0x567fac`).
     pub fn set_macros(&mut self, state: MacroState) {
+        {
+            let mut model = self.model_mut();
+            model.macros = state;
+            model.macros_dirty = false;
+            model.macros_generation += 1;
+        }
+        self.fire_event("ACTIONBAR_SLOT_CHANGED", vec![super::ScriptValue::Int(0)]);
+    }
+
+    /// One set's load from its file (`0x567c10`): the set replaced, the save's mark left as it
+    /// stands. The app binds its spells, as each body's parse does (`0x567f2e`), then fires the
+    /// sort's `UPDATE_MACROS` (`0x567f88` -> `0x566310`) and the bar signal (`0x567fac`).
+    pub fn load_macro_set(&mut self, per_character: bool, list: Vec<MacroView>) {
         let mut model = self.model_mut();
-        model.macros = state;
-        model.macros_dirty = false;
+        *model.macros.list_mut(per_character) = list;
         model.macros_generation += 1;
     }
 
@@ -160,8 +209,14 @@ impl super::UiScript {
         set_field!(self, macro_bindings, bindings);
     }
 
-    /// Whether a script changed the table since the last call; the app then saves it and fires
-    /// `UPDATE_MACROS`.
+    /// `QueryCastSequence(sequence)`'s current step, as a macro's resolve asks it (`0x564900`):
+    /// the item when the step names one, else the spell.
+    pub fn query_cast_sequence(&self, sequence: &str) -> Option<String> {
+        query_cast_sequence(&self.lua, sequence)
+    }
+
+    /// Whether a script changed the table since the last call, which owes the UI shutdown a save
+    /// (`0x566a30`).
     pub fn take_macros_dirty(&mut self) -> bool {
         drain_field!(self, macros_dirty)
     }
@@ -183,6 +238,100 @@ impl super::UiScript {
     /// owner, the save, and a second reader would steal its edge.
     pub fn macros_generation(&self) -> u64 {
         self.model_ref().macros_generation
+    }
+}
+
+/// A verb's binding change at the call, before the slot signals (`0x565c40` -> `0x5650c0`).
+fn rebind(lua: &mlua::Lua, change: MacroChange) {
+    let macros = crate::script::model_mut_of(lua).macros.clone();
+    if let Some(bindings) = super::write_live(|l| l.macros_changed(&macros, change)).flatten() {
+        crate::script::model_mut_of(lua).macro_bindings = bindings;
+    }
+    // A sequence's resolve waits for the interface's step.
+    if let MacroChange::Parsed(index) = change {
+        if matches!(
+            super::live::read_live(|l| l.macro_sequence(index)),
+            Some(Some(Some(_)))
+        ) {
+            resolve(lua, index);
+        }
+    }
+}
+
+fn query_cast_sequence(lua: &Lua, sequence: &str) -> Option<String> {
+    let query: mlua::Function = lua.globals().get("QueryCastSequence").ok()?;
+    let (_, item, spell): (Value, Value, Value) = match query.call(sequence) {
+        Ok(step) => step,
+        Err(e) => {
+            super::stdlib::invoke_error_handler(lua, &e.to_string());
+            return None;
+        }
+    };
+    let step = if item.is_nil() { spell } else { item };
+    let step = lua.coerce_string(step).ok().flatten()?;
+    Some(step.to_string_lossy())
+}
+
+/// The resolve of macro `index` (`0x5650c0`) inside a call: the sequence's step asked of the
+/// interface, then the binding stored.
+fn resolve(lua: &Lua, index: u32) {
+    let Some(sequence) = super::live::read_live(|l| l.macro_sequence(index)).flatten() else {
+        return;
+    };
+    let answer = sequence.and_then(|text| query_cast_sequence(lua, &text));
+    if let Some(bindings) = super::write_live(|l| l.macro_find(index, answer.as_deref())).flatten()
+    {
+        crate::script::model_mut_of(lua).macro_bindings = bindings;
+    }
+}
+
+/// A read of a dynamic macro on no bar slot resolves it first (`0x566ac0`).
+fn refresh(lua: &Lua, index: usize) {
+    let index = index as u32;
+    if super::live::read_live(|l| l.macro_stale(index)).flatten() == Some(true) {
+        resolve(lua, index);
+    }
+}
+
+/// The icon macro `index` shows (`0x566ac0`): its stored one, the question mark standing for its
+/// bound item's or spell's.
+pub(super) fn icon(index: u32, stored: Option<&str>) -> Option<String> {
+    let Some(stored) = stored else {
+        // `0x566ac0` formats `"Interface\\Icons\\%s"` over the node's icon buffer even when empty.
+        return Some("Interface\\Icons\\".to_string());
+    };
+    let name = stored.rsplit('\\').next().unwrap_or(stored);
+    if name == QUESTION_MARK_ICON {
+        if let Some(bound) = super::live::read_live(|l| l.macro_icon(index))
+            .flatten()
+            .flatten()
+        {
+            return Some(bound);
+        }
+    }
+    Some(stored.to_string())
+}
+
+/// The macro sort's signal (`0x566240`, fired at `0x566310`), inside the verb's call.
+fn update_macros(lua: &mlua::Lua) {
+    super::tick::fire_event_into(lua, "UPDATE_MACROS", Vec::new());
+}
+
+/// The bar's macro update (`0x5aa920`): each slot whose macro `touched` names signals
+/// `ACTIONBAR_SLOT_CHANGED` inside the call, in slot order.
+fn signal_macro_slots(lua: &mlua::Lua, touched: impl Fn(u32) -> bool) {
+    let slots: Vec<u32> = {
+        let model = crate::script::model_mut_of(lua);
+        (1..=144)
+            .filter(|&a| {
+                super::action_slots::word(&model, a).is_some_and(|w| {
+                    w.kind & 0xf0 == super::action::ACTION_KIND_MACRO && touched(w.action)
+                })
+            })
+            .collect()
+    };
+    for action in slots {
+        super::action_slots::signal(lua, action);
     }
 }
 
@@ -222,6 +371,29 @@ fn create_macro(
     model.macros_dirty = true;
     model.macros_generation += 1;
     Some(MacroIndex { per_character, pos }.lua_index())
+}
+
+/// The macro a verb's first argument names (`0x566df0`), as its 1-based index, 0 for none: a
+/// number or a numeric string is the index, truncated, and any other string the name, case blind.
+pub(crate) fn macro_index(lua: &Lua, model: &Model, arg: &Value) -> usize {
+    if !matches!(arg, Value::Integer(_) | Value::Number(_) | Value::String(_)) {
+        return 0;
+    }
+    match lua.coerce_number(arg.clone()).ok().flatten() {
+        Some(n) => usize::try_from(n.trunc() as i64).unwrap_or(0),
+        None => match lua.coerce_string(arg.clone()).ok().flatten() {
+            Some(name) => model.macros.index_by_name(&name.to_string_lossy()),
+            None => 0,
+        },
+    }
+}
+
+/// The index argument of the macro verbs, resolved against the model.
+fn index_arg(lua: &Lua, arg: Option<&Value>) -> usize {
+    let model = lua
+        .app_data_ref::<crate::script::ModelCell>()
+        .expect("model app_data");
+    macro_index(lua, &model, arg.unwrap_or(&Value::Nil))
 }
 
 /// `EditMacro(index, name, icon, body)` (`0x566fa0`): an omitted argument leaves its field alone, since
@@ -271,21 +443,16 @@ fn delete_macro(model: &mut Model, index: usize) -> bool {
 }
 
 /// `PickupMacro(index)`: the macro payload (cursor mode 8), which `PlaceAction` packs as
-/// `macroId | 0x40000000`. Refused while the cursor holds anything; the reference's setter clears
-/// the cursor first instead.
-fn pickup_macro(model: &mut Model, index: usize) -> bool {
-    if model.cursor.is_some() {
-        return false;
-    }
+/// `macroId | 0x40000000`, through its setter, which clears whatever the cursor held (`0x520c0f`).
+fn pickup_macro(model: &mut crate::script::ModelGuard<'_>, index: usize) -> bool {
     let Some(entry) = model.macros.get(index) else {
         return false;
     };
     let payload = CursorMacro {
         index: index as u32,
-        texture: entry.texture.clone(),
+        texture: icon(index as u32, entry.texture.as_deref()),
     };
-    model.cursor = Some(CursorPayload::Macro(payload));
-    queue_cursor_update(model);
+    set_cursor(model, CursorPayload::Macro(payload));
     true
 }
 
@@ -322,7 +489,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 
     g.set(
         "GetMacroInfo",
-        lua.create_function(|lua, index: usize| {
+        lua.create_function(|lua, arg: Value| {
+            let index = index_arg(lua, Some(&arg));
+            refresh(lua, index);
             let model = lua
                 .app_data_ref::<crate::script::ModelCell>()
                 .expect("model app_data");
@@ -330,8 +499,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let Some(m) = model.macros.get(index) else {
                 return Ok(MultiValue::new());
             };
-            let texture = match &m.texture {
-                Some(t) => Value::String(lua.create_string(t)?),
+            let texture = match icon(index as u32, m.texture.as_deref()) {
+                Some(t) => Value::String(lua.create_string(&t)?),
                 None => Value::Nil,
             };
             Ok(MultiValue::from_vec(vec![
@@ -393,12 +562,17 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let texture = icon_path(&model, a.get(1));
             let body = opt_string(a.get(2)).unwrap_or_default();
             let per_character = flag(a.get(3));
-            Ok(
-                match create_macro(&mut model, &name, texture, &body, per_character) {
-                    Some(i) => Value::Integer(i as i64),
-                    None => Value::Nil,
-                },
-            )
+            let made = create_macro(&mut model, &name, texture, &body, per_character);
+            drop(model);
+            let Some(i) = made else {
+                return Ok(Value::Nil);
+            };
+            // The create sets its body always (`0x568105`), then sorts, which fires
+            // `UPDATE_MACROS` (`0x566310`), then signals its slots.
+            rebind(lua, MacroChange::Parsed(i as u32));
+            update_macros(lua);
+            signal_macro_slots(lua, |m| m as usize == i);
+            Ok(Value::Integer(i as i64))
         })?,
     )?;
 
@@ -406,9 +580,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "EditMacro",
         lua.create_function(|lua, args: MultiValue| {
             let a: Vec<Value> = args.into_iter().collect();
-            let Some(index) = a.first().and_then(|v| v.as_integer()).map(|i| i as usize) else {
-                return Ok(Value::Nil);
-            };
+            let index = index_arg(lua, a.first());
             let mut model = crate::script::model_mut_of(lua);
             // A nil icon leaves the icon alone: `MacroFrame_SaveMacro` passes nil on every save.
             let texture = match a.get(2) {
@@ -417,26 +589,232 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             };
             let name = opt_string(a.get(1));
             let body = opt_string(a.get(3));
-            Ok(match edit_macro(&mut model, index, name, texture, body) {
-                Some(i) => Value::Integer(i as i64),
-                None => Value::Nil,
-            })
+            let parses = body.is_some();
+            let edited = edit_macro(&mut model, index, name, texture, body);
+            drop(model);
+            let Some(i) = edited else {
+                return Ok(Value::Nil);
+            };
+            // Only a passed body is set and parsed (`0x566d1a`, `0x566d20`): a rename binds nothing.
+            if parses {
+                rebind(lua, MacroChange::Parsed(i as u32));
+            }
+            // The sort's `UPDATE_MACROS`, then the bar's update of its slots (`0x566cd0`).
+            update_macros(lua);
+            signal_macro_slots(lua, |m| m as usize == i);
+            Ok(Value::Integer(i as i64))
         })?,
     )?;
 
     g.set(
         "DeleteMacro",
-        lua.create_function(|lua, index: usize| {
-            let mut model = crate::script::model_mut_of(lua);
-            Ok(delete_macro(&mut model, index))
+        lua.create_function(|lua, arg: Value| {
+            let index = index_arg(lua, Some(&arg));
+            let deleted = delete_macro(&mut crate::script::model_mut_of(lua), index);
+            if deleted {
+                rebind(lua, MacroChange::Deleted(index as u32));
+                // The gap closes, so every later index of the same set names another macro now.
+                let last = if index <= MAX_ACCOUNT_MACROS {
+                    MAX_ACCOUNT_MACROS
+                } else {
+                    MAX_ACCOUNT_MACROS + MAX_CHARACTER_MACROS
+                };
+                signal_macro_slots(lua, |m| (index..=last).contains(&(m as usize)));
+                // The sort last, after the bar's slots (`0x566d50`).
+                update_macros(lua);
+            }
+            Ok(deleted)
         })?,
     )?;
 
     g.set(
         "PickupMacro",
-        lua.create_function(|lua, index: usize| {
+        lua.create_function(|lua, arg: Value| {
+            let index = index_arg(lua, Some(&arg));
+            refresh(lua, index);
             let mut model = crate::script::model_mut_of(lua);
             Ok(pickup_macro(&mut model, index))
+        })?,
+    )?;
+
+    // `GetMacroBody(macro)` (`0x566f40`): the macro's body string, or zero values when absent.
+    g.set(
+        "GetMacroBody",
+        lua.create_function(|lua, arg: Value| {
+            let index = index_arg(lua, Some(&arg));
+            let model = lua
+                .app_data_ref::<crate::script::ModelCell>()
+                .expect("model app_data");
+            let Some(m) = model.macros.get(index) else {
+                return Ok(MultiValue::new());
+            };
+            Ok(MultiValue::from_vec(vec![Value::String(
+                lua.create_string(&m.body)?,
+            )]))
+        })?,
+    )?;
+
+    // `GetMacroItem(macro)` (`0x567200`): `(name, link)` for the macro's bound item (carried
+    // instance first, else template), or zero values when absent or uncached.
+    g.set(
+        "GetMacroItem",
+        lua.create_function(|lua, arg: Value| {
+            let index = index_arg(lua, Some(&arg));
+            let exists = lua
+                .app_data_ref::<crate::script::ModelCell>()
+                .expect("model app_data")
+                .macros
+                .get(index)
+                .is_some();
+            if !exists {
+                return Ok(MultiValue::new());
+            }
+            let Some((name, link)) = super::live::read_live(|l| l.macro_item(index as u32))
+                .flatten()
+                .flatten()
+            else {
+                return Ok(MultiValue::new());
+            };
+            Ok(MultiValue::from_vec(vec![
+                Value::String(lua.create_string(&name)?),
+                Value::String(lua.create_string(&link)?),
+            ]))
+        })?,
+    )?;
+
+    // `GetMacroSpell(macro)` (`0x567450`): zero values for no macro; `(name, subtext)` when its
+    // bound spell resolves in `Spell.dbc`, else `(nil, nil)`.
+    g.set(
+        "GetMacroSpell",
+        lua.create_function(|lua, arg: Value| {
+            let index = index_arg(lua, Some(&arg));
+            let exists = lua
+                .app_data_ref::<crate::script::ModelCell>()
+                .expect("model app_data")
+                .macros
+                .get(index)
+                .is_some();
+            if !exists {
+                return Ok(MultiValue::new());
+            }
+            match super::live::read_live(|l| l.macro_spell(index as u32))
+                .flatten()
+                .flatten()
+            {
+                Some((name, rank)) => Ok(MultiValue::from_vec(vec![
+                    Value::String(lua.create_string(&name)?),
+                    Value::String(lua.create_string(&rank)?),
+                ])),
+                None => Ok(MultiValue::from_vec(vec![Value::Nil, Value::Nil])),
+            }
+        })?,
+    )?;
+
+    // `SetMacroItem(macro, item [,target])` (`0x5670d0`): validates arg 2 first, updates the
+    // macro's bound item and target, clears dynamic, signals bar slots on change, and answers 1
+    // when resolved else nil (zero values for no macro).
+    g.set(
+        "SetMacroItem",
+        lua.create_function(|lua, args: MultiValue| {
+            let a: Vec<Value> = args.into_iter().collect();
+            let item = super::binding_abi::string_arg(
+                lua,
+                a.get(1).cloned().unwrap_or(Value::Nil),
+                "Usage: SetMacroItem(macro, item [,target])",
+            )?;
+            let index = index_arg(lua, a.first());
+            let target = {
+                let model = lua
+                    .app_data_ref::<crate::script::ModelCell>()
+                    .expect("model app_data");
+                if model.macros.get(index).is_none() {
+                    return Ok(MultiValue::new());
+                }
+                super::binding_abi::optional_string(lua, a.get(2).unwrap_or(&Value::Nil))
+                    .and_then(|tok| model.token_guid(&tok))
+                    .unwrap_or(0)
+            };
+            let result =
+                super::write_live(|l| l.set_macro_item(index as u32, &item, target)).flatten();
+            let Some((changed, resolved, bindings)) = result else {
+                return Ok(MultiValue::from_vec(vec![Value::Nil]));
+            };
+            crate::script::model_mut_of(lua).macro_bindings = bindings;
+            if changed {
+                signal_macro_slots(lua, |m| m as usize == index);
+            }
+            Ok(MultiValue::from_vec(vec![super::binding_abi::flag(
+                resolved,
+            )]))
+        })?,
+    )?;
+
+    // `SetMacroSpell(macro, spell [,target])` (`0x567320`): validates arg 2 first, updates the
+    // macro's bound spell and target, clears dynamic, signals bar slots on change, and answers 1
+    // when resolved else nil (zero values for no macro).
+    g.set(
+        "SetMacroSpell",
+        lua.create_function(|lua, args: MultiValue| {
+            let a: Vec<Value> = args.into_iter().collect();
+            let spell = super::binding_abi::string_arg(
+                lua,
+                a.get(1).cloned().unwrap_or(Value::Nil),
+                "Usage: SetMacroSpell(macro, spell [,target])",
+            )?;
+            let index = index_arg(lua, a.first());
+            let target = {
+                let model = lua
+                    .app_data_ref::<crate::script::ModelCell>()
+                    .expect("model app_data");
+                if model.macros.get(index).is_none() {
+                    return Ok(MultiValue::new());
+                }
+                super::binding_abi::optional_string(lua, a.get(2).unwrap_or(&Value::Nil))
+                    .and_then(|tok| model.token_guid(&tok))
+                    .unwrap_or(0)
+            };
+            let result =
+                super::write_live(|l| l.set_macro_spell(index as u32, &spell, target)).flatten();
+            let Some((changed, resolved, bindings)) = result else {
+                return Ok(MultiValue::from_vec(vec![Value::Nil]));
+            };
+            crate::script::model_mut_of(lua).macro_bindings = bindings;
+            if changed {
+                signal_macro_slots(lua, |m| m as usize == index);
+            }
+            Ok(MultiValue::from_vec(vec![super::binding_abi::flag(
+                resolved,
+            )]))
+        })?,
+    )?;
+
+    // `GetRunningMacro()` (`0x564c10`): the 1-based index of the running stored macro, else nil.
+    g.set(
+        "GetRunningMacro",
+        lua.create_function(|lua, ()| {
+            let model = lua
+                .app_data_ref::<crate::script::ModelCell>()
+                .expect("model app_data");
+            Ok(match model.running_macro {
+                Some(i) if model.macros.get(i).is_some() => Value::Number(i as f64),
+                _ => Value::Nil,
+            })
+        })?,
+    )?;
+
+    // `GetRunningMacroButton()` (`0x564c70`): the button string of the running macro, else nil.
+    g.set(
+        "GetRunningMacroButton",
+        lua.create_function(|lua, ()| {
+            let button = lua
+                .app_data_ref::<crate::script::ModelCell>()
+                .expect("model app_data")
+                .running_macro_button
+                .clone();
+            match button {
+                Some(b) => Ok(Value::String(lua.create_string(&b)?)),
+                None => Ok(Value::Nil),
+            }
         })?,
     )?;
 
@@ -634,8 +1012,9 @@ mod tests {
         assert_eq!(s.macros().account.len(), 1);
     }
 
+    /// The macro setter clears whatever the cursor held and takes the macro (`0x520c0f`, `0x520c25`).
     #[test]
-    fn pickup_macro_loads_the_cursor_and_refuses_while_holding() {
+    fn pickup_macro_loads_the_cursor_over_whatever_it_held() {
         use crate::script::cursor::CursorPayload;
 
         let s = seeded();
@@ -655,9 +1034,10 @@ mod tests {
             }))
         );
         assert!(
-            !s.eval::<bool>("return PickupMacro(1)").unwrap(),
-            "a macro button is a source, never a drop target"
+            s.eval::<bool>("return PickupMacro(1)").unwrap(),
+            "the setter clears the held macro and takes it again"
         );
+        assert!(matches!(s.cursor_payload(), Some(CursorPayload::Macro(_))));
     }
 
     #[test]
@@ -693,6 +1073,26 @@ mod tests {
         assert_eq!(
             s.eval::<String>("return GetMacroIconInfo(1)").unwrap(),
             "Interface\\Icons\\Ability_Ambush"
+        );
+    }
+
+    /// `0x566ac0` formats `"Interface\\Icons\\%s"` over the node's icon buffer even when empty, so
+    /// `GetMacroInfo` returns `"Interface\\Icons\\"` rather than `nil`.
+    #[test]
+    fn macro_without_icon_returns_icons_prefix() {
+        let mut s = UiScript::new().unwrap();
+        s.set_macros(MacroState {
+            account: vec![MacroView {
+                name: "Blank".into(),
+                texture: None,
+                body: "/wave".into(),
+            }],
+            character: Vec::new(),
+        });
+        assert_eq!(
+            s.eval::<(String, String, String)>("return GetMacroInfo(1)")
+                .unwrap(),
+            ("Blank".into(), "Interface\\Icons\\".into(), "/wave".into())
         );
     }
 }

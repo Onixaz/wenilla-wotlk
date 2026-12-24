@@ -18,9 +18,8 @@
 //! - **in:** a `queue` array of command objects the page pushes and the bridge drains every
 //!   frame: `hold`/`fire` a binding command **by name** (`MOVEFORWARD`, `JUMP`, `ACTIONBUTTON1`
 //!   — the names the Key Bindings window shows, whose `Bindings.xml` bodies run exactly as a
-//!   key's do, into the same [`BindingsState`] every engine system reads, so a page cannot do
-//!   anything a key cannot), `look`
-//!   (the scripted mouse-turn, `Player::turn_aim`), `lua` (evaluate a chunk, answered by a
+//!   key's do ([`synth`]), so a page cannot do anything a key cannot), `look`
+//!   (the scripted mouse-turn, `Player::queue_facing`), `lua` (evaluate a chunk, answered by a
 //!   `lua` event), `chat` (a line as if typed into the chat box, so `/say` and `/target` parse
 //!   client-side), `release`.
 //! - **`wake`:** a function the bridge installs on the object, which wakes the winit loop
@@ -36,13 +35,14 @@
 //! read once at build like every other env key.
 //!
 //! **The seams it stands on**, none of them dev-gated (this is a player-side plugin, compiled
-//! into the browser build the dev instruments are compiled out of): [`BindingsState::synth_press`]
-//! and kin, the VM's event tap ([`UiScript::set_event_tap`]), the chat router's observer copy
+//! into the browser build the dev instruments are compiled out of): the lent `World` a key's
+//! binding runs under ([`crate::ui_script::safe_world`]), the VM's event tap ([`UiScript::set_event_tap`]), the chat router's observer copy
 //! ([`ChatWindows::routed`]), the zone resolve's resource ([`crate::area::ZoneInfo`]), and the
 //! same snapshot builder the unit frames use ([`crate::ui_unit::snapshot`]).
 
 mod sink;
 mod snapshot;
+mod synth;
 
 use std::collections::HashSet;
 
@@ -50,16 +50,14 @@ use bevy::prelude::*;
 
 use benilla_ui::script::plain::PlainValue;
 use benilla_ui::script::UiScript;
-use benilla_world::schedule::WorldStage;
 use benilla_world::world_map::MapChange;
 
-use crate::area::{ZoneFeed, ZoneInfo};
-use crate::bindings::{BindingSet, BindingsState};
+use crate::area::ZoneInfo;
+use crate::bindings::BindingSet;
 use crate::char_select::ClientState;
 use crate::player::Player;
 use crate::ui_chat::{event_name, ChatWindows};
-use crate::ui_script::{UiInput, UiKeyboardCapture, VmMemo};
-use crate::ui_unit::UnitFeed;
+use crate::ui_script::{safe_world, UiDrain, UiKeyboardCapture, VmMemo};
 
 pub(crate) use snapshot::BridgeReadout;
 
@@ -67,16 +65,6 @@ pub(crate) use snapshot::BridgeReadout;
 /// 2: `ready.commands` lost `kind` (every command now runs its `Bindings.xml` body) and a
 /// `commands` event follows the VM's binding table.
 pub(crate) const VERSION: u32 = 2;
-
-/// The inbound half: the queue drain and the VM-side ops, after this frame's wire and before
-/// the VM ticks (a `lua` op that queues a cast is serviced by the drains after [`UiInput`]).
-#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct BridgeIn;
-
-/// The outbound half: events and the frame, after the VM tick, the unit feed and the zone
-/// resolve, so one frame's snapshot, events and chat are coherent with each other.
-#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct BridgeOut;
 
 /// Which Lua events the page subscribed to (`__wenilla_bridge.events`): nothing, everything
 /// (`"*"`), or a list of names.
@@ -203,9 +191,9 @@ fn unknown_command(name: &str, memo: &mut BridgeMemo, out: &mut BridgeOutbox) {
 
 /// The VM's binding commands as `(name, category)`, as the Key Bindings window lists them: the
 /// `GetNumBindings`/`GetBinding` walk, each command under the `HEADER_` row above it (hidden
-/// commands are not in that walk).
+/// commands are not in that walk). Empty on the glue screens, whose VM has no key bindings.
 fn command_list(script: &UiScript) -> Vec<(String, String)> {
-    const WALK: &str = "local t = {} for i = 1, GetNumBindings() do t[i] = (GetBinding(i)) end \
+    const WALK: &str = "if not GetNumBindings then return end local t = {} for i = 1, GetNumBindings() do t[i] = (GetBinding(i)) end \
                         return unpack(t)";
     let rows = match script.eval_plain(WALK) {
         Ok(rows) => rows,
@@ -274,29 +262,28 @@ impl Plugin for WebBridgePlugin {
             .init_resource::<BridgeOutbox>()
             .init_resource::<BridgeMemo>()
             .init_non_send_resource::<sink::WakeHook>()
-            .configure_sets(Update, BridgeIn.after(WorldStage::Net).before(UiInput))
-            .configure_sets(
-                Update,
-                BridgeOut.after(UiInput).after(UnitFeed).after(ZoneFeed),
-            )
+            .init_resource::<synth::SynthLatches>()
+            // The page's hand is the player's: its commands run in the input pass, behind the
+            // frame's own keys and ahead of its packets.
             .add_systems(
                 Update,
-                (drain_page_queue, run_vm_ops).chain().in_set(BridgeIn),
+                (
+                    drain_page_queue,
+                    run_vm_ops,
+                    apply_synth_input.run_if(in_state(ClientState::InWorld)),
+                )
+                    .chain()
+                    .in_set(crate::game_loop::GameLoop::Input)
+                    .after(BindingSet),
             )
-            .add_systems(
-                Update,
-                apply_synth_input
-                    .in_set(UiInput)
-                    .after(BindingSet)
-                    .before(WorldStage::Input)
-                    .run_if(in_state(ClientState::InWorld)),
-            )
-            .add_systems(Update, publish_frame.in_set(BridgeOut))
+            // After the frame's packets, zone update and `OnUpdate` walk, so one frame's
+            // snapshot, events and chat agree with each other.
+            .add_systems(Update, publish_frame.in_set(UiDrain))
             // Both edges of the world. On the way out for the obvious reason; on the way IN
             // because `apply_synth_input` is the only consumer of `taps`/`look`
             // and it does not run outside the world — so a page driving the character screen
             // would otherwise pile them up and have them all replay in the first in-world frame,
-            // Lua bodies and one accumulated `turn_aim` together.
+            // Lua bodies and one accumulated turn together.
             .add_systems(OnEnter(ClientState::InWorld), release_synth_input)
             .add_systems(OnExit(ClientState::InWorld), release_synth_input);
     }
@@ -365,44 +352,55 @@ fn commands_value(commands: &[(String, String)]) -> PlainValue {
     )
 }
 
-/// The ops that need the VM: arming the event tap, chat lines, Lua evaluation.
-fn run_vm_ops(
-    script: Option<NonSendMut<UiScript>>,
-    cfg: Res<BridgeConfig>,
-    mut input: ResMut<BridgeInput>,
-    mut memo: ResMut<BridgeMemo>,
-    mut out: ResMut<BridgeOutbox>,
-) {
-    let Some(mut script) = script else {
-        // No VM (the character screen): a chunk cannot run, and saying so beats a promise that
+/// The ops that need the VM: arming the event tap, chat lines, Lua evaluation. Each runs with the
+/// `World` lent, so a verb a chunk calls acts inside its call.
+fn run_vm_ops(world: &mut World) {
+    let mut input = world.resource_mut::<BridgeInput>();
+    let chat = std::mem::take(&mut input.chat);
+    let lua = std::mem::take(&mut input.lua);
+    let armed = world.resource_scope(|world, mut memo: Mut<BridgeMemo>| {
+        let Some(mut script) = world
+            .get_non_send_resource::<UiScript>()
+            .map(UiScript::share)
+        else {
+            return false;
+        };
+        // The command list follows the VM's binding table: a fresh VM, an addon's bindings.
+        let generation = script.keybinds_generation();
+        let seen = memo.commands_seen.get(&script);
+        if *seen != Some(generation) {
+            *seen = Some(generation);
+            memo.commands = command_list(&script);
+            if memo.hook {
+                let payload = commands_value(&memo.commands);
+                world
+                    .resource_mut::<BridgeOutbox>()
+                    .push("commands", payload);
+            }
+        }
+        let want = memo.hook && world.resource::<BridgeConfig>().events != EventFilter::None;
+        let armed = memo.tap.get(&script);
+        if *armed != want {
+            script.set_event_tap(want);
+            *armed = want;
+        }
+        true
+    });
+    if armed && !chat.is_empty() {
+        safe_world::lend(world, |script| {
+            for line in chat {
+                script.push_chat_input(line);
+            }
+        });
+    }
+    for (id, chunk) in lua {
+        // No VM (between two interfaces): a chunk cannot run, and saying so beats a promise that
         // never resolves.
-        for (id, _) in input.lua.drain(..) {
-            out.push("lua", lua_result(id, Err("no VM in this state".into())));
-        }
-        input.chat.clear();
-        return;
-    };
-    // The command list follows the VM's binding table: a fresh VM, an addon's bindings.
-    let generation = script.keybinds_generation();
-    let seen = memo.commands_seen.get(&script);
-    if *seen != Some(generation) {
-        *seen = Some(generation);
-        memo.commands = command_list(&script);
-        if memo.hook {
-            out.push("commands", commands_value(&memo.commands));
-        }
-    }
-    let want = memo.hook && cfg.events != EventFilter::None;
-    let armed = memo.tap.get(&script);
-    if *armed != want {
-        script.set_event_tap(want);
-        *armed = want;
-    }
-    for line in input.chat.drain(..) {
-        script.push_chat_input(line);
-    }
-    for (id, chunk) in input.lua.drain(..) {
-        out.push("lua", lua_result(id, script.eval_plain(&chunk)));
+        let result = safe_world::lend(world, |script| script.eval_plain(&chunk))
+            .unwrap_or_else(|| Err("no VM in this state".into()));
+        world
+            .resource_mut::<BridgeOutbox>()
+            .push("lua", lua_result(id, result));
     }
 }
 
@@ -421,80 +419,82 @@ fn lua_result(id: u32, result: Result<Vec<PlainValue>, String>) -> PlainValue {
     PlainValue::Map(m)
 }
 
-/// The control seam: after the key dispatch ([`BindingSet`]) cleared this frame's edges, before
-/// the controller reads them. Holds are re-asserted every frame (a VM swap drops their latches,
-/// and this re-presses them); a chat box with focus releases them like it stops keys (and, a
-/// named divergence, they resume when it loses focus — a stick has no re-press).
-fn apply_synth_input(
-    mut binds: ResMut<BindingsState>,
-    mut input: ResMut<BridgeInput>,
-    capture: Res<UiKeyboardCapture>,
-    mut script: Option<NonSendMut<UiScript>>,
-    player: Option<ResMut<Player>>,
-    mut memo: ResMut<BridgeMemo>,
-    mut out: ResMut<BridgeOutbox>,
-) {
-    let mut vm = script.as_deref_mut();
-    if input.drop_holds {
-        input.drop_holds = false;
-        input.released.clear();
-        binds.synth_release_all(vm.as_deref_mut());
-        out.push(
-            "input",
-            PlainValue::Map(vec![("heldCleared".into(), PlainValue::Bool(true))]),
-        );
-    }
-    for c in std::mem::take(&mut input.released) {
-        binds.synth_release(vm.as_deref_mut(), &c);
-    }
-    for c in std::mem::take(&mut input.tap_prev) {
-        if !input.held.contains(&c) {
-            binds.synth_release(vm.as_deref_mut(), &c);
+/// The control seam, behind the frame's keys ([`BindingSet`]). Holds are re-asserted every frame (a
+/// VM swap drops their latches, and this presses them again); a chat box with focus releases them
+/// like it stops keys (and, a named divergence, they resume when it loses focus: a stick has no
+/// re-press).
+fn apply_synth_input(world: &mut World) {
+    world.resource_scope(|world, mut input: Mut<BridgeInput>| {
+        if std::mem::take(&mut input.drop_holds) {
+            input.released.clear();
+            synth::release_all(world);
+            world.resource_mut::<BridgeOutbox>().push(
+                "input",
+                PlainValue::Map(vec![("heldCleared".into(), PlainValue::Bool(true))]),
+            );
         }
-    }
-    match vm {
-        Some(_) if capture.typing => {
-            binds.synth_release_all(vm);
+        for c in std::mem::take(&mut input.released) {
+            synth::release(world, &c);
+        }
+        for c in std::mem::take(&mut input.tap_prev) {
+            if !input.held.contains(&c) {
+                synth::release(world, &c);
+            }
+        }
+        let typing = world
+            .get_resource::<UiKeyboardCapture>()
+            .is_some_and(|c| c.typing);
+        if !world.contains_non_send::<UiScript>() {
             input.taps.clear();
+        } else if typing {
+            synth::release_all(world);
+            input.taps.clear();
+        } else {
+            press_input(world, &mut input);
         }
-        Some(vm) => {
-            let held: Vec<String> = input.held.iter().cloned().collect();
-            for c in held {
-                if !binds.synth_press(vm, &c, 1.0) {
-                    input.held.remove(&c);
-                    unknown_command(&c, &mut memo, &mut out);
-                }
+        let look = std::mem::take(&mut input.look);
+        if look != 0.0 {
+            let now = crate::async_clock::now(world);
+            if let Some(mut player) = world.get_resource_mut::<Player>() {
+                let facing = player.facing() + look;
+                player.queue_facing(facing, now);
             }
-            let mut pressed = Vec::new();
-            for (c, amount) in std::mem::take(&mut input.taps) {
-                if binds.synth_latched(&c) {
-                    continue; // held, or tapped twice this frame
-                }
-                if binds.synth_press(vm, &c, amount) {
-                    pressed.push(c);
-                } else {
-                    unknown_command(&c, &mut memo, &mut out);
-                }
-            }
-            input.tap_prev = pressed;
         }
-        None => input.taps.clear(),
-    }
-    if input.look != 0.0 {
-        if let Some(mut player) = player {
-            player.turn_aim(input.look);
+    });
+}
+
+/// Press what the page holds and what it tapped this frame; a name the binding table does not know
+/// is reported and dropped.
+fn press_input(world: &mut World, input: &mut BridgeInput) {
+    let mut unknown = Vec::new();
+    for c in input.held.iter().cloned().collect::<Vec<_>>() {
+        if !synth::press(world, &c, 1.0) {
+            input.held.remove(&c);
+            unknown.push(c);
         }
-        input.look = 0.0;
     }
+    for (c, amount) in std::mem::take(&mut input.taps) {
+        if synth::is_latched(world, &c) {
+            continue; // held, or tapped twice this frame
+        }
+        if synth::press(world, &c, amount) {
+            input.tap_prev.push(c);
+        } else {
+            unknown.push(c);
+        }
+    }
+    world.resource_scope(|world, mut memo: Mut<BridgeMemo>| {
+        let mut out = world.resource_mut::<BridgeOutbox>();
+        for c in &unknown {
+            unknown_command(c, &mut memo, &mut out);
+        }
+    });
 }
 
 /// Drop every synthetic assertion and everything queued for one, on both edges of the world.
-fn release_synth_input(
-    mut binds: ResMut<BindingsState>,
-    mut input: ResMut<BridgeInput>,
-    mut script: Option<NonSendMut<UiScript>>,
-) {
-    binds.synth_release_all(script.as_deref_mut());
+fn release_synth_input(world: &mut World) {
+    synth::release_all(world);
+    let mut input = world.resource_mut::<BridgeInput>();
     input.held.clear();
     input.released.clear();
     input.taps.clear();

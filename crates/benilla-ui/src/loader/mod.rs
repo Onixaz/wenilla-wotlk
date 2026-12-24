@@ -32,8 +32,9 @@ pub struct LoadReport {
     /// Failures the reference raises on: a handler that fails to compile, a method call that
     /// errors, a malformed included document.
     pub errors: Vec<String>,
-    /// Each of [`Self::errors`]'s bare Lua message, what the Lua error handler gets.
-    pub bare_errors: Vec<String>,
+    /// Each of [`Self::errors`]'s bare Lua message when not already dispatched synchronously by
+    /// `protected_call` (`None` when already dispatched).
+    pub bare_errors: Vec<Option<String>>,
     /// `<Include file=>` and `<Script file=>` paths the provider lacks. The reference logs
     /// `"Couldn't open %s"` or `"Error loading %s"` and goes on; kept apart from `warnings` so a
     /// load that resolved nothing is not clean.
@@ -71,6 +72,27 @@ pub fn load_in(
     load_into(script.lua(), doc, path, files)
 }
 
+/// [`load_in`] for a real addon, passing `(addon_name, addon_table)` to every `<Script file=>`
+/// and `<Include>` `.lua` chunk (`0x5f8200`, `0x813ee0`, `0x818ed8`). Inline `<Script>` bodies
+/// keep no varargs.
+pub fn load_in_addon(
+    script: &UiScript,
+    doc: &ParsedDocument,
+    path: &str,
+    files: &dyn Fn(&str) -> Option<Vec<u8>>,
+    addon_name: &str,
+    addon_table: &Table,
+) -> LoadReport {
+    load_into_under_inner(
+        script.lua(),
+        doc,
+        path,
+        files,
+        "",
+        Some((addon_name, addon_table)),
+    )
+}
+
 /// [`load_in`] on the VM directly, for a Lua binding (`LoadAddOn`), which holds only `&Lua`.
 pub fn load_into(
     lua: &mlua::Lua,
@@ -90,11 +112,44 @@ pub fn load_into_under(
     files: &dyn Fn(&str) -> Option<Vec<u8>>,
     status_root: &str,
 ) -> LoadReport {
+    load_into_under_inner(lua, doc, path, files, status_root, None)
+}
+
+/// [`load_into_under`] for a real addon, passing `(addon_name, addon_table)` to every file chunk
+/// (`0x5f8200`, `0x818ed8`).
+pub fn load_into_under_addon(
+    lua: &mlua::Lua,
+    doc: &ParsedDocument,
+    path: &str,
+    files: &dyn Fn(&str) -> Option<Vec<u8>>,
+    status_root: &str,
+    addon_name: &str,
+    addon_table: &Table,
+) -> LoadReport {
+    load_into_under_inner(
+        lua,
+        doc,
+        path,
+        files,
+        status_root,
+        Some((addon_name, addon_table)),
+    )
+}
+
+fn load_into_under_inner(
+    lua: &mlua::Lua,
+    doc: &ParsedDocument,
+    path: &str,
+    files: &dyn Fn(&str) -> Option<Vec<u8>>,
+    status_root: &str,
+    addon: Option<(&str, &Table)>,
+) -> LoadReport {
     let mut loader = Loader {
         lua,
         files,
         path: path.to_string(),
         status_root,
+        addon,
         report: LoadReport::default(),
         warned: HashSet::new(),
         deferred_anchors: Vec::new(),
@@ -110,8 +165,8 @@ pub fn load_into_under(
 pub struct TemplateReport {
     /// The loader's warnings.
     pub warnings: Vec<String>,
-    /// `(decorated, bare)`: a raising `OnLoad`, reported through the error handler like any other.
-    pub errors: Vec<(String, String)>,
+    /// `(decorated, bare)`: `None` when `protected_call` already dispatched to the error handler.
+    pub errors: Vec<(String, Option<String>)>,
 }
 
 impl TemplateReport {
@@ -123,7 +178,7 @@ impl TemplateReport {
     }
 
     /// Hand the report to the VM's retained channels: warnings to the host, errors through the
-    /// host drain and the Lua error handler.
+    /// host drain and (for undispatched ones) the Lua error handler.
     pub(crate) fn publish(self, lua: &mlua::Lua) {
         if self.warnings.is_empty() && self.errors.is_empty() {
             return;
@@ -133,7 +188,10 @@ impl TemplateReport {
             model.record_warning(w);
         }
         for (host, bare) in self.errors {
-            model.record_script_error(host, bare);
+            match bare {
+                Some(bare) => model.record_script_error(host, bare),
+                None => model.record_host_error(host),
+            }
         }
     }
 }
@@ -160,6 +218,7 @@ pub fn apply_template(
         files: &no_files,
         path: String::new(),
         status_root: "",
+        addon: None,
         report: LoadReport::default(),
         warned: HashSet::new(),
         deferred_anchors: Vec::new(),
@@ -212,9 +271,11 @@ pub fn apply_template(
     }
     loader.report.warnings.extend(notes);
 
-    // The XML `inherits=` expansion; its warnings get the `CreateFrame` call as a prefix.
+    // The XML `inherits=` expansion, cached by `(kind, template)` so repeated `CreateFrame`
+    // instances of one template reuse a single `Arc<Element>`; its warnings get the `CreateFrame`
+    // call as a prefix.
     let first = loader.report.warnings.len();
-    let expanded = loader.expand(&framexml::inherits_node(kind, template));
+    let expanded = loader.expand_inherits_cached(kind, template);
     for w in &mut loader.report.warnings[first..] {
         *w = format!("{dbg}: {w}");
     }
@@ -239,6 +300,7 @@ pub fn apply_region_template(
         files: &no_files,
         path: String::new(),
         status_root: "",
+        addon: None,
         report: LoadReport::default(),
         warned: HashSet::new(),
         deferred_anchors: Vec::new(),
@@ -248,7 +310,7 @@ pub fn apply_region_template(
         "Create{tag}(\"{}\", inherits=\"{template}\")",
         own_name.as_deref().unwrap_or("<unnamed>")
     );
-    let expanded = loader.expand(&framexml::inherits_node(tag, template.trim()));
+    let expanded = loader.expand_inherits_cached(tag, template.trim());
     let anim_base = own_name.unwrap_or_else(|| parent_name.clone());
     loader.load_region(&expanded, region, &anim_base, &parent_name, &dbg);
     TemplateReport::of(loader.report)
@@ -315,6 +377,8 @@ struct Loader<'a> {
     pub(super) path: String,
     /// What the provider's path space sits under in the install's, for the status lines.
     pub(super) status_root: &'a str,
+    /// `(addon_name, addon_table)` passed to file chunks (`0x818ed8`); `None` for FrameXML/GlueXML.
+    pub(super) addon: Option<(&'a str, &'a Table)>,
     // The template and font registries live on the `Model` and persist across loads: the
     // reference's template table is global, so `MerchantFrame.xml` inherits a template
     // `CharacterFrameTemplates.xml` registered. Fonts are their own namespace, stored flattened.
@@ -341,7 +405,15 @@ impl Loader<'_> {
     /// Record a Lua failure: `text` the decorated line, the error's own bare message beside it.
     pub(super) fn report_error(&mut self, text: String, e: &mlua::Error) {
         self.report.errors.push(text);
-        self.report.bare_errors.push(crate::script::lua_message(e));
+        self.report
+            .bare_errors
+            .push(Some(crate::script::lua_message(e)));
+    }
+
+    /// Record a Lua failure whose `protected_call` already invoked the error handler synchronously.
+    pub(super) fn report_dispatched_error(&mut self, text: String) {
+        self.report.errors.push(text);
+        self.report.bare_errors.push(None);
     }
 
     pub(super) fn lua(&self) -> &mlua::Lua {
@@ -353,12 +425,22 @@ impl Loader<'_> {
         dir_of(&self.path)
     }
 
-    /// Run a file chunk (bytes, as on disk) in the one global state, named after its path. The
-    /// name matters: unnamed, mlua's `#[track_caller]` `load` names it after this Rust line.
+    /// Run a file chunk (bytes, as on disk) in the one global state, named after its path, with the
+    /// addon's `(name, table)` varargs when loading an addon (`0x818ed8`). The name matters:
+    /// unnamed, mlua's `#[track_caller]` `load` names it after this Rust line.
     fn run(&self, chunk: &[u8], path: &str) -> mlua::Result<()> {
         // The reference's file chunk name, `"@%s"` (a file name to `luaO_chunkid`), with `\`
         // separators as in `crate::script::addon_chunk_name`.
-        self.run_named(chunk, &format!("@{}", path.replace('/', "\\")))
+        let name = format!("@{}", path.replace('/', "\\"));
+        let loaded = self
+            .lua
+            .load(chunk)
+            .set_name(&name)
+            .set_mode(mlua::ChunkMode::Text);
+        match self.addon {
+            Some((addon_name, addon_table)) => loaded.call::<()>((addon_name, addon_table.clone())),
+            None => loaded.exec(),
+        }
     }
 
     /// Run a chunk under a complete chunk name, for a producer whose name is not a path.
@@ -422,9 +504,7 @@ impl Loader<'_> {
                     match (self.files)(&joined) {
                         Some(bytes) => {
                             if let Err(e) = self.run(crate::source::chunk(&bytes), &joined) {
-                                self.report
-                                    .errors
-                                    .push(format!("<Script file=\"{path}\">: {e}"));
+                                self.report_error(format!("<Script file=\"{path}\">: {e}"), &e);
                             }
                         }
                         None => {
@@ -453,18 +533,34 @@ impl Loader<'_> {
                 }
                 TopLevel::Font(el) => self.do_font(el),
                 TopLevel::Template(el) => {
-                    // Registered raw; `expand` resolves its own `inherits` at instantiation. An
-                    // unnamed one was warned at parse time.
+                    // Registered raw with the current file's taint (`0x813be0` stores `0xd4139c`);
+                    // `expand` resolves its own `inherits` at instantiation while each inherited
+                    // `<Scripts>` handler retains its authoring template's taint (`0x48f400`).
                     if let Some(name) = el.name() {
-                        self.model()
+                        let taint = crate::script::taint::running();
+                        let mut stamped = el.clone();
+                        if taint != 0 {
+                            stamped.stamp_taint(taint);
+                        }
+                        let model = self.model();
+                        model
                             .framexml_templates
                             .borrow_mut()
-                            .insert(name.to_string(), el.clone());
+                            .insert(name.to_string(), stamped);
+                        model.framexml_expanded_cache.borrow_mut().clear();
                     }
                 }
                 TopLevel::Instance(el) => {
-                    let expanded = self.expand(el);
-                    self.materialize(&expanded, None, framexml::DEFAULT_PARENT_NAME);
+                    let taint = crate::script::taint::running();
+                    if taint != 0 {
+                        let mut stamped = el.clone();
+                        stamped.stamp_taint(taint);
+                        let expanded = self.expand(&stamped);
+                        self.materialize(&expanded, None, framexml::DEFAULT_PARENT_NAME);
+                    } else {
+                        let expanded = self.expand(el);
+                        self.materialize(&expanded, None, framexml::DEFAULT_PARENT_NAME);
+                    }
                 }
             }
         }
@@ -487,9 +583,7 @@ impl Loader<'_> {
         // anything else parses as XML. A `.toc` line goes through the same routine.
         if status::runs_as_lua(&joined) {
             if let Err(e) = self.run(crate::source::chunk(&bytes), &joined) {
-                self.report
-                    .errors
-                    .push(format!("<Include file=\"{path}\">: {e}"));
+                self.report_error(format!("<Include file=\"{path}\">: {e}"), &e);
             }
             return;
         }
@@ -511,44 +605,75 @@ impl Loader<'_> {
             Err(e) => {
                 let line = status::unparsed(&self.status_path(&joined));
                 self.report.status.report(status::FAILURE, line);
-                self.report
-                    .errors
-                    .push(format!("<Include file=\"{path}\">: {e}"))
+                self.report_dispatched_error(format!("<Include file=\"{path}\">: {e}"));
             }
         }
     }
 
-    /// Resolve `inherits=` against the persistent template registry (`framexml::expand`).
-    pub(super) fn expand(&mut self, el: &Element) -> Element {
-        let model = self.model();
-        let templates = model.framexml_templates.borrow();
-        let view: HashMap<&str, &Element> =
-            templates.iter().map(|(k, v)| (k.as_str(), v)).collect();
-        // A font object in an inherit chain is skipped, not warned as an unknown template.
-        let fonts = model.framexml_fonts.borrow();
-        let font_names: std::collections::HashSet<&str> =
-            fonts.keys().map(|k| k.as_str()).collect();
+    /// Resolve `inherits=` against the persistent template registry without cloning non-inheriting
+    /// elements or rebuilding temporary registry views.
+    pub(super) fn expand<'b>(&mut self, el: &'b Element) -> std::borrow::Cow<'b, Element> {
+        if el.attr("inherits").is_none() {
+            return std::borrow::Cow::Borrowed(el);
+        }
         let mut warns = Vec::new();
-        let out = framexml::expand_known(el, &view, &font_names, &mut warns);
-        drop(font_names);
-        drop(fonts);
-        drop(view);
-        drop(templates);
-        drop(model);
+        let out = {
+            let model = self.model();
+            let templates = model.framexml_templates.borrow();
+            let fonts = model.framexml_fonts.borrow();
+            framexml::expand_known_owned(el, &templates, &fonts, &mut warns)
+        };
         self.report.warnings.extend(warns);
-        out
+        std::borrow::Cow::Owned(out)
+    }
+
+    /// Cached expansion for a runtime `inherits=` node (`CreateFrame` / `CreateTexture` /
+    /// `CreateFontString`), keyed by `(tag, inherits)`.
+    pub(super) fn expand_inherits_cached(
+        &mut self,
+        tag: &str,
+        inherits: &str,
+    ) -> std::sync::Arc<Element> {
+        let key = (tag.to_string(), inherits.to_string());
+        let hit = {
+            self.model()
+                .framexml_expanded_cache
+                .borrow()
+                .get(&key)
+                .cloned()
+        };
+        if let Some((cached, warns)) = hit {
+            self.report.warnings.extend(warns);
+            return cached;
+        }
+        let node = framexml::inherits_node(tag, inherits);
+        let mut warns = Vec::new();
+        let expanded = {
+            let model = self.model();
+            let templates = model.framexml_templates.borrow();
+            let fonts = model.framexml_fonts.borrow();
+            std::sync::Arc::new(framexml::expand_known_owned(
+                &node, &templates, &fonts, &mut warns,
+            ))
+        };
+        self.report.warnings.extend(warns.iter().cloned());
+        self.model()
+            .framexml_expanded_cache
+            .borrow_mut()
+            .insert(key, (expanded.clone(), warns));
+        expanded
     }
 
     /// [`Loader::expand`] for a region, only when `inherits=` names a registered element template:
     /// a FontString's `inherits=` usually names a font object, which passes through unwarned.
-    pub(super) fn expand_region(&mut self, el: &Element) -> Element {
+    pub(super) fn expand_region<'b>(&mut self, el: &'b Element) -> std::borrow::Cow<'b, Element> {
         if el
             .attr("inherits")
             .is_some_and(|inherits| self.names_template(inherits))
         {
             self.expand(el)
         } else {
-            el.clone()
+            std::borrow::Cow::Borrowed(el)
         }
     }
 
@@ -561,11 +686,9 @@ impl Loader<'_> {
         let merged = {
             let model = self.model();
             let fonts = model.framexml_fonts.borrow();
-            let view: HashMap<&str, &Element> =
-                fonts.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            let empty_fonts = HashMap::new();
             let mut warns = Vec::new();
-            let merged = framexml::expand(el, &view, &mut warns);
-            drop(view);
+            let merged = framexml::expand_known_owned(el, &fonts, &empty_fonts, &mut warns);
             drop(fonts);
             drop(model);
             self.report.warnings.extend(warns);
@@ -582,6 +705,7 @@ impl Loader<'_> {
                 .framexml_fonts
                 .borrow_mut()
                 .insert(name.clone(), merged);
+            model.framexml_expanded_cache.borrow_mut().clear();
         }
         // In 1.12 a named `<Font>` is also a Lua global, the object `SetFontObject` takes.
         if let Err(e) = crate::script::font::publish(self.lua(), &name) {
@@ -764,6 +888,7 @@ impl Loader<'_> {
         self.apply_messageframe(el, wrapper, dbg_name);
         self.apply_simplehtml(el, wrapper, dbg_name);
         self.apply_minimap(el, wrapper, dbg_name);
+        self.apply_cooldown(el, wrapper, dbg_name);
         // 6 · <Scripts> handlers; OnLoad is captured to fire bottom-up below.
         let onload = self.apply_scripts(el, wrapper, dbg_name);
 
@@ -811,8 +936,8 @@ impl Loader<'_> {
         // 7c · deferred anchors: every child exists now, as at the reference's layout pass.
         self.drain_deferred_anchors(deferred_mark);
         // 8 · this frame's OnLoad, now that its subtree is complete (bottom-up).
-        if let Some(func) = onload {
-            self.fire_onload(wrapper, &func, dbg_name);
+        if let Some((func, onload_taint)) = onload {
+            self.fire_onload(wrapper, &func, onload_taint, dbg_name);
         }
         // 9 · its `OnShow`, if it ends its load visible.
         if let Some(h) = loading {
@@ -884,11 +1009,13 @@ impl Loader<'_> {
 
     /// Apply one anchor, deferring it (when `may_defer`) while its named `relativeTo` is unbuilt.
     pub(super) fn apply_anchor(&mut self, d: DeferredAnchor, may_defer: bool) {
-        let rel: Value = match d.args.1.as_deref() {
+        let named_id: Option<u32> = match d.args.1.as_deref() {
             Some(name) => {
-                match crate::script::object::anchor_args::resolve_xml_relative_to(self.lua(), name)
-                {
-                    Some(t) => Value::Table(t),
+                match crate::script::object::anchor_args::resolve_xml_relative_to_id(
+                    self.lua(),
+                    name,
+                ) {
+                    Some(id) => Some(id),
                     // Not built yet: retry once the subtree is complete; a miss then is real.
                     None if may_defer => {
                         self.deferred_anchors.push(d);
@@ -902,56 +1029,141 @@ impl Loader<'_> {
                     }
                 }
             }
-            // No `relativeTo=`: the layout parent, or the screen for a parentless frame, which
-            // `nil` means here.
-            None => match d
-                .wrapper
-                .call_method::<Option<Table>>("GetParent", ())
-                .ok()
-                .flatten()
-            {
-                Some(t) => Value::Table(t),
-                None => Value::Nil,
-            },
+            None => None,
         };
         let DeferredAnchor {
             wrapper,
             region,
-            args: (point, _, rel_point, x, y),
+            args: (point_str, _, rel_point_str, x, y),
             dbg,
         } = d;
-        let args = (point, rel, rel_point, x, y);
+        let Some(point) = crate::script::object::point_from_str(&point_str) else {
+            let e = mlua::Error::runtime(format!("{dbg}: SetPoint(): Unknown region point"));
+            self.report_error(format!("{dbg}: SetPoint: {e}"), &e);
+            return;
+        };
+        let Some(rel_point) = crate::script::object::point_from_str(&rel_point_str) else {
+            let e = mlua::Error::runtime(format!("{dbg}: SetPoint(): Unknown region point"));
+            self.report_error(format!("{dbg}: SetPoint: {e}"), &e);
+            return;
+        };
         if region {
-            self.call_region(&wrapper, "SetPoint", args, &dbg);
+            let rh = match crate::script::region::region_handle_of(self.lua(), &wrapper) {
+                Ok(rh) => rh,
+                Err(e) => {
+                    self.report_error(format!("{dbg}: region SetPoint: {e}"), &e);
+                    return;
+                }
+            };
+            let mut model = self.model();
+            let me = model.region_id(rh);
+            let rel_to_id =
+                named_id.unwrap_or_else(|| crate::script::region::region_owner_id(&mut model, rh));
+            if rel_to_id == me {
+                let who = model
+                    .region_name_by_id
+                    .get(&me)
+                    .cloned()
+                    .unwrap_or_else(|| crate::script::object::anchor_args::UNNAMED.to_string());
+                drop(model);
+                let e =
+                    mlua::Error::runtime(format!("{who}:SetPoint(): trying to anchor to itself"));
+                self.report_error(format!("{dbg}: region SetPoint: {e}"), &e);
+                return;
+            }
+            crate::script::region::set_region_point_direct(
+                &mut model, rh, point, rel_to_id, rel_point, x, y,
+            );
         } else {
-            self.call(&wrapper, "SetPoint", args, &dbg);
+            let h = match crate::script::object::frame_handle_of(self.lua(), &wrapper) {
+                Ok(h) => h,
+                Err(e) => {
+                    self.report_error(format!("{dbg}: SetPoint: {e}"), &e);
+                    return;
+                }
+            };
+            let mut model = self.model();
+            let me = model.frame_id(h);
+            let rel_to_id = named_id.unwrap_or_else(|| {
+                crate::script::object::layout_methods::default_parent_id(&mut model, h)
+            });
+            if rel_to_id == me {
+                let who = model
+                    .arena
+                    .frame(h)
+                    .and_then(|f| f.name.clone())
+                    .unwrap_or_else(|| crate::script::object::anchor_args::UNNAMED.to_string());
+                drop(model);
+                let e =
+                    mlua::Error::runtime(format!("{who}:SetPoint(): trying to anchor to itself"));
+                self.report_error(format!("{dbg}: SetPoint: {e}"), &e);
+                return;
+            }
+            crate::script::object::layout_methods::set_frame_point_direct(
+                &mut model, h, point, rel_to_id, rel_point, x, y,
+            );
         }
     }
 
     /// Apply the anchors deferred since `mark`, in order; a target still missing now warns.
     pub(super) fn drain_deferred_anchors(&mut self, mark: usize) {
         let pending: Vec<DeferredAnchor> = self.deferred_anchors.drain(mark..).collect();
+        let mut regions: Vec<Table> = Vec::new();
         for d in pending {
+            if d.region && !regions.contains(&d.wrapper) {
+                regions.push(d.wrapper.clone());
+            }
             self.apply_anchor(d, false);
+        }
+        // A region whose every authored anchor missed its target is anchorless: it takes the
+        // implicit anchor it was held back from.
+        for wrapper in regions {
+            if let Err(e) =
+                crate::script::region::implicit_creation_anchor_lua(self.lua(), &wrapper)
+            {
+                self.report_error(format!("implicit anchor: {e}"), &e);
+            }
         }
     }
 
+    /// Whether one of the region's anchors waits in [`Self::deferred_anchors`].
+    pub(super) fn region_anchor_deferred(&self, wrapper: &Table) -> bool {
+        self.deferred_anchors
+            .iter()
+            .any(|d| d.region && d.wrapper == *wrapper)
+    }
+
     fn frame_names(&self, wrapper: &Table) -> (Option<String>, String) {
-        let own = wrapper
-            .call_method::<Option<String>>("GetName", ())
-            .ok()
-            .flatten();
-        let mut cur = wrapper.clone();
-        // The frame's own name and its nearest named ancestor's, else `"Top"`, read through
-        // `GetName`/`GetParent`. Bounded, so a malformed chain cannot hang.
+        let Ok(id) = crate::script::object::decode_id(wrapper) else {
+            return (None, framexml::DEFAULT_PARENT_NAME.to_string());
+        };
+        let model = self.model();
+        let (own, mut cur) = if let Some(&h) = model.id_to_frame.get(&id) {
+            (
+                model.arena.frame(h).and_then(|f| f.name.clone()),
+                model.arena.frame(h).and_then(|f| f.parent),
+            )
+        } else if let Some(&rh) = model.id_to_region.get(&id) {
+            (
+                model.region_name_by_id.get(&id).cloned(),
+                model.arena.region(rh).map(|r| r.owner),
+            )
+        } else {
+            return (None, framexml::DEFAULT_PARENT_NAME.to_string());
+        };
+        // The widget's own name and its nearest named ancestor's, else `"Top"`, bounded so a
+        // malformed chain cannot hang.
         for _ in 0..64 {
-            let Ok(Some(parent)) = cur.call_method::<Option<Table>>("GetParent", ()) else {
+            let Some(p) = cur else {
                 break;
             };
-            if let Ok(Some(name)) = parent.call_method::<Option<String>>("GetName", ()) {
+            let Some(f) = model.arena.frame(p) else {
+                break;
+            };
+            if let Some(name) = f.name.clone() {
                 return (own, name);
             }
-            cur = parent;
+            cur = f.parent;
         }
         (own, framexml::DEFAULT_PARENT_NAME.to_string())
     }
@@ -1049,6 +1261,10 @@ pub(super) fn font_object_from_element(el: &Element) -> FontObject {
         spacing: el
             .attr("spacing")
             .and_then(|v| v.trim().parse::<f32>().ok()),
+        // `indented`, read by the font's XML load (`0x497070`).
+        indented_word_wrap: regions::xml_flag(el, "indented").unwrap_or(false),
+        // `nonspacewrap`, read just before it (`0x497307`).
+        non_space_wrap: regions::xml_flag(el, "nonspacewrap").unwrap_or(false),
     }
 }
 

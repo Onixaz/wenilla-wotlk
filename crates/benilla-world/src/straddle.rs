@@ -437,11 +437,19 @@ pub fn plugin(app: &mut App) {
             Update,
             band_instances
                 .after(crate::liquid::SubmersionVerdict)
-                .before(crate::model_render::classify_water_side),
+                .before(crate::model_render::classify_water_side)
+                // The world at the camera (`0x7831a0` at `0x4faadf`).
+                .in_set(crate::schedule::WorldWork::Update),
         )
         .add_systems(
             PostUpdate,
-            sync_straddle_twins.after(crate::zfill::sync_zfill_twins),
+            // The render's draw set (`0x4f8ea0`).
+            sync_straddle_twins
+                .in_set(crate::schedule::WorldWork::Render)
+                .after(crate::zfill::sync_zfill_twins)
+                // Ahead of Bevy's bounds and mesh-change marks, which take the twin's mesh this frame.
+                .before(bevy::camera::visibility::VisibilitySystems::CalculateBounds)
+                .before(bevy::mesh::mark_3d_meshes_as_changed_if_their_assets_changed),
         );
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
         render.add_systems(

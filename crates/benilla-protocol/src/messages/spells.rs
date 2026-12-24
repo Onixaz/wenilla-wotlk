@@ -417,6 +417,9 @@ pub struct SpellStart {
     pub cast_flags: u32,
     pub cast_time_ms: u32,
     pub targets: SpellCastTargets,
+    /// The `CAST_FLAG_POWER_LEFT_SELF` (`0x800`) word: the caster's power or health after the cast
+    /// (`0x806742`).
+    pub power: Option<u32>,
     pub ammo_display_id: Option<u32>,
     /// The `CAST_FLAG_RUNE_LIST` block.
     pub runes: Option<CastRunes>,
@@ -435,9 +438,11 @@ pub(super) fn read_spell_start(r: &mut impl Read) -> io::Result<SpellStart> {
     let cast_flags = read_u32_le(r)?;
     let cast_time_ms = read_u32_le(r)?;
     let targets = read_spell_cast_targets(r)?;
-    if cast_flags & CAST_FLAG_POWER_LEFT_SELF != 0 {
-        let _power = read_u32_le(r)?;
-    }
+    let power = if cast_flags & CAST_FLAG_POWER_LEFT_SELF != 0 {
+        Some(read_u32_le(r)?)
+    } else {
+        None
+    };
     let runes = if cast_flags & CAST_FLAG_RUNE_LIST != 0 {
         Some(read_runes(r)?)
     } else {
@@ -461,6 +466,7 @@ pub(super) fn read_spell_start(r: &mut impl Read) -> io::Result<SpellStart> {
         cast_flags,
         cast_time_ms,
         targets,
+        power,
         ammo_display_id,
         runes,
         immunities,
@@ -488,6 +494,9 @@ pub struct SpellGo {
     /// `(guid, outcome)` of each reflect miss, the reflected spell's result on the caster.
     pub reflects: Vec<(u64, u8)>,
     pub targets: SpellCastTargets,
+    /// The `CAST_FLAG_POWER_LEFT_SELF` (`0x800`) word: the caster's power or health after the cast
+    /// (`0x80e30c`).
+    pub power: Option<u32>,
     /// The ammo block, `(displayId, inventoryType)`: the ammo a missile flies (`0x733820`).
     pub ammo: Option<(u32, u32)>,
     /// The `CAST_FLAG_RUNE_LIST` block.
@@ -581,9 +590,11 @@ pub(super) fn read_spell_go(r: &mut impl Read) -> io::Result<SpellGo> {
     }
 
     let targets = read_spell_cast_targets(r)?;
-    if cast_flags & CAST_FLAG_POWER_LEFT_SELF != 0 {
-        let _power = read_u32_le(r)?;
-    }
+    let power = if cast_flags & CAST_FLAG_POWER_LEFT_SELF != 0 {
+        Some(read_u32_le(r)?)
+    } else {
+        None
+    };
     let runes = if cast_flags & CAST_FLAG_RUNE_LIST != 0 {
         Some(read_runes(r)?)
     } else {
@@ -627,6 +638,7 @@ pub(super) fn read_spell_go(r: &mut impl Read) -> io::Result<SpellGo> {
         misses,
         reflects,
         targets,
+        power,
         ammo,
         runes,
         trajectory,
@@ -718,8 +730,7 @@ pub(super) fn read_play_spell_visual(r: &mut impl Read) -> io::Result<(u64, u32)
     Ok((unit, kit_id))
 }
 
-/// The client's `castCount`, which keys a sent cast to the server's answer: 12340 hands out 1 to
-/// 255 and never 0, wrapping to 1 (`0x8050dc`-`0x8050ec`).
+/// The client's `castCount`, which keys a sent cast to the server's answer: 12340 hands out 1 to 255 and never 0, wrapping to 1, as each cast attempt files its record (`0x8050dc`-`0x8050ec`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct CastCounter(u8);
 
@@ -729,6 +740,11 @@ impl CastCounter {
         let count = self.0.max(1);
         self.0 = count.wrapping_add(1);
         count
+    }
+
+    /// The count the next cast carries, the counter left as it is.
+    pub fn peek(&self) -> u8 {
+        self.0.max(1)
     }
 }
 
@@ -872,6 +888,14 @@ pub fn cast_spell_at_source(cast_count: u8, spell_id: u32, src: TargetPoint) -> 
     cast_at_point(cast_count, spell_id, TARGET_FLAG_SOURCE_LOCATION, src)
 }
 
+/// Body of `CMSG_CANCEL_CAST`: the `u8` cast count the cast went out with, then its `u32` spell id (`0x8062e6`, `0x8062f2`).
+pub fn cancel_cast(cast_count: u8, spell_id: u32) -> Vec<u8> {
+    let mut body = Vec::with_capacity(5);
+    body.push(cast_count);
+    body.extend_from_slice(&spell_id.to_le_bytes());
+    body
+}
+
 /// Body of `CMSG_CANCEL_AURA`: by spell id, not slot. `HandleCancelAuraOpcode`
 /// (`SpellHandler.cpp:333-405`) refuses passives, debuffs and `SPELL_ATTR_NO_AURA_CANCEL` spells;
 /// the client gates on the aura's `AURA_FLAG_CANCELABLE` bit.
@@ -924,6 +948,13 @@ mod tests {
         assert_eq!((c.take(), c.take()), (1, 2));
         let mut c = CastCounter(255);
         assert_eq!((c.take(), c.take()), (255, 1), "0 is never handed out");
+    }
+
+    /// `CMSG_CANCEL_CAST`: `u8` cast count, then `u32` spell id (`0x8062e6`, `0x8062f2`).
+    #[test]
+    fn cancel_cast_body_is_count_then_spell() {
+        assert_eq!(cancel_cast(3, 688), [3, 0xb0, 0x02, 0, 0]);
+        assert_eq!(cancel_cast(0, 5019), [0, 0x9b, 0x13, 0, 0]);
     }
 
     #[test]
@@ -1221,6 +1252,34 @@ mod tests {
             read_set_spell_modifier(&mut &[0xFF, 0xFF, 0x01, 0x00, 0x00, 0x00][..]).unwrap(),
             (255, 255, 1)
         );
+    }
+
+    #[test]
+    fn spell_start_and_go_carry_power_word_under_flag_0x800() {
+        // SpellStart: item_or_caster=1, caster=1, count=2, spell=133, flags=0x800, cast_time=1500,
+        // targets mask=0, power=321.
+        let mut start_body = Vec::new();
+        start_body.extend_from_slice(&[0x01, 0x01, 0x01, 0x01, 2]);
+        start_body.extend_from_slice(&133u32.to_le_bytes());
+        start_body.extend_from_slice(&CAST_FLAG_POWER_LEFT_SELF.to_le_bytes());
+        start_body.extend_from_slice(&1500u32.to_le_bytes());
+        start_body.extend_from_slice(&0u32.to_le_bytes());
+        start_body.extend_from_slice(&321u32.to_le_bytes());
+        let start = read_spell_start(&mut &start_body[..]).unwrap();
+        assert_eq!(start.power, Some(321));
+
+        // SpellGo: item_or_caster=1, caster=1, count=2, spell=133, flags=0x800, server_time=99,
+        // 0 hits, 0 misses, targets mask=0, power=210.
+        let mut go_body = Vec::new();
+        go_body.extend_from_slice(&[0x01, 0x01, 0x01, 0x01, 2]);
+        go_body.extend_from_slice(&133u32.to_le_bytes());
+        go_body.extend_from_slice(&CAST_FLAG_POWER_LEFT_SELF.to_le_bytes());
+        go_body.extend_from_slice(&99u32.to_le_bytes());
+        go_body.extend_from_slice(&[0, 0]);
+        go_body.extend_from_slice(&0u32.to_le_bytes());
+        go_body.extend_from_slice(&210u32.to_le_bytes());
+        let go = read_spell_go(&mut &go_body[..]).unwrap();
+        assert_eq!(go.power, Some(210));
     }
 }
 

@@ -16,6 +16,7 @@ pub(super) fn apply_override(cvars: &mut Cvars, name: &str, value: &str) {
             name,
             old,
             new: value.to_owned(),
+            from_vm: false,
         });
     }
 }

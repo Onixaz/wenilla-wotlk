@@ -2,7 +2,8 @@
 //! and every revive path, the movement block, the create's attack target, spawn bool and
 //! passenger pose.
 
-use benilla_protocol::field::{FIELD_UNIT_HEALTH, FIELD_UNIT_LEVEL};
+use crate::creature_anim::move_flags::MoveFlags;
+use benilla_protocol::field::{FIELD_OBJECT_TYPE, FIELD_UNIT_HEALTH, FIELD_UNIT_LEVEL};
 use benilla_protocol::wire::Vector3d;
 use benilla_protocol::{
     CreateSpline, EntityKind, MonsterMoveFacing, MoveSpeeds, MoverState, ObjectFields,
@@ -39,8 +40,11 @@ fn walk(to: [f32; 3]) -> CreateSpline {
         run_mode: true,
         arc: None,
         facing_fixed: false,
+        falling: false,
         final_facing: MonsterMoveFacing::None,
         catmull_rom: false,
+        flags: 0,
+        effect_start_ms: 0,
     }
 }
 
@@ -55,7 +59,7 @@ fn create(guid: u64, kind: EntityKind, position: [f32; 3], fields: &[(u16, u32)]
         scale: 1.0,
         speeds: living.then(|| speeds(7.0)),
         mover: living.then_some(MoverState {
-            flags: 0,
+            flags: MoveFlags::empty(),
             pitch: 0.0,
             flags2: 0,
         }),
@@ -234,6 +238,61 @@ fn a_create_or_near_objects_revives_a_parked_object() {
     assert_eq!(health(w, MOB), Some(70), "with what it parked with");
 }
 
+/// A control update held for a parked unit (`0x72d11b`) is replayed when a block revives it, at
+/// the update's end after all its blocks (`0x4d7202` -> `0x74039f`); a parked unit's create takes
+/// no post-init replay (`0x4d64ae`), and a fresh unit's create replays at its block (`0x7401e6`).
+#[test]
+fn a_revive_replays_the_control_update_held_for_it_at_the_updates_end() {
+    use crate::player::in_local_control;
+    let mut app = world();
+    let w = app.world_mut();
+    let unit = (FIELD_OBJECT_TYPE, 0x9);
+    dispatch(
+        w,
+        vec![SessionEvent::ObjectValues {
+            guid: MOB,
+            fields: ObjectFields::from_pairs(&[unit]),
+        }],
+    );
+    dispatch(w, vec![SessionEvent::ObjectsRemoved(vec![MOB])]);
+    crate::player::control_update(w, MOB, true);
+    dispatch(w, vec![SessionEvent::ObjectsNear(vec![MOB])]);
+    assert!(entity(w, MOB).is_some(), "NEAR_OBJECTS revives it");
+    assert!(!in_local_control(w, MOB), "not ahead of the update's end");
+    dispatch(w, vec![SessionEvent::ObjectUpdateEnd]);
+    assert!(in_local_control(w, MOB), "the re-enable replays it");
+
+    dispatch(w, vec![SessionEvent::ObjectsRemoved(vec![MOB])]);
+    crate::player::control_update(w, MOB, false);
+    crate::player::control_update(w, MOB, true);
+    dispatch(
+        w,
+        vec![create(
+            MOB,
+            EntityKind::Unit,
+            [20.0, 5.0, 0.0],
+            &[unit, (FIELD_UNIT_HEALTH, 70)],
+        )],
+    );
+    assert!(
+        !in_local_control(w, MOB),
+        "a parked create runs no post-init"
+    );
+    dispatch(w, vec![SessionEvent::ObjectUpdateEnd]);
+    assert!(in_local_control(w, MOB), "its re-enable replays it");
+
+    const FRESH: u64 = 0xF130_0000_1234_0002;
+    crate::player::control_update(w, FRESH, true);
+    dispatch(
+        w,
+        vec![create(FRESH, EntityKind::Unit, [5.0, 0.0, 0.0], &[unit])],
+    );
+    assert!(
+        in_local_control(w, FRESH),
+        "a fresh create replays at its block"
+    );
+}
+
 /// A movement block applies the mover's whole state (`0x6f1520`), but never to our own mover
 /// (`0x4d6de5`).
 #[test]
@@ -245,7 +304,7 @@ fn a_movement_block_moves_a_unit_but_never_our_own_mover() {
         position: [12.0, 3.0, 1.0],
         orientation: 1.0,
         mover: MoverState {
-            flags: 0,
+            flags: MoveFlags::empty(),
             pitch: 0.0,
             flags2: 0,
         },
@@ -353,4 +412,119 @@ fn a_position_create_on_a_transport_rides_the_deck() {
         [100.0, 200.0, 5.0],
         "the world pose until composed"
     );
+}
+
+/// The health type handler reddens the unit's plate when the new health is below the old, ahead
+/// of its death leg (`0x73f3ac`-`0x73f3bb`); a rise leaves it.
+#[test]
+fn a_health_fall_reddens_the_units_plate() {
+    let red_after = |health: u32| {
+        let mut app = world();
+        let mut script = benilla_ui::script::UiScript::new().unwrap();
+        crate::vplates::test_plate::bind(&mut script, MOB);
+        let w = app.world_mut();
+        w.insert_non_send_resource(script);
+        dispatch(
+            w,
+            vec![SessionEvent::ObjectValues {
+                guid: MOB,
+                fields: ObjectFields::from_pairs(&[(FIELD_UNIT_HEALTH, health)]),
+            }],
+        );
+        crate::ui_script::live::fire_handler_events(w);
+        crate::vplates::test_plate::red(w.non_send_resource::<benilla_ui::script::UiScript>())
+    };
+    assert!(red_after(60));
+    assert!(red_after(0), "a killing blow too");
+    assert!(!red_after(120));
+}
+
+/// `MOB`'s plate bound and focused, with its `OnShow` and `OnHide` counted in `Shown` and `Hid`.
+fn focused_plate() -> benilla_ui::script::UiScript {
+    let mut script = benilla_ui::script::UiScript::new().unwrap();
+    crate::vplates::test_plate::bind(&mut script, MOB);
+    script
+        .run(
+            r#"Shown, Hid = 0, 0
+            local p = WorldFrame:GetChildren()
+            p:SetScript("OnShow", function() Shown = Shown + 1 end)
+            p:SetScript("OnHide", function() Hid = Hid + 1 end)"#,
+        )
+        .unwrap();
+    script.resolve();
+    assert_eq!(
+        script.pick_nameplate_focus((500.0, 384.0), None, false),
+        Some(MOB),
+        "control: the plate is focused"
+    );
+    script
+}
+
+/// `(Shown, Hid)` and the plate name's colour.
+fn plate_seen(script: &benilla_ui::script::UiScript) -> (i64, i64, (f32, f32, f32, f32)) {
+    let (shown, hid) = script.eval::<(i64, i64)>("return Shown, Hid").unwrap();
+    let colour = script
+        .eval::<(f32, f32, f32, f32)>(
+            "return (select(7, WorldFrame:GetChildren():GetRegions())):GetTextColor()",
+        )
+        .unwrap();
+    (shown, hid, colour)
+}
+
+/// DESTROY and OUT_OF_RANGE release the unit's plate inside the handler, no frame between, at the
+/// disable's step after the threat list (`0x7350a3`-`0x7350e1`): its `OnHide` runs and the focus
+/// drops with no lose step, so the name keeps the gain step's yellow (`0x7350ad`-`0x7350b5`).
+#[test]
+fn the_units_disable_releases_its_plate_at_the_packet() {
+    for gone in [
+        SessionEvent::ObjectDestroyed(MOB),
+        SessionEvent::ObjectsRemoved(vec![MOB]),
+    ] {
+        let mut app = world();
+        let w = app.world_mut();
+        w.insert_non_send_resource(focused_plate());
+        dispatch(w, vec![gone]);
+        let script = w.non_send_resource::<benilla_ui::script::UiScript>();
+        assert_eq!(plate_seen(script), (0, 1, (1.0, 1.0, 0.0, 1.0)));
+        assert_eq!(script.nameplate_focus(), None);
+    }
+}
+
+/// A held unit's name answer releases its plate (`0x728cd1`), as does the creature record's answer
+/// on a unit of its entry (`0x72ce36`); the next walk binds it afresh.
+#[test]
+fn the_name_and_creature_answers_release_the_plate() {
+    let mut app = world();
+    let w = app.world_mut();
+    w.insert_non_send_resource(focused_plate());
+    // `OBJECT_FIELD_TYPE` object and unit: a held unit.
+    let mob = w.resource::<GuidIndex>().0[&MOB];
+    w.get_mut::<ObjectStore>(mob)
+        .unwrap()
+        .0
+        .merge(ObjectFields::from_pairs(&[(2, 0x9)]));
+    crate::ui_tooltip::unit_name_landed(w, MOB);
+    crate::ui_script::live::fire_handler_events(w);
+    let seen = |w: &World| plate_seen(w.non_send_resource::<benilla_ui::script::UiScript>()).1;
+    assert_eq!(seen(w), 1, "the name answer");
+    crate::vplates::test_plate::walk(
+        &mut w.non_send_resource_mut::<benilla_ui::script::UiScript>(),
+        &[MOB],
+    );
+    assert_eq!(
+        plate_seen(w.non_send_resource::<benilla_ui::script::UiScript>()).0,
+        1,
+        "the next walk binds it"
+    );
+    // `OBJECT_FIELD_ENTRY` 7.
+    w.get_mut::<ObjectStore>(mob)
+        .unwrap()
+        .0
+        .merge(ObjectFields::from_pairs(&[(3, 7)]));
+    crate::ui_tooltip::creature_landed(w, 8);
+    crate::ui_script::live::fire_handler_events(w);
+    assert_eq!(seen(w), 1, "another entry's answer");
+    crate::ui_tooltip::creature_landed(w, 7);
+    crate::ui_script::live::fire_handler_events(w);
+    assert_eq!(seen(w), 2, "the creature answer");
 }

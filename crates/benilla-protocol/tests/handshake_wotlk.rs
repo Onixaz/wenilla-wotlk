@@ -1,14 +1,14 @@
 //! The world handshake over a real socket against a fake server that checks `CMSG_AUTH_SESSION` as
 //! AzerothCore's `WorldSocket::HandleAuthSession` does and answers with RC4 headers. Packets may
-//! precede `SMSG_AUTH_RESPONSE`. Deviation: `SMSG_WARDEN_DATA` refuses the login, because benilla
-//! cannot answer Warden and the server kicks a client that stays silent about 30 s later.
+//! precede `SMSG_AUTH_RESPONSE`, Warden data among them.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
 
 use benilla_protocol::messages::{self, opcode};
-use benilla_protocol::{WardenRequired, WorldAuthReject, WorldSession};
+use benilla_protocol::warden::WardenServerStreams;
+use benilla_protocol::{WardenRefused, WorldAuthReject, WorldSession};
 use benilla_srp::wotlk_header::WotlkHeaderCrypto;
 use benilla_srp::SESSION_KEY_LENGTH;
 use sha1::{Digest, Sha1};
@@ -204,7 +204,7 @@ fn the_roster_reads_in_the_wotlk_layout() {
         vec![],
         vec![
             // An unparsed packet ahead of the roster is skipped.
-            (opcode::SMSG_TUTORIAL_FLAGS, vec![0; 32]),
+            (opcode::SMSG_SET_FACTION_STANDING, vec![0; 12]),
             (opcode::SMSG_CHAR_ENUM, roster),
         ],
     );
@@ -215,6 +215,30 @@ fn the_roster_reads_in_the_wotlk_layout() {
         .map(|c| (c.name.as_str(), c.race, c.flags, c.equipment[18].display_id))
         .collect();
     assert_eq!(got, [("Orc", 2, 0x2000, 518), ("Draenei", 11, 0x2000, 518)]);
+}
+
+/// AzerothCore sends the tutorial flags once, behind the auth response, the addon info and the cache
+/// version and ahead of the character list: they are kept for the world entry.
+#[test]
+fn the_tutorial_flags_ahead_of_the_roster_are_kept() {
+    let flags: Vec<u8> = (1..=32).collect();
+    let (addr, _seen) = fake_server(
+        vec![],
+        vec![
+            // One record: state 2, no key, no URL; then no banned add-ons.
+            (
+                opcode::SMSG_ADDON_INFO,
+                vec![2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            ),
+            (opcode::SMSG_CLIENTCACHE_VERSION, vec![1, 0, 0, 0]),
+            (opcode::SMSG_TUTORIAL_FLAGS, flags.clone()),
+            (opcode::SMSG_CHAR_ENUM, vec![0]),
+        ],
+    );
+    let mut session = WorldSession::connect(&addr, "one", SESSION_KEY, REALM_ID).unwrap();
+    assert!(session.char_enum().expect("roster").is_empty());
+    assert_eq!(session.take_tutorial_flags(), Some(flags));
+    assert_eq!(session.take_tutorial_flags(), None, "taken once");
 }
 
 #[test]
@@ -242,15 +266,20 @@ fn packets_ahead_of_the_auth_response_are_skipped() {
     assert!(WorldSession::connect(&addr, "one", SESSION_KEY, REALM_ID).is_ok());
 }
 
+/// A Warden module benilla has no keys for ends the handshake with the reason.
 #[test]
-fn a_warden_server_is_refused_at_the_handshake() {
-    let (addr, _seen) = fake_server(vec![(opcode::SMSG_WARDEN_DATA, vec![0u8; 16])], vec![]);
+fn a_warden_module_benilla_cannot_answer_is_refused_at_the_handshake() {
+    let mut module_use = vec![0u8];
+    module_use.extend_from_slice(&[0xee; 32]);
+    module_use.extend_from_slice(&100u32.to_le_bytes());
+    let body = WardenServerStreams::new(&SESSION_KEY).seal(&module_use);
+    let (addr, _seen) = fake_server(vec![(opcode::SMSG_WARDEN_DATA, body)], vec![]);
     let Err(err) = WorldSession::connect(&addr, "one", SESSION_KEY, REALM_ID) else {
-        panic!("a Warden server must not yield a session");
+        panic!("an unanswerable Warden module must not yield a session");
     };
     assert!(
-        err.downcast_ref::<WardenRequired>().is_some(),
-        "expected WardenRequired, got: {err:#}"
+        err.downcast_ref::<WardenRefused>().is_some(),
+        "expected WardenRefused, got: {err:#}"
     );
 }
 

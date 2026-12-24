@@ -1,6 +1,6 @@
 //! The engine-drawn bowstring: bow M2s have no string geometry. The reference's per-frame callback
 //! draws a two-segment line between the `$WTT`/`$WTB` limb-tip markers, its middle vertex at the
-//! HandArrow attach while the nock latch (`[+0xd58] & 0x4000`) holds, else the tip midpoint. Drawn
+//! HandArrow attach while the nock latch (`[+0xa38] & 0x4000`) holds, else the tip midpoint. Drawn
 //! here as gizmo lines; the color and width are inferred, since the reference's packed vertex color
 //! is not decoded.
 //!
@@ -28,11 +28,12 @@ pub(crate) struct Bowstring {
 /// Draws every visible bow's string, tip to middle to tip, from this frame's joint frames.
 fn draw_bowstrings(
     bows: Query<(
+        Entity,
         &Bowstring,
         &GlobalTransform,
-        &InheritedVisibility,
         Option<&benilla_world::rig_anim::RigPose>,
     )>,
+    shown: benilla_world::scene_draw::SceneShown,
     owners: Query<(
         &BoneAttach,
         &benilla_world::rig_anim::RigPose,
@@ -43,8 +44,8 @@ fn draw_bowstrings(
 ) {
     // Inferred: the reference's packed vertex color is not decoded.
     const STRING_COLOR: Color = Color::srgb(0.12, 0.10, 0.08);
-    for (bs, prop, vis, flex) in &bows {
-        if !vis.get() {
+    for (bow, bs, prop, flex) in &bows {
+        if !shown.drawn(bow) {
             continue;
         }
         // The prop's own pose when it flexes (`joints_root` is this entity); its rigid frame
@@ -76,7 +77,7 @@ impl Plugin for BowstringPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(
             PostUpdate,
-            draw_bowstrings.in_set(benilla_world::billboard::BillboardPlace),
+            draw_bowstrings.in_set(benilla_world::schedule::SceneStep::Draw),
         );
     }
 }

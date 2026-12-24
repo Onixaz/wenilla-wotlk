@@ -14,9 +14,16 @@ impl super::UiScript {
         };
         // The rest of the line after the alias and one space, spaces intact: the reference's
         // `strsub(text, strlen(cmdString) + 2)`.
-        if let Err(e) = handler.call::<()>(args.to_string()) {
-            self.model_mut()
-                .record_script_error(format!("/{cmd}: {e}"), super::stdlib::lua_message(&e));
+        let arg = match self.lua.create_string(args) {
+            Ok(s) => mlua::MultiValue::from_vec(vec![Value::String(s)]),
+            Err(e) => {
+                self.model_mut()
+                    .record_script_error(format!("/{cmd}: {e}"), super::stdlib::lua_message(&e));
+                return true;
+            }
+        };
+        if let Err(e) = super::stdlib::protected_call(&self.lua, &handler, arg) {
+            self.model_mut().record_host_error(format!("/{cmd}: {e}"));
         }
         true
     }
@@ -27,9 +34,9 @@ impl super::UiScript {
     }
 
     /// Register a host command as a `SlashCmdList` row, as an addon registers one: `SLASH_<key><n>`
-    /// for each alias (with its `/`) and a handler that queues `"<first alias> <msg>"` on the chat
-    /// input the host drains ([`Self::take_chat_input`]). A no-op before `ChatFrame.lua` has
-    /// declared `SlashCmdList`.
+    /// for each alias (with its `/`) and a handler that submits `"<first alias> <msg>"` to the host
+    /// inside its call, as a `SlashCmdList` handler runs its command. A no-op before
+    /// `ChatFrame.lua` has declared `SlashCmdList`.
     pub fn register_host_slash_command(&self, key: &str, aliases: &[&str]) -> mlua::Result<()> {
         let globals = self.lua.globals();
         let Ok(list) = globals.get::<Table>("SlashCmdList") else {
@@ -44,7 +51,7 @@ impl super::UiScript {
         let first = first.to_string();
         let handler = self.lua.create_function(move |lua, msg: Option<String>| {
             let line = format!("{first} {}", msg.unwrap_or_default());
-            crate::script::model_mut_of(lua).chat_input.push(line);
+            super::calls::make(lua, super::ScriptCall::ChatLine(line));
             Ok(())
         })?;
         list.set(key, handler)

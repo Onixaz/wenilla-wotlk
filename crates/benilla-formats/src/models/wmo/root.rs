@@ -47,6 +47,8 @@ pub struct WmoGroupInfo {
     /// `groupFlags & 0x2000 == 0`: the world liquid query searches this group's MLIQ for any
     /// subject, as `0x7a09d0` passes `0x2000` as the skip mask to `0x7aeb90`.
     pub liquid_queried: bool,
+    /// The MOGI flags as stored, which the map's object links read (`0x7ae7b0`).
+    pub flags: u32,
     pub bbox_min: [f32; 3],
     pub bbox_max: [f32; 3],
 }
@@ -58,6 +60,9 @@ pub struct WmoRoot {
     doodads: Vec<WmoDoodad>,
     doodad_sets: Vec<WmoDoodadSet>,
     group_infos: Vec<WmoGroupInfo>,
+    /// MOGN's NUL-separated group-name strings, the offsets MOGI's `nameOff` and MOGP's name
+    /// index point into.
+    group_names: Vec<u8>,
     portals: WmoPortals,
     fogs: Vec<WmoFog>,
     skybox: Option<String>,
@@ -66,6 +71,15 @@ pub struct WmoRoot {
 }
 
 impl WmoRoot {
+    /// Whether the group whose MOGP names it at `offset` is an antiportal, an occluder rather than
+    /// a room: its name is exactly `antiportal` (`0x7d842c`-`0x7d8444`, case-sensitive).
+    pub(super) fn is_antiportal(&self, offset: u32) -> bool {
+        self.group_names
+            .get(offset as usize..)
+            .and_then(|names| names.split(|&b| b == 0).next())
+            == Some(b"antiportal")
+    }
+
     /// Number of group files (`<stem>_NNN.wmo`) this root references.
     pub fn group_count(&self) -> u32 {
         match &self.parsed {
@@ -119,6 +133,16 @@ impl WmoRoot {
         }
     }
 
+    /// Per-material whether MOMT `blendMode` (`+0x08`) is nonzero, by MOPY material id: the
+    /// blended class the segment query's face test (`0x7c6c30`) checks, which the mouse pick's
+    /// trace skips.
+    pub fn material_blended(&self) -> Vec<bool> {
+        match &self.parsed {
+            ParsedWmo::Root(r) => r.materials.iter().map(|m| m.blend_mode != 0).collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// The portal graph (MOPV/MOPT/MOPR); empty for most single-group props.
     pub fn portals(&self) -> &WmoPortals {
         &self.portals
@@ -149,6 +173,14 @@ impl WmoRoot {
     pub fn skybox(&self) -> Option<&str> {
         self.skybox.as_deref()
     }
+
+    /// The MOGN group name at `offset`, its NUL-terminated string, as a group's MOGP header names
+    /// it (`0x7d843d` compares it to `"antiportal"`).
+    pub fn group_name(&self, offset: u32) -> Option<&str> {
+        let rest = self.group_names.get(offset as usize..)?;
+        let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+        std::str::from_utf8(&rest[..end]).ok()
+    }
 }
 
 /// Parse a WMO root file.
@@ -160,6 +192,9 @@ pub fn parse_wmo_root(bytes: &[u8]) -> Result<WmoRoot> {
     }
     let (doodads, doodad_sets) = parse_wmo_doodads(bytes);
     let group_infos = parse_wmo_group_infos(bytes);
+    let group_names = find_wmo_chunk(bytes, b"NGOM")
+        .map(<[u8]>::to_vec)
+        .unwrap_or_default();
     let portals = parse_wmo_portals(bytes);
     let fogs = parse_wmo_fogs(bytes);
     let skybox = parse_skybox(bytes);
@@ -175,6 +210,7 @@ pub fn parse_wmo_root(bytes: &[u8]) -> Result<WmoRoot> {
         doodads,
         doodad_sets,
         group_infos,
+        group_names,
         portals,
         fogs,
         skybox,
@@ -210,6 +246,7 @@ fn parse_wmo_group_infos(bytes: &[u8]) -> Vec<WmoGroupInfo> {
                 interior: (flags & 0x48) == 0,
                 show_skybox: (flags & 0x40000) != 0,
                 liquid_queried: (flags & 0x2000) == 0,
+                flags,
                 bbox_min: [f(4), f(8), f(12)],
                 bbox_max: [f(16), f(20), f(24)],
             }
@@ -236,6 +273,17 @@ pub struct WmoPortalInfo {
     pub start_vertex: u16,
     pub count: u16,
     pub plane: [f32; 4],
+}
+
+/// The root load's repair of a degenerate portal (`0x7d7582`-`0x7d75d2`): a plane whose distance is
+/// NaN becomes the level plane 800000 yd below (`0xa40570`), so every eye stands on its front side
+/// and the portal opens one way, where a NaN would pass the side test both ways.
+fn portal_plane(plane: [f32; 4]) -> [f32; 4] {
+    if plane[3].is_nan() {
+        [0.0, 0.0, 1.0, 800_000.0]
+    } else {
+        plane
+    }
 }
 
 /// One MOPR reference, 8 bytes: `portal` indexes [`WmoPortals::infos`], `group` is the neighbour
@@ -272,7 +320,7 @@ pub fn parse_wmo_portals(bytes: &[u8]) -> WmoPortals {
                 .map(|r| WmoPortalInfo {
                     start_vertex: u16(r, 0),
                     count: u16(r, 2),
-                    plane: [f(r, 4), f(r, 8), f(r, 12), f(r, 16)],
+                    plane: portal_plane([f(r, 4), f(r, 8), f(r, 12), f(r, 16)]),
                 })
                 .collect()
         })
@@ -362,6 +410,23 @@ pub fn wmo_root_bbox(root_bytes: &[u8]) -> Option<([f32; 3], [f32; 3])> {
     Some(([f(0x24), f(0x28), f(0x2c)], [f(0x30), f(0x34), f(0x38)]))
 }
 
+/// The root's optional `MCVP` convex volume, read at 16 bytes a plane, `[nx, ny, nz, d]` in model
+/// space (`0x7d76db`): a point is outside when any plane gives `n·p + d > 0` (`0x7aea10`). The
+/// transport WMOs carry one (the Icecrown gunships, ships, zeppelins); empty for most roots.
+pub fn wmo_root_convex_volume(root_bytes: &[u8]) -> Vec<[f32; 4]> {
+    let Some(mcvp) = find_wmo_chunk(root_bytes, b"PVCM") else {
+        return Vec::new();
+    };
+    mcvp.as_chunks::<16>()
+        .0
+        .iter()
+        .map(|rec| {
+            let f = |i: usize| f32::from_le_bytes([rec[i], rec[i + 1], rec[i + 2], rec[i + 3]]);
+            [f(0), f(4), f(8), f(12)]
+        })
+        .collect()
+}
+
 /// Parse MODS (32 B: `name[20], start: u32, count: u32, pad`), MODN and MODD (40 B: `nameOff +
 /// flags: u32, pos: 3×f32, quat: 4×f32, scale: f32, color: 4×u8`) from the raw bytes: an MODD name
 /// is a byte offset into MODN, which `benilla-wmo`'s split `Vec<String>` loses.
@@ -412,6 +477,22 @@ mod tests {
     use super::super::test_bytes::{chunk, f3};
     use super::*;
 
+    /// A NaN distance takes the client's stand-in plane, normal and all; a sound plane is kept.
+    #[test]
+    fn a_nan_portal_plane_is_replaced() {
+        let mut mopt = Vec::new();
+        for plane in [[f32::NAN; 4], [1.0, 0.0, 0.0, -2.5]] {
+            mopt.extend_from_slice(&0u16.to_le_bytes());
+            mopt.extend_from_slice(&3u16.to_le_bytes());
+            for v in plane {
+                mopt.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let p = parse_wmo_portals(&chunk(b"TPOM", &mopt));
+        assert_eq!(p.infos[0].plane, [0.0, 0.0, 1.0, 800_000.0]);
+        assert_eq!(p.infos[1].plane, [1.0, 0.0, 0.0, -2.5]);
+    }
+
     #[test]
     fn parses_portal_vertices_infos_and_refs() {
         let mut mopv = Vec::new();
@@ -451,6 +532,68 @@ mod tests {
             (p.refs[1].portal, p.refs[1].group, p.refs[1].side),
             (0, 7, -1)
         );
+    }
+
+    /// A group is an antiportal by its whole name, in lower case, at its MOGP's offset into MOGN.
+    #[test]
+    fn an_antiportal_is_known_by_its_exact_name() {
+        let mut bytes = chunk(b"REVM", &17u32.to_le_bytes());
+        bytes.extend(chunk(b"DHOM", &[0; 64]));
+        bytes.extend(chunk(b"NGOM", b"\0antiportal\0antiportal01\0Antiportal\0"));
+        let root = parse_wmo_root(&bytes).unwrap();
+        assert!(root.is_antiportal(1));
+        assert!(!root.is_antiportal(0), "unnamed");
+        assert!(!root.is_antiportal(12), "a longer name");
+        assert!(!root.is_antiportal(25), "case matters");
+        assert!(!root.is_antiportal(900), "past the table");
+    }
+
+    #[test]
+    fn parses_mcvp_planes() {
+        let mut mcvp = Vec::new();
+        for v in [1.0f32, 0.0, 0.0, -4.0, 0.0, -1.0, 0.0, 2.5] {
+            mcvp.extend_from_slice(&v.to_le_bytes());
+        }
+        let bytes = chunk(b"PVCM", &mcvp);
+        assert_eq!(
+            wmo_root_convex_volume(&bytes),
+            vec![[1.0, 0.0, 0.0, -4.0], [0.0, -1.0, 0.0, 2.5]]
+        );
+        assert!(wmo_root_convex_volume(&[]).is_empty());
+    }
+
+    /// The Skybreaker's hull: its deck and a lower deck are inside, a point far above is not.
+    #[test]
+    fn skybreaker_mcvp_holds_its_decks() {
+        let data = crate::wow_data_or_skip!();
+        let chain = crate::Chain::open(&data).expect("open chain");
+        let bytes = chain
+            .read("World\\wmo\\Northrend\\Buildings\\Human\\ND_AllianceGunship_Icecrown.wmo")
+            .expect("read the Skybreaker root");
+        let planes = wmo_root_convex_volume(&bytes);
+        assert_eq!(planes.len(), 52);
+        let inside = |p: [f32; 3]| {
+            planes
+                .iter()
+                .all(|n| n[0] * p[0] + n[1] * p[1] + n[2] * p[2] + n[3] <= 0.0)
+        };
+        // A player's `.gps` transport offset on the main deck, and a lower-deck floor a hovering
+        // probe settled on.
+        assert!(inside([-11.05, -22.71, 22.51]));
+        assert!(inside([-1.37, -0.64, 13.25]));
+        assert!(!inside([0.0, 0.0, 200.0]));
+        assert!(!inside([0.0, 120.0, 20.0]));
+    }
+
+    #[test]
+    fn reads_group_names_from_the_mogn_string_table() {
+        let mut bytes = Vec::new();
+        bytes.extend(chunk(b"DHOM", &[0u8; 64]));
+        bytes.extend(chunk(b"NGOM", b"room\0antiportal\0"));
+        let root = parse_wmo_root(&bytes).expect("a root");
+        assert_eq!(root.group_name(0), Some("room"));
+        assert_eq!(root.group_name(5), Some("antiportal"));
+        assert_eq!(root.group_name(100), None);
     }
 
     #[test]

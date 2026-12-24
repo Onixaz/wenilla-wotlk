@@ -4,11 +4,13 @@
 //! as SOURCE, the landing as DEST, the pitch and the speed, then the mover's stop report
 //! (`0x80b406`-`0x80b46c`).
 //!
-//! Not built: the aim preview with its arc and impact models (`0x6fda20`); an instant cast with a
-//! cast animation, which the reference sends at the animation's release (`0x809f80`, `0x80de60`),
-//! and a cast with a cast time, whose final aim follows as `CMSG_UPDATE_MISSILE_TRAJECTORY`
-//! (`0x6fd6b0`): both are aimed and sent at the press here; the spell visual's launch offset
-//! (`0x720bf0`); a sloped mover's tilt of the launch; and the sequence mark the reference writes
+//! The aim preview with its arc and impact models (`0x6fda20`) is [`super::targeting`]'s, flying
+//! this same flight at the rows' middles. An instant cast with a cast animation is held until the
+//! animation releases its missile, then aimed and sent (`0x809f80`, `0x80de60`); a cast with a cast
+//! time goes at the press and sends its final aim as `CMSG_UPDATE_MISSILE_TRAJECTORY` once its time
+//! has run, at the release for a kit with an animation (`0x6fbe50`, `0x6fd6b0`).
+//!
+//! Not built: the spell visual's launch offset (`0x720bf0`); a sloped mover's tilt of the launch; and the sequence mark the reference writes
 //! into the floats' low bits (`0x7fe520`), which AzerothCore does not read. The launch lifts its
 //! wall test from the mover's base by half its collision height, where the reference lifts it to
 //! the root's model collision-box centre.
@@ -25,6 +27,8 @@ use crate::net::ClientCommand;
 pub(crate) struct TrajectoryCast {
     pub(crate) caster: u64,
     pub(crate) spell_id: u32,
+    /// The cast attempt's record `castCount` (`0x8050dc`).
+    pub(crate) count: u8,
 }
 
 /// The trajectory casts handed this frame.
@@ -68,8 +72,19 @@ pub(crate) struct Aimed {
 /// point and its fraction) landing. A launch behind a wall lands on itself.
 pub(crate) fn fly(
     from: &AimFrom,
+    random: impl FnMut() -> f32,
+    hit: impl FnMut(Vec3, Vec3) -> Option<(Vec3, f32)>,
+) -> Aimed {
+    fly_traced(from, random, hit, |_| {})
+}
+
+/// [`fly`], handing `point` each step's end short of the landing and then the landing, the
+/// preview's point list (`0x6fcd60` with `points`): a walled launch hands the launch alone.
+pub(crate) fn fly_traced(
+    from: &AimFrom,
     mut random: impl FnMut() -> f32,
     mut hit: impl FnMut(Vec3, Vec3) -> Option<(Vec3, f32)>,
+    mut point: impl FnMut(Vec3),
 ) -> Aimed {
     let m = from.missile;
     let mut spread = |[lo, hi]: [f32; 2]| lo + (hi - lo) * random();
@@ -93,15 +108,33 @@ pub(crate) fn fly(
             spread([-0.1, 0.1]),
             spread([-0.01, 0.01]),
         );
-    let aimed = move |impact, time| Aimed {
+    let (impact, time) = land(from, m, pitch, speed, yaw, launch, &mut hit, &mut point);
+    // The landing closes the list on every exit.
+    point(impact);
+    Aimed {
         launch,
         impact,
         pitch,
         speed,
         time,
-    };
+    }
+}
+
+/// The flight from `launch`: the landing and its seconds, handing `point` each step's end short of
+/// it.
+#[allow(clippy::too_many_arguments)] // the flight's resolved launch, one call site
+fn land(
+    from: &AimFrom,
+    m: &SpellMissileRec,
+    pitch: f32,
+    speed: f32,
+    yaw: f32,
+    launch: Vec3,
+    hit: &mut impl FnMut(Vec3, Vec3) -> Option<(Vec3, f32)>,
+    point: &mut impl FnMut(Vec3),
+) -> (Vec3, f32) {
     if hit(from.body, launch).is_some() {
-        return aimed(launch, 0.0);
+        return (launch, 0.0);
     }
     let gravity = m.gravity * STEP * STEP;
     let reach = speed * STEP;
@@ -119,21 +152,198 @@ pub(crate) fn fly(
     let mut at = launch;
     loop {
         let to = at + velocity;
-        if let Some((point, t)) = hit(at, to) {
-            return aimed(point, ((max - left) as f32 + t) * STEP);
+        if let Some((landing, t)) = hit(at, to) {
+            return (landing, ((max - left) as f32 + t) * STEP);
         }
         left -= 1;
         if left <= 0 {
-            return aimed(to, max as f32 * STEP);
+            return (to, max as f32 * STEP);
         }
+        point(to);
         velocity.z -= gravity;
         at = to;
     }
 }
 
+/// The aim a mover flies from: `launch` its Bevy-space fire point, the wall test lifted from its
+/// base by half its collision height.
+pub(super) fn aim_from<'a>(
+    missile: &'a SpellMissileRec,
+    vehicle: Option<&'a VehicleRec>,
+    aim: &super::aim::VehicleAim,
+    player: &crate::player::Player,
+    launch: Vec3,
+    height: Option<&crate::entities::CollisionHeight>,
+) -> AimFrom<'a> {
+    let lift = height.map_or(crate::player::DEFAULT_COLLISION_HEIGHT, |h| h.0) * 0.5;
+    AimFrom {
+        missile,
+        vehicle,
+        pitch: player.mover_pitch(),
+        power: aim.power,
+        launch: to_wow(launch),
+        facing: player.facing(),
+        body: to_wow(player.pos + Vec3::Y * lift),
+    }
+}
+
+/// A Bevy point in WoW coordinates.
+pub(super) fn to_wow(v: Vec3) -> Vec3 {
+    Vec3::from(benilla_assets::coords::bevy_to_wow(v))
+}
+
+/// The flight's world test in WoW coordinates: where a segment first meets a body, and its
+/// fraction.
+pub(super) fn world_hit<'a>(
+    world: &'a benilla_world::collision::WorldCollision<'_, '_>,
+) -> impl FnMut(Vec3, Vec3) -> Option<(Vec3, f32)> + 'a {
+    move |a, b| {
+        let (a, b) = (
+            benilla_assets::coords::wow_to_bevy(a.to_array()),
+            benilla_assets::coords::wow_to_bevy(b.to_array()),
+        );
+        let (dir, len) = Dir3::new_and_length(b - a).ok()?;
+        let d = world.ray_body(a, dir, len)?.distance;
+        Some((to_wow(a + dir * d), d / len))
+    }
+}
+
 /// Aim and send each handed trajectory cast, from the mover we drive.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)] // a Bevy system's full input set
-pub(super) fn send_trajectory_casts(
+/// An instant trajectory cast held until its cast animation releases the missile (`0x809f80`):
+/// the press plays the cast's animation, and the release sends it, aimed then (`0x72df00` →
+/// `0x80de60`). A second press while one is held, or while its latched throw plays on, fails
+/// (`0x809f80`'s error 105).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct HeldCast {
+    cast: TrajectoryCast,
+    mover: Entity,
+    since_s: f64,
+    /// Whether the cast animation one-shot has been observed running on the mover.
+    saw_oneshot: bool,
+}
+
+/// A trajectory cast with a cast time, whose final aim goes out as
+/// `CMSG_UPDATE_MISSILE_TRAJECTORY` once the cast time has run (`0x6fbe50`, `0x6fd6b0`), at its
+/// animation's missile release for a cast kit with one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct FinalAim {
+    caster: u64,
+    spell_id: u32,
+    mover: Entity,
+    due_s: f64,
+    /// Waits past the cast time for the animation's release.
+    at_release: bool,
+    /// Whether the server's `Casting` state was observed for this cast.
+    saw_casting: bool,
+    /// Whether the release animation one-shot was observed running once `due_s` passed.
+    saw_oneshot: bool,
+}
+
+/// A locally launched trajectory missile (`0x809f80`, `0x80de60`), drained by
+/// [`crate::creature_anim::spell_visual::route_cast_visuals`] to fly immediately at release.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LocalTrajectoryLaunch {
+    pub(crate) caster: Entity,
+    pub(crate) spell_id: u32,
+    pub(crate) dest: Vec3,
+    pub(crate) trajectory: crate::creature_anim::Trajectory,
+    pub(crate) seq: u64,
+}
+
+/// Our trajectory casts whose visuals and missile launched locally (`0x809f80`, `0x80de60`):
+/// their server GO plays no cast kit and spawns no missile (`0x80e1b0`'s trajectory arm).
+#[derive(Resource, Default)]
+pub(crate) struct LocalTrajectoryGos {
+    /// Caster, spell, the send's time and its `PlaySeq` stamp.
+    sent: Vec<(Entity, u32, f64, u64)>,
+    pub(crate) launches: Vec<LocalTrajectoryLaunch>,
+}
+
+impl LocalTrajectoryGos {
+    /// Whether a send of `caster`'s `spell_id` awaits its GO.
+    pub(crate) fn has(&self, caster: Entity, spell_id: u32) -> bool {
+        self.sent
+            .iter()
+            .any(|&(e, s, ..)| e == caster && s == spell_id)
+    }
+
+    /// Whether the cast-kit edge stamped `seq` is the server's GO of one of our sends: only an edge
+    /// after the send is. The press's own edge goes ahead of it and plays its kit (`0x809f80`).
+    pub(crate) fn answers(&self, caster: Entity, spell_id: u32, seq: u64) -> bool {
+        self.sent
+            .iter()
+            .any(|&(e, s, _, sent)| e == caster && s == spell_id && sent < seq)
+    }
+
+    /// Spend the entry the GO consumed.
+    pub(crate) fn take(&mut self, caster: Entity, spell_id: u32) -> bool {
+        let before = self.sent.len();
+        self.sent
+            .retain(|&(e, s, ..)| !(e == caster && s == spell_id));
+        self.sent.len() != before
+    }
+
+    /// Record a locally launched trajectory cast waiting for its server GO.
+    pub(crate) fn record(&mut self, caster: Entity, spell_id: u32, at: f64, seq: u64) {
+        self.sent.push((caster, spell_id, at, seq));
+    }
+}
+
+/// How long a sent cast waits for its GO before it is forgotten.
+const LOCAL_GO_WAIT_S: f64 = 5.0;
+
+/// Grace window for the cast animation's one-shot to start on the mover before releasing a cast
+/// whose rig never started one (matching `entities/missile.rs`'s `RELEASE_WAIT_MAX`).
+const RELEASE_START_GRACE_S: f64 = 0.25;
+
+/// The casts the send holds between frames.
+#[derive(Default)]
+pub(super) struct ShotMemory {
+    held: Option<HeldCast>,
+    final_aim: Option<FinalAim>,
+}
+
+/// Whether a held cast or final-aim release should fire this frame: on a release keyframe, when
+/// the cast one-shot ends without firing one (`0x72df00`), or after the start grace if no one-shot
+/// ever started on the mover.
+fn release_ready(
+    keyframe: bool,
+    live_oneshot: bool,
+    saw_oneshot: &mut bool,
+    elapsed_s: f64,
+) -> bool {
+    if keyframe {
+        return true;
+    }
+    *saw_oneshot |= live_oneshot;
+    (*saw_oneshot && !live_oneshot) || (!*saw_oneshot && elapsed_s > RELEASE_START_GRACE_S)
+}
+
+/// The held press's refusal (`0x809f80`, error 105): a cast already held, or the mover's latched
+/// special idle being this cast kit's anim, a throw still playing out past its release.
+fn press_in_progress(held: bool, latched: Option<u16>, kit_anim: Option<u16>) -> bool {
+    held || kit_anim.is_some_and(|anim| latched == Some(anim))
+}
+
+/// A release keyframe on the mover: the spell's cast-hand and target markers, and the bow's.
+const RELEASE_IDENTS: [[u8; 4]; 4] = [*b"$CSL", *b"$CSR", *b"$CST", *b"$BWR"];
+
+/// Aim and send the frame's trajectory casts, and the held ones their release frees, as one
+/// exclusive step: a refusal's line and the pet's cooldown signals fire before it returns, as the
+/// local failure (`0x808200`) raises inside the send.
+pub(crate) fn send_trajectory_casts(world: &mut World) {
+    if let Err(e) = world.run_system_cached(send_trajectory_casts_body) {
+        if !matches!(e, bevy::ecs::system::RegisteredSystemError::Skipped(_)) {
+            crate::script_calls::step_ran::<(), _>(Err(e));
+        }
+    }
+}
+
+/// [`send_trajectory_casts`]'s body; its commands, the refusals' raises among them, apply as it
+/// returns.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)] // a Bevy system's full input set
+fn send_trajectory_casts_body(
     mut casts: ResMut<TrajectoryCasts>,
     net: Option<Res<crate::net::NetCommands>>,
     mover: Query<
@@ -143,6 +353,8 @@ pub(super) fn send_trajectory_casts(
             Option<&super::Vehicle>,
             Option<&super::aim::MoveFlags2>,
             Option<&crate::entities::CollisionHeight>,
+            Option<&crate::net::ObjectStore>,
+            Option<&crate::creature_anim::Casting>,
         ),
         With<crate::net::ActiveMover>,
     >,
@@ -154,63 +366,338 @@ pub(super) fn send_trajectory_casts(
     units: crate::entities::AttachPosQuery,
     joints: Query<&GlobalTransform>,
     world: benilla_world::collision::WorldCollision,
+    (
+        mut targeting,
+        mods,
+        mut memory,
+        time,
+        mut keys,
+        mut anims,
+        mut local_gos,
+        rigs,
+        anim_data,
+        (mut ecs, pet_bar),
+    ): (
+        ResMut<super::targeting::TrajectoryTargeting>,
+        Option<Res<crate::spell::SpellModifiers>>,
+        Local<ShotMemory>,
+        Res<Time<Real>>,
+        MessageReader<crate::creature_anim::AnimSoundEvent>,
+        (
+            Option<MessageWriter<crate::creature_anim::CastEvent>>,
+            Option<ResMut<crate::creature_anim::PlaySeq>>,
+        ),
+        Option<ResMut<LocalTrajectoryGos>>,
+        Query<(
+            &crate::creature_anim::AnimDriver,
+            &AnimationPlayer,
+            &AnimationTransitions,
+            &benilla_assets::ModelAnimations,
+        )>,
+        Option<Res<crate::creature_anim::AnimData>>,
+        (Commands, Option<Res<crate::ui_pet::PetBar>>),
+    ),
 ) {
-    if casts.0.is_empty() {
+    let now = time.elapsed_secs_f64();
+    if let Some(l) = local_gos.as_mut().filter(|l| !l.sent.is_empty()) {
+        l.sent.retain(|&(_, _, at, _)| now - at < LOCAL_GO_WAIT_S);
+    }
+    let released = |mover: Entity, keys: &[(Entity, [u8; 4])]| {
+        keys.iter()
+            .any(|&(e, ident)| e == mover && RELEASE_IDENTS.contains(&ident))
+    };
+    let catalog = anim_data.as_deref().map(|d| &d.0);
+    let oneshot_live = |mover: Entity| {
+        rigs.get(mover)
+            .ok()
+            .is_some_and(|(drv, player, tr, anims)| {
+                crate::creature_anim::oneshot_is_live(drv, player, tr, anims, catalog)
+            })
+    };
+    let keys: Vec<(Entity, [u8; 4])> = keys.read().map(|k| (k.entity, k.ident)).collect();
+    let active_mover = mover.single().ok();
+    // Clear any held cast or pending final aim if the active mover changed or vanished (`0x80de60`),
+    // or if a cast-time trajectory spell was interrupted before finishing.
+    if let Some(h) = memory.held {
+        if active_mover.is_none_or(|(e, ..)| e != h.mover) {
+            memory.held = None;
+        }
+    }
+    if let Some(f) = &mut memory.final_aim {
+        match active_mover {
+            Some((e, .., casting)) if e == f.mover => {
+                if casting.is_some_and(|c| c.spell_id == f.spell_id) {
+                    f.saw_casting = true;
+                } else if f.saw_casting && now < f.due_s {
+                    memory.final_aim = None;
+                }
+            }
+            _ => {
+                memory.final_aim = None;
+            }
+        }
+    }
+    // The held cast goes on its release, aimed now.
+    let mut todo: Vec<(TrajectoryCast, bool)> = std::mem::take(&mut casts.0)
+        .into_iter()
+        .map(|c| (c, false))
+        .collect();
+    // Whether a cast was held as this frame's presses ran: the press runs ahead of the release, so
+    // it still meets the delayed cast (`0x809f80`, error 105).
+    let held_at_press = memory.held.is_some();
+    if let Some(h) = &mut memory.held {
+        let keyframe = released(h.mover, &keys);
+        let live = oneshot_live(h.mover);
+        if release_ready(keyframe, live, &mut h.saw_oneshot, now - h.since_s) {
+            let h = *h;
+            debug!(
+                "vehicle: held trajectory cast {} released after {:.3} s{}",
+                h.cast.spell_id,
+                now - h.since_s,
+                if keyframe { "" } else { " (anim end)" }
+            );
+            memory.held = None;
+            todo.push((h.cast, true));
+        }
+    }
+    let final_due = memory.final_aim.as_mut().and_then(|f| {
+        if now < f.due_s {
+            return None;
+        }
+        if !f.at_release {
+            return Some(*f);
+        }
+        let keyframe = released(f.mover, &keys);
+        let live = oneshot_live(f.mover);
+        release_ready(keyframe, live, &mut f.saw_oneshot, now - f.due_s).then_some(*f)
+    });
+    if todo.is_empty() && final_due.is_none() {
         return;
     }
-    let casts = std::mem::take(&mut casts.0);
     let (Some(net), Some(player)) = (net, player) else {
         return;
     };
-    for cast in casts {
-        let Ok((entity, guid, vehicle, flags2, height)) = mover.single() else {
-            debug!("vehicle: trajectory cast {} with no mover", cast.spell_id);
-            continue;
-        };
+    let Some((entity, guid, vehicle, flags2, height, store, casting)) = active_mover else {
+        memory.final_aim = None;
+        debug!("vehicle: {} trajectory casts with no mover", todo.len());
+        // `0x80b3a6`: no mover as caster fails each unreported, releasing its record.
+        let refused = todo.into_iter().map(|(c, _)| (c, None)).collect();
+        refuse_casts(&mut ecs, &mut targeting, refused);
+        return;
+    };
+    // The flight from the mover's aim this frame, for spell `def`'s missile row.
+    let fly_now = |missile: &SpellMissileRec| {
+        let launch = crate::entities::aim_launch_pos(entity, &units, &joints)?;
+        let from = aim_from(
+            missile,
+            vehicle.and_then(|v| tables.vehicle(v.id)),
+            &aim,
+            &player,
+            launch,
+            height,
+        );
+        Some(fly(&from, rand::random::<f32>, world_hit(&world)))
+    };
+    let pose = (
+        player.move_flags(),
+        flags2.map_or(0, |f| f.0),
+        benilla_assets::coords::bevy_to_wow(player.pos),
+        player.facing().rem_euclid(std::f32::consts::TAU),
+    );
+    // The final aim of a cast whose time has run (`0x6fd6b0`).
+    if let Some(f) = final_due {
+        memory.final_aim = None;
+        let missile = spells
+            .as_deref()
+            .and_then(|s| s.catalog.get(f.spell_id))
+            .zip(visuals.as_deref())
+            .and_then(|(d, v)| v.0.missile(d.missile));
+        if let Some(shot) = missile.and_then(fly_now).filter(|_| guid.0 == f.caster) {
+            debug!(
+                "vehicle: trajectory {} final aim pitch {:.3} speed {:.2}",
+                f.spell_id, shot.pitch, shot.speed
+            );
+            let _ = net.0.send(ClientCommand::UpdateMissileTrajectory {
+                caster: f.caster,
+                spell_id: f.spell_id,
+                shot: TrajectoryShot {
+                    source: shot.launch.to_array(),
+                    dest: shot.impact.to_array(),
+                    pitch: shot.pitch,
+                    speed: shot.speed,
+                },
+                flags: pose.0,
+                flags2: pose.1,
+                pos: pose.2,
+                orientation: pose.3,
+            });
+        }
+    }
+    // Each refused cast and the reason it reports: its failure releases its record (`0x808200`,
+    // `0x8054f0`), as an answer would.
+    let mut refused: Vec<(TrajectoryCast, Option<u8>)> = Vec::new();
+    // The pet's history as this loop's sends leave it: each send starts its GCD at once
+    // (`0x80ac90`'s tail), so a later cast of the frame reads it; the resource's start applies
+    // with the frame's commands.
+    let mut history = pet_bar.as_deref().map(|b| b.cooldowns.clone());
+    let spell_mods = mods.as_deref().cloned().unwrap_or_default();
+    let speed = crate::spell::cast_speed(store.map(|s| &s.0));
+    for (cast, freed) in todo {
         // `0x80b3a6`: a caster that is not the active mover fails unreported.
         if guid.0 != cast.caster {
             debug!(
                 "vehicle: trajectory cast {} from {:#x}, not the mover",
                 cast.spell_id, cast.caster
             );
+            refused.push((cast, None));
             continue;
         }
-        let Some(missile) = spells
+        let Some((def, missile)) = spells
             .as_deref()
             .and_then(|s| s.catalog.get(cast.spell_id))
             .zip(visuals.as_deref())
-            .and_then(|(d, v)| v.0.missile(d.missile))
+            .and_then(|(d, v)| Some((d, v.0.missile(d.missile)?)))
         else {
+            refused.push((cast, None));
             continue;
         };
-        let Some(launch) = crate::entities::aim_launch_pos(entity, &units, &joints) else {
-            continue;
-        };
-        let lift = height.map_or(crate::player::DEFAULT_COLLISION_HEIGHT, |h| h.0) * 0.5;
-        let wow = |v: Vec3| Vec3::from(benilla_assets::coords::bevy_to_wow(v));
-        let from = AimFrom {
-            missile,
-            vehicle: vehicle.and_then(|v| tables.vehicle(v.id)),
-            pitch: aim.pitch,
-            power: aim.power,
-            launch: wow(launch),
-            facing: player.facing(),
-            body: wow(player.pos + Vec3::Y * lift),
-        };
-        let shot = fly(&from, rand::random::<f32>, |a, b| {
-            let (a, b) = (
-                benilla_assets::coords::wow_to_bevy(a.to_array()),
-                benilla_assets::coords::wow_to_bevy(b.to_array()),
+        // The not-ready leg (`0x739650`): a released cast is cast anew (`0x80de60`), so a GCD
+        // started over the hold refuses it, and a press reads a send this frame made ahead of it.
+        let now_i = bevy::platform::time::Instant::now();
+        if history
+            .as_ref()
+            .is_some_and(|h| h.not_ready(cast.spell_id, 0, Some(def), now_i))
+        {
+            debug!(
+                "vehicle: trajectory cast {} refused, not ready{}",
+                cast.spell_id,
+                if freed { " at its release" } else { "" }
             );
-            let (dir, len) = Dir3::new_and_length(b - a).ok()?;
-            let d = world.ray_body(a, dir, len)?.distance;
-            Some((wow(a + dir * d), d / len))
+            refused.push((cast, Some(NOT_READY)));
+            continue;
+        }
+        let level = store.and_then(|s| s.0.unit_level()).unwrap_or(0);
+        let cast_ms = spells.as_deref().map_or(0, |s| match mods.as_deref() {
+            Some(m) => s.cast_time_unclamped_ms(def, level, m),
+            None => s.cast_time_unclamped_ms(def, level, &Default::default()),
         });
+        let stages = visuals.as_deref().and_then(|v| {
+            v.0.stages(crate::creature_anim::spell_visual::spell_visual_id(def))
+        });
+        let kit = stages.and_then(|st| visuals.as_deref()?.0.kit(st.cast));
+        // The aim preview draws the spell sent (`0x6fbf90`), and its cast leg holds a cast the
+        // reference holds for its animation (`0x809f80`).
+        let instant_missile =
+            cast_ms <= 0 && casting.is_none() && stages.is_some_and(|s| s.missile_gate != 0);
+        let held =
+            cast_ms <= 0 && super::targeting::held_until_release(casting.is_some(), stages, kit);
+        if !freed {
+            // `0x809f80`: refuse while a cast-time trajectory update is pending (error 105).
+            if memory.final_aim.is_some() {
+                debug!(
+                    "vehicle: trajectory cast {} refused, final aim pending",
+                    cast.spell_id
+                );
+                refused.push((cast, Some(IN_PROGRESS)));
+                continue;
+            }
+            if held {
+                let latched = rigs
+                    .get(entity)
+                    .ok()
+                    .and_then(|(drv, ..)| drv.special_idle());
+                if press_in_progress(
+                    held_at_press || memory.held.is_some(),
+                    latched,
+                    kit.and_then(|k| k.anim_id),
+                ) {
+                    debug!(
+                        "vehicle: trajectory cast {} refused, one is held or its throw plays",
+                        cast.spell_id
+                    );
+                    refused.push((cast, Some(IN_PROGRESS)));
+                    continue;
+                }
+                // Drop any stale local-GO suppression left behind by a previously failed cast.
+                if let Some(l) = local_gos.as_mut() {
+                    l.take(entity, cast.spell_id);
+                }
+                targeting.sent(cast.caster, cast.count, cast.spell_id, true);
+                // The press plays the cast's visuals, its kit's animation and sound among them
+                // (`0x809f80`), through the GO's own kit play; its release sends the cast.
+                let (events, seq) = &mut anims;
+                if let Some(events) = events.as_mut() {
+                    events.write(crate::creature_anim::CastEvent {
+                        entity,
+                        spell_id: cast.spell_id,
+                        kind: crate::creature_anim::CastEventKind::Go { ends_cast: false },
+                        cast_count: cast.count,
+                        seq: seq.as_mut().map_or(0, |s| s.next()),
+                    });
+                }
+                debug!(
+                    "vehicle: trajectory cast {} held for its animation's release",
+                    cast.spell_id
+                );
+                memory.held = Some(HeldCast {
+                    cast,
+                    mover: entity,
+                    since_s: now,
+                    saw_oneshot: false,
+                });
+                continue;
+            }
+            targeting.sent(cast.caster, cast.count, cast.spell_id, false);
+        }
+        let Some(shot) = fly_now(missile) else {
+            // `0x809f80`: no trajectory computes, error 0x1c.
+            refused.push((cast, Some(ERROR)));
+            continue;
+        };
         debug!(
             "vehicle: trajectory cast {} pitch {:.3} speed {:.2} lands in {:.2} s at {:?}",
             cast.spell_id, shot.pitch, shot.speed, shot.time, shot.impact
         );
+        // A released held cast (or an unheld instant trajectory cast) flies its missile locally
+        // at once (`0x809f80`, `0x80de60`); its server GO skips its cast kit and missile spawn
+        // (`0x80e1b0`).
+        let launch_local = freed || instant_missile;
+        if launch_local {
+            if !freed {
+                if let Some(l) = local_gos.as_mut() {
+                    l.take(entity, cast.spell_id);
+                }
+                let (events, seq) = &mut anims;
+                if let Some(events) = events.as_mut() {
+                    events.write(crate::creature_anim::CastEvent {
+                        entity,
+                        spell_id: cast.spell_id,
+                        kind: crate::creature_anim::CastEventKind::Go { ends_cast: false },
+                        cast_count: cast.count,
+                        seq: seq.as_mut().map_or(0, |s| s.next()),
+                    });
+                }
+            }
+            let seq = anims.1.as_mut().map_or(0, |s| s.next());
+            if let Some(l) = local_gos.as_mut() {
+                l.record(entity, cast.spell_id, now, seq);
+                l.launches.push(LocalTrajectoryLaunch {
+                    caster: entity,
+                    spell_id: cast.spell_id,
+                    dest: benilla_assets::coords::wow_to_bevy(shot.impact.to_array()),
+                    trajectory: crate::creature_anim::Trajectory {
+                        pitch: shot.pitch,
+                        speed: shot.speed,
+                        delay: shot.time,
+                        caster: cast.caster,
+                        cast_id: cast.count,
+                    },
+                    seq,
+                });
+            }
+        }
         let _ = net.0.send(ClientCommand::PetCastTrajectory {
+            count: cast.count,
             pet_guid: cast.caster,
             spell_id: cast.spell_id,
             shot: TrajectoryShot {
@@ -219,17 +706,205 @@ pub(super) fn send_trajectory_casts(
                 pitch: shot.pitch,
                 speed: shot.speed,
             },
-            flags: player.move_flags(),
-            flags2: flags2.map_or(0, |f| f.0),
-            pos: benilla_assets::coords::bevy_to_wow(player.pos),
-            orientation: player.facing().rem_euclid(std::f32::consts::TAU),
+            flags: pose.0,
+            flags2: pose.1,
+            pos: pose.2,
+            orientation: pose.3,
         });
+        // The GCD starts at the send (`0x80ac90`'s tail), for a held cast at its release.
+        if let Some(h) = history.as_mut() {
+            h.start_gcd(cast.spell_id, def, now_i, &spell_mods, speed);
+        }
+        crate::spell::start_pet_gcd(&mut ecs, cast.spell_id, spell_mods.clone(), speed);
+        // A cast with a cast time sends its final aim once the time has run (`0x6fbe50`), at the
+        // missile's release for a kit with an animation (`0x6fbf90`'s tail).
+        if cast_ms > 0 && missile.flags & 0x1 != 0 {
+            memory.final_aim = Some(FinalAim {
+                caster: cast.caster,
+                spell_id: cast.spell_id,
+                mover: entity,
+                due_s: now + f64::from(cast_ms) / 1000.0,
+                at_release: super::targeting::held_until_release(false, stages, kit),
+                saw_casting: false,
+                saw_oneshot: false,
+            });
+        }
     }
+    refuse_casts(&mut ecs, &mut targeting, refused);
+}
+
+/// The send as the cast router's tests run it, after the frame's `Update`.
+#[cfg(test)]
+pub(crate) fn add_send_for_tests(app: &mut App) {
+    app.init_resource::<TrajectoryCasts>()
+        .init_resource::<LocalTrajectoryGos>()
+        .init_resource::<super::VehicleTables>()
+        .init_resource::<super::aim::VehicleAim>()
+        .init_resource::<super::targeting::TrajectoryTargeting>()
+        .init_resource::<crate::player::Player>()
+        .add_message::<crate::creature_anim::AnimSoundEvent>()
+        .add_systems(Last, send_trajectory_casts);
+}
+
+/// `SPELL_FAILED_NOT_READY`, `SPELL_FAILED_SPELL_IN_PROGRESS` and `SPELL_FAILED_ERROR` on the wire.
+const NOT_READY: u8 = 0x3c;
+const IN_PROGRESS: u8 = 0x61;
+const ERROR: u8 = 0x1c;
+
+/// The local failure of each refused trajectory cast (`0x808200`): its reason shown, `None` for an
+/// unreported one, its pending record released as the send's commands apply inside its step, and
+/// the held cast it names ended at once.
+fn refuse_casts(
+    ecs: &mut Commands,
+    targeting: &mut super::targeting::TrajectoryTargeting,
+    refused: Vec<(TrajectoryCast, Option<u8>)>,
+) {
+    if refused.is_empty() {
+        return;
+    }
+    for (cast, _) in &refused {
+        targeting.refused(cast.caster, cast.count);
+    }
+    ecs.queue(move |world: &mut World| {
+        if let Some(mut pending) = world.get_resource_mut::<crate::spell::PendingCast>() {
+            for (cast, _) in &refused {
+                pending.release(cast.spell_id, cast.count);
+            }
+        }
+        let mut shown = false;
+        if let Some(mut ui) = world.get_resource_mut::<crate::ui_script::live::UiEvents>() {
+            use crate::ui_action::CastRefusals;
+            for &(cast, reason) in &refused {
+                if let Some(reason) = reason {
+                    ui.push_local(cast.spell_id, reason);
+                    shown = true;
+                }
+            }
+        }
+        if shown {
+            crate::ui_script::live::fire_handler_events(world);
+        }
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refused trajectory cast fails locally (`0x808200`): its record is released, as no answer
+    /// comes for a cast never sent, its reason is shown unless it is unreported, and the held cast
+    /// it names ends ([`super::super::targeting`]'s own test).
+    #[test]
+    fn a_refused_cast_releases_its_record_and_shows_its_reason() {
+        use crate::spell::{PendingCast, PendingRecord};
+        use bevy::ecs::system::RunSystemOnce;
+        const PET: u64 = 0xF150_0000_0000_0001;
+        const GLAIVE: u32 = 66456;
+        let mut world = World::new();
+        world.init_resource::<PendingCast>();
+        world.init_resource::<crate::ui_script::live::UiEvents>();
+        world.init_resource::<crate::ui_action::RefusalsSeen>();
+        world.init_resource::<super::super::targeting::TrajectoryTargeting>();
+        {
+            let mut pending = world.resource_mut::<PendingCast>();
+            for count in [3, 4, 5] {
+                pending.file(PendingRecord {
+                    pet: true,
+                    ..PendingRecord::player(GLAIVE, count, PET)
+                });
+            }
+        }
+        world
+            .resource_mut::<super::super::targeting::TrajectoryTargeting>()
+            .sent(PET, 3, GLAIVE, true);
+        let cast = |count| TrajectoryCast {
+            caster: PET,
+            spell_id: GLAIVE,
+            count,
+        };
+        world
+            .run_system_once(
+                move |mut ecs: Commands,
+                      mut targeting: ResMut<super::super::targeting::TrajectoryTargeting>| {
+                    refuse_casts(
+                        &mut ecs,
+                        &mut targeting,
+                        vec![(cast(3), Some(NOT_READY)), (cast(4), None)],
+                    );
+                },
+            )
+            .expect("one-shot");
+        let left: Vec<u8> = world
+            .resource::<PendingCast>()
+            .records()
+            .iter()
+            .map(|r| r.count)
+            .collect();
+        assert_eq!(
+            left,
+            vec![5],
+            "the refused records are released, the third kept"
+        );
+        assert_eq!(
+            crate::ui_action::take_refusals(&mut world),
+            vec![crate::ui_action::CastFail::local(GLAIVE, NOT_READY)],
+            "the not-ready refusal shows, the unreported one does not"
+        );
+    }
+
+    /// A released cast's GO is ours once: it is found by caster and spell, then spent.
+    #[test]
+    fn a_released_cast_s_go_is_spent_once() {
+        let mut w = World::new();
+        let caster = w.spawn_empty().id();
+        let mut gos = LocalTrajectoryGos::default();
+        gos.record(caster, 47801, 1.0, 7);
+        assert!(gos.has(caster, 47801));
+        assert!(!gos.answers(caster, 47801, 6), "the press's own edge");
+        assert!(gos.answers(caster, 47801, 8), "the server's GO");
+        assert!(!gos.has(caster, 1));
+        assert!(gos.take(caster, 47801));
+        assert!(!gos.take(caster, 47801), "spent");
+    }
+
+    /// A held cast waits through an arbitrarily long live one-shot, releases as soon as the
+    /// one-shot ends or a release keyframe fires, and falls back after the start grace if no
+    /// one-shot ever started.
+    /// `0x809f80`: a held press refuses a second while one is held, and after its release while the
+    /// mover's latch is still this kit's anim; another latched anim, or none, lets it through.
+    #[test]
+    fn a_press_waits_for_a_held_cast_and_its_latched_throw() {
+        const THROW: u16 = 107;
+        assert!(press_in_progress(true, None, Some(THROW)), "one held");
+        assert!(
+            press_in_progress(false, Some(THROW), Some(THROW)),
+            "its throw still plays"
+        );
+        assert!(!press_in_progress(false, Some(61), Some(THROW)));
+        assert!(!press_in_progress(false, None, Some(THROW)));
+        assert!(!press_in_progress(false, Some(THROW), None));
+    }
+
+    #[test]
+    fn release_ready_tracks_keyframe_anim_end_and_start_grace() {
+        let mut saw = false;
+        // One-shot running: stays held even well past 2 s.
+        assert!(!release_ready(false, true, &mut saw, 0.05));
+        assert!(saw);
+        assert!(!release_ready(false, true, &mut saw, 3.5));
+        // One-shot ends: releases immediately.
+        assert!(release_ready(false, false, &mut saw, 3.6));
+
+        // Keyframe fires mid-animation: releases immediately.
+        let mut saw_kf = false;
+        assert!(!release_ready(false, true, &mut saw_kf, 0.1));
+        assert!(release_ready(true, true, &mut saw_kf, 0.2));
+
+        // No one-shot ever starts: waits during grace, releases once grace elapses.
+        let mut saw_none = false;
+        assert!(!release_ready(false, false, &mut saw_none, 0.1));
+        assert!(release_ready(false, false, &mut saw_none, 0.3));
+    }
 
     fn missile() -> SpellMissileRec {
         SpellMissileRec {

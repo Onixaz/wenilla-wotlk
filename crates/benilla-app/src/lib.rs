@@ -1,16 +1,17 @@
-//! `benilla`: a from-scratch World of Warcraft 1.12.1 client on Bevy. It opens the patch chain from
-//! the install (`$WOW_DATA`, the project folder on a dev build, else beside the binary), streams
-//! the world around the player through the `benilla-assets` `mpq://` pipeline, and runs the network
-//! session on a background thread ([`net`]).
+//! `benilla`: a from-scratch World of Warcraft 3.3.5a (build 12340) client on Bevy. It opens the
+//! patch chain from the install (`$WOW_DATA`, `$WOW_INSTALL`, the project folder on a dev build,
+//! else beside the binary; `benilla_formats::install`), streams the world around the player through
+//! the `benilla-assets` `mpq://` pipeline, and runs the network session on a background thread
+//! ([`net`]).
 //!
 //! The world is loaded when a character enters it and released when they leave; the glue screens
 //! have no world behind them, so with no server the client sits at the login screen, as the
 //! reference does. The capture harness (`$WOW_CAPTURE`) boots straight in-world.
 
-// A player build's dead code is the seam working: with `--no-default-features` every symbol only an
-// instrument calls goes unused, and a `cfg` per item would spread seam knowledge into gameplay
-// modules. Dev builds warn normally.
-#![cfg_attr(not(feature = "dev"), allow(dead_code))]
+// A player build's dead code is the seam working: with `--no-default-features` every symbol and
+// re-export only an instrument uses goes unused, and a `cfg` per item would spread seam knowledge
+// into gameplay modules. Dev builds warn normally.
+#![cfg_attr(not(feature = "dev"), allow(dead_code, unused_imports))]
 
 /// The realtime-audio allocation tripwire: in the dev build an allocation inside `sound::output`'s
 /// `no_alloc` scopes (the output IO callback, the render pass) aborts the process; release builds
@@ -27,6 +28,11 @@ static ALLOC: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// The main thread's stack reserve on Windows, which `crates/benilla/build.rs` links: the VM runs
+/// there, and a self-pressing macro must end in Lua's C-call error, as 12340's does, before the
+/// native stack does (it needs about 0.75 MiB at that limit; the PE default is 1 MiB).
+pub const MAIN_THREAD_STACK: usize = 8 << 20;
+
 mod account_data;
 pub mod addon_harness;
 mod area;
@@ -34,7 +40,9 @@ mod area_poi;
 mod area_trigger;
 #[cfg(feature = "dev")]
 mod asset_churn;
+mod async_clock;
 mod aura_visual;
+mod auto_combat;
 mod bindings;
 mod blob_shadow;
 mod bowstring;
@@ -45,6 +53,7 @@ mod char_select;
 mod chat_bubble;
 mod chr_classes;
 mod cinematic;
+mod client_logs;
 mod combat_log;
 mod combat_text;
 mod console;
@@ -55,6 +64,8 @@ mod creature_type;
 mod cursor;
 #[cfg(any(target_arch = "wasm32", test))]
 mod cursor_edge;
+#[cfg(target_arch = "wasm32")]
+mod cursor_web;
 mod cvars;
 mod death;
 #[cfg(feature = "dev")]
@@ -62,11 +73,13 @@ mod debug_panel;
 /// The dev/player seam: the instrument groups and the boundary rule. Always compiled; what it holds
 /// is not.
 mod dev;
-mod doodad_events;
 mod entities;
+mod facet_objects;
+mod far_sight;
 mod fishing_line;
 mod footprints;
 mod fps_limit;
+mod game_loop;
 mod game_plugins;
 mod go_anim;
 mod go_difficulty;
@@ -79,10 +92,13 @@ mod local_state;
 mod locale_names;
 mod login;
 mod minimap;
+mod model_frame;
 mod nameplates;
 mod names;
 mod net;
 mod npc_text;
+mod occlusion;
+mod pass_now;
 mod pending_item_ops;
 /// Ships in part (the FPS journal and the clocks it reads); the rest is `dev`.
 mod perf;
@@ -101,7 +117,9 @@ mod ranged_flex;
 mod realm_select;
 mod realmlist;
 mod run_mode;
+mod scene_keys;
 mod screen_fade;
+mod screen_layer;
 mod screenshot;
 mod script_calls;
 mod shaders;
@@ -123,8 +141,11 @@ mod target;
 #[cfg(test)]
 pub(crate) mod test_support;
 mod text_filter;
-mod text_reshape;
 mod textinput;
+/// The scripted session, `WOW_TRAIN`: in a dev build and the PGO training build
+/// (`scripts/pgo-train.sh`), never a player build.
+#[cfg(any(feature = "dev", pgo_train))]
+mod train;
 mod transport;
 mod tutorial;
 mod ui_achievement;
@@ -173,10 +194,10 @@ mod ui_merchant;
 mod ui_mirror;
 mod ui_models;
 mod ui_movie;
-mod ui_net;
 mod ui_notices;
 mod ui_party;
 mod ui_pass;
+mod ui_pass_render;
 mod ui_pet;
 mod ui_pet_book;
 mod ui_pet_doll;
@@ -212,11 +233,13 @@ mod ui_tradeskill;
 mod ui_trainer;
 mod ui_transfer;
 mod ui_unit;
+mod ui_warden;
 mod ui_world_map;
 mod unit_auras;
 mod vehicle;
 mod video;
 mod vplates;
+mod warden;
 mod wdb;
 mod weapon_trail;
 mod web_glue_ahead;
@@ -326,11 +349,12 @@ fn launch(build: BuildId, extend: Option<Extension<'_>>) -> AppExit {
     benilla_ui::locale::set(locale.index, &locale.existing);
     locale_names::boot(locale);
 
-    // From here a panic leaves `benilla-config/Diagnostics/crash-<unix>.txt`; armed before the
+    // From here a panic leaves `Errors\<YYYY-MM-DD HH.MM.SS> Crash.txt`; armed before the
     // `App` exists, so a panic while plugins build is reported too.
     // The browser entry installs console_error_panic_hook; filesystem reports are native.
     #[cfg(not(target_arch = "wasm32"))]
     crash::install(build);
+    client_logs::write_cpu_log();
 
     let mut app = App::new();
     // The panel footer and the build banner read the stamp back.
@@ -347,16 +371,14 @@ fn launch(build: BuildId, extend: Option<Extension<'_>>) -> AppExit {
             s.set_executor_kind(bevy::ecs::schedule::ExecutorKind::SingleThreaded);
         });
     }
-    // PostUpdate too: 208 systems paid about 10 µs each of multi-threaded dispatch, and
-    // single-threaded measured faster parked and in motion. `WOW_MT_POSTUPDATE=1` restores it; the
-    // log line names the config a run measured.
-    if std::env::var_os("WOW_MT_POSTUPDATE").is_none() {
+    // PostUpdate stays multi-threaded by default: in dense cities (e.g. Dalaran, ~13k entities)
+    // parallel transform/visibility/rig propagation cuts PostUpdate from ~2.75 ms to ~2.25 ms.
+    // `WOW_ST_POSTUPDATE=1` forces single-threaded PostUpdate for diagnostics.
+    if std::env::var_os("WOW_ST_POSTUPDATE").is_some() {
         app.edit_schedule(PostUpdate, |s| {
             s.set_executor_kind(bevy::ecs::schedule::ExecutorKind::SingleThreaded);
         });
-        println!(
-            "executor: PostUpdate -> single-threaded (the default; WOW_MT_POSTUPDATE=1 for MT)"
-        );
+        println!("executor: PostUpdate -> single-threaded (WOW_ST_POSTUPDATE=1)");
     }
     // PreUpdate as well: its systems sum to ~0.01 ms a frame at Northshire Abbey, under ~0.2 ms of
     // multi-threaded dispatch; single-threaded measured 0.22 -> 0.13 ms, and the frame 6.8 -> 6.3 ms
@@ -424,50 +446,22 @@ fn launch(build: BuildId, extend: Option<Extension<'_>>) -> AppExit {
         // gamescope, spend the first second in the input state fullscreen is meant to end.
         // Instrumented runs stay windowed (`video::windowed_env`).
         mode: video::boot_window_mode(),
-        // UI-fixture captures size the window to what they photograph: the action bar's 1024 px
-        // plus 128 px end caps get a wide, short window, and vplates pins 1024×768, where one gx
-        // unit is 1280 px and the plate lands at the border texture's native 128×32, diffable
-        // against the BLP.
         resolution: video::at_requested_dpi(
-            // Same opt-in as the UI load (`ui_script::lifecycle::ui_wanted`); the two must agree,
-            // or the right content is captured at the wrong size.
-            if capturing && crate::run_mode::capture_ui_opted_in() {
-                // `$WOW_WIN` overrides here too, for scale-dependent UI bugs.
-                if let Some(win) = video::requested_window_size() {
-                    win
+            // `$WOW_WIN=WxH` (logical px) overrides the size. FFXGlow's blur is pinned in
+            // texels, so thin bright features self-amplify at high resolution; matching the
+            // reference's pixel density (`WOW_WIN=512x288` on a 2× display is 1024×576)
+            // isolates that term.
+            video::requested_window_size()
+                // A run that reads no pixels gets a small window: it is held `AlwaysOnTop`
+                // against the occlusion throttle (`capture::ProbeFocusPlugin`), and small and
+                // cornered keeps it out of the way. Pixel runs keep the full size.
+                .unwrap_or(if benilla_world::bgwin::no_pixel_run() {
+                    UVec2::new(640, 360)
                 } else {
-                    match std::env::var("WOW_CAPTURE").as_deref() {
-                        Ok("ui-actionbar") => UVec2::new(1300, 260),
-                        Ok("vplates") => UVec2::new(1024, 768),
-                        // Short enough for the action bar to overlap the chat edit box.
-                        Ok("ui-chatedit") => UVec2::new(566, 377),
-                        // The map's chrome is a centered 1024×768 block, with margin.
-                        Ok("ui-worldmap") => UVec2::new(1100, 800),
-                        // Margin keeps the 920×724 window's edge tile and close X in frame.
-                        Ok("ui-options") | Ok("ui-options-audio") | Ok("ui-options-graphics") => {
-                            UVec2::new(1200, 900)
-                        }
-                        _ => UVec2::new(640, 700),
-                    }
-                }
-                .into()
-            } else {
-                // `$WOW_WIN=WxH` (logical px) overrides the size. FFXGlow's blur is pinned in
-                // texels, so thin bright features self-amplify at high resolution; matching the
-                // reference's pixel density (`WOW_WIN=512x288` on a 2× display is 1024×576)
-                // isolates that term.
-                video::requested_window_size()
-                    // A run that reads no pixels gets a small window: it is held `AlwaysOnTop`
-                    // against the occlusion throttle (`capture::ProbeFocusPlugin`), and small and
-                    // cornered keeps it out of the way. Pixel runs keep the full size.
-                    .unwrap_or(if benilla_world::bgwin::no_pixel_run() {
-                        UVec2::new(640, 360)
-                    } else {
-                        // The player's `gxResolution`; `bevy_winit` ignores it while fullscreen.
-                        video::boot_windowed_size()
-                    })
-                    .into()
-            },
+                    // The player's `gxResolution`; `bevy_winit` ignores it while fullscreen.
+                    video::boot_windowed_size()
+                })
+                .into(),
         ),
         // `$WOW_NOVSYNC=1` uncaps presentation from boot so a headless FPS-journal run measures
         // frame cost, not the vsync ceiling; otherwise the player's `gxVSync` takes over from
@@ -535,22 +529,26 @@ fn launch(build: BuildId, extend: Option<Extension<'_>>) -> AppExit {
             .edit_schedule(Last, single);
     }
 
-    // `ExtractSchedule` runs single-threaded too: bevy_render leaves it multi-threaded, with no
-    // non-Send member, and single-threaded measured faster. `WOW_MT_EXTRACT=1` restores it.
+    // `ExtractSchedule` runs single-threaded on non-Windows where single-threaded measured faster
+    // (`WOW_MT_EXTRACT=1` restores MT). On Windows, multi-threaded `ExtractSchedule` measured
+    // ~0.25 ms/f faster in crowded Dalaran (`WOW_ST_EXTRACT=1` forces ST).
     //
     // `Render` stays multi-threaded: under pipelined rendering that executor is also bevy's route
     // for non-Send systems to the main thread, and `create_surfaces` needs it because macOS makes a
     // Metal layer only on the UI thread (the single-threaded executor panics at startup).
     //
     // Set here because the render sub-app exists only once the plugin chain has built.
-    if std::env::var_os("WOW_MT_EXTRACT").is_none() {
+    let single_extract = if cfg!(target_os = "windows") {
+        std::env::var_os("WOW_ST_EXTRACT").is_some()
+    } else {
+        std::env::var_os("WOW_MT_EXTRACT").is_none()
+    };
+    if single_extract {
         if let Some(render_app) = app.get_sub_app_mut(bevy::render::RenderApp) {
             render_app.edit_schedule(bevy::render::ExtractSchedule, |s| {
                 s.set_executor_kind(bevy::ecs::schedule::ExecutorKind::SingleThreaded);
             });
-            println!(
-                "executor: ExtractSchedule -> single-threaded (the default; WOW_MT_EXTRACT=1 for MT)"
-            );
+            println!("executor: ExtractSchedule -> single-threaded (WOW_MT_EXTRACT=1 for MT)");
         } else {
             // A missing sub-app would silently flip nothing.
             eprintln!("executor: no render app — ExtractSchedule flip NOT applied");
@@ -580,11 +578,14 @@ fn launch(build: BuildId, extend: Option<Extension<'_>>) -> AppExit {
         );
         app.add_systems(
             Update,
-            (
-                web_glue_ahead::fetch_create_set_once,
-                // Off the preview the click's frame fed, so the cover rises with that frame.
-                web_glue_ahead::steer.after(portrait::GluePreviewFeed),
-            )
+            web_glue_ahead::fetch_create_set_once
+                .run_if(not(in_state(char_select::ClientState::InWorld))),
+        );
+        app.add_systems(
+            PostUpdate,
+            // Off the preview the click's frame fed, so the cover rises with that frame.
+            web_glue_ahead::steer
+                .after(portrait::GluePreviewFeed)
                 .run_if(not(in_state(char_select::ClientState::InWorld))),
         );
     }

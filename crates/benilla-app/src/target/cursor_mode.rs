@@ -340,7 +340,7 @@ const ATTACK_RANGE_SQ: f32 = 109.2025;
 pub(super) const MELEE_OFFSET: f32 = 1.333_33;
 pub(super) const MELEE_FLOOR: f32 = 5.0;
 
-pub(super) fn melee_reach(target: &ObjectStore, me: &ObjectStore) -> f32 {
+pub(crate) fn melee_reach(target: &ObjectStore, me: &ObjectStore) -> f32 {
     (target.0.unit_combat_reach() + me.0.unit_combat_reach() + MELEE_OFFSET).max(MELEE_FLOOR)
 }
 
@@ -366,49 +366,39 @@ const GO_TYPE_SPELL_FOCUS: i32 = 8;
 const GO_TYPE_DUEL_ARBITER: i32 = 16;
 const GO_TYPE_FISHINGHOLE: i32 = 25;
 const GO_TYPE_AURA_GENERATOR: i32 = 30;
-/// The highest type the type factory's jump table covers; 21 GUARDPOST has no case and takes
-/// `default:` with every out-of-range type.
-const GO_TYPE_MAX: i32 = 30;
+/// The highest type the type factory covers (`0x7143d9`); 20, 21 GUARDPOST and 28 have no case in
+/// its table (`0x7143e2`) and take `default:` with every out-of-range type.
+const GO_TYPE_MAX: i32 = 35;
 const GO_TYPE_GUARDPOST: i32 = 21;
+const GO_TYPE_28: i32 = 28;
+/// DUNGEON_DIFFICULTY (31), DESTRUCTIBLE_BUILDING (33) and TRAPDOOR (35): their use test is constant
+/// false (`0x427a90`); 33's mouseover test (`0x70df30`) reads its `DestructibleModelData` row.
+const GO_TYPE_DUNGEON_DIFFICULTY: i32 = 31;
+const GO_TYPE_DESTRUCTIBLE_BUILDING: i32 = 33;
+const GO_TYPE_TRAPDOOR: i32 = 35;
 
 /// Whether the type factory gives this type its `default:` strategy: a static placeholder whose
 /// `+0x14` and `+0xc` both answer false, so the object shows nothing. No 1.12 data sends such a
 /// type; the flag predicate alone would pass it.
 fn strategy_is_default(type_id: i32) -> bool {
-    type_id != GO_TYPE_GUILD_BANK
-        && (type_id == GO_TYPE_GUARDPOST || !(0..=GO_TYPE_MAX).contains(&type_id))
+    matches!(
+        type_id,
+        GO_TYPE_AUCTIONHOUSE | GO_TYPE_GUARDPOST | GO_TYPE_28
+    ) || !(0..=GO_TYPE_MAX).contains(&type_id)
 }
 /// `GAMEOBJECT_TYPE_TEXT` (9), a readable book or plaque: the Inspect magnifier.
 pub(crate) const GO_TYPE_TEXT: i32 = 9;
-/// MAILBOX(19) and type 28 show Mail; no 1.12 data uses type 28. RITUAL(18) shows Mail here, where
-/// the reference gives it the base cursor: its own vtable keeps.
-const GO_TYPE_RITUAL: i32 = 18;
+/// MAILBOX(19) shows Mail. RITUAL(18) keeps the base cursor in 3.3.5a (its type `0x712080`
+/// overrides only the use check), so a summoning stone shows the gear; 1.12 shared the mailbox's.
 pub(super) const GO_TYPE_MAILBOX: i32 = 19;
-const GO_TYPE_28: i32 = 28;
 /// `GAMEOBJECT_TYPE_GUILD_BANK` (34), a guild vault: 3.3.5a gives it a strategy of its own
 /// (`0x712ac0`), whose cursor is Buy, grayed out of reach (`0x70b910`).
 pub(super) const GO_TYPE_GUILD_BANK: i32 = 34;
-/// Every other type's interact range: the NPC-service reach, standing in for the reference's
-/// per-type strategy constant (`[strat+0xc]`, compared squared by `usable`; base 5.0, overridden by
-/// several types), which is not transcribed.
-const GO_INTERACT_RANGE_SQ: f32 = SERVICE_RANGE_SQ;
-/// `GAMEOBJECT_TYPE_FISHINGNODE` (17), the bobber: its strategy overrides only the highlightable
-/// slot, and its interact range is 100 yd.
+/// `GAMEOBJECT_TYPE_FISHINGNODE` (17), the bobber: its highlightable slot adds the channel test.
 pub(crate) const GO_TYPE_FISHINGNODE: i32 = 17;
-/// `GAMEOBJECT_TYPE_CHAIR` (7): its own range predicate accepts within 3.0 yd.
-pub(crate) const GO_TYPE_CHAIR: i32 = 7;
 /// `GAMEOBJECT_TYPE_BARBER_CHAIR` (32): a chair (`0x70c7f0` builds on the chair's `0x70c6a0`), so
 /// its reach is the chair's 3.0 yd.
 pub(crate) const GO_TYPE_BARBER_CHAIR: i32 = 32;
-pub(super) fn go_interact_range_sq(type_id: i32) -> f32 {
-    match type_id {
-        GO_TYPE_FISHINGNODE => 100.0 * 100.0,
-        // Measured to the object; the reference and vmangos (`GameObject.cpp:2231-2236`) measure to
-        // the nearest seat, so only a multi-seat bench differs, by up to half its span.
-        GO_TYPE_CHAIR | GO_TYPE_BARBER_CHAIR => 9.0,
-        _ => GO_INTERACT_RANGE_SQ,
-    }
-}
 /// `GameObjectFlags` IN_USE (`0x1`) and NO_INTERACT (`0x10`), which the reference rejects together.
 const GO_FLAG_IN_USE_OR_NO_INTERACT: u32 = 0x11;
 /// `GO_FLAG_INTERACT_COND`: usable only while the per-player activate bit is set, the quest gate.
@@ -432,6 +422,9 @@ fn strategy_never_highlightable(type_id: i32) -> bool {
                 | GO_TYPE_AURA_GENERATOR
                 | GO_TYPE_AUCTIONHOUSE
                 | GO_TYPE_CAPTURE_POINT
+                | GO_TYPE_DUNGEON_DIFFICULTY
+                | GO_TYPE_DESTRUCTIBLE_BUILDING
+                | GO_TYPE_TRAPDOOR
         )
 }
 
@@ -441,12 +434,16 @@ const GO_TYPE_AUCTIONHOUSE: i32 = 20;
 /// `GAMEOBJECT_TYPE_CAPTURE_POINT` (29): never a cursor, but a tooltip and brighten when its
 /// highlight column `data[19]` is set, GENERIC's rule. No 1.12 data uses it.
 const GO_TYPE_CAPTURE_POINT: i32 = 29;
-/// Input of the one type whose `+0x14` adds a predicate of its own; the caller resolves it, and it
-/// is ignored for every other type.
+/// The use check's inputs beyond the descriptor; the caller resolves them, and the type-bound
+/// ones are ignored for every other type.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct GoOverrides {
     /// FISHINGNODE: the local player is channeling at this bobber.
     pub(crate) channel_owned: bool,
+    /// The creator-only rule refuses us: [`creator_only_refuses`].
+    pub(crate) creator_refused: bool,
+    /// TRAP: [`super::trap::TrapViewer::trap_open`].
+    pub(crate) trap_open: bool,
 }
 
 /// `GAMEOBJECT_TYPE_MEETINGSTONE` (23): the animated type's table with only the use slot replaced
@@ -456,7 +453,7 @@ pub(super) const GO_TYPE_MEETINGSTONE: i32 = 23;
 /// Whether a GameObject shows an interact cursor at all: the shared gate plus the per-type
 /// overrides. An INTERACT_COND object passes only while the server has set its per-player activate
 /// bit: the quest gate. The FISHINGNODE override compares our channel object, not `CREATED_BY`,
-/// then runs the shared gate.
+/// then runs the shared gate, whose last test is the creator-only rule (`0x711437`).
 fn highlightable_flags(
     type_id: i32,
     flags: u32,
@@ -470,15 +467,7 @@ fn highlightable_flags(
     if type_id == GO_TYPE_FISHINGNODE && !overrides.channel_owned {
         return false;
     }
-    // The faction term: the GameObject's reaction toward us must beat hostile. An unresolved
-    // reaction passes, so a data gap never blanks the world.
-    let ordinary_faction_ok = |r: Option<u8>| r.is_none_or(|r| r > 1);
-    if type_id == GO_TYPE_TRAP {
-        // TRAP inverts it: highlightable only to whoever it is hostile to.
-        if !reaction.is_none_or(|r| r == 1) {
-            return false;
-        }
-    } else if !ordinary_faction_ok(reaction) {
+    if !go_type_admits(type_id, reaction, overrides.trap_open) {
         return false;
     }
     if flags & GO_FLAG_IN_USE_OR_NO_INTERACT != 0 {
@@ -487,23 +476,41 @@ fn highlightable_flags(
     if flags & GO_FLAG_INTERACT_COND != 0 && dyn_flags & GO_DYNFLAG_ACTIVATE == 0 {
         return false;
     }
-    true
+    !overrides.creator_refused
 }
 
 /// `GAMEOBJECT_DYNFLAG` `0x4`, which the use check refuses.
 const GO_DYNFLAG_NO_USE: u32 = 0x4;
 
-/// The shared use check (`0x7112a0`) of an ordinary GameObject type: a reaction toward us above
-/// hostile (an unresolved one passes), not in use or uninteractable, and an interact-condition
-/// object only while activated for us. The trap arm and the creator-only rule are not applied.
-pub(crate) fn go_can_use(flags: u32, dyn_flags: u32, reaction: Option<u8>) -> bool {
-    reaction.is_none_or(|r| r > 1)
+/// The use check's first fork (`0x7112df`): an ordinary type needs a reaction toward us above
+/// hostile; a TRAP needs its own arm open and then a hostile one. An unresolved reaction passes,
+/// so a data gap never blanks the world.
+fn go_type_admits(type_id: i32, reaction: Option<u8>, trap_open: bool) -> bool {
+    if type_id == GO_TYPE_TRAP {
+        trap_open && reaction.is_none_or(|r| r == 1)
+    } else {
+        reaction.is_none_or(|r| r > 1)
+    }
+}
+
+/// The shared use check (`0x7112a0`): [`go_type_admits`], not in use or uninteractable, and an
+/// interact-condition object only while activated for us. The creator-only rule
+/// ([`creator_only_refuses`]) is not applied: only a chair carries it, and no caller asks about a
+/// chair.
+pub(crate) fn go_can_use(
+    type_id: i32,
+    flags: u32,
+    dyn_flags: u32,
+    reaction: Option<u8>,
+    trap_open: bool,
+) -> bool {
+    go_type_admits(type_id, reaction, trap_open)
         && dyn_flags & GO_DYNFLAG_NO_USE == 0
         && flags & GO_FLAG_IN_USE_OR_NO_INTERACT == 0
         && (flags & GO_FLAG_INTERACT_COND == 0 || dyn_flags & GO_DYNFLAG_ACTIVATE != 0)
 }
 
-/// `GAMEOBJECT_TYPE_TRAP` (6), the one type whose faction term is inverted.
+/// `GAMEOBJECT_TYPE_TRAP` (6), the one type with its own arm and an inverted faction term.
 const GO_TYPE_TRAP: i32 = 6;
 
 /// A GameObject's reaction toward us on the 1/3/4 scale: the reference's chain, the GameObject's
@@ -527,7 +534,8 @@ pub(crate) fn go_reaction(
 
 /// Whether a picked object becomes the mouseover at all (`[vtbl+0x54]`): false publishes the null
 /// mouseover, so no tooltip, brighten or cursor. For a GameObject it is the type's slot `+0xc`, not
-/// the cursor's slot. `highlight_column` is GENERIC's `data[1]` or CAPTURE_POINT's `data[19]`;
+/// the cursor's slot. `highlight_column` is GENERIC's `data[1]` or CAPTURE_POINT's `data[19]`, or
+/// whether a DESTRUCTIBLE_BUILDING's row allows it;
 /// `None`, a template not yet answered, reads eligible.
 pub(crate) fn mouseover_eligible(
     type_id: i32,
@@ -543,7 +551,9 @@ pub(crate) fn mouseover_eligible(
         | GO_TYPE_DUEL_ARBITER
         | GO_TYPE_FISHINGHOLE
         | GO_TYPE_AURA_GENERATOR => true,
-        GO_TYPE_GENERIC | GO_TYPE_CAPTURE_POINT => highlight_column.unwrap_or(true),
+        GO_TYPE_GENERIC | GO_TYPE_CAPTURE_POINT | GO_TYPE_DESTRUCTIBLE_BUILDING => {
+            highlight_column.unwrap_or(true)
+        }
         // Every other type's `+0xc` forwards to its own `+0x14`.
         _ => highlightable_flags(type_id, flags, dyn_flags, reaction, overrides),
     }
@@ -578,6 +588,20 @@ pub(crate) fn fishing_channel_owned(
     }
 }
 
+/// The use check's creator-only rule (`0x711437`): an object whose template says only its creator
+/// may use it (`0x710410`, property `0x5e`, a CHAIR's `data[2]`) refuses everyone whose guid is
+/// not its `GAMEOBJECT_CREATED_BY`. A template not yet answered, or no guid of our own, passes.
+pub(crate) fn creator_only_refuses(
+    template: Option<&crate::go_templates::GoTemplate>,
+    store: &ObjectStore,
+    self_store: Option<&ObjectStore>,
+) -> bool {
+    template.is_some_and(|t| t.creator_only)
+        && self_store
+            .and_then(|s| s.0.object_guid())
+            .is_some_and(|me| store.0.gameobject_created_by() != Some(me))
+}
+
 /// A `LockType.dbc` CursorName to its cursor, the reference's cursor-name lookup over the three
 /// cursor-bearing lock types in 1.12.
 fn cursor_kind_from_lock_name(name: &str) -> Option<CursorKind> {
@@ -610,7 +634,7 @@ fn go_lock_cursor(
 fn go_cursor_kind(type_id: i32, lock_cursor: Option<CursorKind>) -> CursorKind {
     match type_id {
         GO_TYPE_TEXT => CursorKind::Inspect,
-        GO_TYPE_RITUAL | GO_TYPE_MAILBOX | GO_TYPE_28 => CursorKind::Mail,
+        GO_TYPE_MAILBOX => CursorKind::Mail,
         GO_TYPE_GUILD_BANK => CursorKind::Buy,
         _ => lock_cursor.unwrap_or(CursorKind::Interact),
     }
@@ -773,7 +797,9 @@ pub(super) struct CursorInputs<'w, 's> {
         ),
     >,
     self_q: Query<'w, 's, (&'static Transform, &'static ObjectStore), With<SelfPlayer>>,
+    self_guid: Option<Res<'w, crate::net::SelfGuid>>,
     go_inputs: super::lock::GoLockInputs<'w, 's>,
+    go_range: super::use_range::GoUseRange<'w, 's>,
     player_actions: Res<'w, crate::ui_action::PlayerActions>,
     // The skin legs' learned-spell slots.
     learned: Res<'w, crate::ui_action::LearnedAbilities>,
@@ -782,7 +808,7 @@ pub(super) struct CursorInputs<'w, 's> {
     spell_mods: Option<Res<'w, crate::spell::SpellModifiers>>,
     range_units: crate::spell::RangeUnits<'w, 's>,
     player_vehicles: crate::vehicle::PlayerVehicles<'w, 's>,
-    quest: Res<'w, crate::ui_quest::QuestGiver>,
+    quest: Res<'w, crate::ui_quest::QuestStatuses>,
     loot_cfg: Res<'w, crate::ui_loot::LootConfig>,
     keys: Res<'w, ButtonInput<KeyCode>>,
     // `[player+0x1d28/2c]`, the object whose loot window is open.
@@ -802,21 +828,30 @@ pub(super) fn spell_max_range(
     spell_id: u32,
     target: Option<benilla_formats::RangeUnit>,
 ) -> f32 {
-    let range = (|| {
-        let spells = spells?;
-        let d = spells.catalog.get(spell_id)?;
-        let row = spells.ranges.get(d.range_index);
-        let caster = range_units.caster();
-        let targets = benilla_formats::RangeTargets {
-            target,
-            attack_target: range_units.caster_attack_target(),
-        };
-        match spell_mods {
-            Some(mods) => mods.min_max_range(d, row, caster, targets),
-            None => benilla_formats::min_max_range(d, row, caster, targets),
-        }
-    })();
-    range.map_or(0.0, |(_, max)| max)
+    spell_range(spells, spell_mods, range_units, spell_id, target).map_or(0.0, |(_, max)| max)
+}
+
+/// A spell's min and max range from our caster toward `target` (`0x802c30`), `None` for a spell
+/// with no row.
+pub(crate) fn spell_range(
+    spells: Option<&crate::ui_action::Spells>,
+    spell_mods: Option<&crate::spell::SpellModifiers>,
+    range_units: &crate::spell::RangeUnits,
+    spell_id: u32,
+    target: Option<benilla_formats::RangeUnit>,
+) -> Option<(f32, f32)> {
+    let spells = spells?;
+    let d = spells.catalog.get(spell_id)?;
+    let row = spells.ranges.get(d.range_index);
+    let caster = range_units.caster();
+    let targets = benilla_formats::RangeTargets {
+        target,
+        attack_target: range_units.caster_attack_target(),
+    };
+    match spell_mods {
+        Some(mods) => mods.min_max_range(d, row, caster, targets),
+        None => benilla_formats::min_max_range(d, row, caster, targets),
+    }
 }
 
 /// The cursor and the attack fork over a pick; no pick, or nothing resolvable, reads Point.
@@ -847,6 +882,8 @@ pub(super) fn classify(
         player_vehicles,
         auto_dismount,
         auto,
+        go_range,
+        self_guid,
     } = inputs;
     let party = super::party_of(group.as_deref());
     let skin_max_range = |spell_id: u32, target: Option<benilla_formats::RangeUnit>| -> f32 {
@@ -874,8 +911,18 @@ pub(super) fn classify(
             Some(self_store),
         );
         let tmpl = hovered_object.guid.and_then(|g| go_inputs.templates.get(g));
+        let traps = super::trap::TrapViewer {
+            locks: go_inputs.locks.as_deref().map(|l| &l.0),
+            me: Some(&self_store.0),
+            self_guid: self_guid.as_deref().and_then(|g| g.0),
+            group: group.as_deref(),
+        };
         let overrides = GoOverrides {
             channel_owned: fishing_channel_owned(Some(self_store), hovered_object.guid),
+            creator_refused: creator_only_refuses(tmpl, store, Some(self_store)),
+            trap_open: traps.trap_open(&store.0, tmpl.map_or(0, |t| t.lock_id), |g| {
+                go_inputs.objects.object(g)
+            }),
         };
         if !go_highlightable(store, reaction, overrides) {
             return None;
@@ -888,7 +935,6 @@ pub(super) fn classify(
             go_inputs.lock_types.as_deref(),
         );
         let kind = go_cursor_kind(store.0.gameobject_type_id(), lock_cursor);
-        let dist_sq = go_tf.translation.distance_squared(self_tf.translation);
         // `usable`'s lock arm then range arm; its player-state arm is not applied. The lock arm
         // needs `GO_FLAG_LOCKED`, so an herb the player cannot gather stays lit and refuses on the
         // click, while a padlocked door grays.
@@ -911,7 +957,15 @@ pub(super) fn classify(
                 .blocks_usable(facts.flag_locked)
             });
         let unable = kind != CursorKind::PickLock
-            && (lock_unmet || dist_sq > go_interact_range_sq(store.0.gameobject_type_id()));
+            && (lock_unmet
+                || !go_range.within(
+                    hovered_object.target?,
+                    hovered_object.guid,
+                    store,
+                    go_tf,
+                    Some(self_store),
+                    self_tf.translation,
+                ));
         Some((kind, unable))
     };
     // The reference picks once over all objects; benilla picks units and GameObjects apart and
@@ -1057,6 +1111,7 @@ pub(super) fn classify(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::creature_anim::move_flags::MoveFlags;
     use benilla_protocol::messages::dialog_status;
 
     /// The skinning spell lookup (`0x53bce0`) and the click's player refusal (`0x7313c5`), for a
@@ -1273,9 +1328,9 @@ mod tests {
         // The side reads the player's race template's group mask, `& 4` first.
         let fx_factions = crate::spell::targeting::corpse_fixture::factions();
         let of_race = |race: u8| {
-            // `UNIT_FIELD_BYTES_0` (field 36) byte 0, the race.
+            // `UNIT_FIELD_BYTES_0` byte 0, the race.
             let store = ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[(
-                36,
+                benilla_protocol::field::FIELD_UNIT_BYTES_0,
                 u32::from(race),
             )]));
             pvp_faction_index(&store, Some(&fx_factions))
@@ -1340,9 +1395,9 @@ mod tests {
         let legs = |mount, lost, flags, cvars: AutoDismount| {
             player_attack_legs(&own(mount), lost, MountedGate::player(flags, Some(&cvars)))
         };
-        assert!(legs(0, false, 0, defaults));
+        assert!(legs(0, false, MoveFlags::empty(), defaults));
         assert!(
-            legs(27655, false, 0, defaults),
+            legs(27655, false, MoveFlags::empty(), defaults),
             "a grounded flyer auto-dismounts, so the sword stays"
         );
         assert!(
@@ -1361,13 +1416,13 @@ mod tests {
         assert!(!legs(
             27655,
             false,
-            0,
+            MoveFlags::empty(),
             AutoDismount {
                 ground: false,
                 flying: false
             }
         ));
-        assert!(!legs(0, true, 0, defaults));
+        assert!(!legs(0, true, MoveFlags::empty(), defaults));
     }
 
     #[test]
@@ -1488,7 +1543,10 @@ mod tests {
             0,
             None,
             Some(1),
-            GoOverrides::default()
+            GoOverrides {
+                trap_open: true,
+                ..GoOverrides::default()
+            }
         ));
         assert!(!mouseover_eligible(
             GO_TYPE_TRAP,
@@ -1496,7 +1554,10 @@ mod tests {
             0,
             None,
             Some(3),
-            GoOverrides::default()
+            GoOverrides {
+                trap_open: true,
+                ..GoOverrides::default()
+            }
         ));
         assert!(mouseover_eligible(
             0,
@@ -1586,8 +1647,33 @@ mod tests {
                 GoOverrides::default()
             ));
         }
-        for t in (0..=GO_TYPE_MAX).filter(|t| *t != GO_TYPE_GUARDPOST) {
+        // The factory table's three `default:` rows (`0x7143e2`).
+        for t in (0..=GO_TYPE_MAX)
+            .filter(|t| ![GO_TYPE_AUCTIONHOUSE, GO_TYPE_GUARDPOST, GO_TYPE_28].contains(t))
+        {
             assert!(!strategy_is_default(t), "type {t} has its own strategy");
+        }
+        assert!(strategy_is_default(GO_TYPE_28));
+        // A barber chair has its own strategy (`0x7148d0` -> `0x70c7f0`) and the shared gate.
+        assert!(highlightable_flags(
+            GO_TYPE_BARBER_CHAIR,
+            0,
+            0,
+            Some(3),
+            GoOverrides::default()
+        ));
+        for t in [
+            GO_TYPE_DUNGEON_DIFFICULTY,
+            GO_TYPE_DESTRUCTIBLE_BUILDING,
+            GO_TYPE_TRAPDOOR,
+        ] {
+            assert!(!highlightable_flags(
+                t,
+                0,
+                0,
+                Some(3),
+                GoOverrides::default()
+            ));
         }
         assert!(!highlightable_flags(
             GO_TYPE_AUCTIONHOUSE,
@@ -1657,6 +1743,84 @@ mod tests {
         )); // quest chest, quest held → usable
     }
 
+    /// Drostan's Chair (190945) is its creator's alone (`data[2]`); an ordinary chair is anyone's.
+    #[test]
+    fn a_creator_only_chair_refuses_everyone_but_its_creator() {
+        use benilla_protocol::field::{FIELD_GAMEOBJECT_CREATED_BY, FIELD_OBJECT_GUID};
+        use benilla_protocol::messages::ObjectFields;
+        const CHAIR: i32 = 7;
+        let mut templates = crate::go_templates::GameObjectTemplates::default();
+        let mut data = [0i32; 24];
+        data[0] = 1;
+        templates.insert(1, 7, 1, "Bench".into(), &data);
+        data[2] = 1;
+        templates.insert(2, 7, 1, "Drostan's Chair".into(), &data);
+        let (bench, own) = (
+            templates.template_by_entry(1),
+            templates.template_by_entry(2),
+        );
+        assert!(own.is_some_and(|t| t.creator_only && t.seats == 1));
+        let guid_pairs = |at: u16, guid: u64| [(at, guid as u32), (at + 1, (guid >> 32) as u32)];
+        let me = ObjectStore(ObjectFields::from_pairs(&guid_pairs(FIELD_OBJECT_GUID, 7)));
+        let chair_by = |guid| {
+            ObjectStore(ObjectFields::from_pairs(&guid_pairs(
+                FIELD_GAMEOBJECT_CREATED_BY,
+                guid,
+            )))
+        };
+        assert!(!creator_only_refuses(own, &chair_by(7), Some(&me)));
+        assert!(creator_only_refuses(own, &chair_by(8), Some(&me)));
+        assert!(
+            creator_only_refuses(own, &chair_by(0), Some(&me)),
+            "no creator at all"
+        );
+        assert!(!creator_only_refuses(bench, &chair_by(8), Some(&me)));
+        // Not yet answered, or no guid of our own: the gate passes.
+        assert!(!creator_only_refuses(None, &chair_by(8), Some(&me)));
+        assert!(!creator_only_refuses(own, &chair_by(8), None));
+        // The rule is the shared gate's last test, so the cursor, the hover and the click agree.
+        let refused = GoOverrides {
+            creator_refused: true,
+            ..GoOverrides::default()
+        };
+        assert!(highlightable_flags(
+            CHAIR,
+            0,
+            0,
+            None,
+            GoOverrides::default()
+        ));
+        assert!(!highlightable_flags(CHAIR, 0, 0, None, refused));
+        assert!(!mouseover_eligible(CHAIR, 0, 0, None, None, refused));
+    }
+
+    /// The Isle of Conquest banner aura: hostile and lockless, so no gate may take it.
+    #[test]
+    fn a_hostile_trap_needs_its_own_arm_open() {
+        for open in [false, true] {
+            let overrides = GoOverrides {
+                trap_open: open,
+                ..GoOverrides::default()
+            };
+            let hostile = Some(1);
+            assert_eq!(
+                highlightable_flags(GO_TYPE_TRAP, 0, 0, hostile, overrides),
+                open
+            );
+            assert_eq!(
+                mouseover_eligible(GO_TYPE_TRAP, 0, 0, None, hostile, overrides),
+                open
+            );
+            assert_eq!(go_can_use(GO_TYPE_TRAP, 0, 0, hostile, open), open);
+        }
+        // The open arm still asks for a hostile reaction, and the shared flags still apply.
+        assert!(!go_can_use(GO_TYPE_TRAP, 0, 0, Some(3), true));
+        assert!(!go_can_use(GO_TYPE_TRAP, 0x10, 0, Some(1), true));
+        // An ordinary type reads the reaction the other way round and no trap arm.
+        assert!(go_can_use(3, 0, 0, Some(3), false));
+        assert!(!go_can_use(3, 0, 0, Some(1), true));
+    }
+
     #[test]
     fn the_meeting_stone_takes_the_shared_gate() {
         assert!(highlightable_flags(
@@ -1681,7 +1845,7 @@ mod tests {
     }
 
     #[test]
-    fn the_bobber_is_channel_gated_and_reaches_a_hundred_yards() {
+    fn the_bobber_is_channel_gated() {
         assert!(highlightable_flags(
             GO_TYPE_FISHINGNODE,
             0,
@@ -1689,6 +1853,7 @@ mod tests {
             None,
             GoOverrides {
                 channel_owned: true,
+                ..GoOverrides::default()
             }
         ));
         assert!(!highlightable_flags(
@@ -1706,6 +1871,7 @@ mod tests {
             None,
             GoOverrides {
                 channel_owned: true,
+                ..GoOverrides::default()
             }
         ));
         assert!(!mouseover_eligible(
@@ -1724,17 +1890,10 @@ mod tests {
             None,
             GoOverrides {
                 channel_owned: true,
+                ..GoOverrides::default()
             }
         ));
         assert!(highlightable_flags(0, 0, 0, None, GoOverrides::default()));
-        assert_eq!(go_interact_range_sq(GO_TYPE_FISHINGNODE), 100.0 * 100.0);
-        assert_eq!(go_interact_range_sq(0), GO_INTERACT_RANGE_SQ);
-        assert_eq!(go_interact_range_sq(GO_TYPE_CHAIR), 9.0);
-        assert_eq!(go_interact_range_sq(GO_TYPE_BARBER_CHAIR), 9.0);
-        assert!(
-            go_interact_range_sq(GO_TYPE_CHAIR) < GO_INTERACT_RANGE_SQ,
-            "a chair's reach is shorter than the default GameObject reach"
-        );
         assert!(!fishing_channel_owned(None, Some(7)));
         assert!(!fishing_channel_owned(None, None));
     }
@@ -1853,7 +2012,7 @@ mod tests {
     fn the_service_reach_follows_the_units_combat_reach() {
         let unit = |reach: f32| {
             ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[(
-                130, // UNIT_FIELD_COMBATREACH
+                benilla_protocol::field::FIELD_UNIT_COMBATREACH, // UNIT_FIELD_COMBATREACH
                 reach.to_bits(),
             )]))
         };
@@ -1878,10 +2037,15 @@ mod tests {
 
     #[test]
     fn go_cursor_kind_maps_type_then_lock() {
-        // MAILBOX(19), RITUAL(18) and type 28 take Mail whatever their lock.
+        // MAILBOX(19) takes Mail; type 28 is the factory's `default:` (`0x7143e2`), never highlightable, so it takes no type cursor.
         assert_eq!(go_cursor_kind(19, None), CursorKind::Mail);
-        assert_eq!(go_cursor_kind(18, None), CursorKind::Mail);
-        assert_eq!(go_cursor_kind(28, Some(CursorKind::Mine)), CursorKind::Mail);
+        // RITUAL keeps the base cursor (`0x70f9b0`): the gear, or its lock's (Utgarde Pinnacle's
+        // stasis generator, 188593).
+        assert_eq!(go_cursor_kind(18, None), CursorKind::Interact);
+        assert_eq!(
+            go_cursor_kind(18, Some(CursorKind::PickLock)),
+            CursorKind::PickLock
+        );
         assert_eq!(go_cursor_kind(9, None), CursorKind::Inspect); // TEXT
         assert_eq!(go_cursor_kind(34, None), CursorKind::Buy); // GUILD_BANK
         assert!(!strategy_is_default(GO_TYPE_GUILD_BANK));

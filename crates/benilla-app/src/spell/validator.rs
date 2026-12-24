@@ -4,6 +4,7 @@
 //! ladder in its order. Only the cast attempt reaches, never the greying walk.
 
 use super::SpellModifiers;
+use crate::creature_anim::move_flags::MoveFlags;
 use benilla_formats::{RangeUnit, SpellDisplay, SpellRange};
 
 /// The range refusals the unit-target check emits: "Out of range." and "Target too close".
@@ -44,27 +45,26 @@ pub(super) fn cast_range_refusal(
 const PREVENTION_SILENCE: u32 = 1;
 const PREVENTION_PACIFY: u32 = 2;
 
-/// The crowd-control leg, above its mounted block, so a stunned mounted caster is told about the
-/// stun. Six arms in the reference's order, first match wins:
+/// The crowd-control leg (`0x739650`), above its mounted block, so a stunned mounted caster is
+/// told about the stun. Six arms in the reference's order, first match wins:
 ///
-/// | # | arm | gate | reason |
-/// |---|---|---|---|
-/// | 1 | CHARMED | `UNIT_FIELD_CHARMEDBY != 0` and the charmer is not us | `0x14` |
-/// | 2 | STUNNED | bit 18, every spell | `0x64` |
-/// | 3 | SILENCED | bit 13 and `PreventionType == 1` | `0x60` |
-/// | 4 | PACIFIED | bit 17 and `PreventionType == 2` | `0x5a` |
-/// | 5 | FLEEING | bit 23 | `0x1e` |
-/// | 6 | CONFUSED | bit 22 | `0x16` |
+/// | # | arm | gate | attribute skips | reason |
+/// |---|---|---|---|---|
+/// | 1 | CHARMED | `UNIT_FIELD_CHARMEDBY != 0` and not us (`0x739ae2`) | — | `0x14` |
+/// | 2 | STUNNED | `UNIT_FIELD_FLAGS & 0x40000` (`0x739b39`) | `Ex5 & 0x8` (`0x739b45`) or `Ex7 & 0x100000` (`0x739b4b`) | `0x64` |
+/// | 3 | SILENCED | `UNIT_FIELD_FLAGS & 0x2000` and `PreventionType == 1` (`0x739bba`) | — | `0x60` |
+/// | 4 | PACIFIED | `UNIT_FIELD_FLAGS & 0x20000` and `PreventionType == 2` (`0x739c31`) | — | `0x5a` |
+/// | 5 | FLEEING | `UNIT_FIELD_FLAGS & 0x800000` (`0x739c9c`) | `Ex5 & 0x20000` (`0x739ca4`) or `Ex7 & 0x100000` (`0x739ca9`) | `0x1e` |
+/// | 6 | CONFUSED | `UNIT_FIELD_FLAGS & 0x400000` (`0x739d15`) | `Ex5 & 0x40000` (`0x739d1d`) or `Ex7 & 0x100000` (`0x739d26`) | `0x16` |
 ///
 /// A dead caster skips all six. Only the cast attempt calls this, so stun, silence and pacify
-/// refuse on the press without greying a button; the greying walk's own copy of these helpers
-/// (fear, confuse, charm) is not built. SILENCED reads `test ah,0x20`, invisible to a
-/// dword-immediate scan.
+/// refuse on the press without greying a button.
 ///
-/// Each arm first scans the caster's `UNIT_FIELD_AURA[0..47]` for auras of its own types (charm
-/// `{6, 177, 2}`, stun `{12}`, silence `{27, 12, 60}`, pacify `{25, 12, 60}`, fear `{7}`, confuse
-/// `{5}`) and asks [`benilla_formats::grants_immunity`] of each: a hit lifts the refusal; a named
-/// blocking mechanic turns the reason into `0x8d`.
+/// Each arm scans the caster's auras (`0x804430`) for auras of its own types (charm `{6, 177, 2}`
+/// `0x8046c0`, stun `{12}` `0x804590`, silence `{27, 12, 60}` `0x8045c0`, pacify `{25, 12, 60}`
+/// `0x804610`, fear `{7}` `0x804660`, confuse `{5}` `0x804690`) and asks
+/// [`benilla_formats::grants_immunity`] of each: a hit lifts the refusal; a named blocking
+/// mechanic turns the reason into `0x8d`.
 pub(crate) fn cast_cc_refusal(
     unit_flags: u32,
     health: Option<u32>,
@@ -73,24 +73,38 @@ pub(crate) fn cast_cc_refusal(
     exempt: &mut impl FnMut(&[u32]) -> benilla_formats::CcExemption,
 ) -> Option<(u8, Option<u32>)> {
     use crate::player::UNIT_FLAG_STUNNED;
-    /// `UNIT_FIELD_FLAGS` bits 13, 17, 22 and 23 (vmangos `UnitDefines.h`).
+    /// `UNIT_FIELD_FLAGS` bits 13, 17, 22 and 23 (`0x739bba`, `0x739c31`, `0x739d15`, `0x739c9c`).
     const UNIT_FLAG_SILENCED: u32 = 0x0000_2000;
     const UNIT_FLAG_PACIFIED: u32 = 0x0002_0000;
     const UNIT_FLAG_CONFUSED: u32 = 0x0040_0000;
     const UNIT_FLAG_FLEEING: u32 = 0x0080_0000;
+    /// `AttributesEx5` skips on stun (`0x739b45`), fear (`0x739ca4`) and confuse (`0x739d1d`).
+    const ATTR_EX5_USABLE_WHILE_STUNNED: u32 = 0x0000_0008;
+    const ATTR_EX5_USABLE_WHILE_FEARED: u32 = 0x0002_0000;
+    const ATTR_EX5_USABLE_WHILE_CONFUSED: u32 = 0x0004_0000;
+    /// `AttributesEx7` skip shared by stun (`0x739b4b`), fear (`0x739ca9`) and confuse (`0x739d26`).
+    const ATTR_EX7_USABLE_WHILE_CC: u32 = 0x0010_0000;
 
     // A dead caster skips the leg; an earlier rung refuses a corpse.
     if health == Some(0) {
         return None;
     }
     let prevention = spell.map_or(0, |d| d.prevention_type);
+    let ex5 = spell.map_or(0, |d| d.attributes_ex5);
+    let ex7 = spell.map_or(0, |d| d.attributes_ex7);
+    let skip_cc = ex7 & ATTR_EX7_USABLE_WHILE_CC != 0;
     // An exempt scan skips the arm; otherwise `0x8d` when it named a mechanic, else the arm's own
     // reason.
-    let mut arm = |aura_types: &[u32], own_reason: u8| -> Option<(u8, Option<u32>)> {
+    let mut arm = |name: &str, aura_types: &[u32], own_reason: u8| -> Option<(u8, Option<u32>)> {
         let scan = exempt(aura_types);
         if scan.exempt {
             return None;
         }
+        bevy::log::debug!(
+            "spell: crowd-control refusal arm={name} flags={unit_flags:#010x} mechanic={} blocking={:?}",
+            scan.mechanic,
+            scan.blocking
+        );
         Some(if scan.mechanic != 0 {
             // The mechanic is the message's `%s`, the one local refusal with an argument word.
             (REASON_PREVENTED_BY_MECHANIC, Some(scan.mechanic))
@@ -100,32 +114,33 @@ pub(crate) fn cast_cc_refusal(
     };
 
     if charmed_by_other {
-        if let Some(r) = arm(&[6, 177, 2], 0x14) {
+        if let Some(r) = arm("charm", &[6, 177, 2], 0x14) {
             return Some(r);
         }
     }
-    if unit_flags & UNIT_FLAG_STUNNED != 0 {
-        if let Some(r) = arm(&[12], 0x64) {
+    if unit_flags & UNIT_FLAG_STUNNED != 0 && !skip_cc && ex5 & ATTR_EX5_USABLE_WHILE_STUNNED == 0 {
+        if let Some(r) = arm("stun", &[12], 0x64) {
             return Some(r);
         }
     }
     if unit_flags & UNIT_FLAG_SILENCED != 0 && prevention == PREVENTION_SILENCE {
-        if let Some(r) = arm(&[27, 12, 60], 0x60) {
+        if let Some(r) = arm("silence", &[27, 12, 60], 0x60) {
             return Some(r);
         }
     }
     if unit_flags & UNIT_FLAG_PACIFIED != 0 && prevention == PREVENTION_PACIFY {
-        if let Some(r) = arm(&[25, 12, 60], 0x5a) {
+        if let Some(r) = arm("pacify", &[25, 12, 60], 0x5a) {
             return Some(r);
         }
     }
-    if unit_flags & UNIT_FLAG_FLEEING != 0 {
-        if let Some(r) = arm(&[7], 0x1e) {
+    if unit_flags & UNIT_FLAG_FLEEING != 0 && !skip_cc && ex5 & ATTR_EX5_USABLE_WHILE_FEARED == 0 {
+        if let Some(r) = arm("fear", &[7], 0x1e) {
             return Some(r);
         }
     }
-    if unit_flags & UNIT_FLAG_CONFUSED != 0 {
-        if let Some(r) = arm(&[5], 0x16) {
+    if unit_flags & UNIT_FLAG_CONFUSED != 0 && !skip_cc && ex5 & ATTR_EX5_USABLE_WHILE_CONFUSED == 0
+    {
+        if let Some(r) = arm("confuse", &[5], 0x16) {
             return Some(r);
         }
     }
@@ -149,9 +164,73 @@ pub(super) fn cast_aura_refusal(
     None
 }
 
+/// `SPELL_FAILED_NOT_IN_ARENA` and `_ONLY_IN_ARENA` in 3.3.5a's numbering (`0x7396bb`, `0x7396e9`).
+const REASON_NOT_IN_ARENA: u8 = 0x97;
+const REASON_ONLY_IN_ARENA: u8 = 0xa8;
+
+/// The cast attempt's arena legs (`0x739650`), its first: on an arena map a spell refuses unless
+/// `AttributesEx4 & 0x20000` waives it when its cooldown or category cooldown passes 15 minutes,
+/// compared signed, or `AttributesEx4 & 0x10000` bars it (`0x719980`); off one, a spell with
+/// `AttributesEx6 & 0x2` refuses. Both read the current map, not the caster.
+pub(crate) fn cast_arena_refusal(spell: &SpellDisplay, in_arena: bool) -> Option<u8> {
+    const COOLDOWN_CAP_MS: i32 = 900_000;
+    let wire = if in_arena {
+        let ex4 = spell.attributes_ex4;
+        let long = spell.recovery_ms as i32 > COOLDOWN_CAP_MS
+            || spell.category_recovery_ms as i32 > COOLDOWN_CAP_MS;
+        (ex4 & 0x2_0000 == 0 && (long || ex4 & 0x1_0000 != 0)).then_some(REASON_NOT_IN_ARENA)
+    } else {
+        (spell.attributes_ex6 & 0x2 != 0).then_some(REASON_ONLY_IN_ARENA)
+    };
+    wire.map(benilla_protocol::messages::wotlk_cast_fail_shared)
+}
+
 /// `SPELL_FAILED_PREVENTED_BY_MECHANIC`, "Can't do that while %s" with the blocking aura's
 /// `SpellMechanic.dbc` name.
 const REASON_PREVENTED_BY_MECHANIC: u8 = 0x8d;
+
+/// `SPELL_FAILED_NOT_HERE`, `_NO_MOUNTS_ALLOWED`, `_ONLY_INDOORS` and `_ONLY_OUTDOORS` in 3.3.5a's numbering, as the place legs pass them to the spell-failure display (`0x73a42c`).
+const REASON_NOT_HERE: u8 = 60;
+const REASON_NO_MOUNTS_ALLOWED: u8 = 83;
+const REASON_ONLY_INDOORS: u8 = 90;
+const REASON_ONLY_OUTDOORS: u8 = 93;
+
+/// The cast attempt's place legs (`0x739650`, after the area leg): an indoors-only spell refuses
+/// outdoors (`ONLY_INDOORS`), an outdoors-only one indoors (`NO_MOUNTS_ALLOWED` for a spell that
+/// applies `SPELL_AURA_MOUNTED`, else `ONLY_OUTDOORS`), then a flyable-zone spell outside a
+/// flyable zone (`NOT_HERE`).
+pub(crate) fn cast_place_refusal(
+    spell: &SpellDisplay,
+    place: crate::spell::usable::UsablePlace,
+) -> Option<u8> {
+    place_refusal_wire(spell, place).map(benilla_protocol::messages::wotlk_cast_fail_shared)
+}
+
+/// [`cast_place_refusal`] in 3.3.5a's numbering.
+fn place_refusal_wire(
+    spell: &SpellDisplay,
+    place: crate::spell::usable::UsablePlace,
+) -> Option<u8> {
+    use crate::spell::usable::{ATTR_EX4_ONLY_FLYABLE_ZONE, ATTR_INDOORS_ONLY, ATTR_OUTDOORS_ONLY};
+    if place.outdoors {
+        if spell.attributes & ATTR_INDOORS_ONLY != 0 {
+            return Some(REASON_ONLY_INDOORS);
+        }
+    } else if spell.attributes & ATTR_OUTDOORS_ONLY != 0 {
+        let mount = spell
+            .effect_apply_aura
+            .contains(&benilla_formats::SPELL_AURA_MOUNTED);
+        return Some(if mount {
+            REASON_NO_MOUNTS_ALLOWED
+        } else {
+            REASON_ONLY_OUTDOORS
+        });
+    }
+    if spell.attributes_ex4 & ATTR_EX4_ONLY_FLYABLE_ZONE != 0 && !place.flyable_zone {
+        return Some(REASON_NOT_HERE);
+    }
+    None
+}
 
 /// The mounted block of the inhibit check (`0x739e8f`): a live `UNIT_FIELD_MOUNTDISPLAYID` meets it
 /// unless Attributes bit 24 (`0x01000000`, `SPELL_ATTR_ALLOW_WHILE_MOUNTED`) is set; a spell with
@@ -167,13 +246,14 @@ pub(crate) fn cast_mounted_refusal(mounted: bool, spell: Option<&SpellDisplay>) 
 /// `autoDismountFlying` on too.
 pub(crate) fn can_auto_dismount(
     unit_flags: u32,
-    move_flags: u32,
+    move_flags: MoveFlags,
     auto_dismount: bool,
     auto_dismount_flying: bool,
 ) -> bool {
     unit_flags & crate::player::UNIT_FLAG_TAXI_FLIGHT == 0
         && auto_dismount
-        && (move_flags & crate::creature_anim::move_flags::FLYING == 0 || auto_dismount_flying)
+        && (!move_flags.intersects(crate::creature_anim::move_flags::FLYING)
+            || auto_dismount_flying)
 }
 
 /// The auto-unshift check (`0x71b130`) for the active player: never on a taxi, only with
@@ -181,14 +261,15 @@ pub(crate) fn can_auto_dismount(
 /// `0x100`.
 pub(crate) fn can_auto_unshift(
     unit_flags: u32,
-    move_flags: u32,
+    move_flags: MoveFlags,
     auto_unshift: bool,
     auto_dismount_flying: bool,
     form_flags: u32,
 ) -> bool {
     unit_flags & crate::player::UNIT_FLAG_TAXI_FLIGHT == 0
         && auto_unshift
-        && (move_flags & crate::creature_anim::move_flags::FLYING == 0 || auto_dismount_flying)
+        && (!move_flags.intersects(crate::creature_anim::move_flags::FLYING)
+            || auto_dismount_flying)
         && form_flags & 0x100 == 0
 }
 
@@ -209,7 +290,7 @@ pub(crate) fn form_blocks_interact(form: u8, form_flags: u32) -> bool {
 pub(crate) enum MountedGate {
     /// The active player: the auto-dismount check (`0x71b0c0`) decides.
     Player {
-        move_flags: u32,
+        move_flags: MoveFlags,
         auto_dismount: super::cast_target::AutoDismount,
     },
     /// Any other unit never auto-dismounts; a creature with type flag `0x800` fights mounted.
@@ -218,7 +299,7 @@ pub(crate) enum MountedGate {
 
 impl MountedGate {
     pub(crate) fn player(
-        move_flags: u32,
+        move_flags: MoveFlags,
         auto_dismount: Option<&super::cast_target::AutoDismount>,
     ) -> Self {
         Self::Player {
@@ -286,14 +367,17 @@ pub(super) const ERR_ONLY_UNDERWATER: u8 = 0x58;
 /// | [`ERR_ONLY_UNDERWATER`] `0x58` | `0x100` |
 /// | [`ERR_ONLY_ABOVEWATER`] `0x50` | `0x80` |
 ///
-/// Swimming is `[[caster+0x118]+0x40] & 0x200000`, the movement word the moving gate reads. Arm B
+/// Swimming is `[[caster+0xd8]+0x44] & 0x200000`, the movement word the moving gate reads. Arm B
 /// matters: Fishing ranks 2-4 (7731/7732/18248) carry the bit only in `ChannelInterruptFlags
 /// 0x3cac`. No exemption skips this block. It must be local: vmangos gates water only for
 /// `SPELL_AURA_MOUNTED` (`Spell.cpp:6379`) and grants Aquatic Form on dry land. An uncataloged
 /// spell passes.
-pub(super) fn cast_water_refusal(move_flags_word: u32, spell: Option<&SpellDisplay>) -> Option<u8> {
+pub(super) fn cast_water_refusal(
+    move_flags_word: MoveFlags,
+    spell: Option<&SpellDisplay>,
+) -> Option<u8> {
     let d = spell?;
-    let swimming = move_flags_word & crate::creature_anim::move_flags::SWIMMING != 0;
+    let swimming = move_flags_word.intersects(crate::creature_anim::move_flags::SWIMMING);
     // Arm A always; arm B only for a channeled spell.
     let requires = |bit: u32| {
         d.aura_interrupt_flags & bit != 0
@@ -318,24 +402,24 @@ const AURA_INTERRUPT_MOVING_TURNING: u32 = 0x18;
 /// refuses when all hold:
 ///
 /// - `InterruptFlags & 0x1`;
-/// - the wire `MovementFlags` (`[unit+0x9a8]+0x40`) carry any of `0x200f`, forward, backward,
-///   strafe or JUMPING; turning, pitch and FALLINGFAR are outside it, with no falling exemption;
+/// - the wire `MovementFlags` (`[unit+0xd8]+0x44`) carry any of `0x100f`, forward, backward,
+///   strafe or FALLING; turning, pitch and FALLING_FAR are outside it, with no falling exemption;
 /// - the spell is not auto-repeat (`AttributesEx2 & 0x20`);
 /// - a nonzero resolved cast time, or the [`AURA_INTERRUPT_MOVING_TURNING`] bits in either
 ///   interrupt column, which refuses a zero-cast-time channel.
 ///
 /// An uncataloged spell passes. It sits after the mounted block and before the shapeshift-form leg.
 pub(super) fn cast_moving_refusal(
-    move_flags_word: u32,
+    move_flags_word: MoveFlags,
     cast_time_ms: u32,
     spell: Option<&SpellDisplay>,
 ) -> bool {
     use crate::creature_anim::move_flags;
     // `0x200f`: ANY_MOVE (0xf) | FALLING (0x2000), the wire layout.
-    const MOVING_MASK: u32 = move_flags::ANY_MOVE | move_flags::FALLING;
+    const MOVING_MASK: MoveFlags = move_flags::ANY_MOVE.union(move_flags::FALLING);
     let Some(d) = spell else { return false };
     d.interrupt_flags & crate::spell::SPELL_INTERRUPT_MOVEMENT != 0
-        && move_flags_word & MOVING_MASK != 0
+        && move_flags_word.intersects(MOVING_MASK)
         && !d.auto_repeat()
         && (cast_time_ms != 0
             || d.aura_interrupt_flags & AURA_INTERRUPT_MOVING_TURNING != 0
@@ -346,16 +430,106 @@ pub(super) fn cast_moving_refusal(
 mod tests {
     use super::*;
 
+    /// The arena legs: a long cooldown or the bar refuses in an arena unless waived, the arena-only
+    /// bit refuses out of one.
+    #[test]
+    fn the_arena_legs_refuse_by_the_map_and_the_attributes() {
+        use benilla_protocol::messages::wotlk_cast_fail_shared as shared;
+        let spell = |ex4, ex6, recovery_ms| SpellDisplay {
+            attributes_ex4: ex4,
+            attributes_ex6: ex6,
+            recovery_ms,
+            ..Default::default()
+        };
+        assert_eq!(cast_arena_refusal(&spell(0, 0, 0), true), None);
+        assert_eq!(
+            cast_arena_refusal(&spell(0, 0, 900_001), true),
+            Some(shared(REASON_NOT_IN_ARENA))
+        );
+        assert_eq!(cast_arena_refusal(&spell(0, 0, 900_000), true), None);
+        assert_eq!(
+            cast_arena_refusal(&spell(0x1_0000, 0, 0), true),
+            Some(shared(REASON_NOT_IN_ARENA))
+        );
+        assert_eq!(cast_arena_refusal(&spell(0x3_0000, 0, 900_001), true), None);
+        assert_eq!(
+            cast_arena_refusal(&spell(0, 0x2, 0), false),
+            Some(shared(REASON_ONLY_IN_ARENA))
+        );
+        assert_eq!(cast_arena_refusal(&spell(0, 0x2, 0), true), None);
+    }
+
+    /// The place legs' reasons on Brown Horse's and Golden Gryphon's attributes (458, 32235).
+    #[test]
+    fn cast_place_refusal_names_the_mount_and_the_flyable_zone() {
+        use crate::spell::usable::UsablePlace;
+        // The shared reason the failure display keys each line on: a flying mount in a no-fly zone reads "You can't do that here", not a cooldown line (`0x73a42c` passes 3.3.5a's `0x3c`).
+        let key = |name: &str| {
+            crate::ui_action::cast_fail::CAST_FAIL_KEYS
+                .iter()
+                .position(|k| *k == name)
+                .expect("a shared key") as u8
+        };
+        let mount = |attributes_ex4| SpellDisplay {
+            attributes: 0x1015_8110,
+            attributes_ex4,
+            effect_apply_aura: [benilla_formats::SPELL_AURA_MOUNTED, 0, 0],
+            ..Default::default()
+        };
+        let (horse, gryphon) = (mount(0), mount(0x0400_0000));
+        let at = |outdoors, flyable_zone| UsablePlace {
+            outdoors,
+            flyable_zone,
+        };
+        assert_eq!(cast_place_refusal(&gryphon, at(true, true)), None);
+        assert_eq!(cast_place_refusal(&horse, at(true, false)), None);
+        assert_eq!(
+            cast_place_refusal(&gryphon, at(true, false)),
+            Some(key("SPELL_FAILED_NOT_HERE"))
+        );
+        // Indoors the mount reason comes first, even outside a flyable zone.
+        assert_eq!(
+            cast_place_refusal(&gryphon, at(false, false)),
+            Some(key("SPELL_FAILED_NO_MOUNTS_ALLOWED"))
+        );
+        let outdoors_only = SpellDisplay {
+            attributes: 0x8000,
+            ..Default::default()
+        };
+        assert_eq!(
+            cast_place_refusal(&outdoors_only, at(false, true)),
+            Some(key("SPELL_FAILED_ONLY_OUTDOORS"))
+        );
+        let indoors_only = SpellDisplay {
+            attributes: 0x4000,
+            ..Default::default()
+        };
+        assert_eq!(
+            cast_place_refusal(&indoors_only, at(true, true)),
+            Some(key("SPELL_FAILED_ONLY_INDOORS"))
+        );
+        assert_eq!(cast_place_refusal(&indoors_only, at(false, true)), None);
+    }
+
     #[test]
     fn auto_unshift_follows_its_cvar_the_taxi_flight_and_the_form() {
         use crate::creature_anim::move_flags::FLYING;
         let taxi = crate::player::UNIT_FLAG_TAXI_FLIGHT;
-        assert!(can_auto_unshift(0, 0, true, false, 0));
-        assert!(!can_auto_unshift(0, 0, false, false, 0), "the CVar");
-        assert!(!can_auto_unshift(taxi, 0, true, true, 0), "on a taxi");
+        assert!(can_auto_unshift(0, MoveFlags::empty(), true, false, 0));
+        assert!(
+            !can_auto_unshift(0, MoveFlags::empty(), false, false, 0),
+            "the CVar"
+        );
+        assert!(
+            !can_auto_unshift(taxi, MoveFlags::empty(), true, true, 0),
+            "on a taxi"
+        );
         assert!(!can_auto_unshift(0, FLYING, true, false, 0), "airborne");
         assert!(can_auto_unshift(0, FLYING, true, true, 0));
-        assert!(!can_auto_unshift(0, 0, true, false, 0x100), "form flag");
+        assert!(
+            !can_auto_unshift(0, MoveFlags::empty(), true, false, 0x100),
+            "form flag"
+        );
     }
 
     #[test]
@@ -378,7 +552,10 @@ mod tests {
         )]));
         assert!(MountedGate::Creature { type_flags: 0 }.refuses(&own));
         assert!(!MountedGate::Creature { type_flags: 0x800 }.refuses(&own));
-        assert!(!MountedGate::player(0, None).refuses(&own), "grounded");
+        assert!(
+            !MountedGate::player(MoveFlags::empty(), None).refuses(&own),
+            "grounded"
+        );
         let airborne = crate::creature_anim::move_flags::FLYING;
         assert!(MountedGate::player(airborne, None).refuses(&own));
     }
@@ -515,15 +692,23 @@ mod tests {
     fn auto_dismount_needs_the_flying_cvar_only_in_flight() {
         use crate::creature_anim::move_flags::FLYING;
         use crate::player::UNIT_FLAG_TAXI_FLIGHT;
-        assert!(can_auto_dismount(0, 0, true, false), "the ground default");
+        assert!(
+            can_auto_dismount(0, MoveFlags::empty(), true, false),
+            "the ground default"
+        );
         assert!(
             !can_auto_dismount(0, FLYING, true, false),
             "the flying default"
         );
         assert!(can_auto_dismount(0, FLYING, true, true));
-        assert!(!can_auto_dismount(0, 0, false, true));
+        assert!(!can_auto_dismount(0, MoveFlags::empty(), false, true));
         assert!(!can_auto_dismount(0, FLYING, false, true));
-        assert!(!can_auto_dismount(UNIT_FLAG_TAXI_FLIGHT, 0, true, true));
+        assert!(!can_auto_dismount(
+            UNIT_FLAG_TAXI_FLIGHT,
+            MoveFlags::empty(),
+            true,
+            true
+        ));
     }
 
     /// The mounted block and its bit-24 exemption.
@@ -551,7 +736,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            cast_water_refusal(0, Some(&aquatic)),
+            cast_water_refusal(MoveFlags::empty(), Some(&aquatic)),
             Some(ERR_ONLY_UNDERWATER)
         );
         assert_eq!(cast_water_refusal(mf::SWIMMING, Some(&aquatic)), None);
@@ -564,7 +749,7 @@ mod tests {
             cast_water_refusal(mf::SWIMMING, Some(&travel)),
             Some(ERR_ONLY_ABOVEWATER)
         );
-        assert_eq!(cast_water_refusal(0, Some(&travel)), None);
+        assert_eq!(cast_water_refusal(MoveFlags::empty(), Some(&travel)), None);
         // Food 433: 0x40080, STANDING_CANCELS | UNDER_WATER_CANCELS.
         let food = SpellDisplay {
             aura_interrupt_flags: 0x4_0080,
@@ -574,7 +759,7 @@ mod tests {
             cast_water_refusal(mf::SWIMMING, Some(&food)),
             Some(ERR_ONLY_ABOVEWATER)
         );
-        assert_eq!(cast_water_refusal(0, Some(&food)), None);
+        assert_eq!(cast_water_refusal(MoveFlags::empty(), Some(&food)), None);
         // Arm B: Fishing ranks 2-4, AuraInterruptFlags 0, ChannelInterruptFlags 0x3cac (with
         // 0x80), AttributesEx 0x21004004 (IS_CHANNELED).
         let fishing_r2 = SpellDisplay {
@@ -588,21 +773,27 @@ mod tests {
             Some(ERR_ONLY_ABOVEWATER),
             "arm A is empty here — only the channel column refuses it"
         );
-        assert_eq!(cast_water_refusal(0, Some(&fishing_r2)), None);
+        assert_eq!(
+            cast_water_refusal(MoveFlags::empty(), Some(&fishing_r2)),
+            None
+        );
         // Summon Baby Shark 25849 carries the channel bit but does not channel.
         let not_channeled = SpellDisplay {
             channel_interrupt_flags: 0x100,
             attributes_ex: 0,
             ..Default::default()
         };
-        assert_eq!(cast_water_refusal(0, Some(&not_channeled)), None);
+        assert_eq!(
+            cast_water_refusal(MoveFlags::empty(), Some(&not_channeled)),
+            None
+        );
         assert_eq!(cast_water_refusal(mf::SWIMMING, Some(&not_channeled)), None);
         // Cat Form 768 and Bear Form 5487 carry neither bit.
         let cat = SpellDisplay::default();
-        assert_eq!(cast_water_refusal(0, Some(&cat)), None);
+        assert_eq!(cast_water_refusal(MoveFlags::empty(), Some(&cat)), None);
         assert_eq!(cast_water_refusal(mf::SWIMMING, Some(&cat)), None);
         // No record passes.
-        assert_eq!(cast_water_refusal(0, None), None);
+        assert_eq!(cast_water_refusal(MoveFlags::empty(), None), None);
         assert_eq!(cast_water_refusal(mf::SWIMMING, None), None);
     }
 
@@ -656,21 +847,29 @@ mod tests {
                 Some(ERR_ONLY_ABOVEWATER),
                 "Fishing {rank} still refuses mid-swim, through the channel column"
             );
-            assert_eq!(cast_water_refusal(0, Some(d)), None, "and fishes on shore");
+            assert_eq!(
+                cast_water_refusal(MoveFlags::empty(), Some(d)),
+                None,
+                "and fishes on shore"
+            );
         }
 
         // Forms carrying neither bit.
         for (id, name) in [(768, "Cat Form"), (5487, "Bear Form"), (2645, "Ghost Wolf")] {
             let d = catalog.get(id).unwrap_or_else(|| panic!("{name} missing"));
             assert_eq!(d.aura_interrupt_flags & 0x180, 0, "{name} is side-agnostic");
-            assert_eq!(cast_water_refusal(0, Some(d)), None, "{name} on land");
+            assert_eq!(
+                cast_water_refusal(MoveFlags::empty(), Some(d)),
+                None,
+                "{name} on land"
+            );
             assert_eq!(cast_water_refusal(swim, Some(d)), None, "{name} swimming");
         }
 
         // Aquatic Form on land.
         let aquatic = catalog.get(1066).expect("Aquatic Form");
         assert_eq!(
-            cast_water_refusal(0, Some(aquatic)),
+            cast_water_refusal(MoveFlags::empty(), Some(aquatic)),
             Some(ERR_ONLY_UNDERWATER),
             "on land, Aquatic Form refuses: it is underwater-only"
         );
@@ -691,11 +890,11 @@ mod tests {
             ..Default::default()
         };
         assert!(cast_moving_refusal(mf::FORWARD, 1500, Some(&timed)));
-        assert!(!cast_moving_refusal(0, 1500, Some(&timed)));
-        // Strafe and JUMPING are in `0x200f`; turn and FALLING_FAR are not.
+        assert!(!cast_moving_refusal(MoveFlags::empty(), 1500, Some(&timed)));
+        // Strafe and FALLING are in `0x100f`; turn and FALLING_FAR are not.
         assert!(cast_moving_refusal(mf::STRAFE_LEFT, 1500, Some(&timed)));
         assert!(cast_moving_refusal(mf::FALLING, 1500, Some(&timed)));
-        assert!(!cast_moving_refusal(mf::TURN_LEFT, 1500, Some(&timed)));
+        assert!(!cast_moving_refusal(mf::LEFT, 1500, Some(&timed)));
         assert!(!cast_moving_refusal(mf::FALLING_FAR, 1500, Some(&timed)));
         // An instant without the movement interrupt bit passes (Fire Blast's shape).
         let instant = SpellDisplay {
@@ -854,7 +1053,11 @@ mod cc_refusal_tests {
     fn the_exemption_skips_an_arm_or_renames_its_refusal() {
         let cast = spell(1);
         let scan = |exempt: bool, mechanic: u32| {
-            move |_: &[u32]| benilla_formats::CcExemption { exempt, mechanic }
+            move |_: &[u32]| benilla_formats::CcExemption {
+                exempt,
+                mechanic,
+                blocking: None,
+            }
         };
 
         // No aura of the arm's type: its own reason.
@@ -902,6 +1105,7 @@ mod cc_refusal_tests {
                     benilla_formats::CcExemption {
                         exempt: types == [12],
                         mechanic: 0,
+                        blocking: None,
                     }
                 }
             )),
@@ -914,7 +1118,11 @@ mod cc_refusal_tests {
     fn the_renamed_refusal_carries_the_mechanic_and_the_others_carry_nothing() {
         let cast = spell(1);
         let scan = |exempt: bool, mechanic: u32| {
-            move |_: &[u32]| benilla_formats::CcExemption { exempt, mechanic }
+            move |_: &[u32]| benilla_formats::CcExemption {
+                exempt,
+                mechanic,
+                blocking: None,
+            }
         };
 
         assert_eq!(
@@ -975,6 +1183,66 @@ mod cc_refusal_tests {
                 &mut no_auras()
             )),
             Some(0x64)
+        );
+    }
+
+    /// `AttributesEx5` (`0x8`, `0x20000`, `0x40000`) and `AttributesEx7 & 0x100000` skip the stun,
+    /// fear and confuse arms (`0x739b45`, `0x739ca4`, `0x739d1d`), and never skip charm, silence
+    /// or pacify.
+    #[test]
+    fn cc_arms_honour_the_attributes_ex5_and_ex7_skips() {
+        let with_attrs = |prevention_type, attributes_ex5, attributes_ex7| SpellDisplay {
+            prevention_type,
+            attributes_ex5,
+            attributes_ex7,
+            ..Default::default()
+        };
+        let check = |flags, charmed, d: &SpellDisplay| {
+            reason_of(cast_cc_refusal(
+                flags,
+                Some(100),
+                charmed,
+                Some(d),
+                &mut no_auras(),
+            ))
+        };
+
+        // Stun: Ex5 & 0x8 or Ex7 & 0x100000.
+        assert_eq!(check(STUNNED, false, &with_attrs(0, 0x8, 0)), None);
+        assert_eq!(check(STUNNED, false, &with_attrs(0, 0, 0x10_0000)), None);
+        assert_eq!(
+            check(STUNNED, false, &with_attrs(0, 0x2_0000 | 0x4_0000, 0)),
+            Some(0x64)
+        );
+
+        // Fear: Ex5 & 0x20000 or Ex7 & 0x100000.
+        assert_eq!(check(FLEEING, false, &with_attrs(0, 0x2_0000, 0)), None);
+        assert_eq!(check(FLEEING, false, &with_attrs(0, 0, 0x10_0000)), None);
+        assert_eq!(
+            check(FLEEING, false, &with_attrs(0, 0x8 | 0x4_0000, 0)),
+            Some(0x1e)
+        );
+
+        // Confuse: Ex5 & 0x40000 or Ex7 & 0x100000.
+        assert_eq!(check(CONFUSED, false, &with_attrs(0, 0x4_0000, 0)), None);
+        assert_eq!(check(CONFUSED, false, &with_attrs(0, 0, 0x10_0000)), None);
+        assert_eq!(
+            check(CONFUSED, false, &with_attrs(0, 0x8 | 0x2_0000, 0)),
+            Some(0x16)
+        );
+
+        // Charm, silence and pacify are not skipped by Ex7 & 0x100000.
+        assert_eq!(
+            check(0, true, &with_attrs(0, 0x6_0008, 0x10_0000)),
+            Some(0x14)
+        );
+        assert_eq!(
+            check(SILENCED, false, &with_attrs(1, 0x6_0008, 0x10_0000)),
+            Some(0x60)
+        );
+        assert_eq!(
+            check(PACIFIED, false, &with_attrs(2, 0x6_0008, 0x10_0000)),
+            Some(0x5a)
         );
     }
 }

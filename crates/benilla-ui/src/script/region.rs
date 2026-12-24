@@ -16,7 +16,7 @@ use crate::layout::Anchor;
 use crate::widget::{RegionHandle, RegionKind};
 
 /// Resolve `self` (a region wrapper) to its live [`RegionHandle`].
-pub(super) fn region_handle_of(lua: &Lua, this: &Table) -> mlua::Result<RegionHandle> {
+pub(crate) fn region_handle_of(lua: &Lua, this: &Table) -> mlua::Result<RegionHandle> {
     let id = decode_id(this)?;
     let model = lua
         .app_data_ref::<crate::script::ModelCell>()
@@ -29,7 +29,7 @@ pub(super) fn region_handle_of(lua: &Lua, this: &Table) -> mlua::Result<RegionHa
 }
 
 /// Argument 1 of a global that takes a Texture as its `this` (`SetLootPortrait`,
-/// `SetInventoryPortaitTexture`), with the member prologue's three raises: a non-table, a table
+/// `SetInventoryPortraitTexture`), with the member prologue's three raises: a non-table, a table
 /// with no object at `[0]`, and any object but a Texture, the `IsA` test against the Texture class
 /// token.
 pub(super) fn this_texture(lua: &Lua, this: &Value) -> mlua::Result<RegionHandle> {
@@ -65,7 +65,7 @@ pub(super) fn clear_texture(model: &mut Model, rh: RegionHandle) {
 
 /// A region's `Show`/`Hide`; a real change counts as a visibility change, since a shown region in
 /// a scroll child widens its range (`0x48fea0`).
-fn set_region_hidden(lua: &Lua, rh: RegionHandle, hidden: bool) {
+pub(crate) fn set_region_hidden(lua: &Lua, rh: RegionHandle, hidden: bool) {
     let mut model = crate::script::model_mut_of(lua);
     let quiet = model.epoch();
     let data = model.region_data.entry(rh).or_default();
@@ -183,34 +183,74 @@ pub(super) fn install_in_game(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // SetPortraitToTexture(textureName, path), an engine global: sets the texture, drawn masked
-    // to its inscribed circle, and drops any unit binding. It takes the name, as both stock
-    // callers pass (`ContainerFrame.lua:419`, `MailFrame.lua:174`); whether the reference also
-    // takes a region object is untraced.
+    // SetPortraitToTexture(texture, path) (`0x516970`): takes either a Texture table or a global
+    // name resolving to a Texture, raising on a missing/non-Texture target. When `path` is a
+    // non-empty string or number (`0x619330`), sets the texture masked to its inscribed circle and
+    // drops any solid fill or unit portrait binding; a missing, non-string or empty path is a
+    // silent no-op.
     lua.globals().set(
         "SetPortraitToTexture",
-        lua.create_function(|lua, (name, path): (String, String)| {
-            let mut model = crate::script::model_mut_of(lua);
-            let Some(id) = model.region_names.get(&name).copied() else {
-                return Ok(());
+        lua.create_function(|lua, (target, path): (Value, Value)| {
+            let rh = match &target {
+                Value::Table(t) => {
+                    let id = decode_id(t).map_err(|_| {
+                        mlua::Error::runtime(
+                            "SetPortraitToTexture(): Couldn't find 'this' in texture object",
+                        )
+                    })?;
+                    let model = lua
+                        .app_data_ref::<crate::script::ModelCell>()
+                        .expect("model app_data");
+                    let rh = model.id_to_region.get(&id).copied().filter(|&rh| {
+                        model.arena.region(rh).map(|r| r.kind) == Some(RegionKind::Texture)
+                    });
+                    rh.ok_or_else(|| {
+                        mlua::Error::runtime(
+                            "SetPortraitToTexture(): Wrong object type, expected texture",
+                        )
+                    })?
+                }
+                other => {
+                    let name = crate::script::binding_abi::optional_string(lua, other);
+                    let hit = name.as_deref().and_then(|n| {
+                        let nt = super::object::prefetch_named_target(lua, n, None);
+                        let model = lua
+                            .app_data_ref::<crate::script::ModelCell>()
+                            .expect("model app_data");
+                        super::object::resolve_named_target(&model, &nt)
+                            .and_then(|id| model.id_to_region.get(&id).copied())
+                            .filter(|&rh| {
+                                model.arena.region(rh).map(|r| r.kind) == Some(RegionKind::Texture)
+                            })
+                    });
+                    hit.ok_or_else(|| {
+                        mlua::Error::runtime(format!(
+                            "SetPortraitToTexture(): Couldn't find texture named '{}'",
+                            name.as_deref().unwrap_or("(null)")
+                        ))
+                    })?
+                }
             };
-            let Some(rh) = model.id_to_region.get(&id).copied() else {
-                return Ok(());
-            };
-            let data = model.region_data.entry(rh).or_default();
-            data.texture = Some(path);
-            data.circular = true;
-            data.portrait_unit = None;
+            if let Some(path) = crate::script::binding_abi::optional_string(lua, &path) {
+                if !path.is_empty() {
+                    let mut model = crate::script::model_mut_of(lua);
+                    let data = model.region_data.entry(rh).or_default();
+                    data.texture = Some(path);
+                    data.fill = None;
+                    data.circular = true;
+                    data.portrait_unit = None;
+                }
+            }
             Ok(())
         })?,
     )?;
     Ok(())
 }
 
-mod layout;
-mod paint;
-pub(crate) use paint::rotation_corners;
-mod text;
+pub(crate) mod layout;
+pub(crate) mod paint;
+pub use paint::rotation_corners;
+pub(crate) mod text;
 
 pub(crate) use text::store_text;
 
@@ -332,9 +372,25 @@ fn install_region_methods(lua: &Lua) -> mlua::Result<()> {
                 }
                 _ => return Err(wrong_type()),
             };
+            let old_owner = model.arena.region(rh).map(|r| r.owner);
             if model.arena.set_region_owner(rh, new_owner) {
-                // The owner supplies the region's scale to layout, so a re-link is a layout change.
-                model.touch_layout();
+                // A re-link takes the new owner's scale (0x4906c0); a detach moves nothing.
+                if let (Some(old), Some(new)) = (old_owner, new_owner) {
+                    let old_id = model.frame_id(old);
+                    let new_id = model.frame_id(new);
+                    let id = model.region_id(rh);
+                    let naming = model.layout_touched.is_some();
+                    if naming && !model.layout_scope.has_node(id) {
+                        // No node: nothing reads it and no owner edge to re-point. The touch
+                        // adopts it under the new owner if it is anchored, as the derivation would.
+                        model.touch_layout_region(rh);
+                    } else if naming && model.layout_scope.reparent_region(id, new, old_id, new_id)
+                    {
+                        model.touch_layout_region(rh);
+                    } else {
+                        model.touch_layout();
+                    }
+                }
             }
             Ok(())
         },
@@ -394,6 +450,7 @@ fn install_region_methods(lua: &Lua) -> mlua::Result<()> {
 
     // In any order: each only adds to the same method table.
     paint::install(lua, &m)?;
+    super::object::mouse_over::install_region(lua, &m)?;
     text::install(lua, &m)?;
     layout::install(lua, &m)?;
 
@@ -534,7 +591,7 @@ pub(crate) fn unregister_region_name(lua: &mlua::Lua, rh: RegionHandle) {
     }
 }
 
-pub(super) fn region_owner_id(model: &mut Model, rh: RegionHandle) -> u32 {
+pub(crate) fn region_owner_id(model: &mut Model, rh: RegionHandle) -> u32 {
     match model.arena.region(rh).map(|r| r.owner) {
         Some(owner) => model.frame_id(owner),
         None => SCREEN,
@@ -647,6 +704,48 @@ pub(super) fn size_bits_eq(a: Option<(f32, f32)>, b: Option<(f32, f32)>) -> bool
     }
 }
 
+/// Direct `Region:SetPoint` once the target id is resolved, shared by the Lua binding and the XML
+/// loader. Returns `false` when the anchor was already bit-identical at the tail.
+pub(crate) fn set_region_point_direct(
+    model: &mut Model,
+    rh: RegionHandle,
+    point: crate::layout::Point,
+    rel_to_id: u32,
+    rel_point: crate::layout::Point,
+    x: f32,
+    y: f32,
+) -> bool {
+    let data = model.region_data.entry(rh).or_default();
+    let new = Anchor::new(point, rel_to_id, rel_point, x, y);
+    // A no-op only when the bit-identical anchor is already the tail and no earlier entry has
+    // this point, as for frames.
+    let same_at_tail = data.anchors.last().is_some_and(|a| anchor_bits_eq(a, &new))
+        && !data.anchors[..data.anchors.len() - 1]
+            .iter()
+            .any(|a| a.point == point);
+    if same_at_tail {
+        return false;
+    }
+    // The same targets are a value change on this node; a moved target set is a retarget.
+    let structural = anchor_retarget_is_structural(&data.anchors, &new);
+    let old_targets: Option<Vec<u32>> =
+        structural.then(|| data.anchors.iter().map(|a| a.relative_to).collect());
+    data.anchors.retain(|a| a.point != point);
+    data.anchors.push(new);
+    match old_targets {
+        None => model.touch_layout_region(rh),
+        Some(old) => {
+            let new_targets: Vec<u32> = model.region_data[&rh]
+                .anchors
+                .iter()
+                .map(|a| a.relative_to)
+                .collect();
+            model.touch_layout_retarget_region(rh, &old, &new_targets);
+        }
+    }
+    true
+}
+
 /// `Region:SetPoint`, the same binding as the frame's (on the script region base): the shared
 /// argument ladder ([`super::object::anchor_args`]), with the owner as layout parent.
 pub(super) fn region_set_point(lua: &Lua, this: &Table, args: &MultiValue) -> mlua::Result<()> {
@@ -660,37 +759,9 @@ pub(super) fn region_set_point(lua: &Lua, this: &Table, args: &MultiValue) -> ml
     let me = model.region_id(rh);
     let owner = region_owner_id(&mut model, rh);
     let rel_to_id = resolve_rel_target(&model, &p.target, &who, "SetPoint", me, owner)?;
-    let (point, rel_point, x, y) = (p.point, p.rel_point, p.x, p.y);
-
-    let data = model.region_data.entry(rh).or_default();
-    let new = Anchor::new(point, rel_to_id, rel_point, x, y);
-    // A no-op only when the bit-identical anchor is already the tail and no earlier entry has
-    // this point, as for frames.
-    let same_at_tail = data.anchors.last().is_some_and(|a| anchor_bits_eq(a, &new))
-        && !data.anchors[..data.anchors.len() - 1]
-            .iter()
-            .any(|a| a.point == point);
-    if same_at_tail {
+    if !set_region_point_direct(&mut model, rh, p.point, rel_to_id, p.rel_point, p.x, p.y) {
         // The per-frame caller setting what is there: the mutation count stands too.
         model.set_epoch(quiet);
-    } else {
-        // The same targets are a value change on this node; a moved target set is a retarget.
-        let structural = anchor_retarget_is_structural(&data.anchors, &new);
-        let old_targets: Option<Vec<u32>> =
-            structural.then(|| data.anchors.iter().map(|a| a.relative_to).collect());
-        data.anchors.retain(|a| a.point != point);
-        data.anchors.push(new);
-        match old_targets {
-            None => model.touch_layout_region(rh),
-            Some(old) => {
-                let new_targets: Vec<u32> = model.region_data[&rh]
-                    .anchors
-                    .iter()
-                    .map(|a| a.relative_to)
-                    .collect();
-                model.touch_layout_retarget_region(rh, &old, &new_targets);
-            }
-        }
     }
     Ok(())
 }
@@ -728,7 +799,9 @@ pub(super) fn virtual_span(model: &Model, rh: RegionHandle) -> (f32, f32) {
                 .and_then(|r| model.arena.frame(r.owner))
                 .map(|f| f.effective_scale)
                 .unwrap_or(1.0);
-            let m = d.measured.filter(|m| m.key == d.measure_key(scale));
+            let m = d
+                .measured
+                .filter(|m| m.key == d.measure_key(scale, model.text_wrap(d)));
             // The floor applies to a known extent. Empty text is a known zero and floors; a pending
             // measure, possible only in a VM with no measurer installed, answers 0, where the
             // reference measures inline and always knows.

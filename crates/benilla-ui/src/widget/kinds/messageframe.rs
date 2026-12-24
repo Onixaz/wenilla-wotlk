@@ -10,6 +10,11 @@ pub struct MessageLine {
     pub color: [u8; 3],
     /// `AddMessage`'s fifth argument, the chat-type id `UpdateColorByID` matches; 0 when absent.
     pub id: u32,
+    /// `AddMessage`'s access id (`+0x18`), which `GetNumMessages`, `GetMessageInfo` and
+    /// `RemoveMessagesByAccessID` filter on; 0 when absent.
+    pub access_id: i32,
+    /// `AddMessage`'s extra data (`+0x1c`), handed back by `GetMessageInfo`; 0 when absent.
+    pub extra: i32,
     /// Seconds left before the fade starts, from the `timeVisible` snapshot.
     pub time_left: f32,
     /// Seconds of fade left, from the `fadeDuration` snapshot; counts once `time_left` is spent.
@@ -23,6 +28,15 @@ pub struct MessageLine {
     pub rows: u16,
     /// Hash of the text, font, height and wrap width `rows` was measured at; 0 is unmeasured.
     pub rows_key: u64,
+}
+
+/// The numbers `AddMessage` tags a scrolling line with: the type id, the access id and the extra
+/// data (`0x972f20`), each 0 when absent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LineTags {
+    pub id: u32,
+    pub access_id: i32,
+    pub extra: i32,
 }
 
 /// A `ScrollingMessageFrame`'s runtime state: a drop-oldest ring of lines, a scrollback cursor
@@ -53,6 +67,16 @@ pub struct ScrollingMessageState {
     /// `+0x348`, on at construction (`0x96a45b`): off, the lines' link spans take no clicks
     /// (`0x9699c0`), what an uninteractable chat window sets.
     pub hyperlinks_enabled: bool,
+    /// The ring slot of the newest line (`+0x2c4`), -1 from the constructor and after a clear: a
+    /// line added at the bottom steps it, a back-filled one leaves it.
+    pub head: i64,
+    /// `SetInsertMode`, `+0x344`, BOTTOM from the constructor: which edge the newest line hangs
+    /// off.
+    pub insert_mode: InsertMode,
+    /// The line strings, newest placed line first: regions of the frame that stand for its
+    /// displayed lines, made as the displayed count first needs them and kept until `Clear` or
+    /// `SetMaxLines`. They draw nothing: the lines are painted from [`Self::lines`].
+    pub line_strings: Vec<super::super::RegionHandle>,
 }
 
 impl Default for ScrollingMessageState {
@@ -68,6 +92,9 @@ impl Default for ScrollingMessageState {
             lines_gen: 0,
             scroll_offset: 0,
             hyperlinks_enabled: true,
+            head: -1,
+            insert_mode: InsertMode::Bottom,
+            line_strings: Vec::new(),
         }
     }
 }
@@ -106,8 +133,23 @@ impl ScrollingMessageState {
     /// `AddMessage(text, r, g, b, id)`: push the line and drop the oldest past `max_lines`; a
     /// scrolled-up view stays on the same lines.
     pub fn add_with_id(&mut self, text: String, r: f32, g: f32, b: f32, id: u32) {
-        let line = self.new_line(text, r, g, b, id);
+        self.add_tagged(
+            text,
+            r,
+            g,
+            b,
+            LineTags {
+                id,
+                ..LineTags::default()
+            },
+        );
+    }
+
+    /// `AddMessage` with its three tags (`0x96a9f0`), at the bottom.
+    pub fn add_tagged(&mut self, text: String, r: f32, g: f32, b: f32, tags: LineTags) {
+        let line = self.new_line(text, r, g, b, tags);
         self.lines.push_back(line);
+        self.head = (self.head + 1).rem_euclid(self.max_lines as i64);
         // Scrolled up: keep the same lines in view as the ring grows below them.
         if self.scroll_offset > 0 {
             self.scroll_offset += 1;
@@ -123,8 +165,8 @@ impl ScrollingMessageState {
     /// `AddMessage` with `backFill` (`0x96a9f0`): the line goes into the ring slot before the
     /// oldest line and the head stays, so the view does not move; on a full ring that slot is the
     /// oldest line's, which the new line overwrites.
-    pub fn add_back_fill(&mut self, text: String, r: f32, g: f32, b: f32, id: u32) {
-        let line = self.new_line(text, r, g, b, id);
+    pub fn add_back_fill(&mut self, text: String, r: f32, g: f32, b: f32, tags: LineTags) {
+        let line = self.new_line(text, r, g, b, tags);
         if self.lines.len() >= self.max_lines {
             if let Some(oldest) = self.lines.front_mut() {
                 *oldest = line;
@@ -135,11 +177,13 @@ impl ScrollingMessageState {
     }
 
     /// A fresh line at full alpha with the frame's fade snapshot, counted as a lines change.
-    fn new_line(&mut self, text: String, r: f32, g: f32, b: f32, id: u32) -> MessageLine {
+    fn new_line(&mut self, text: String, r: f32, g: f32, b: f32, tags: LineTags) -> MessageLine {
         self.lines_gen = self.lines_gen.wrapping_add(1);
         MessageLine {
             text,
-            id,
+            id: tags.id,
+            access_id: tags.access_id,
+            extra: tags.extra,
             color: [quantize_u8(r), quantize_u8(g), quantize_u8(b)],
             time_left: self.time_visible,
             fade_left: self.fade_duration,
@@ -149,11 +193,52 @@ impl ScrollingMessageState {
         }
     }
 
+    /// `GetNumMessages(accessID)` (`0x969300`): every line for 0, else the lines holding the id.
+    pub fn count_access(&self, access_id: i32) -> usize {
+        if access_id == 0 {
+            return self.lines.len();
+        }
+        self.lines
+            .iter()
+            .filter(|l| l.access_id == access_id)
+            .count()
+    }
+
+    /// The `index`th line from the oldest, 0-based, counting only `access_id`'s lines unless it is
+    /// 0 (`0x969670`); `None` past the end or below 0.
+    pub fn line_by_access(&self, index: i32, access_id: i32) -> Option<&MessageLine> {
+        let index = usize::try_from(index).ok()?;
+        if access_id == 0 {
+            return self.lines.get(index);
+        }
+        self.lines
+            .iter()
+            .filter(|l| l.access_id == access_id)
+            .nth(index)
+    }
+
+    /// `RemoveMessagesByAccessID(accessID)` (`0x96a510`): drop every line holding the id, the rest
+    /// keeping their order and the newest slot stepping back by the dropped count. With none left
+    /// the frame clears; otherwise the view lands on the newest line (`0x96a6ca`), dropped or not.
+    pub fn remove_access(&mut self, access_id: i32) {
+        let before = self.lines.len();
+        self.lines.retain(|l| l.access_id != access_id);
+        if self.lines.is_empty() {
+            self.clear();
+            return;
+        }
+        let dropped = (before - self.lines.len()) as i64;
+        self.head = (self.head - dropped).rem_euclid(self.max_lines as i64);
+        self.scroll_offset = 0;
+        self.lines_gen = self.lines_gen.wrapping_add(1);
+    }
+
     /// `SetMaxLines(n)`: free every line and reset the scroll, then set the capacity.
     pub fn set_max_lines(&mut self, n: usize) {
         self.lines_gen = self.lines_gen.wrapping_add(1);
         self.lines.clear();
         self.scroll_offset = 0;
+        self.head = -1;
         self.max_lines = n.max(1);
     }
 
@@ -162,6 +247,7 @@ impl ScrollingMessageState {
         self.lines_gen = self.lines_gen.wrapping_add(1);
         self.lines.clear();
         self.scroll_offset = 0;
+        self.head = -1;
     }
 
     /// Whether the view is pinned to the newest line (`AtBottom`).
@@ -331,8 +417,8 @@ fn quantize_fade_wide(x: f64) -> u8 {
     (x.clamp(0.0, 1.0) * 255.0).trunc() as u8
 }
 
-/// Where a MessageFrame's newest message enters: XML `insertMode` and
-/// `SetInsertMode`/`GetInsertMode`; the scrolling class has neither.
+/// Where a message frame's newest message enters: XML `insertMode` and
+/// `SetInsertMode`/`GetInsertMode`, on both classes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum InsertMode {
     /// `"TOP"` (0): newest on the top line, older stepping down, as `UIErrorsFrame.xml:4` asks.
@@ -392,6 +478,8 @@ impl MessageFrameState {
         self.lines.push_back(MessageLine {
             text,
             id: 0,
+            access_id: 0,
+            extra: 0,
             color: [quantize_u8(r), quantize_u8(g), quantize_u8(b)],
             time_left: self.time_visible,
             fade_left: self.fade_duration,

@@ -7,9 +7,7 @@ use crate::widget::{FrameHandle, HandleMap, HandleSet};
 
 use super::clip::{effective_clip, scroll_clip_sources};
 use super::model::ExtractIndex;
-use super::{
-    backdrop, colorselect, slider, ExtractedQuad, FontObject, QuadContent, TexCoords, UiScript,
-};
+use super::{backdrop, colorselect, slider, ExtractedQuad, QuadContent, TexCoords, UiScript};
 
 impl UiScript {
     /// Every live draw target, visible or not: each frame's slot then its regions, in arena order.
@@ -153,14 +151,18 @@ fn extract_one(
     let (rect, alpha, content, clip, scale) = match target {
         ZTarget::Frame(fh) => {
             let frame = model.arena.frame(fh);
-            let alpha = frame.map(|f| f.effective_alpha).unwrap_or(1.0);
+            let alpha = frame.map(|f| f.effective_alpha()).unwrap_or(1.0);
             let scale = frame.map(|f| f.effective_scale).unwrap_or(1.0);
             let clip = effective_clip(model, scroll_sources, fh);
             let content = match frame.map(|f| &f.kind_state) {
                 Some(crate::widget::KindState::Minimap(m)) => QuadContent::Minimap {
-                    zoom: m.zoom,
-                    inside_zoom: m.inside_zoom,
-                    player_texture: m.player_texture_size.map(|v| v * scale),
+                    // A cleared player texture draws nothing at any size.
+                    player_texture: if m.player_texture.as_deref() == Some("") {
+                        [0.0; 2]
+                    } else {
+                        m.player_texture_size.map(|v| v * scale)
+                    },
+                    facing: m.facing,
                 },
                 // The layout scale the edge's UV spin reads is the frame's effective one.
                 Some(crate::widget::KindState::Cooldown(c)) => c
@@ -181,13 +183,16 @@ fn extract_one(
                     facing: m.facing,
                     model_scale: m.scale,
                     position: m.position,
-                    own_alpha: frame.map_or(1.0, |f| f.alpha),
+                    own_alpha: alpha,
                     icon: m.icon.clone(),
                     camera: m.camera,
                     light: m.light,
                     fog: m.armed_fog(),
                     ffx: m.ffx,
                 },
+                Some(crate::widget::KindState::Movie(m)) if m.playing => {
+                    QuadContent::Movie { handle: fh }
+                }
                 _ => QuadContent::Frame,
             };
             (
@@ -202,10 +207,10 @@ fn extract_one(
             let region = model.arena.region(rh);
             let owner = region.map(|r| r.owner);
             let owner_frame = owner.and_then(|o| model.arena.frame(o));
-            // A layer switched off by `Frame:DisableDrawLayer` hides its regions; skipped
-            // here so each region keeps its own shown state for when the layer returns.
+            // A layer that is off hides its regions (`0x49084a`); skipped here so each region keeps
+            // its own shown state for when the layer returns.
             if let (Some(r), Some(f)) = (region, owner_frame) {
-                if f.disabled_layers & (1 << r.draw_layer.index()) != 0 {
+                if !f.draws_layer(r.draw_layer) {
                     return;
                 }
             }
@@ -271,32 +276,18 @@ fn extract_one(
                     });
                 }
             }
-            // A Button's non-current state textures emit no quad, and its ButtonText takes
-            // the current state's font object (disabled > highlighted > normal).
-            let mut state_font: Option<&FontObject> = None;
+            // A Button's non-current state textures emit no quad, and its ButtonText carries the
+            // state font pushed on each transition (`0x96f4a0`) plus the pushed offset while held.
             let mut pushed_offset: Option<[f32; 2]> = None;
-            if let Some(crate::widget::KindState::Button(bs)) = owner_frame.map(|f| &f.kind_state) {
-                let hovered = owner.is_some() && model.mouseover == owner;
+            if let Some((f, crate::widget::KindState::Button(bs))) =
+                owner_frame.map(|f| (f, &f.kind_state))
+            {
                 // The press is not read here: the state texture latches on the transition
-                // (`ButtonState::set_state`). Only the Highlight, unlatched, reads hover.
-                if !bs.region_visible(rh, hovered) {
+                // (`ButtonState::set_state`).
+                if !bs.region_visible(rh, f.draws_layer(order::DrawLayer::Highlight)) {
                     return;
                 }
                 if bs.text == Some(rh) {
-                    // The label is linked to one shared font object (the button's text-state
-                    // update, `0x96f4a0`): the disabled slot, else the highlight one while the
-                    // highlight layer is on, which a locked highlight also turns on, else the
-                    // normal one. An empty slot unlinks and keeps the last paint
-                    // (`SetFontObject 0x485160`), modelled as staying on normal.
-                    let highlighted = hovered || bs.locked_highlight;
-                    let name = if !bs.enabled() && bs.disabled_font.is_some() {
-                        bs.disabled_font.as_ref()
-                    } else if bs.enabled() && highlighted && bs.highlight_font.is_some() {
-                        bs.highlight_font.as_ref()
-                    } else {
-                        bs.normal_font.as_ref()
-                    };
-                    state_font = name.and_then(|n| model.font_object(n));
                     // The pushed label's justification offset (`0x96f4a0`).
                     pushed_offset = (bs.button_state() == crate::widget::ButtonVisualState::Pushed)
                         .then_some(bs.pushed_text_offset);
@@ -310,6 +301,17 @@ fn extract_one(
             // Hidden (the VisibleRegion bit): no quad; tested before the clone below.
             let data_ref = model.region_data.get(&rh);
             if data_ref.is_some_and(|d| d.hidden) {
+                return;
+            }
+            // A ScrollingMessageFrame's line strings draw nothing: its paint draws the lines they
+            // stand for from the ring (`UiScript::emit_message_lines`).
+            if region
+                .and_then(|r| model.arena.frame(r.owner))
+                .is_some_and(|f| {
+                    matches!(&f.kind_state,
+                        crate::widget::KindState::ScrollingMessage(s) if s.line_strings.contains(&rh))
+                })
+            {
                 return;
             }
             // Deviation: the nameplate glow is shown but never drawn, because its additive
@@ -334,7 +336,7 @@ fn extract_one(
                     target,
                     z: zkey.raw(),
                     rect,
-                    alpha: owner_frame.map_or(1.0, |f| f.effective_alpha) * d.alpha.unwrap_or(1.0),
+                    alpha: owner_frame.map_or(1.0, |f| f.effective_alpha()),
                     content: QuadContent::Backdrop {
                         path: path.clone(),
                         color: d.vertex_color.unwrap_or([1.0, 1.0, 1.0, 1.0]),
@@ -347,43 +349,9 @@ fn extract_one(
                 return;
             }
             let mut data = data_ref.cloned().unwrap_or_default();
-            // One hop: the region's alpha times its owner's `effective_alpha`, which `SetAlpha`
-            // already carries down the tree.
-            let alpha =
-                owner_frame.map(|f| f.effective_alpha).unwrap_or(1.0) * data.alpha.unwrap_or(1.0);
-            if let Some(fo) = state_font {
-                // The font object's paint, behind the severance mask (`font_explicit`) on
-                // every axis as in `font::repaint`: an axis the label set itself stays.
-                if !data.font_explicit.face {
-                    data.font_path = fo.font.clone().or(data.font_path);
-                }
-                if !data.font_explicit.height {
-                    data.font_height = fo.height.or(data.font_height);
-                }
-                if !data.font_explicit.shadow {
-                    data.font_shadow = fo.shadow.or(data.font_shadow);
-                }
-                if !data.font_explicit.outline {
-                    data.outline = fo.outline;
-                }
-                // The mask, not `vertex_color.is_none()`: a label linked to its font object
-                // already carries the normal object's colour.
-                if !data.font_explicit.color {
-                    data.vertex_color = fo.color.or(data.vertex_color);
-                }
-                // The object's `justifyH`; a hover or disable swaps it here, as the
-                // client re-links the label (`0x96f4a0`).
-                if !data.font_explicit.justify_h {
-                    if let Some(j) = fo.justify_h {
-                        data.justify.set_h(j);
-                    }
-                }
-                if !data.font_explicit.justify_v {
-                    if let Some(j) = fo.justify_v {
-                        data.justify.set_v(j);
-                    }
-                }
-            }
+            // Owner's effective alpha; a Texture or FontString keeps its own alpha in
+            // `vertex_color[3]` (`0x48c3e0`, `0x48d030`).
+            let alpha = owner_frame.map(|f| f.effective_alpha()).unwrap_or(1.0);
             // A region draws at its resolved rect only: drawable regions carry anchors (authored,
             // or `region::implicit_creation_anchor`) and a failed resolve latches unresolvable, so
             // an unanchored Lua region draws nowhere, as in the reference. The bar fill and thumbs
@@ -393,6 +361,9 @@ fn extract_one(
             }
             if bar_fill.is_none() && !thumb_fill && !color_thumb {
                 rect = model.region_resolved.get(&rh).copied();
+            }
+            if data.tile != (false, false) {
+                data.tex_coords = tile_uv(model, &data, rect);
             }
             // An animation's translation moves the drawn quad only, not the layout rect.
             if let (Some(r), Some(&(dx, dy))) = (rect.as_mut(), model.anims.offsets.get(&rh)) {
@@ -417,6 +388,7 @@ fn extract_one(
             {
                 art
             } else if is_text {
+                let wrap = model.text_wrap(&data);
                 QuadContent::Text {
                     text: data.text,
                     color: data.vertex_color,
@@ -433,6 +405,7 @@ fn extract_one(
                     alpha_gradient: data.alpha_gradient,
                     // The owner's property: an addon's strings on a plate slide with it.
                     world_seat: owner.is_some_and(|o| super::nameplate::is_world_seated(model, o)),
+                    wrap,
                 }
             } else {
                 // The draw gate is the texture slot, never the colour (empty `+0xcc` emits
@@ -450,6 +423,7 @@ fn extract_one(
                     // answer `GetBlendMode` but draw as straight alpha.
                     additive: data.blend == crate::script::BlendMode::Add,
                     tex_coords: data.tex_coords,
+                    wrap: data.wrap,
                     circular: data.circular,
                     portrait_unit: data.portrait_unit,
                     rotation: data.rotation,
@@ -470,6 +444,8 @@ fn extract_one(
     // its own OVERLAY and HIGHLIGHT regions.
     let z = match &content {
         QuadContent::ModelPane { .. } => zkey.callback(order::DrawLayer::Artwork).raw(),
+        // `RenderMovie` is queued for layer 2 only (`0x95f340`).
+        QuadContent::Movie { .. } => zkey.callback(order::DrawLayer::Artwork).raw(),
         // Queued on OVERLAY only (`0x590660`), after that layer's quads.
         QuadContent::QuestBlobs(_) => zkey.callback(order::DrawLayer::Overlay).raw(),
         _ => zkey.raw(),
@@ -530,6 +506,39 @@ fn bar_fill_rect(r: Rect, sb: &crate::widget::StatusBarState) -> Rect {
 /// client crops rather than scales: `SetValue` drives, which writes the 4-corner UV block
 /// (`+0x104..+0x120`) with `u1` set to the fill fraction. Vertical mirrors it up `v`, pinning the
 /// art's bottom edge (inferred, not traced).
+/// A tiled texture's coordinates as it is queued (`0x4847a0`): on a tiled axis each nonzero
+/// coordinate becomes the rect's extent over the file's texel extent, so the art repeats once per
+/// texel span; a zero coordinate stays the origin. Untouched without a rect or a measured file.
+fn tile_uv(
+    model: &super::Model,
+    data: &super::RegionData,
+    rect: Option<Rect>,
+) -> Option<TexCoords> {
+    let base = data.tex_coords;
+    let (Some(rect), Some(path)) = (rect, data.texture.as_deref()) else {
+        return base;
+    };
+    let Some((tw, th)) = model.texture_size_probe.as_ref().and_then(|p| p(path)) else {
+        return base;
+    };
+    let span =
+        |extent: f32, texels: u32| (texels > 0 && extent > 0.0).then(|| extent / texels as f32);
+    let su = span(rect.right - rect.left, tw).filter(|_| data.tile.0);
+    let sv = span(rect.top - rect.bottom, th).filter(|_| data.tile.1);
+    let fit = |c: f32, s: Option<f32>| match s {
+        Some(s) if c != 0.0 => s,
+        _ => c,
+    };
+    Some(
+        match base.unwrap_or(TexCoords::Rect([0.0, 1.0, 0.0, 1.0])) {
+            TexCoords::Rect([l, r, t, b]) => {
+                TexCoords::Rect([fit(l, su), fit(r, su), fit(t, sv), fit(b, sv)])
+            }
+            TexCoords::Corners(c) => TexCoords::Corners(c.map(|[u, v]| [fit(u, su), fit(v, sv)])),
+        },
+    )
+}
+
 fn bar_fill_uv(base: Option<TexCoords>, sb: &crate::widget::StatusBarState) -> TexCoords {
     // An affine base contributes its bounding edges (no live StatusBar uses one).
     let [l, r, t, b] = base.map(|tc| tc.edges()).unwrap_or([0.0, 1.0, 0.0, 1.0]);

@@ -9,7 +9,7 @@ use crate::entities::{BoneAttach, VisualAttached};
 use crate::net::ObjectStore;
 
 /// `UNIT_FIELD_MOUNTDISPLAYID` (index 133), the wire's one mounted signal.
-const FIELD_MOUNTDISPLAYID: u16 = 133;
+const FIELD_MOUNTDISPLAYID: u16 = benilla_protocol::field::FIELD_UNIT_MOUNTDISPLAYID;
 /// The mount's attachment-0 bone in the fixture mount rig.
 const SEAT_BONE: u16 = 3;
 
@@ -317,4 +317,122 @@ fn a_mount_child_carries_its_riders_arrival() {
         Some(&Arrival(1.0)),
         "the mount fades on its rider's clock, not from its own spawn"
     );
+}
+
+/// `SMSG_DISMOUNT` on a mount carrying a passenger holds the copy, the unit reading unmounted
+/// (`0x741a97`); with no passenger it drops the mount (`0x741aab`).
+#[test]
+fn a_dismount_with_passengers_holds_the_mount() {
+    use bevy::ecs::system::RunSystemOnce;
+    const HOST: u64 = 0x0000_0000_0000_0011;
+    let mut world = World::new();
+    world.init_resource::<crate::net::GuidIndex>();
+    world.init_resource::<Messages<MountDropped>>();
+    let host = world
+        .spawn(ObjectStore(
+            ObjectFields::from_pairs(&[(FIELD_MOUNTDISPLAYID, 25_871)])
+                .into_created(benilla_protocol::messages::ObjectType::Player),
+        ))
+        .id();
+    world
+        .resource_mut::<crate::net::GuidIndex>()
+        .0
+        .insert(HOST, host);
+    let rider = world
+        .spawn(crate::vehicle::Passenger {
+            vehicle: HOST,
+            seat: 1,
+            state: crate::vehicle::SEATED,
+        })
+        .id();
+    let dismount = |world: &mut World| {
+        world
+            .run_system_once_with(
+                on_dismount,
+                benilla_protocol::SessionEvent::Dismount { guid: HOST },
+            )
+            .unwrap();
+    };
+    dismount(&mut world);
+    let store = world.get::<ObjectStore>(host).unwrap();
+    assert!(!store.0.unit_is_mounted(), "held");
+    assert_eq!(store.0.unit_mount_copy(), 25_871, "the copy stays");
+    world.despawn(rider);
+    world.get_mut::<ObjectStore>(host).unwrap().0 =
+        ObjectFields::from_pairs(&[(FIELD_MOUNTDISPLAYID, 25_871)])
+            .into_created(benilla_protocol::messages::ObjectType::Player);
+    dismount(&mut world);
+    let store = world.get::<ObjectStore>(host).unwrap();
+    assert_eq!(store.0.unit_mount_display_id(), 0, "dropped");
+}
+
+/// `Dismount()` (`0x51d170` -> `0x7412e0`) sends `CMSG_CANCEL_MOUNT_AURA` and drops the copy in the
+/// same call (`0x741398`), so the next read is on foot; a mount carrying a passenger is held
+/// instead (`0x741377`), the unit reading unmounted with its copy kept.
+#[test]
+fn the_local_dismount_drops_or_holds_the_copy_in_its_call() {
+    const ME: u64 = 0x0000_0000_0000_0007;
+    let fresh = |world: &mut World, me: Entity| {
+        world.get_mut::<ObjectStore>(me).unwrap().0 =
+            ObjectFields::from_pairs(&[(FIELD_MOUNTDISPLAYID, 25_871)])
+                .into_created(benilla_protocol::messages::ObjectType::Player);
+    };
+    let mut world = World::new();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    world.insert_resource(crate::net::NetCommands(tx));
+    world.insert_resource(crate::net::SelfGuid(Some(ME)));
+    world.init_resource::<Messages<MountDropped>>();
+    let me = world
+        .spawn((crate::net::SelfPlayer, ObjectStore(ObjectFields::default())))
+        .id();
+    fresh(&mut world, me);
+    crate::ui_shapeshift::dismount(&mut world);
+    let store = world.get::<ObjectStore>(me).unwrap();
+    assert!(!store.0.unit_is_mounted(), "dropped in the call");
+    assert_eq!(store.0.unit_mount_copy(), 0, "no copy left");
+    assert_eq!(
+        world.resource::<Messages<MountDropped>>().len(),
+        1,
+        "the drop's teardown"
+    );
+    assert!(matches!(
+        rx.try_iter().collect::<Vec<_>>().as_slice(),
+        [crate::net::ClientCommand::CancelMountAura]
+    ));
+    fresh(&mut world, me);
+    let rider = world
+        .spawn(crate::vehicle::Passenger {
+            vehicle: ME,
+            seat: 1,
+            state: crate::vehicle::SEATED,
+        })
+        .id();
+    crate::ui_shapeshift::dismount(&mut world);
+    let store = world.get::<ObjectStore>(me).unwrap();
+    assert!(!store.0.unit_is_mounted(), "held in the call");
+    assert_eq!(store.0.unit_mount_copy(), 25_871, "the copy stays");
+    assert_eq!(rx.try_iter().count(), 1, "sent once more");
+    world.despawn(rider);
+}
+
+/// A sender holding no `World` (a mounted swing, a cast's dismount) queues the copy's drop with
+/// its commands, applied before the frame's next reader.
+#[test]
+fn a_queued_dismount_tail_drops_the_copy() {
+    use bevy::ecs::world::CommandQueue;
+    let mut world = World::new();
+    world.init_resource::<Messages<MountDropped>>();
+    let me = world
+        .spawn((
+            crate::net::SelfPlayer,
+            ObjectStore(
+                ObjectFields::from_pairs(&[(FIELD_MOUNTDISPLAYID, 25_871)])
+                    .into_created(benilla_protocol::messages::ObjectType::Player),
+            ),
+        ))
+        .id();
+    let mut queue = CommandQueue::default();
+    crate::entities::queue_drop_own_mount(&mut Commands::new(&mut queue, &world));
+    queue.apply(&mut world);
+    assert!(!world.get::<ObjectStore>(me).unwrap().0.unit_is_mounted());
 }

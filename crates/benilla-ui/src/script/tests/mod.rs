@@ -12,6 +12,7 @@ pub(super) mod common;
 mod cooldown;
 mod create_frame_template;
 mod cvar_bindings;
+mod debug_verbs;
 mod dispatch_bench;
 mod end_to_end;
 mod events;
@@ -35,15 +36,18 @@ mod name_targets;
 mod nameplate;
 mod numeric_shape_gate;
 mod object_model;
+mod player_state;
 mod reference_surface;
 mod region_map;
 mod regions;
 mod resize_bounds;
+mod script_names;
 mod scrollframe;
 mod setparent;
 mod simplehtml;
 mod size_changed;
 mod slider;
+mod spell_predicates;
 mod statusbar;
 mod stdlib;
 mod structure_queries;
@@ -58,8 +62,10 @@ mod toplevel;
 mod ui_scale;
 mod update_walk;
 mod visibility;
+mod widget_methods;
 mod worldframe;
 mod worldmap;
+mod wrap_style;
 
 #[test]
 fn an_instruction_budget_turns_a_runaway_loop_into_an_error() {
@@ -93,11 +99,17 @@ fn an_instruction_budget_turns_a_runaway_loop_into_an_error() {
     assert_eq!(t.eval::<i64>("return BudgetOk").unwrap(), 500_500);
 }
 
-/// The hearth location's name, `""` before the packet; `StaticPopup.lua:1742` formats it.
+/// The hearth location's name, the `HOME_INN` text with no area row (`0x516b64`); `StaticPopup.lua:1742` formats it.
 #[test]
 fn get_bind_location_answers_the_pushed_name_and_never_nil() {
     let mut s = crate::script::UiScript::new().unwrap();
     assert_eq!(s.eval::<String>("return GetBindLocation()").unwrap(), "");
+    s.run(r#"HOME_INN = "Home Inn""#).unwrap();
+    assert_eq!(
+        s.eval::<String>("return GetBindLocation()").unwrap(),
+        "Home Inn",
+        "no bind area row reads the HOME_INN text"
+    );
     assert_eq!(
         s.eval::<String>("return type(GetBindLocation())").unwrap(),
         "string",
@@ -121,20 +133,20 @@ fn get_bind_location_answers_the_pushed_name_and_never_nil() {
     );
 }
 
-/// `RequestTimePlayed()` queues the ask; `TIME_PLAYED_MSG` carries the answer.
+/// `RequestTimePlayed()` sends inside the call (`0x5158c1`); `TIME_PLAYED_MSG` carries the answer.
 #[test]
-fn request_time_played_queues_an_ask_and_the_answer_arrives_as_an_event() {
+fn request_time_played_sends_in_the_call_and_the_answer_arrives_as_an_event() {
     let mut s = crate::script::UiScript::new().unwrap();
-
-    assert_eq!(s.arity("RequestTimePlayed()").unwrap(), 0);
-    // A count, not a latch: the packet is empty, so two asks in a frame are two sends.
-    s.run("RequestTimePlayed() RequestTimePlayed()").unwrap();
+    let mut view = crate::script::live::TestView::default();
+    s.with_live(&mut view, |s| {
+        assert_eq!(s.arity("RequestTimePlayed()").unwrap(), 0);
+        // A count, not a latch: the packet is empty, so two asks in a call are two sends.
+        s.run("RequestTimePlayed() RequestTimePlayed()").unwrap();
+    });
     assert_eq!(
-        s.take_played_time_asks(),
-        3,
-        "the eval above plus two more — each ask is its own CMSG_PLAYED_TIME"
+        view.played_asks, 3,
+        "the eval above plus two more — each ask is its own CMSG_PLAYED_TIME, sent in its call"
     );
-    assert_eq!(s.take_played_time_asks(), 0, "the drain empties the queue");
 
     s.run(
         r#"
@@ -450,5 +462,83 @@ fn debuglocals_answers_inside_the_handler_dispatch_alone() {
         s.eval::<i64>("return select('#', debuglocals(1))").unwrap(),
         0,
         "the gate closes after the dispatch"
+    );
+}
+
+/// The `xpcall` error handler (`0x819730`) invokes `seterrorhandler`'s callback synchronously
+/// while the raising call stack is still live, so `debugstack` and `debuglocals` inside it see the
+/// failing Lua frame and its locals rather than a deferred dispatch wrapper.
+#[test]
+fn error_handler_runs_synchronously_with_live_stack_and_locals() {
+    let mut s = crate::script::UiScript::new().unwrap();
+    s.set_screen_size(1024.0, 768.0);
+    s.run_chunk_named(
+        br#"
+        CAPTURED_MSG, CAPTURED_STACK, CAPTURED_LOCALS = nil, nil, nil
+        seterrorhandler(function(msg)
+            CAPTURED_MSG = msg
+            CAPTURED_STACK = debugstack(2)
+            -- Walk up past the error handler and C frames to find the raising Lua frame's locals.
+            for lvl = 2, 8 do
+                local loc = debuglocals(lvl)
+                if loc and string.find(loc, "secret_val", 1, true) then
+                    CAPTURED_LOCALS = loc
+                    break
+                end
+            end
+        end)
+        local function failing_callee()
+            local secret_val = 1337
+            local out = format(nil, secret_val)
+            return out
+        end
+        local f = CreateFrame("Frame")
+        f:RegisterEvent("SYNC_ERR_PROBE")
+        f:SetScript("OnEvent", function() failing_callee() end)
+        "#,
+        "@SyncProbe.lua",
+    )
+    .unwrap();
+    s.fire_event("SYNC_ERR_PROBE", vec![]);
+    // Already dispatched synchronously inside `fire_event`, before `dispatch_script_errors_to_handler`.
+    let (msg, stack, locals): (String, String, String) = s
+        .eval("return CAPTURED_MSG, CAPTURED_STACK, CAPTURED_LOCALS")
+        .unwrap();
+    assert!(
+        msg.contains("SyncProbe.lua:") && msg.contains("bad argument #1 to 'format'"),
+        "msg: {msg:?}"
+    );
+    assert!(
+        stack.contains("SyncProbe.lua:") && stack.contains("failing_callee"),
+        "stack must include the failing frame: {stack:?}"
+    );
+    assert!(
+        !stack.contains("handler_pcall")
+            && !stack.contains("`xpcall'")
+            && !stack.contains("`_error'")
+            && !stack.contains("benilla wow stdlib"),
+        "stack must not leak internal wrapper frames: {stack:?}"
+    );
+    assert!(
+        locals.contains("secret_val = 1337"),
+        "locals must include the failing frame's locals: {locals:?}"
+    );
+    // Deferred drain does not double-dispatch.
+    s.run("CAPTURED_MSG = nil").unwrap();
+    s.dispatch_script_errors_to_handler();
+    assert_eq!(
+        s.eval::<mlua::Value>("return CAPTURED_MSG").unwrap(),
+        mlua::Value::Nil
+    );
+    // `RunScript` (`0x819210`) runs under the same synchronous `xpcall` handler, and `0x819730`
+    // coerces numeric errors while substituting `"UNKNOWN ERROR"` for non-string values.
+    s.run(r#"CAPTURED_MSG = nil; RunScript("error(42, 0)")"#)
+        .unwrap();
+    assert_eq!(s.eval::<String>("return CAPTURED_MSG").unwrap(), "42");
+    s.run(r#"CAPTURED_MSG = nil; RunScript("error({})")"#)
+        .unwrap();
+    assert_eq!(
+        s.eval::<String>("return CAPTURED_MSG").unwrap(),
+        "UNKNOWN ERROR"
     );
 }

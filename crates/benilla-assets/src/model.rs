@@ -138,6 +138,9 @@ fn build_submesh_mesh_as(
     if !sub.uvs2.is_empty() && sub.uvs2.len() == sub.positions.len() {
         mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, sub.uvs2.clone());
     }
+    if !sub.layer_blend.is_empty() && sub.layer_blend.len() == sub.positions.len() {
+        mesh.insert_attribute(ATTRIBUTE_WOW_LAYER_BLEND, sub.layer_blend.clone());
+    }
     mesh.insert_indices(Indices::U32(sub.indices.clone()));
     if sub.vertex_colors.len() == sub.positions.len() {
         mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, sub.vertex_colors.clone());
@@ -186,6 +189,15 @@ pub const ATTRIBUTE_WOW_FADE_SPHERE: bevy::mesh::MeshVertexAttribute =
         "Wow_FadeSphere",
         988_540_919,
         bevy::render::render_resource::VertexFormat::Float32x4,
+    );
+
+/// A WMO Composite batch's per-vertex blend between its two textures, the second MOCV's alpha
+/// (`RenderSubmesh::layer_blend`). Shader location 14.
+pub const ATTRIBUTE_WOW_LAYER_BLEND: bevy::mesh::MeshVertexAttribute =
+    bevy::mesh::MeshVertexAttribute::new(
+        "Wow_LayerBlend",
+        988_540_921,
+        bevy::render::render_resource::VertexFormat::Float32,
     );
 
 /// A merged interior-prop blob's per-vertex SH-probe slot, in place of the `MeshTag` payload.
@@ -284,6 +296,9 @@ pub struct ModelSkeleton {
     pub spine_bone: Option<u16>,
     /// The KeyBoneID 6 (Head) bone, which takes the rest of that twist.
     pub head_bone: Option<u16>,
+    /// The KeyBoneID 27-34 (wheel) bones, slot `i` for key bone `27 + i`: the unit's wheel mask
+    /// (`0x715fd0`), spun as the unit drives.
+    pub wheel_bones: [Option<u16>; 8],
 }
 
 /// Bake a [`Skeleton`] to Bevy space, with its inverse bind poses. A vanilla M2 has no
@@ -322,6 +337,7 @@ pub(crate) fn build_skeleton(skel: &Skeleton) -> (ModelSkeleton, Vec<Mat4>) {
             joints,
             spine_bone: key_bone(4),
             head_bone: key_bone(6),
+            wheel_bones: std::array::from_fn(|i| key_bone(27 + i as i16)),
         },
         inverse_bindposes,
     )
@@ -875,6 +891,7 @@ mod tests {
             frequency: 0,
             min_replay: 0,
             max_replay: 0,
+            ground_tilt: 0,
             bones,
             events: Vec::new(),
         }
@@ -887,6 +904,7 @@ mod tests {
             joints: Vec::new(),
             spine_bone: None,
             head_bone: None,
+            wheel_bones: [None; 8],
         };
         let (clip, _pose, poses_bones) =
             build_animation_clip(&sequence(1.333, Vec::new()), &skeleton);
@@ -1009,6 +1027,37 @@ mod tests {
             2,
             "…and the palette faces them anyway: welding is not a gate on the arm"
         );
+    }
+
+    /// The wheel mask is the key bones 27-34 the model carries (`0x715fd0`): the IoC Demolisher has
+    /// four wheels (27-30), the Forsaken Catapult three (27-29), and neither has 31-34.
+    #[test]
+    fn the_wheel_mask_is_the_wheel_key_bones_the_model_carries() {
+        let data = benilla_formats::wow_data_or_skip!();
+        let chain = benilla_formats::open_chain(&data).expect("open chain");
+        for (path, want) in [
+            (
+                "Creature\\DemolisherVehicle\\DemolisherVehicle.m2",
+                [
+                    Some(28),
+                    Some(26),
+                    Some(29),
+                    Some(27),
+                    None,
+                    None,
+                    None,
+                    None,
+                ],
+            ),
+            (
+                "Creature\\ForsakenCatapult\\ForsakenCatapult.m2",
+                [Some(21), Some(23), Some(22), None, None, None, None, None],
+            ),
+        ] {
+            let bytes = benilla_formats::read_m2(&chain, path).expect("read the vehicle");
+            let (built, _) = build_skeleton(&benilla_formats::parse_m2_skeleton(&bytes));
+            assert_eq!(built.wheel_bones, want, "{path}");
+        }
     }
 
     /// `RidingHorse.m2`'s rider seat (attachment 0) rides bone 30, flags 0x6: the mount's root

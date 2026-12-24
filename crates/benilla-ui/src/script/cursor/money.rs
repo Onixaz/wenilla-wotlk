@@ -1,10 +1,9 @@
 //! The money cursor, payload mode 2: coins taken off a money frame; the purse is never debited.
-//! Deviation: a `CURSOR_UPDATE` handler already sees the coins, because events are queued; the
-//! reference runs it inside the clear, before they land.
+//! The setter's clear signals `CURSOR_UPDATE` before the coins land (`0x5208a1`), and the coins signal their frame (`0x5208da`).
 
 use mlua::{Lua, Value};
 
-use super::{queue_cursor_update, CursorMoney, CursorPayload};
+use super::{CursorMoney, CursorPayload};
 use crate::script::binding_abi::{flag, number_arg};
 use crate::script::Model;
 
@@ -34,28 +33,17 @@ pub(crate) fn cursor_money(model: &Model) -> u32 {
     }
 }
 
-/// Queue `PLAYER_MONEY`, which repaints the money frames less the held coins.
-fn queue_player_money(model: &mut Model) {
-    model
-        .pending_events
-        .push(("PLAYER_MONEY".to_string(), Vec::new()));
-}
-
-/// Put coins on the cursor as the reference does: the inner clear's `CURSOR_UPDATE`, after its own
-/// `PLAYER_MONEY` if coins were already held, then the payload and `PLAYER_MONEY`.
-fn install_money(model: &mut Model, copper: u32) {
-    if matches!(model.cursor, Some(CursorPayload::Money(_))) {
-        queue_player_money(model);
-    }
-    model.cursor = None;
-    queue_cursor_update(model);
-    model.cursor = Some(CursorPayload::Money(CursorMoney { copper }));
-    queue_player_money(model);
+/// Put coins on the cursor through the money setter (`0x520880`): the clear's `CURSOR_UPDATE`, after its own `PLAYER_MONEY` if coins were already held, then the payload and `PLAYER_MONEY`.
+fn install_money(model: &mut crate::script::ModelGuard<'_>, copper: u32) {
+    super::set_cursor(model, CursorPayload::Money(CursorMoney { copper }));
 }
 
 /// `PickupPlayerMoney` after the argument gate; each refusal is silent.
-pub(crate) fn pickup_player_money(model: &mut Model, copper: u32) -> bool {
-    if copper == 0 || !model.player_control || u64::from(copper) > model.money {
+pub(crate) fn pickup_player_money(model: &mut crate::script::ModelGuard<'_>, copper: u32) -> bool {
+    if copper == 0
+        || !crate::script::live::has_control()
+        || u64::from(copper) > crate::script::live::money(model)
+    {
         return false;
     }
     install_money(model, copper);
@@ -63,61 +51,82 @@ pub(crate) fn pickup_player_money(model: &mut Model, copper: u32) -> bool {
 }
 
 /// `DropCursorMoney`: `PLAYER_MONEY`, then the clear's `CURSOR_UPDATE`, and no packet.
-pub(crate) fn drop_cursor_money(model: &mut Model) -> bool {
-    if !matches!(model.cursor, Some(CursorPayload::Money(_))) || !model.player_control {
+pub(crate) fn drop_cursor_money(model: &mut crate::script::ModelGuard<'_>) -> bool {
+    if !matches!(model.cursor, Some(CursorPayload::Money(_))) || !crate::script::live::has_control()
+    {
         return false;
     }
-    model.cursor = None;
-    queue_player_money(model);
-    queue_cursor_update(model);
+    super::clear_cursor(model);
     true
 }
 
-/// `AddTradeMoney`, also run first by `ClickTradeButton`, `ClickTargetTradeButton` and the trade
-/// window's open: the offer becomes offer plus cursor, if the purse covers it.
-pub(crate) fn add_trade_money(model: &mut Model) -> bool {
+/// `AddTradeMoney`'s add (`0x704220`), also run first by `ClickTradeButton`, `ClickTargetTradeButton` and the trade window's open: the offer (`0xca0b74`) becomes offer plus cursor and goes out if the purse covers it (`0x704293`), with or without a window.
+pub(crate) fn add_trade_money(model: &mut crate::script::ModelGuard<'_>) -> bool {
     let copper = cursor_money(model);
     if copper == 0 {
         return false;
     }
-    let offer = model.trade.as_ref().map_or(0, |t| t.player.gold);
-    let total = u64::from(offer) + u64::from(copper);
-    if total > model.money {
+    // The sum wraps as the reference's 32-bit add does (`0x70423c`).
+    let total = model.trade_offer_gold.wrapping_add(copper);
+    if u64::from(total) > crate::script::live::money(model) {
         return false;
     }
-    let total = total as u32;
-    model.trade_set_money = Some(total);
-    if let Some(t) = model.trade.as_mut() {
-        t.player.gold = total;
-    }
+    model.trade_offer_gold = total;
+    model.call(crate::script::ScriptCall::Trade(
+        crate::script::TradeRequest::Gold(total),
+    ));
     // `ClearCursor(1, 0)`: no PLAYER_MONEY, the clear's own CURSOR_UPDATE.
-    model.cursor = None;
-    queue_cursor_update(model);
+    super::clear_cursor_with(model, true, false);
     true
 }
 
-/// `PickupTradeMoney` after the argument gate: signed gates, then `CMSG_SET_TRADE_GOLD` (`0x11F`)
-/// with the trimmed offer, then the coins onto the cursor.
-pub(crate) fn pickup_trade_money(model: &mut Model, amount: i32) -> bool {
-    let offer = model.trade.as_ref().map_or(0, |t| t.player.gold) as i32;
+/// `PickupTradeMoney` after the argument gate (`0x586810`): signed gates against the offer (`0xca0b74`), with or without a window, then `CMSG_SET_TRADE_GOLD` with the trimmed offer (`0x704320`), then the coins onto the cursor (`0x58685f`).
+pub(crate) fn pickup_trade_money(model: &mut crate::script::ModelGuard<'_>, amount: i32) -> bool {
+    let offer = model.trade_offer_gold as i32;
     if amount <= 0 || amount > offer {
         return false;
     }
     let left = (offer - amount) as u32;
-    model.trade_set_money = Some(left);
-    if let Some(t) = model.trade.as_mut() {
-        t.player.gold = left;
-    }
+    model.trade_offer_gold = left;
+    model.call(crate::script::ScriptCall::Trade(
+        crate::script::TradeRequest::Gold(left),
+    ));
     install_money(model, amount as u32);
     true
 }
 
-impl crate::script::UiScript {
-    /// The trade window's open folds held coins into the offer.
-    pub fn fold_cursor_money_into_trade(&mut self) -> Option<u32> {
-        let mut model = self.model_mut();
-        add_trade_money(&mut model).then(|| model.trade.as_ref().map_or(0, |t| t.player.gold))
-    }
+/// Signed currency breakdown (`0x7e7c70`): gold, silver, copper; negative amounts stay in copper.
+fn currency_parts(amount: i32) -> [i32; 3] {
+    let (gold, rem) = if amount >= 10_000 {
+        (amount / 10_000, amount % 10_000)
+    } else {
+        (0, amount)
+    };
+    let (silver, copper) = if rem >= 100 {
+        (rem / 100, rem % 100)
+    } else {
+        (0, rem)
+    };
+    [gold, silver, copper]
+}
+
+/// The coin text (`0x7e7d80`): each denomination present through `GOLD_AMOUNT`, `SILVER_AMOUNT`
+/// or `COPPER_AMOUNT`, gold first, joined by `separator`; "" for no coin.
+pub(crate) fn currency_text(lua: &Lua, copper: i32, separator: &str) -> String {
+    let [gold, silver, copper] = currency_parts(copper);
+    [
+        (gold, "GOLD_AMOUNT"),
+        (silver, "SILVER_AMOUNT"),
+        (copper, "COPPER_AMOUNT"),
+    ]
+    .into_iter()
+    .filter(|&(v, _)| v != 0)
+    .map(|(v, key)| {
+        let tmpl = crate::strings::global(lua, key).unwrap_or_default();
+        crate::strings::fill(&tmpl, &[crate::strings::Arg::D(v.into())])
+    })
+    .collect::<Vec<_>>()
+    .join(separator)
 }
 
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
@@ -180,22 +189,51 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "GetCoinText",
         lua.create_function(|lua, (amount, separator): (Value, Option<mlua::String>)| {
-            let n = number_arg(lua, amount, "Usage: GetCoinText(amount [,separator])")? as u32;
+            let n = number_arg(lua, amount, "Usage: GetCoinText(amount [,separator])")?;
             let separator = separator.map_or_else(|| ", ".to_string(), |s| s.to_string_lossy());
+            Ok(currency_text(lua, n, &separator))
+        })?,
+    )?;
+    // GetCoinTextureString(amount [, fontHeight]) (`0x510d00` → `0x7e7e10`): each denomination
+    // present through `GOLD_AMOUNT_TEXTURE`, `SILVER_AMOUNT_TEXTURE` or `COPPER_AMOUNT_TEXTURE`
+    // with the amount and the height twice, gold first, joined by a space; a zero amount is
+    // `COPPER_AMOUNT_TEXTURE` with 0. The height is 14 unless the second argument is a number,
+    // truncated. The usage names `GetCoinText`, as the reference's does.
+    g.set(
+        "GetCoinTextureString",
+        lua.create_function(|lua, args: mlua::MultiValue| {
+            let mut args = args.into_iter();
+            let amount = args.next().unwrap_or(Value::Nil);
+            let n = number_arg(lua, amount, "Usage: GetCoinText(amount, fontHeight)")?;
+            let height = match args.next() {
+                Some(v) => lua.coerce_number(v)?.map_or(14, |h| h as i64 as i32),
+                None => 14,
+            };
+            let unit = |key: &str, v: i32| {
+                let tmpl = crate::strings::global(lua, key).unwrap_or_default();
+                crate::strings::fill(
+                    &tmpl,
+                    &[
+                        crate::strings::Arg::D(v.into()),
+                        crate::strings::Arg::D(height.into()),
+                        crate::strings::Arg::D(height.into()),
+                    ],
+                )
+            };
+            if n == 0 {
+                return Ok(unit("COPPER_AMOUNT_TEXTURE", 0));
+            }
+            let [gold, silver, copper] = currency_parts(n);
             let parts: Vec<String> = [
-                (n / 10_000, "GOLD_AMOUNT"),
-                (n / 100 % 100, "SILVER_AMOUNT"),
-                (n % 100, "COPPER_AMOUNT"),
+                (gold, "GOLD_AMOUNT_TEXTURE"),
+                (silver, "SILVER_AMOUNT_TEXTURE"),
+                (copper, "COPPER_AMOUNT_TEXTURE"),
             ]
             .into_iter()
             .filter(|&(v, _)| v != 0)
-            .map(|(v, key)| {
-                crate::strings::global(lua, key)
-                    .unwrap_or_default()
-                    .replacen("%d", &v.to_string(), 1)
-            })
+            .map(|(v, key)| unit(key, v))
             .collect();
-            Ok(parts.join(&separator))
+            Ok(parts.join(" "))
         })?,
     )?;
     g.set(
@@ -231,14 +269,15 @@ mod tests {
     use crate::script::cursor::CursorPayload;
     use crate::script::UiScript;
 
+    /// The money and cursor events heard since the last read.
     fn events(s: &mut UiScript) -> Vec<String> {
         s.run(
-            r#"EV = {} F = F or CreateFrame("Frame") F:RegisterEvent("PLAYER_MONEY")
-               F:RegisterEvent("CURSOR_UPDATE") F:SetScript("OnEvent", function() table.insert(EV, event) end)"#,
+            r#"EV = EV or {} if not F then F = CreateFrame("Frame") F:RegisterEvent("PLAYER_MONEY")
+               F:RegisterEvent("CURSOR_UPDATE") F:SetScript("OnEvent", function() table.insert(EV, event) end) end"#,
         )
         .unwrap();
-        s.tick(0.0);
-        s.eval::<Vec<String>>("return EV").unwrap()
+        s.eval::<Vec<String>>("local heard = EV EV = {} return heard")
+            .unwrap()
     }
 
     #[test]
@@ -283,14 +322,17 @@ mod tests {
             250,
             "a numeric string"
         );
-        s.set_player_control(false);
-        s.run("DropCursorMoney()").unwrap();
+        let mut lost = crate::script::live::TestView {
+            control_lost: true,
+            ..Default::default()
+        };
+        s.with_live(&mut lost, |s| s.run("DropCursorMoney()"))
+            .unwrap();
         assert_eq!(
             s.eval::<i64>("return GetCursorMoney()").unwrap(),
             250,
             "neither pickup nor drop while control is lost"
         );
-        s.set_player_control(true);
         s.run("DropCursorMoney()").unwrap();
         assert_eq!(s.eval::<i64>("return GetCursorMoney()").unwrap(), 0);
         s.run("DropCursorMoney()").unwrap();
@@ -322,7 +364,7 @@ mod tests {
     fn the_trade_pair_moves_coins_between_the_cursor_and_the_offer() {
         let mut s = UiScript::new().unwrap();
         s.set_money(1_000);
-        s.set_trade(Some(crate::script::TradeState::default()));
+        s.open_trade_partner(0x7, false);
         s.run("PickupPlayerMoney(300) AddTradeMoney()").unwrap();
         assert_eq!(
             s.take_trade_money(),
@@ -341,6 +383,7 @@ mod tests {
         s.run("PickupTradeMoney(0) PickupTradeMoney(301) PickupTradeMoney(-1)")
             .unwrap();
         assert_eq!(s.take_trade_money(), None);
+        assert_eq!(s.eval::<i64>("return GetCursorMoney()").unwrap(), 0);
         s.run("PickupTradeMoney(100)").unwrap();
         assert_eq!(s.take_trade_money(), Some(200));
         assert_eq!(s.eval::<i64>("return GetCursorMoney()").unwrap(), 100);
@@ -367,5 +410,30 @@ mod tests {
 
     fn s_icon(n: i64) -> &'static str {
         coin_icon(n)
+    }
+
+    /// `0x7e7c70` breaks down signed `i32`, so negative amounts stay in copper.
+    #[test]
+    fn negative_amounts_stay_in_copper() {
+        let s = UiScript::new().unwrap();
+        s.run(
+            "GOLD_AMOUNT = '%d Gold'\n\
+             SILVER_AMOUNT = '%d Silver'\n\
+             COPPER_AMOUNT = '%d Copper'\n\
+             COPPER_AMOUNT_TEXTURE = '%d|TInterface\\\\MoneyFrame\\\\UI-CopperIcon:%d:%d:2:0|t'",
+        )
+        .unwrap();
+        assert_eq!(
+            s.eval::<String>("return GetCoinText(-5)").unwrap(),
+            "-5 Copper"
+        );
+        assert_eq!(
+            s.eval::<String>("return GetCoinText(-12345)").unwrap(),
+            "-12345 Copper"
+        );
+        assert_eq!(
+            s.eval::<String>("return GetCoinTextureString(-5)").unwrap(),
+            "-5|TInterface\\MoneyFrame\\UI-CopperIcon:14:14:2:0|t"
+        );
     }
 }

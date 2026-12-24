@@ -145,8 +145,8 @@ impl BridgeReadout<'_, '_> {
             (Some(player), Some((store, motion, mounted))) => {
                 let guid = self.self_guid.as_ref().and_then(|g| g.0).unwrap_or(0);
                 let name = self.peek_name(guid);
-                let unit =
-                    crate::ui_unit::snapshot(store, guid, name, 0, chr, self.creature_types());
+                let types = self.creature_types();
+                let unit = crate::ui_unit::snapshot(store, guid, name, 0, true, chr, types);
                 let mut u = unit_fields(guid, EntityKind::Player, &unit, motion, None);
                 u.push(("pos".into(), pos_payload(player.pos)));
                 u.push((
@@ -158,7 +158,8 @@ impl BridgeReadout<'_, '_> {
                     "casting".into(),
                     self.pending_cast
                         .as_ref()
-                        .and_then(|p| p.current(now))
+                        .and_then(|p| p.current())
+                        .map(|r| r.spell_id)
                         .map_or(PlainValue::Null, spell_payload),
                 ));
                 u.push((
@@ -290,6 +291,8 @@ impl BridgeReadout<'_, '_> {
                     guid,
                     name,
                     reaction,
+                    // A feigning unit reads dead here even in our own group.
+                    false,
                     chr,
                     self.creature_types(),
                 );
@@ -323,7 +326,7 @@ fn unit_fields(
     motion: Option<&MovementState>,
     target: Option<u64>,
 ) -> Vec<(String, PlainValue)> {
-    let flags = motion.map_or(0, |m| m.flags);
+    let flags = motion.map_or(move_flags::NONE, |m| m.flags);
     let mut u = vec![
         ("guid".into(), guid_payload(guid)),
         ("kind".into(), PlainValue::Str(kind_name(kind).into())),
@@ -371,18 +374,18 @@ fn unit_fields(
                 .filter(|&g| g != 0)
                 .map_or(PlainValue::Null, guid_payload),
         ),
-        ("moveFlags".into(), PlainValue::Num(f64::from(flags))),
+        ("moveFlags".into(), PlainValue::Num(f64::from(flags.bits()))),
         (
             "moving".into(),
-            PlainValue::Bool(flags & move_flags::ANY_MOVE != 0),
+            PlainValue::Bool(flags.intersects(move_flags::ANY_MOVE)),
         ),
         (
             "swimming".into(),
-            PlainValue::Bool(flags & move_flags::SWIMMING != 0),
+            PlainValue::Bool(flags.intersects(move_flags::SWIMMING)),
         ),
         (
             "falling".into(),
-            PlainValue::Bool(flags & move_flags::FALLING != 0),
+            PlainValue::Bool(flags.intersects(move_flags::FALLING)),
         ),
         (
             "speed".into(),

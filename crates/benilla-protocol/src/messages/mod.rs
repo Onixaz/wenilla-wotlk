@@ -38,6 +38,7 @@ mod loot;
 mod mail;
 mod mirror_timer;
 mod monster_move;
+pub mod move_flags;
 mod movement;
 mod notices;
 pub mod opcode;
@@ -87,8 +88,8 @@ pub use action_bar::{
     ACTION_KIND_ITEM, ACTION_KIND_MACRO, ACTION_KIND_SPELL,
 };
 pub use addons::{
-    hidden_from_reply, BannedAddon, SecureAddon, STANDARD_MODULUS_CRC, STOCK_SECURE_ADDONS,
-    STOCK_SECURE_ADDONS_WOTLK,
+    hidden_from_reply, AddonInfoRecord, BannedAddon, SecureAddon, STANDARD_MODULUS_CRC,
+    STOCK_SECURE_ADDONS, STOCK_SECURE_ADDONS_WOTLK,
 };
 pub use area_trigger::area_trigger;
 pub use arena_team::{
@@ -145,21 +146,22 @@ pub use chat::{
     CHAT_MSG_WHISPER_INFORM, CHAT_MSG_YELL, MACRO_EXPANDED_TYPES,
 };
 pub use chat::{
-    CHAT_MSG_CHANNEL_JOIN, CHAT_MSG_CHANNEL_LEAVE, CHAT_MSG_CHANNEL_LIST, CHAT_MSG_CHANNEL_NOTICE,
-    CHAT_MSG_CHANNEL_NOTICE_USER, CHAT_MSG_COMBAT_FACTION_CHANGE, CHAT_MSG_COMBAT_HONOR_GAIN,
-    CHAT_MSG_COMBAT_MISC_INFO, CHAT_MSG_COMBAT_XP_GAIN, CHAT_MSG_LOOT, CHAT_MSG_MONEY,
-    CHAT_MSG_MONSTER_PARTY, CHAT_MSG_OPENING, CHAT_MSG_PET_INFO, CHAT_MSG_RESTRICTED,
-    CHAT_MSG_SKILL, CHAT_MSG_TARGETICONS, CHAT_MSG_TEXT_EMOTE, CHAT_MSG_TRADESKILLS,
+    wotlk_chat_type, CHAT_MSG_BATTLENET, CHAT_MSG_CHANNEL_JOIN, CHAT_MSG_CHANNEL_LEAVE,
+    CHAT_MSG_CHANNEL_LIST, CHAT_MSG_CHANNEL_NOTICE, CHAT_MSG_CHANNEL_NOTICE_USER,
+    CHAT_MSG_COMBAT_FACTION_CHANGE, CHAT_MSG_COMBAT_HONOR_GAIN, CHAT_MSG_COMBAT_MISC_INFO,
+    CHAT_MSG_COMBAT_XP_GAIN, CHAT_MSG_LOOT, CHAT_MSG_MONEY, CHAT_MSG_MONSTER_PARTY,
+    CHAT_MSG_OPENING, CHAT_MSG_PET_INFO, CHAT_MSG_RESTRICTED, CHAT_MSG_SKILL, CHAT_MSG_TARGETICONS,
+    CHAT_MSG_TEXT_EMOTE, CHAT_MSG_TRADESKILLS,
 };
 pub use client::{
     auth_session, auth_session_wotlk, channel_announcements, channel_ban, channel_invite,
     channel_kick, channel_list, channel_moderate, channel_moderator, channel_mute, channel_owner,
     channel_password, channel_set_owner, channel_unban, channel_unmoderator, channel_unmute,
-    char_create, collision_height_ack, creature_query, force_speed_ack, full_guid, join_channel,
-    join_channel_wotlk, knock_back_ack, leave_channel, leave_channel_wotlk, messagechat,
-    messagechat_channel, messagechat_kind, messagechat_whisper, move_flag_ack, move_spline_done,
-    move_time_skipped, movement, pet_name_query, ping, played_time, query_time, random_roll,
-    teleport_ack, text_emote, time_sync_resp,
+    char_create, chat_ignored, collision_height_ack, creature_query, force_speed_ack, full_guid,
+    join_channel, join_channel_wotlk, knock_back_ack, leave_channel, leave_channel_wotlk,
+    messagechat, messagechat_channel, messagechat_kind, messagechat_whisper, move_flag_ack,
+    move_spline_done, move_time_skipped, movement, pet_name_query, ping, played_time, query_time,
+    random_roll, teleport_ack, text_emote, time_sync_resp, zone_update,
 };
 pub use combat_log::{
     spell_hit_info, BuildingDamage, DamageShield, DispelFailed, EnchantmentLog,
@@ -256,10 +258,10 @@ pub use mirror_timer::{
     read_pause_mirror_timer, read_start_mirror_timer, read_stop_mirror_timer, MirrorTimerKind,
     MirrorTimerStart,
 };
+pub use move_flags::MoveFlags;
 pub use movement::{
     JumpInfo, MoveMode, MovementInfo, RelayVerb, SpeedKind, SplineMode, TransportPose,
-    CLASSIC_ASCENDING, CLASSIC_CAN_FLY, CLASSIC_DESCENDING, CLASSIC_DISABLE_GRAVITY,
-    CLASSIC_FLYING, FLAG2_CAN_TRANSITION_BETWEEN_SWIM_AND_FLY,
+    FLAG2_ALWAYS_ALLOW_PITCHING, FLAG2_CAN_TRANSITION_BETWEEN_SWIM_AND_FLY,
 };
 pub use notices::{
     accept_level_grant, realm_split, DanceRecord, InebriationThreshold, OverrideLight, RWhois,
@@ -268,19 +270,20 @@ pub use notices::{
 pub use opcode_names::opcode_name;
 pub use packet::{
     CreatureQueryInfo, GameClock, ItemQueryRecord, MonsterMoveFacing, NameQueryMiss, ServerPacket,
-    SplineArc, SplineCycle,
+    SplineAnimation, SplineArc, SplineCycle,
 };
 pub use page_text::page_text_query;
 pub use parse::{parse_auth_response_wotlk, parse_server, parse_server_with_tail};
 pub use pet::{
     pet_abandon, pet_action, pet_cancel_aura, pet_cast_spell, pet_cast_trajectory, pet_rename,
     pet_set_action, pet_spell_autocast, pet_stop_attack, pet_tame_failure_key, pet_unlearn,
-    PetActionEntry, PetMode, PetSpellCooldown, PetSpells, PetUnlearnConfirm, TrajectoryShot,
-    PET_ACTION_SLOTS, PET_ACT_COMMAND, PET_ACT_DISABLED, PET_ACT_ENABLED, PET_ACT_PASSIVE,
-    PET_ACT_REACTION, PET_AUTOCAST_ALLOWED, PET_AUTOCAST_ON, PET_COMMAND_ATTACK,
-    PET_COMMAND_DISMISS, PET_COMMAND_FOLLOW, PET_COMMAND_STAY, PET_COOLDOWN_PERMANENT,
-    PET_REACT_AGGRESSIVE, PET_REACT_DEFENSIVE, PET_REACT_PASSIVE, PET_STATE_VEHICLE,
-    PET_TALK_ATTACK, PET_TALK_ORDER, PET_TYPE_SPELL, PET_TYPE_SPELL_EXTRA, PET_UNUSABLE_UNIT_FLAGS,
+    update_missile_trajectory, PetActionEntry, PetMode, PetSpellCooldown, PetSpells,
+    PetUnlearnConfirm, TrajectoryShot, PET_ACTION_SLOTS, PET_ACT_COMMAND, PET_ACT_DISABLED,
+    PET_ACT_ENABLED, PET_ACT_PASSIVE, PET_ACT_REACTION, PET_AUTOCAST_ALLOWED, PET_AUTOCAST_ON,
+    PET_COMMAND_ATTACK, PET_COMMAND_DISMISS, PET_COMMAND_FOLLOW, PET_COMMAND_STAY,
+    PET_COOLDOWN_PERMANENT, PET_REACT_AGGRESSIVE, PET_REACT_DEFENSIVE, PET_REACT_PASSIVE,
+    PET_STATE_VEHICLE, PET_TALK_ATTACK, PET_TALK_ORDER, PET_TYPE_SPELL, PET_TYPE_SPELL_EXTRA,
+    PET_UNUSABLE_UNIT_FLAGS,
 };
 pub use petition::{
     offer_petition, petition_buy, petition_decline, petition_query, petition_rename,
@@ -327,11 +330,11 @@ pub use social::{
 };
 pub use spellbook::SpellCooldown;
 pub use spells::{
-    cancel_aura, cast_spell, cast_spell_at_dest, cast_spell_at_source, cast_spell_corpse,
-    cast_spell_gameobject, cast_spell_glyph, cast_spell_item, cast_spell_trade_item,
-    dismiss_critter, wotlk_cast_fail_shared, CastCounter, CastOutcome, CastRunes, CorpseTarget,
-    DestLocSpellCast, ResumeCastBar, SpellCastTargets, SpellChainTargets, SpellGo, SpellStart,
-    TargetPoint, WOTLK_CAST_FAIL_KEYS,
+    cancel_aura, cancel_cast, cast_spell, cast_spell_at_dest, cast_spell_at_source,
+    cast_spell_corpse, cast_spell_gameobject, cast_spell_glyph, cast_spell_item,
+    cast_spell_trade_item, dismiss_critter, wotlk_cast_fail_shared, CastCounter, CastOutcome,
+    CastRunes, CorpseTarget, DestLocSpellCast, ResumeCastBar, SpellCastTargets, SpellChainTargets,
+    SpellGo, SpellStart, TargetPoint, WOTLK_CAST_FAIL_KEYS,
 };
 pub use stable::{
     buy_stable_slot, list_stabled_pets, stable_pet, stable_result, stable_swap_pet, unstable_pet,
@@ -362,11 +365,10 @@ pub use unit_state::{MirrorImage, MirrorLook};
 pub use update_object::field;
 pub use update_object::{
     power_display_scale, quest_slot_state, CorpseLook, CreateSpline, MovementBlock, MoverState,
-    Object, ObjectFields, ObjectType, OwnerFallback, PlayerSkillSlot, QuestLogSlot, UnitAuraSlot,
-    AURA_FLAG_CANCELABLE, AURA_FLAG_EFF_INDEX_MASK, CURRENCY_TOKEN_SLOTS,
-    FIELD_PLAYER_SKILL_INFO_1_1, PLAYER_COMBAT_RATINGS, PLAYER_EXPLORED_ZONES_SLOTS,
-    PLAYER_GLYPH_SOCKETS, PLAYER_KNOWN_TITLE_BITS, PLAYER_QUEST_LOG_SLOTS, PLAYER_SKILL_SLOTS,
-    QUEST_LOG_SLOT_FIELDS, UNIT_AURA_POSITIVE_SLOTS, UNIT_AURA_SLOTS,
+    Object, ObjectFields, ObjectType, OwnerFallback, PlayerSkillSlot, QuestLogSlot,
+    CURRENCY_TOKEN_SLOTS, FIELD_PLAYER_SKILL_INFO_1_1, PLAYER_COMBAT_RATINGS,
+    PLAYER_EXPLORED_ZONES_SLOTS, PLAYER_GLYPH_SOCKETS, PLAYER_KNOWN_TITLE_BITS,
+    PLAYER_QUEST_LOG_SLOTS, PLAYER_SKILL_SLOTS, QUEST_LOG_SLOT_FIELDS,
 };
 pub use vehicle::{
     change_seats_on_controlled_vehicle, dismiss_controlled_vehicle, request_vehicle_switch_seat,
@@ -420,19 +422,17 @@ pub const LANGUAGE_ORCISH: u32 = 0x1;
 /// only PARTY, RAID, GUILD and BATTLEGROUND, and the receive side names any other lane "UNKNOWN".
 pub const LANGUAGE_ADDON: u32 = 0xFFFF_FFFF;
 
-/// A race's faction tongue. vmangos drops a chat line, `.command`s included, in a language the
-/// speaker does not know (`KnowsLanguage`, `Handlers/ChatHandler.cpp`); races 2/5/6/8 learn 669
-/// Language Orcish, the rest 668 Language Common (`playercreateinfo_spell`).
+/// A playable 3.3.5a race's faction tongue (`ChrRaces.dbc` `BaseLanguage`): Horde races
+/// (2/5/6/8/10) speak Orcish (1), Alliance races (1/3/4/7/11) speak Common (7).
 pub fn faction_language(race: u8) -> u32 {
     match race {
-        2 | 5 | 6 | 8 => LANGUAGE_ORCISH, // orc, undead, tauren, troll
-        _ => LANGUAGE_COMMON,             // human, dwarf, night elf, gnome
+        2 | 5 | 6 | 8 | 10 => LANGUAGE_ORCISH, // orc, undead, tauren, troll, blood elf
+        _ => LANGUAGE_COMMON,                  // human, dwarf, night elf, gnome, draenei
     }
 }
 /// The `ChatMsg` lanes the client sends as `CMSG_MESSAGECHAT`'s `u32` `type`: `SendChatMessage`'s
-/// name table (`0x4fbb20`), whose type defaults to SAY = 1 (`0x50d1d8`). It has no RAID_LEADER or
-/// BATTLEGROUND_LEADER: the client never sends either. The inbound `u8` field has its own set,
-/// [`CHAT_MSG_SAY`] etc.
+/// name table (`0x4fbb20`), whose type defaults to SAY = 1 (`0x50d1d8`), and the leader lanes the
+/// verb picks past it. The inbound `u8` field has its own set, [`CHAT_MSG_SAY`] etc.
 pub const CHAT_TYPE_SAY: u32 = 0x01;
 pub const CHAT_TYPE_PARTY: u32 = 0x02;
 /// The party leader's `PARTY` line, past the name table (`0x50d516`).
@@ -448,3 +448,11 @@ pub const CHAT_TYPE_AFK: u32 = 0x17;
 pub const CHAT_TYPE_DND: u32 = 0x18;
 pub const CHAT_TYPE_RAID_WARNING: u32 = 0x28;
 pub const CHAT_TYPE_BATTLEGROUND: u32 = 0x2C;
+/// The group leader's `RAID` line (`0x50d412`).
+pub const CHAT_TYPE_RAID_LEADER: u32 = 0x27;
+/// The group leader's `BATTLEGROUND` line (`0x50d4e9`).
+pub const CHAT_TYPE_BATTLEGROUND_LEADER: u32 = 0x2D;
+pub const CHAT_TYPE_BN: u32 = 0x2F;
+pub const CHAT_TYPE_BN_WHISPER: u32 = 0x35;
+pub const CHAT_TYPE_BN_WHISPER_INFORM: u32 = 0x36;
+pub const CHAT_TYPE_BN_CONVERSATION: u32 = 0x37;

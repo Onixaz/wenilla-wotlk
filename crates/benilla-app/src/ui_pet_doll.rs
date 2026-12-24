@@ -1,87 +1,51 @@
-//! The pet paper-doll feed: `PetPaperDollFrame`'s combat stats and its model booth.
-//!
-//! The pet's [`UnitCombatStats`] come from the character sheet's descriptor-only core and
-//! bindings, as in the reference, whose page calls the `PaperDollFrame_Set*` setters with `"pet"`
-//! (`PetPaperDollFrame.lua:73-81`). The stat events fire with `arg1 = "pet"` for the page's
-//! registrations (`PetPaperDollFrame.lua:12-20`) except `UNIT_DEFENSE`, which nothing fires.
-//! `UNIT_LEVEL` and the `UNIT_PET*` events come from [`crate::ui_pet`] and
-//! [`crate::ui_pet_stats`]; nothing fires `PET_UI_UPDATE` or `PET_UI_CLOSE`.
+//! The pet paper-doll: `PetPaperDollFrame`'s combat stats, read at the call off the `"pet"` token's unit through the character sheet's descriptor-only core (`PetPaperDollFrame.lua:12-20`, `:73-81`), and its model booth; the stat events fire from the unit's field watches (`0x614190`), `PET_UI_CLOSE` from [`crate::ui_pet::set_pet_tail`] and `PET_UI_UPDATE` from the pet number's field handler; nothing fires the page's `UNIT_DEFENSE`.
 
+use benilla_ui::script::UiScript;
 use bevy::prelude::*;
 
-use benilla_ui::script::{UiScript, UnitCombatStats};
-
+use crate::game_loop::RenderStep;
 use crate::portrait::PetDollBooth;
-use crate::ui_char::{fire_stat_transitions, unit_combat_stats};
-use crate::ui_pet::{PetBar, PetUnit};
-use crate::ui_unit::UnitFeed;
+use crate::ui_pet::PetUnit;
 
 pub(crate) struct UiPetDollPlugin;
 
 impl Plugin for UiPetDollPlugin {
     fn build(&self, app: &mut App) {
-        // In the unit feed, so the page repaints in the pass that pushes the pet's health.
-        app.add_systems(Update, feed_pet_doll.in_set(UnitFeed));
+        // The model frame's render (`0x960240`), in the UI render after every `OnUpdate`.
+        app.add_systems(
+            PostUpdate,
+            sync_pet_booth
+                .in_set(RenderStep::UiRender)
+                .run_if(crate::ui_script::ingame_ui_up),
+        );
     }
 }
 
-fn feed_pet_doll(
-    script: Option<NonSendMut<UiScript>>,
-    bar: Res<PetBar>,
+/// The booth `PetModelFrame` draws, read each frame as the model frame renders (`0x960240`): its facing, which the rotate buttons write (`0x9606e0`), and the pet's model.
+pub(crate) fn sync_pet_booth(
+    script: Option<NonSend<UiScript>>,
     pet: PetUnit,
     mut booth: ResMut<PetDollBooth>,
-    mut last: Local<crate::ui_script::VmMemo<Option<UnitCombatStats>>>,
-    tables: Option<Res<crate::ui_char::SheetTables>>,
-    names: Res<crate::names::NameCache>,
-    self_q: Query<&crate::net::ObjectStore, With<crate::net::SelfPlayer>>,
 ) {
-    let Some(mut script) = script else {
+    let Some(script) = script else {
         return;
     };
-    let last = last.get(&script);
-    // The pane's rotate buttons own the yaw. Written every frame, pet or not, so a new pet does
-    // not snap to a stale one.
-    booth.yaw = script.model_pane_facing("PetModelFrame");
-
-    let pet_guid = bar.spells.pet_guid;
-    let store = (pet_guid != 0).then(|| pet.store(pet_guid)).flatten();
+    // Written every frame, pet or not, so a new pet does not snap to a stale yaw.
+    let yaw = script.model_pane_facing("PetModelFrame");
+    // The "pet" token's unit, our charm else our summon (`0x60acc3`-`0x60acd3`).
+    let pet_guid = pet.token_guid().unwrap_or(0);
     // A guid whose object never streamed is no pet: `None` empties the booth.
-    booth.unit = (pet_guid != 0).then(|| pet.entity(pet_guid)).flatten();
-
-    let owner_class = self_q
-        .iter()
-        .next()
-        .and_then(|s| s.0.unit_bytes_0())
-        .map(|b| ((b >> 8) & 0xff) as u8);
-    let fresh = store.map(|s| {
-        let mut stats = unit_combat_stats(s, tables.as_deref());
-        (stats.health_modifier, stats.power_modifier) = pet_modifiers(s, owner_class, &names);
-        stats
-    });
-    // Push only on change: the page repaints off the `UNIT_*` events below.
-    if *last == fresh {
-        return;
+    let unit = (pet_guid != 0).then(|| pet.entity(pet_guid)).flatten();
+    if booth.yaw != yaw || booth.unit != unit {
+        debug!("pet booth: yaw {yaw:.4} unit {unit:?}");
     }
-    // Push, then fire: the handlers run synchronously, and fired first they would paint the old
-    // values for good.
-    let prev = last.take();
-    script.set_pet_combat_stats(fresh.clone());
-    if let Some(stats) = &fresh {
-        if prev.is_none() {
-            debug!(
-                "ui_pet_doll: pet stats resolved — {} armor, {}-{} damage",
-                stats.resistances[0], stats.min_damage, stats.max_damage
-            );
-        }
-        fire_stat_transitions(&mut script, "pet", prev.as_ref(), stats);
-    }
-    // A pet going away fires nothing here: the page hides on `crate::ui_pet`'s `UNIT_PET`.
-    *last = fresh;
+    booth.yaw = yaw;
+    booth.unit = unit;
 }
 
 /// The unit's health and power modifiers (`0x71b8d0`, `0x71b960`) for our pet: 1.0
 /// under a hunter (`0x71b99e`, class 3), else its creature record's multipliers, 0.0 uncached.
-fn pet_modifiers(
+pub(crate) fn pet_modifiers(
     pet: &crate::net::ObjectStore,
     owner_class: Option<u8>,
     names: &crate::names::NameCache,
@@ -98,19 +62,19 @@ fn pet_modifiers(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::ui_char::unit_combat_stats;
     use benilla_protocol::messages::{ObjectFields, ObjectType};
 
     use crate::net::ObjectStore;
 
     // The UNIT-block field indices the core reads (`benilla_protocol`'s `fields::FIELD_UNIT_*`).
-    const BASEATTACKTIME: u16 = 126;
-    const MINDAMAGE: u16 = 134;
-    const MAXDAMAGE: u16 = 135;
-    const STAT0: u16 = 150;
-    const RESISTANCES0: u16 = 155;
-    const ATTACK_POWER: u16 = 165;
-    const ATTACK_POWER_MODS: u16 = 166;
+    const BASEATTACKTIME: u16 = benilla_protocol::field::FIELD_UNIT_BASEATTACKTIME;
+    const MINDAMAGE: u16 = benilla_protocol::field::FIELD_UNIT_MINDAMAGE;
+    const MAXDAMAGE: u16 = benilla_protocol::field::FIELD_UNIT_MAXDAMAGE;
+    const STAT0: u16 = benilla_protocol::field::FIELD_UNIT_STAT0;
+    const RESISTANCES0: u16 = benilla_protocol::field::FIELD_UNIT_RESISTANCES;
+    const ATTACK_POWER: u16 = benilla_protocol::field::FIELD_UNIT_ATTACK_POWER;
+    const ATTACK_POWER_MODS: u16 = benilla_protocol::field::FIELD_UNIT_ATTACK_POWER_MODS;
 
     /// A boar's descriptor: the UNIT block alone, built as a create block, because a live pet
     /// arrives as one and a create reads an absent field as 0, not unknown.
@@ -171,8 +135,8 @@ mod tests {
         assert_eq!(s.stats, [0; 5]);
         assert_eq!(s.resistances, [0; 7]);
         assert_eq!(s.damage_percent, 1.0);
-        // The base-swing fallback, so `damage / speed` is finite on the first frames.
-        assert_eq!(s.main_attack_time_ms, 2000);
+        // Zero swing time passes through as zero (`0x610a00`, `0x610550`); no 2000 ms default.
+        assert_eq!(s.main_attack_time_ms, 0);
     }
 
     #[test]

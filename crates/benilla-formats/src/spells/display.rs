@@ -96,6 +96,9 @@ pub struct SpellDisplay {
     /// `PreventionType` (column 214): 1 silence, 2 pacify, 0 neither; the crowd control that
     /// refuses the spell locally (from the cast attempt). A stun refuses all.
     pub prevention_type: u32,
+    /// `DmgClass` (column 213, `+0x254`): 0 none, 1 magic, 2 melee, 3 ranged; the GCD's haste
+    /// scaling skips melee and ranged (`0x805de7`).
+    pub dmg_class: u32,
     /// `modalNextSpell` (column 48): cast by the client itself, at no target, when
     /// `SMSG_CAST_RESULT` for this in-flight spell arrives, success or failure; if it is the
     /// running auto-repeat, that is only re-armed. Every hunter shot names 75, Auto Shot: that is
@@ -191,6 +194,8 @@ pub struct SpellDisplay {
     pub difficulty_id: u32,
     /// `TargetAuraState` (column 21): the current target's required aura state.
     pub target_aura_state: u32,
+    /// `ExcludeTargetAuraState` (column 23): an aura state the target must not hold.
+    pub exclude_target_aura_state: u32,
     /// `Totem[2]` (columns 50-51): tools that must be carried, not consumed, such as a hammer.
     pub totems: [u32; 2],
     /// `Reagent[8]` and `ReagentCount[8]` (columns 52-59, 60-67): consumed items and counts.
@@ -217,6 +222,9 @@ pub struct SpellDisplay {
     /// `ActiveIconID` (column 134) as stored: nonzero makes a second press cancel the spell's live
     /// aura. The client tests the id, not the texture.
     pub active_icon_id: u32,
+    /// `SpellPriority` (column 135, signed, `SpellRec+0x21c`): the applied core keeps a slot whose
+    /// stored spell has a higher priority than the incoming one (`0x72490a`-`0x724923`).
+    pub priority: i32,
     /// `Description` enUS (column 170): the tooltip body, its `$` tokens unsubstituted.
     pub description: Option<String>,
     /// `AuraDescription` enUS (column 187): the buff or debuff icon's tooltip.
@@ -310,6 +318,7 @@ impl Default for SpellDisplay {
             spell_family: 0,
             spell_family_flags: 0,
             prevention_type: 0,
+            dmg_class: 0,
             passive: false,
             cast_ui: 0,
             effects: [0, 0, 0],
@@ -349,6 +358,7 @@ impl Default for SpellDisplay {
             exclude_target_aura_spell: 0,
             difficulty_id: 0,
             target_aura_state: 0,
+            exclude_target_aura_state: 0,
             totems: [0; 2],
             reagents: [(0, 0); 8],
             equipped_item_class: -1,
@@ -360,6 +370,7 @@ impl Default for SpellDisplay {
             stance_bar_order: 0,
             active_icon: None,
             active_icon_id: 0,
+            priority: 0,
             description: None,
             aura_description: None,
             description_variables_id: 0,
@@ -512,6 +523,11 @@ impl SpellDisplay {
         self.attributes_ex3 & 0x0040_0000 != 0
     }
 
+    /// A wand requirement: `EquippedItemClass` 2 with subclass bit 19, the repeat tail's test (`0x80d9e3`, `0x80d9ec`).
+    pub fn requires_wand(&self) -> bool {
+        self.equipped_item_class == 2 && self.equipped_item_subclass_mask & (1 << 19) != 0
+    }
+
     /// `Attributes & 0x2` alone: a ranged-slot spell with no `SpellVisual` borrows the ranged
     /// weapon's `ItemDisplayInfo` visual, which is how Throw and the shots animate.
     pub fn ranged_slot(&self) -> bool {
@@ -578,10 +594,11 @@ impl SpellDisplay {
         self.attributes & (ATTR_DO_NOT_DISPLAY | SPELL_ATTR_IS_TRADESKILL) == 0
     }
 
-    /// The pet book's add gate tests only `Attributes & 0x80`, as the sign of its low byte; it has
-    /// none of [`Self::in_spellbook`]'s other two legs.
+    /// The pet book's add gate (`0x542ee0`): `Attributes & 0x80` (`0x542f0e`) and `AttributesEx4 &
+    /// 0x8000` (`0x542f17`); no tradeskill or companion leg.
     pub fn in_pet_book(&self) -> bool {
         self.attributes & ATTR_DO_NOT_DISPLAY == 0
+            && self.attributes_ex4 & ATTR_EX4_NOT_IN_SPELLBOOK == 0
     }
 
     /// `Effect[0] == SPELL_EFFECT_ATTACK` (78): the client's trigger for showing the main-hand
@@ -823,6 +840,27 @@ impl SpellDisplay {
             .iter()
             .position(|&e| e == SPELL_EFFECT_SUMMON)?;
         u32::try_from(self.effect_misc_value_b[effect]).ok()
+    }
+
+    /// Whether any of the three `Effect` ids puts an aura on a unit (`0x7fdf20`): the byte table at `0x76be40` answers for 6, 35, 65, 119, 128, 129 and 143 alone, whatever the aura names say.
+    pub fn has_unit_aura_effect(&self) -> bool {
+        self.effects
+            .iter()
+            .any(|e| matches!(e, 6 | 35 | 65 | 119 | 128 | 129 | 143))
+    }
+
+    /// The creatures the aura cancel's critter walk tests (`0x802fe0`): `EffectMiscValue[i]` of every `SUMMON` effect, while the row `EffectMiscValueB[0]` names (`0x802fed`, always the first) is slot 5 (`0x803012`).
+    pub fn dismissed_critters<'a>(
+        &'a self,
+        summons: &crate::SummonPropertiesCatalog,
+    ) -> impl Iterator<Item = i32> + 'a {
+        let slot_5 = u32::try_from(self.effect_misc_value_b[0])
+            .ok()
+            .and_then(|row| summons.slot(row))
+            == Some(5);
+        (0..3)
+            .filter(move |&i| slot_5 && self.effects[i] == SPELL_EFFECT_SUMMON)
+            .map(|i| self.effect_misc_value[i])
     }
 
     /// The creature a companion spell summons or rides, `EffectMiscValue[0]`, which

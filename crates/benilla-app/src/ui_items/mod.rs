@@ -3,12 +3,12 @@
 //! [`feed`] builds each bag from the player's descriptor (the backpack's `PACK_SLOT` array, the
 //! equipped bags at `INV_SLOT` 19-22 with their own `CONTAINER_FIELD_SLOT` arrays, the keyring at
 //! 86.. with no container object, like the bank), the object index and the template cache, and
-//! fires `BAG_UPDATE(bagID)` per changed bag. [`drain`] sends the Lua intents over [`wire_pos`]:
-//! an equippable item that starts no quest goes out as `CMSG_AUTOEQUIP_ITEM`, anything else
-//! through [`send_item_use`]. A move or split locks both ends and a destroy its slot in
-//! [`PendingItemOps`], until the descriptor resolves them or the server answers a non-zero
-//! `SMSG_INVENTORY_CHANGE_FAILURE`.
+//! fires `BAG_UPDATE(bagID)` per changed bag. [`drain`] sends each bag verb's request inside the
+//! Lua call that made it, over [`wire_pos`]: an equippable item that starts no quest goes out as
+//! `CMSG_AUTOEQUIP_ITEM`, anything else through [`send_item_use`]. A send locks its items in
+//! [`PendingItemOps`] until a field watch, the post-init or a refusal unlocks them ([`watch`]).
 
+use benilla_protocol::messages::ItemInfo;
 use benilla_protocol::messages::{
     BAG_PLAYER_INVENTORY, SLOT_BAG_FIRST, SLOT_BANK_BAG_FIRST, SLOT_BANK_FIRST, SLOT_KEYRING_FIRST,
     SLOT_PACK_FIRST,
@@ -18,27 +18,29 @@ use benilla_protocol::ObjectFields;
 use benilla_ui::script::{ItemLinkFields, EQUIPMENT_BAG};
 use bevy::prelude::*;
 
+use crate::ui_action::signals::SignalSink;
+
 use crate::items::Items;
 use crate::net::{NetCommands, ObjectStore, Objects};
-use crate::pending_item_ops::{LockTransitions, PendingItemOps};
-use crate::ui_script::UiInput;
+use crate::pending_item_ops::PendingItemOps;
 use crate::ui_unit::UnitFeed;
 
 mod drain;
 mod equip_error;
 pub(crate) use equip_error::{equip_error_key, inventory_error_key};
+mod container_live;
+pub(crate) mod watch;
+pub(crate) use container_live::{BagRead, ContainerLent, ContainerLive};
 pub(crate) mod feed;
 mod net;
-pub(crate) mod view_reads;
 
-pub(crate) use drain::send_auto_equip;
-use drain::{
-    drain_bag_autostores, drain_container_autoequips, drain_container_destroys,
-    drain_container_moves, drain_container_repairs,
-};
+pub(crate) use drain::{auto_equip_gate, auto_equip_item, run_bag_request, swap_gate};
 // `UseContainerItem` and `UseInventoryItem`, applied in call order by `crate::script_calls`.
-pub(crate) use drain::ScriptItemUse;
-use feed::{feed_containers, feed_item_sets, feed_item_stats, feed_item_tables, feed_player_req};
+pub(crate) use drain::{worn_item_cursor, ScriptItemUse};
+use feed::build_item_tables;
+pub(crate) use feed::ItemRecordLive;
+pub(crate) use feed::ItemSetLive;
+pub(crate) use feed::{can_dual_wield, player_fields, player_rep_rank, player_skill};
 
 /// The backpack's capacity (`PLAYER_FIELD_PACK_SLOT_1..`).
 pub(super) const PACK_SLOTS: u8 = 16;
@@ -96,6 +98,28 @@ pub(crate) fn wire_pos(bag: i64, slot1: u32) -> Option<(u8, u8)> {
     }
 }
 
+/// [`wire_pos`] back for the carried positions an auto-equip takes from: the backpack, the keyring
+/// and the four equipped bags; `None` elsewhere.
+pub(crate) fn carried_lua_pos(bag_index: u8, slot: u8) -> Option<(i64, u32)> {
+    let lua = match (bag_index, slot) {
+        (BAG_PLAYER_INVENTORY, s)
+            if (SLOT_PACK_FIRST..SLOT_PACK_FIRST + PACK_SLOTS).contains(&s) =>
+        {
+            (0, s - SLOT_PACK_FIRST)
+        }
+        (BAG_PLAYER_INVENTORY, s)
+            if (KEYRING_SLOT_FIRST..KEYRING_SLOT_FIRST + KEYRING_SLOTS).contains(&s) =>
+        {
+            (KEYRING_CONTAINER, s - KEYRING_SLOT_FIRST)
+        }
+        (b, s) if (SLOT_BAG_FIRST..SLOT_BAG_FIRST + 4).contains(&b) && s < 36 => {
+            (i64::from(b - SLOT_BAG_FIRST) + 1, s)
+        }
+        _ => return None,
+    };
+    Some((lua.0, u32::from(lua.1) + 1))
+}
+
 /// One inventory refusal off the wire, with the fills of the only two reasons that format one.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct EquipError {
@@ -107,10 +131,6 @@ pub(crate) struct EquipError {
     /// drain resolves to the bag's `BagFamily` name.
     pub bag_slot: u8,
 }
-
-/// Inventory refusals (`SMSG_INVENTORY_CHANGE_FAILURE`) queued for the UI error line.
-#[derive(Resource, Default)]
-pub(crate) struct EquipErrors(pub Vec<EquipError>);
 
 /// The item guid in a Lua-space bag slot; for [`EQUIPMENT_BAG`], `slot0` is the wire slot, as in
 /// [`wire_pos`].
@@ -156,8 +176,7 @@ pub(crate) fn slot_guid(
     }
 }
 
-/// `(item guid, stack count)` at a Lua-space `(bag, 1-based slot)`, `(0, 0)` when empty:
-/// [`PendingItemOps`]'s baseline, since a partial split or destroy changes only the count.
+/// `(item guid, stack count)` at a Lua-space `(bag, 1-based slot)`, `(0, 0)` when empty.
 pub(crate) fn slot_guid_count(
     store: Option<&ObjectStore>,
     bag: i64,
@@ -180,17 +199,14 @@ pub(crate) fn slot_guid_count(
     }
 }
 
-/// An item template's icon path: its `DisplayInfoID` joined through `ItemDisplayInfo.dbc`. The
-/// reference has no shared icon resolver (five registered getters and a C-side setter, each with
-/// its own law), but every arm that ends at an item ends at this join, `ItemTemplate+0x18` → →
-/// `rec+0x14`; each window keeps its own law above it.
+/// A display id's icon path through the item art lookup (`0x70a910`), which every item icon arm
+/// ends at: the violence pick, else the question mark. `None` only before `ItemDisplayInfo.dbc`
+/// loads; each window keeps its own law above it.
 pub(crate) fn item_icon(
     icons: Option<&crate::entities::ItemDisplays>,
     display_info_id: u32,
 ) -> Option<String> {
-    icons
-        .and_then(|i| i.catalog.get(display_info_id))
-        .and_then(|d| d.icon.clone())
+    icons.map(|i| i.icon(display_info_id))
 }
 
 /// The walker's section mask (the reference walker's `ebx`) over the player's 113-guid slot array.
@@ -209,6 +225,8 @@ pub(crate) struct InventoryScope {
     bank: bool,
     /// `0x40`: the keyring band.
     keyring: bool,
+    /// `0x80`: include broken non-wrapped items and items flagged `0x10` (`0x754792`).
+    include_broken: bool,
 }
 
 impl InventoryScope {
@@ -220,6 +238,7 @@ impl InventoryScope {
         backpack: true,
         bank: false,
         keyring: true,
+        include_broken: false,
     };
     /// `0x01`: the equip-vs-use fork's first stage, "is a copy already worn?".
     pub(crate) const EQUIPMENT_ONLY: Self = Self {
@@ -228,6 +247,7 @@ impl InventoryScope {
         backpack: false,
         bank: false,
         keyring: false,
+        include_broken: false,
     };
     /// `0x4F`: [`Self::DEFAULT`] plus the bank, what mask `8` becomes. The quest surfaces pass it:
     /// `GetQuestLogLeaderBoard`, the ADD_ITEM toast, the turn-in predicate and
@@ -243,6 +263,7 @@ impl InventoryScope {
         backpack: true,
         bank: true,
         keyring: false,
+        include_broken: false,
     };
     /// Bags and backpack only, narrower than any reference mask: the action-bar and reagent counts
     /// use it, where the reference's `0x47` also counts worn gear and the keyring.
@@ -252,26 +273,34 @@ impl InventoryScope {
         backpack: true,
         bank: false,
         keyring: false,
+        include_broken: false,
     };
+
+    /// Mask bit `0x80` (`0x754792`): include broken items and items flagged `0x10`.
+    #[cfg(test)]
+    pub(crate) const fn with_broken(mut self) -> Self {
+        self.include_broken = true;
+        self
+    }
 }
 
-/// The reference's inventory walk: one ascending pass over the player's slot array, recursing into
-/// each container as it is passed, `scope` gating the sections. `visit` gets the wire
-/// `(bag_index, slot)` and the guid, and returns `Some` to stop. The order is the reference's and
-/// load-bearing: equipment 0-18, each bag slot 19-22 then its contents, backpack 23-38, bank 39-66,
-/// each bank bag 67-73 then its contents, keyring. The first carried item (the backpack and the
-/// bags' contents) `pick` accepts, by guid: the arena charter turn-in's scan (`0x6dd680`).
-pub(crate) fn find_carried(
-    store: &ObjectFields,
-    objects: &Objects,
-    mut pick: impl FnMut(u64) -> bool,
-) -> Option<u64> {
-    walk_inventory(store, objects, InventoryScope::CARRIED, |_, _, guid| {
-        pick(guid).then_some(guid)
-    })
+/// Every item object in the player's slots, bank and keyring included, broken ones too.
+pub(crate) fn held_guids<O: ObjectLookup + ?Sized>(store: &ObjectFields, objects: &O) -> Vec<u64> {
+    let all = InventoryScope {
+        bank: true,
+        include_broken: true,
+        ..InventoryScope::DEFAULT
+    };
+    let mut out = Vec::new();
+    walk_inventory(store, objects, all, |_, _, guid| {
+        out.push(guid);
+        None::<()>
+    });
+    out
 }
 
-/// [`find_carried`] with the item's Lua `(bag, slot)`, the backpack as bag 0; equipped bags
+/// The first carried item (the backpack and the bags' contents) `pick` accepts, with the item's
+/// Lua `(bag, slot)`, the backpack as bag 0, in the inventory walk's order; equipped bags
 /// themselves are skipped.
 pub(crate) fn find_carried_at(
     store: &ObjectFields,
@@ -293,16 +322,25 @@ pub(crate) fn find_carried_at(
     )
 }
 
-fn walk_inventory<T>(
+/// The reference's inventory walk: one ascending pass over the player's slot array, recursing into
+/// each container as it is passed, `scope` gating the sections. `visit` gets the wire
+/// `(bag_index, slot)` and the guid, and returns `Some` to stop. The order is the reference's and
+/// load-bearing: equipment 0-18, each bag slot 19-22 then its contents, backpack 23-38, bank 39-66,
+/// each bank bag 67-73 then its contents, keyring.
+fn walk_inventory<T, O: ObjectLookup + ?Sized>(
     store: &ObjectFields,
-    objects: &Objects,
+    objects: &O,
     scope: InventoryScope,
     mut visit: impl FnMut(u8, u8, u64) -> Option<T>,
 ) -> Option<T> {
-    // A container's contents, addressed by its player-array slot as the wire bag byte.
+    // A container's contents, addressed by its player-array slot as the wire bag byte. Without
+    // mask `0x80`, the walker checks the bag's own item-state filter before recursing (`0x7546f0`).
     let contents =
         |bag_slot: u8, bag_guid: u64, visit: &mut dyn FnMut(u8, u8, u64) -> Option<T>| {
             let bag_fields = objects.object(bag_guid)?;
+            if !scope.include_broken && !walk_takes(bag_fields) {
+                return None;
+            }
             let num_slots = bag_fields.container_num_slots().unwrap_or(0).min(36) as u8;
             (0..num_slots).find_map(|j| {
                 let guid = bag_fields.container_slot(j).unwrap_or(0);
@@ -383,20 +421,220 @@ fn walk_inventory<T>(
 }
 
 /// How many of `entry` the player holds within `scope`, summing each copy's
-/// `ITEM_FIELD_STACK_COUNT`: the reference's `(itemId, mask)`, whose per-item predicate tests
-/// `OBJECT_FIELD_ENTRY` and adds `[+0x20]`. A quest objective counts banked copies
-/// ([`InventoryScope::QUEST_ITEMS`]); an action-button or reagent count does not.
+/// `ITEM_FIELD_STACK_COUNT` (`0x754d00` -> `0x7546f0`): without `scope.include_broken` (`0x80`),
+/// broken non-wrapped items and items flagged `0x10` are skipped (`0x754792`-`0x7547c7`).
 pub(crate) fn count_of(
     store: &ObjectFields,
-    objects: &Objects,
+    objects: &(impl ObjectLookup + ?Sized),
     entry: u32,
     scope: InventoryScope,
 ) -> u32 {
     let mut total = 0u32;
-    walk_inventory::<()>(store, objects, scope, |_, _, guid| {
+    walk_inventory::<(), _>(store, objects, scope, |_, _, guid| {
+        if let Some(fields) = objects.object(guid) {
+            if (scope.include_broken || walk_takes(fields)) && fields.object_entry() == Some(entry)
+            {
+                total += fields.item_stack_count().unwrap_or(1);
+            }
+        }
+        None
+    });
+    total
+}
+
+/// `GetItemCount(item, includeBank, includeCharges)` (`0x51c2e0`) through our player's own slots
+/// (`0x754d00`): the stacks of `entry`, the bank with `bank`, broken items too with `charges`
+/// (mask `0x80`). With `charges` and a held count, an unstackable record whose first on-use block
+/// spends its charges (below 0, `0x706bf0`) answers the charges left on the carried copies
+/// (`0x754d50`), and a use spell with reagents answers how many casts the carried reagents make
+/// (`0x7ffa30`). `reagents` names a spell's reagent entries and counts. The use enchant's charges
+/// and spell are not built.
+pub(crate) fn item_count(
+    store: &ObjectFields,
+    objects: &(impl ObjectLookup + ?Sized),
+    record: Option<&ItemInfo>,
+    reagents: impl Fn(u32) -> Option<[(u32, u32); 8]>,
+    entry: u32,
+    bank: bool,
+    charges: bool,
+) -> u32 {
+    let scope = InventoryScope {
+        bank,
+        include_broken: charges,
+        ..InventoryScope::DEFAULT
+    };
+    let mut total = count_of(store, objects, entry, scope);
+    let Some(t) = record.filter(|t| total != 0 && charges && t.stackable <= 1) else {
+        return total;
+    };
+    let on_use = t.spells.iter().find(|s| s.trigger == 0);
+    if on_use.is_some_and(|s| s.charges < 0) {
+        total = charges_left(store, objects, entry, on_use.map_or(0, |s| s.index));
+    }
+    let uses = on_use
+        .and_then(|s| reagents(s.spell_id))
+        .map_or(0, |r| reagent_uses(store, objects, &r));
+    if uses != 0 {
+        total = uses;
+    }
+    total
+}
+
+/// The charges left on the carried copies of `entry` (`0x754d50`, mask 0): each copy's on-use
+/// block `slot`'s charges, a spent count read as its magnitude.
+fn charges_left(
+    store: &ObjectFields,
+    objects: &(impl ObjectLookup + ?Sized),
+    entry: u32,
+    slot: u8,
+) -> u32 {
+    let mut total = 0u32;
+    walk_inventory::<(), _>(store, objects, InventoryScope::DEFAULT, |_, _, guid| {
+        if let Some(f) = objects.object(guid).filter(|f| walk_takes(f)) {
+            if f.object_entry() == Some(entry) {
+                total += f.item_spell_charges(slot).unwrap_or(0).unsigned_abs();
+            }
+        }
+        None
+    });
+    total
+}
+
+/// How many casts the carried reagents make (`0x7ffa30`): the least of each reagent's carried
+/// count over its per-cast count, 0 for a spell with none.
+fn reagent_uses(
+    store: &ObjectFields,
+    objects: &(impl ObjectLookup + ?Sized),
+    reagents: &[(u32, u32)],
+) -> u32 {
+    reagents
+        .iter()
+        .filter(|&&(entry, count)| entry != 0 && count > 0)
+        .map(|&(entry, count)| count_of(store, objects, entry, InventoryScope::DEFAULT) / count)
+        .min()
+        .unwrap_or(0)
+}
+
+/// The object manager's lookup by guid, which the inventory walk reads each slot's item through.
+pub(crate) trait ObjectLookup {
+    fn object(&self, guid: u64) -> Option<&ObjectFields>;
+}
+
+impl ObjectLookup for Objects<'_, '_> {
+    fn object(&self, guid: u64) -> Option<&ObjectFields> {
+        Objects::object(self, guid)
+    }
+}
+
+/// The lookup over a `World` a verb holds inside its call.
+pub(crate) struct WorldObjects<'a>(pub(crate) &'a World);
+
+impl ObjectLookup for WorldObjects<'_> {
+    fn object(&self, guid: u64) -> Option<&ObjectFields> {
+        let entity = *self
+            .0
+            .get_resource::<crate::net::GuidIndex>()?
+            .0
+            .get(&guid)?;
+        self.0.get::<ObjectStore>(entity).map(|s| &s.0)
+    }
+}
+
+/// `ITEM_FIELD_FLAGS` wrapped (`0x8`): a wrapped gift counts at any durability.
+const ITEM_FIELD_FLAG_WRAPPED: u32 = 0x8;
+/// `ITEM_FIELD_FLAGS` `0x10`: an item the walk passes over.
+const ITEM_FIELD_FLAG_SKIPPED: u32 = 0x10;
+
+/// The walk's item-state filter without mask `0x80` (`0x754792`-`0x7547c7`): a broken item (some
+/// maximum durability, none left) not wrapped, and an item flagged `0x10`, are passed over.
+fn walk_takes(fields: &ObjectFields) -> bool {
+    let flags = fields.item_flags().unwrap_or(0);
+    let broken =
+        fields.item_max_durability().unwrap_or(0) > 0 && fields.item_durability().unwrap_or(0) == 0;
+    (flags & ITEM_FIELD_FLAG_WRAPPED != 0 || !broken) && flags & ITEM_FIELD_FLAG_SKIPPED == 0
+}
+
+/// The carried-count check (`0x754dd0`) on `count` more of `item_id`, whose record is `record`:
+/// with a `MaxCount`, the stacks of `item_id` held (mask `0x4f`: worn, bags, backpack, bank,
+/// keyring) plus `count` may not pass it (`0x754e1d`); with a limit category, the stacks of every
+/// held item whose cached record names that category plus `count` may not pass the row's quantity
+/// (`0x754e49`, `0x754e93`). The row's flags are not read. Both sums skip what the walk's state
+/// filter passes over. A category with no row (no client data) refuses nothing.
+pub(crate) fn carry_refusal(
+    store: &ObjectFields,
+    objects: &(impl ObjectLookup + ?Sized),
+    items: &Items,
+    limits: Option<&benilla_formats::ItemLimitCategoryCatalog>,
+    item_id: u32,
+    record: &ItemInfo,
+    count: u32,
+) -> Option<benilla_ui::script::CarryRefusal> {
+    use benilla_ui::script::CarryRefusal;
+    // The sum over the 0x4f walk of the stacks `pick` takes (`0x754560`, `0x754590`: `[+0x20]`).
+    let held = |pick: &dyn Fn(&ObjectFields) -> bool| {
+        let mut total = 0i64;
+        walk_inventory::<(), _>(store, objects, InventoryScope::QUEST_ITEMS, |_, _, guid| {
+            if let Some(fields) = objects.object(guid) {
+                if walk_takes(fields) && pick(fields) {
+                    total += i64::from(fields.item_stack_count().unwrap_or(1));
+                }
+            }
+            None
+        });
+        total
+    };
+    let count = i64::from(count);
+    if record.max_count != 0 {
+        let current = held(&|f| f.object_entry() == Some(item_id));
+        if count + current > i64::from(record.max_count) {
+            return Some(CarryRefusal::MaxCount);
+        }
+    }
+    let category = record.item_limit_category;
+    if category != 0 {
+        let row = limits?.get(category)?;
+        // The held item's own record, from the cache alone (`0x75459d`).
+        let current = held(&|f| {
+            f.object_entry()
+                .and_then(|e| items.template_cached(e))
+                .is_some_and(|t| t.item_limit_category == category)
+        });
+        if count + current > i64::from(row.quantity) {
+            return Some(CarryRefusal::Category {
+                quantity: row.quantity,
+                name: row.name.clone(),
+            });
+        }
+    }
+    None
+}
+
+/// [`carry_refusal`] inside a verb's call, over the `World` it holds: our player object, the item
+/// cache and `ItemLimitCategory.dbc`; `None` with no player held.
+pub(crate) fn carry_refusal_in(
+    world: &World,
+    item_id: u32,
+    record: &ItemInfo,
+    count: u32,
+) -> Option<benilla_ui::script::CarryRefusal> {
+    let objects = WorldObjects(world);
+    let me = world.get_resource::<crate::net::SelfGuid>()?.0?;
+    let store = objects.object(me)?;
+    let items = world.get_resource::<Items>()?;
+    let limits = world
+        .get_resource::<crate::ui_trade::ItemLimitCategories>()
+        .map(|l| &l.0);
+    carry_refusal(store, &objects, items, limits, item_id, record, count)
+}
+
+/// The charges left on the player's copies of `entry` (`0x754d50` with mask 0): each copy's first
+/// spell charges, negative ones counted as their size.
+pub(crate) fn charges_of(store: &ObjectFields, objects: &Objects, entry: u32) -> u32 {
+    let mut total = 0u32;
+    walk_inventory::<(), _>(store, objects, InventoryScope::DEFAULT, |_, _, guid| {
         if let Some(fields) = objects.object(guid) {
             if fields.object_entry() == Some(entry) {
-                total += fields.item_stack_count().unwrap_or(1);
+                total += fields.item_spell_charges(0).unwrap_or(0).unsigned_abs();
             }
         }
         None
@@ -411,7 +649,7 @@ pub(crate) fn carried_counts(
     objects: &Objects,
 ) -> std::collections::HashMap<u32, u32> {
     let mut counts = std::collections::HashMap::new();
-    walk_inventory::<()>(store, objects, InventoryScope::CARRIED, |_, _, guid| {
+    walk_inventory::<(), _>(store, objects, InventoryScope::CARRIED, |_, _, guid| {
         if let Some(fields) = objects.object(guid) {
             if let Some(entry) = fields.object_entry() {
                 *counts.entry(entry).or_insert(0) += fields.item_stack_count().unwrap_or(1);
@@ -431,7 +669,7 @@ pub(crate) fn tool_categories(
     scope: InventoryScope,
 ) -> Vec<u32> {
     let mut categories = Vec::new();
-    walk_inventory::<()>(store, objects, scope, |_, _, guid| {
+    walk_inventory::<(), _>(store, objects, scope, |_, _, guid| {
         let entry = objects.object(guid).and_then(|f| f.object_entry());
         if let Some(t) = entry.and_then(|e| items.template(e, guid, commands)) {
             if t.totem_category != 0 {
@@ -588,7 +826,7 @@ impl TestObjects {
 pub(crate) const PLAYER_ARRAY: u8 = 255;
 
 /// One resolved item-use click, as [`send_item_use`] needs it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ItemUse {
     /// The live instance's guid; `None` falls through to a plain use.
     pub(crate) guid: Option<u64>,
@@ -610,25 +848,90 @@ pub(crate) struct ItemUse {
     pub(crate) is_charter: bool,
 }
 
+/// The requirement check's reads at the use: the item's refusal key (`0x6dc3f0`) and our value in a
+/// skill, `None` before our level is pushed.
+pub(crate) trait UseRefusal {
+    fn refusal(&self, entry: u32) -> Option<&'static str>;
+    fn skill_value(&self, skill: u32) -> Option<u32>;
+}
+
+/// The VM's own fixtures, for the check's tests.
+#[cfg(test)]
+impl UseRefusal for benilla_ui::script::UiScript {
+    fn refusal(&self, entry: u32) -> Option<&'static str> {
+        self.item_use_refusal(entry)
+    }
+    fn skill_value(&self, skill: u32) -> Option<u32> {
+        benilla_ui::script::UiScript::skill_value(self, skill)
+    }
+}
+
+/// Whether the item use, on an arena map, refuses `t` (`0x708e42`-`0x708e86`): unless its flags
+/// carry `0x200000`, a quest item (bonding 4), flag `0x4000000`, its first on-use block's charges
+/// below 0 (`0x706f40`), or that block's cooldown or category cooldown past 15 minutes
+/// (`0x707e90`), compared signed as `IsUsableItem`'s arena leg compares them. The use enchant's
+/// charges and cooldowns are not built.
+pub(crate) fn refused_in_arena(t: &ItemInfo) -> bool {
+    const ARENA_USABLE: u32 = 0x0020_0000;
+    const NOT_IN_ARENA: u32 = 0x0400_0000;
+    const BIND_QUEST: u32 = 4;
+    const COOLDOWN_CAP_MS: i32 = 900_000;
+    if t.flags & ARENA_USABLE != 0 {
+        return false;
+    }
+    let charges = t
+        .spells
+        .iter()
+        .find(|s| s.trigger == 0)
+        .map_or(0, |s| s.charges);
+    let (cooldown, category) = t
+        .use_spell
+        .map_or((0, 0), |u| (u.cooldown_ms, u.category_cooldown_ms));
+    t.bonding == BIND_QUEST
+        || t.flags & NOT_IN_ARENA != 0
+        || charges < 0
+        || cooldown > COOLDOWN_CAP_MS
+        || category > COOLDOWN_CAP_MS
+}
+
+/// The current map's `Map.dbc` instance type, which the item use's arena refusal reads
+/// (`[0xbd088c]`, `0x708e23`-`0x708e40`).
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct ArenaMap<'w> {
+    map: Option<Res<'w, benilla_world::world_map::CurrentMap>>,
+    maps: Option<Res<'w, benilla_assets::MapCatalogRes>>,
+}
+
+impl ArenaMap<'_> {
+    /// Whether the current map's row exists with `InstanceType` 4, an arena.
+    pub(crate) fn in_arena(&self) -> bool {
+        const INSTANCE_TYPE_ARENA: u32 = 4;
+        let (Some(map), Some(maps)) = (self.map.as_deref(), self.maps.as_deref()) else {
+            return false;
+        };
+        maps.0.instance_type(map.0) == Some(INSTANCE_TYPE_ARENA)
+    }
+}
+
 /// The item use's requirement check (`0x6dc3f0` at `0x708eb9`): a refused item shows the check's
 /// message and sends nothing (`0x708ec2`-`0x708ef6`). Then the use enchant's skill, `enchant_skill`
 /// as [`crate::items::use_enchant_skill`] reads it: under its rank shows inventory result 2's line
 /// (`0x708f2c`-`0x708f39`).
 pub(crate) fn refuse_item_use(
-    script: &benilla_ui::script::UiScript,
+    reqs: &impl UseRefusal,
     entry: u32,
     enchant_skill: Option<(u32, u32)>,
-    ui_errors: &mut crate::ui_action::UiErrorKeys,
+    sink: &mut dyn crate::ui_action::signals::SignalSink,
 ) -> bool {
-    let refusal = script.item_use_refusal(entry).or_else(|| {
+    let refusal = reqs.refusal(entry).or_else(|| {
         let (skill, rank) = enchant_skill?;
-        (script.skill_value(skill)? < rank).then(|| equip_error_key(2))
+        (reqs.skill_value(skill)? < rank).then(|| equip_error_key(2))
     });
     let Some(key) = refusal else {
         return false;
     };
     debug!("ui_items: item {entry} use refused — {key}");
-    ui_errors.0.push(crate::ui_action::UiError::key(key));
+    sink.line(crate::ui_action::UiError::key(key));
     true
 }
 
@@ -707,11 +1010,9 @@ pub(crate) fn send_item_use(
     it: ItemUse,
     ctx: &crate::spell::cast_target::CastContext,
     ladder: &mut crate::spell::CastLadder,
-    script: &mut benilla_ui::script::UiScript,
+    ui: &mut crate::ui_script::live::UiEvents,
     gate: &mut crate::ui_bind_confirm::BindGate,
     suppress: bool,
-    // Passed in, not carried on `CastLadder`, so no system reaches it twice.
-    ui_errors: &mut crate::ui_action::UiErrorKeys,
 ) -> bool {
     // A quest-starter offers its quest ahead of the requirement check; every other use is refused
     // with nothing sent.
@@ -719,7 +1020,24 @@ pub(crate) fn send_item_use(
         .guid
         .and_then(|guid| ladder.objects.object(guid))
         .and_then(|f| crate::items::use_enchant_skill(f, ladder.trade_window.1.as_deref()));
-    if it.start_quest == 0 && refuse_item_use(script, it.entry, enchant_skill, ui_errors) {
+    // The arena refusal runs after the quest-starter arm and before the requirement check
+    // (`0x708e23`-`0x708e88`); the record is read with no callback (`0x708c5e`).
+    if it.start_quest == 0
+        && ladder.arena.in_arena()
+        && ladder
+            .items
+            .template_cached(it.entry)
+            .is_some_and(refused_in_arena)
+    {
+        debug!("ui_items: item {} use refused in an arena", it.entry);
+        ladder
+            .press
+            .line(crate::ui_action::UiError::key("ERR_CANT_USE_ITEM_IN_ARENA"));
+        return false;
+    }
+    if it.start_quest == 0
+        && refuse_item_use(&ladder.use_reqs, it.entry, enchant_skill, &mut ladder.press)
+    {
         return false;
     }
     // The toggle predicate over the caster's live aura slots.
@@ -735,8 +1053,20 @@ pub(crate) fn send_item_use(
         )
     });
     let route = item_use_route(it, aura_cancels, disarmed_slots);
-    if matches!(route, ItemUseRoute::Cast(_)) && !leave_form_to_use(&it, ctx, ladder, ui_errors) {
-        return false;
+    if let ItemUseRoute::Cast(spell) = route {
+        match leave_form_to_use(&it, ctx, ladder) {
+            FormLeave::Refused => return false,
+            FormLeave::AtStep => {
+                ladder.press.item_use_rest(ItemUseRest {
+                    it,
+                    spell,
+                    unit: ctx.selection_guid,
+                    suppress,
+                });
+                return true;
+            }
+            FormLeave::Kept => {}
+        }
     }
     match route {
         ItemUseRoute::CantUseDisarmed => {
@@ -744,9 +1074,9 @@ pub(crate) fn send_item_use(
                 "ui_items: item use refused — that hand is disarmed (slot {})",
                 it.slot
             );
-            ui_errors
-                .0
-                .push(crate::ui_action::UiError::key("ERR_CANT_USE_DISARMED"));
+            ladder
+                .press
+                .line(crate::ui_action::UiError::key("ERR_CANT_USE_DISARMED"));
             false
         }
         ItemUseRoute::ToggleCancel(spell) => {
@@ -768,17 +1098,9 @@ pub(crate) fn send_item_use(
                 .send(crate::net::ClientCommand::PetitionShowSignatures { item });
             true
         }
-        // The bind-on-use deferral, the last rung: every arm above has claimed the click first, so
-        // re-pressing a bind-on-use trinket to cancel its aura never asks. It covers `Nothing` too:
-        // four of the five paths into the deferral are on-use spell lookup failures, so the
-        // reference asks with no usable on-use spell.
-        ItemUseRoute::Nothing | ItemUseRoute::Cast(_)
-            if !suppress
-                && it.guid.is_some_and(|g| {
-                    gate.use_binds(&ladder.objects, &ladder.items, &ladder.commands, g)
-                }) =>
-        {
-            gate.defer_use(script, it);
+        // The bind-on-use deferral covers `Nothing` too: four of the five paths into it are on-use spell lookup failures.
+        ItemUseRoute::Nothing if !suppress && binds_on_use(&it, ladder, gate) => {
+            gate.defer_use(ui, it);
             false
         }
         ItemUseRoute::Nothing => {
@@ -788,35 +1110,98 @@ pub(crate) fn send_item_use(
             );
             false
         }
-        ItemUseRoute::Cast(spell) => {
-            ladder.send(
-                spell,
-                ctx,
-                crate::spell::CastCommit::Item {
-                    bag_index: it.bag_index,
-                    slot: it.slot,
-                    entry: it.entry,
-                    item_guid: it.guid.unwrap_or(0),
-                    on_object: it.on_object,
-                },
-            );
-            true
-        }
+        ItemUseRoute::Cast(spell) => use_past_the_form(it, spell, ctx, ladder, ui, gate, suppress),
     }
 }
 
-/// The item use's form leg (`0x708c20`): a shapeshifted player leaves the form unless the form
-/// (flag `0x80`, or `0x40` for gear) or the item (flag `0x800000`) allows it; `false` is refused.
+/// The bind-on-use deferral's test: the item binds when used.
+fn binds_on_use(
+    it: &ItemUse,
+    ladder: &crate::spell::CastLadder,
+    gate: &crate::ui_bind_confirm::BindGate,
+) -> bool {
+    it.guid
+        .is_some_and(|g| gate.use_binds(&ladder.objects, &ladder.items, &ladder.commands, g))
+}
+
+/// The item use past its form leave (`0x70933d`): the bind-on-use deferral, the last rung (`0x709387`), else the cast.
+fn use_past_the_form(
+    it: ItemUse,
+    spell: u32,
+    ctx: &crate::spell::cast_target::CastContext,
+    ladder: &mut crate::spell::CastLadder,
+    ui: &mut crate::ui_script::live::UiEvents,
+    gate: &mut crate::ui_bind_confirm::BindGate,
+    suppress: bool,
+) -> bool {
+    if !suppress && binds_on_use(&it, ladder, gate) {
+        gate.defer_use(ui, it);
+        return false;
+    }
+    ladder.send(
+        spell,
+        ctx,
+        crate::spell::CastCommit::Item {
+            bag_index: it.bag_index,
+            slot: it.slot,
+            entry: it.entry,
+            item_guid: it.guid.unwrap_or(0),
+            on_object: it.on_object,
+        },
+    );
+    true
+}
+
+/// The item use's rest after its form leave (`0x709338` -> `0x726ce0`), at the unit the use was given, after the drop's listeners.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ItemUseRest {
+    it: ItemUse,
+    spell: u32,
+    unit: Option<u64>,
+    suppress: bool,
+}
+
+/// [`ItemUseRest`] at its step, with the `World` lent: its edges queue behind it on `ui`.
+pub(crate) fn run_item_use_rest(
+    In(rest): In<ItemUseRest>,
+    targeting: crate::spell::cast_target::CastTargeting,
+    mut ladder: crate::spell::CastLadder,
+    mut gate: crate::ui_bind_confirm::BindGate,
+    mut ui: ResMut<crate::ui_script::live::UiEvents>,
+) {
+    let ctx = targeting.context_at(crate::spell::cast_target::Aim::Unit(rest.unit));
+    use_past_the_form(
+        rest.it,
+        rest.spell,
+        &ctx,
+        &mut ladder,
+        &mut ui,
+        &mut gate,
+        rest.suppress,
+    );
+    ladder.press.defer(&mut ui);
+}
+
+/// The item use's form leg's outcome.
+enum FormLeave {
+    /// No form to leave, or its cancels went out in place.
+    Kept,
+    /// The form may not be left (`0x709391`).
+    Refused,
+    /// The drop raises at a step: the rest of the use waits for its listeners.
+    AtStep,
+}
+
+/// The item use's form leg (`0x7092e8`-`0x709338`): a shapeshifted player leaves the form unless the form (flag `0x80`, or `0x40` for gear) or the item (flag `0x800000`) allows it.
 fn leave_form_to_use(
     it: &ItemUse,
     ctx: &crate::spell::cast_target::CastContext,
-    ladder: &crate::spell::CastLadder,
-    ui_errors: &mut crate::ui_action::UiErrorKeys,
-) -> bool {
+    ladder: &mut crate::spell::CastLadder,
+) -> FormLeave {
     let (Some(store), Some(template)) =
         (ctx.rel.self_store, ladder.items.template_cached(it.entry))
     else {
-        return true;
+        return FormLeave::Kept;
     };
     let form = store.0.unit_shapeshift_form();
     let row = ctx.rel.types.forms.and_then(|f| f.get(&u32::from(form)));
@@ -825,24 +1210,31 @@ fn leave_form_to_use(
         || (flags & 0x40 != 0 && template.inventory_type != 0)
         || template.flags & 0x80_0000 != 0;
     if !crate::spell::validator::is_shapeshifted(form, flags) || row.is_none() || exempt {
-        return true;
+        return FormLeave::Kept;
     }
     if !ctx.auto_unshift {
         debug!("ui_items: item use refused — shapeshifted");
-        ui_errors.0.push(crate::ui_action::UiError::key(
+        ladder.press.line(crate::ui_action::UiError::key(
             "ERR_NO_ITEMS_WHILE_SHAPESHIFTED",
         ));
-        return false;
+        return FormLeave::Refused;
     }
-    if let (Some(auras), Some(spells)) = (ctx.self_auras, ladder.spells.as_ref()) {
-        for spell_id in crate::ui_shapeshift::form_auras(form, auras, &spells.catalog) {
-            let _ = ladder
-                .commands
-                .0
-                .send(crate::net::ClientCommand::CancelAura { spell_id });
+    let cancels = match (ctx.self_auras, ladder.spells.as_ref()) {
+        (Some(auras), Some(spells)) => {
+            crate::ui_shapeshift::form_auras(form, auras, &spells.catalog)
         }
+        _ => Vec::new(),
+    };
+    // Each aura cancel drops the form and sends after the drop's listeners (`0x726ce0` -> `0x802f80`).
+    let at_step = !cancels.is_empty() && ladder.press.raises_at_step();
+    for spell_id in cancels {
+        ladder.cancel_aura(spell_id);
     }
-    true
+    if at_step {
+        FormLeave::AtStep
+    } else {
+        FormLeave::Kept
+    }
 }
 
 /// The active player's level, which the link builder stamps on every link (`0x61e290`), kept by
@@ -1057,61 +1449,30 @@ impl Plugin for UiItemsPlugin {
     fn build(&self, app: &mut App) {
         net::register(app);
         // The icons come from the equipment renderer's `ItemDisplays`.
-        app.init_resource::<EquipErrors>()
-            .init_resource::<PendingItemOps>()
+        app.init_resource::<PendingItemOps>()
+            .init_resource::<watch::WatchedBags>()
             // The soulbind confirmations' pending records: the client's pending-equip array and
             // its one bind-on-use cell.
             .init_resource::<crate::ui_bind_confirm::PendingEquips>()
             .init_resource::<crate::ui_bind_confirm::PendingBindOnUse>()
-            .init_resource::<LockTransitions>()
-            .init_resource::<net::BagOpens>()
             // After the chain opens: unordered, it can run first and skip every item DBC.
             .add_systems(
                 Startup,
-                load_item_dbcs.after(benilla_assets::AssetSet::Open),
+                (
+                    load_item_dbcs.after(benilla_assets::AssetSet::Open),
+                    // The roll and scaling tables, once their catalogs are in.
+                    build_item_tables
+                        .after(load_item_dbcs)
+                        .after(crate::entities::setup_entities),
+                ),
             )
             .add_systems(
                 Update,
-                (
-                    // The pending-lock clear, ahead of both feeds that push `locked`.
-                    feed::resolve_item_locks
-                        .before(feed_containers)
-                        .before(crate::ui_char::feed_char),
-                    // The slot cooldowns must be in the VM before `feed_action_state`'s
-                    // synchronous `BAG_UPDATE_COOLDOWN` makes the bag handlers re-read them.
-                    feed_containers
-                        .in_set(UnitFeed)
-                        .before(crate::ui_action::CooldownEvents),
-                    // The item-tooltip store answers before the input pass, so a re-hover the
-                    // next frame sees the answer.
-                    // After the book feed, so a `$?s` reads this frame's learns.
-                    feed_item_stats
-                        .in_set(UnitFeed)
-                        .after(crate::ui_action::SlotIdentityFeed),
-                    feed_item_sets
-                        .in_set(UnitFeed)
-                        .after(crate::ui_action::SlotIdentityFeed),
-                    // The roll and scaling tables, pushed whole once per VM, before the first hover.
-                    feed_item_tables.in_set(UnitFeed),
-                    feed_player_req.in_set(UnitFeed),
-                    track_link_level.before(UnitFeed),
-                    // After the input pass, so a repair-mode click goes out the same frame; a
-                    // plain `UseContainerItem` is a script call.
-                    drain_container_repairs.after(UiInput),
-                    // Pick, place and split: `CMSG_SWAP_INV_ITEM`, `CMSG_SWAP_ITEM` or
-                    // `CMSG_SPLIT_ITEM`.
-                    drain_container_moves.after(UiInput),
-                    // The delete-confirm popup's accept: `CMSG_DESTROYITEM`.
-                    drain_container_destroys.after(UiInput),
-                    // `AutoEquipCursorItem`: `CMSG_AUTOEQUIP_ITEM`.
-                    drain_container_autoequips.after(UiInput),
-                    drain_bag_autostores.after(UiInput),
-                    // The soulbind confirmations' answers (`EquipPendingItem`,
-                    // `CancelPendingEquip`, `ConfirmBindOnUse`). A dialog is answered in a later
-                    // frame than it was raised, so no order against the other drains is needed.
-                    drain::drain_bind_confirm_answers.after(UiInput),
-                    drain::drain_bind_on_use_confirms.after(UiInput),
-                ),
+                // The bag verbs send inside their calls (`crate::script_calls`).
+                // The level the poll's values update writes, ahead of the unit feed.
+                track_link_level
+                    .in_set(crate::game_loop::NetStep::Handlers)
+                    .before(UnitFeed),
             );
     }
 }
@@ -1141,7 +1502,7 @@ mod tests {
         };
         script.set_item_template(929, potion(22));
         script.set_item_template(118, potion(1));
-        let mut errors = crate::ui_action::UiErrorKeys::default();
+        let mut errors = crate::ui_action::signals::LinesSeen::default();
         assert!(super::refuse_item_use(&script, 929, None, &mut errors));
         assert_eq!(
             errors.0,
@@ -1165,7 +1526,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let mut errors = crate::ui_action::UiErrorKeys::default();
+        let mut errors = crate::ui_action::signals::LinesSeen::default();
         assert!(!super::refuse_item_use(
             &script,
             118,
@@ -1180,7 +1541,7 @@ mod tests {
                 skills: skills.iter().copied().collect(),
                 ..Default::default()
             });
-            let mut errors = crate::ui_action::UiErrorKeys::default();
+            let mut errors = crate::ui_action::signals::LinesSeen::default();
             let refused = super::refuse_item_use(&script, 118, Some((202, 400)), &mut errors);
             (refused, errors.0)
         };
@@ -1191,6 +1552,27 @@ mod tests {
     }
 
     /// The keyring's 32 slots are player slots 86-117; 81-85 are buyback.
+    #[test]
+    fn carried_lua_pos_inverts_wire_pos_for_carried_slots() {
+        for (bag, slots) in [
+            (0, 1..=16),
+            (1, 1..=36),
+            (4, 1..=36),
+            (KEYRING_CONTAINER, 1..=32),
+        ] {
+            for slot in slots {
+                let (b, s) = wire_pos(bag, slot).unwrap();
+                assert_eq!(
+                    super::carried_lua_pos(b, s),
+                    Some((bag, slot)),
+                    "lua {bag}/{slot}"
+                );
+            }
+        }
+        assert_eq!(super::carried_lua_pos(255, 15), None, "a worn slot");
+        assert_eq!(super::carried_lua_pos(255, 39), None, "a bank slot");
+    }
+
     #[test]
     fn wire_pos_maps_the_keyring_onto_the_player_grid() {
         assert_eq!(wire_pos(KEYRING_CONTAINER, 1), Some((255, 86)));
@@ -1505,13 +1887,13 @@ mod find_item_tests {
     use benilla_protocol::ObjectFields;
 
     // Descriptor field indices, raw.
-    const ENTRY: u16 = 3; // OBJECT_FIELD_ENTRY
-    const CHARGES: u16 = 16; // ITEM_FIELD_SPELL_CHARGES[0]
-    const NUM_SLOTS: u16 = 78; // CONTAINER_FIELD_NUM_SLOTS
-    const SLOT_1: u16 = 80; // CONTAINER_FIELD_SLOT_1 (2 fields per guid)
-    const INV_SLOT_HEAD: u16 = 486; // PLAYER_FIELD_INV_SLOT_HEAD (2 per guid, 23 slots)
-    const PACK_SLOT_1: u16 = 532; // PLAYER_FIELD_PACK_SLOT_1 (2 per guid, 16 slots)
-    const KEYRING_SLOT_1: u16 = 648; // PLAYER_FIELD_KEYRING_SLOT_1 (2 per guid, player slots 86..)
+    const ENTRY: u16 = benilla_protocol::field::FIELD_OBJECT_ENTRY; // OBJECT_FIELD_ENTRY
+    const CHARGES: u16 = benilla_protocol::field::FIELD_ITEM_SPELL_CHARGES; // ITEM_FIELD_SPELL_CHARGES[0]
+    const NUM_SLOTS: u16 = benilla_protocol::field::FIELD_CONTAINER_NUM_SLOTS; // CONTAINER_FIELD_NUM_SLOTS
+    const SLOT_1: u16 = benilla_protocol::field::FIELD_CONTAINER_SLOT_1; // CONTAINER_FIELD_SLOT_1 (2 fields per guid)
+    const INV_SLOT_HEAD: u16 = benilla_protocol::field::FIELD_PLAYER_INV_SLOT_HEAD; // PLAYER_FIELD_INV_SLOT_HEAD (2 per guid, 23 slots)
+    const PACK_SLOT_1: u16 = benilla_protocol::field::FIELD_PLAYER_PACK_SLOT_1; // PLAYER_FIELD_PACK_SLOT_1 (2 per guid, 16 slots)
+    const KEYRING_SLOT_1: u16 = benilla_protocol::field::FIELD_PLAYER_KEYRING_SLOT_1; // PLAYER_FIELD_KEYRING_SLOT_1 (2 per guid, player slots 86..)
 
     const TRINKET: u32 = 12_930;
     const BAG: u32 = 4_500;
@@ -1720,7 +2102,7 @@ mod find_item_tests {
 
     /// A player with items in the bank band (`PLAYER_FIELD_BANK_SLOT_1`).
     fn bank_player(slots: &std::collections::HashMap<u16, u64>) -> ObjectFields {
-        const BANK_SLOT_1: u16 = 1516; // PLAYER_FIELD_BANK_SLOT_1 (2 per guid, player slots 39..66)
+        const BANK_SLOT_1: u16 = benilla_protocol::field::FIELD_PLAYER_BANK_SLOT_1; // PLAYER_FIELD_BANK_SLOT_1 (2 per guid, player slots 39..66)
         let mut pairs = Vec::new();
         for (&idx, &guid) in slots {
             let base = BANK_SLOT_1 + 2 * (idx - 39);
@@ -1739,15 +2121,15 @@ mod count_of_tests {
     use benilla_protocol::ObjectFields;
 
     // Descriptor field indices, raw.
-    const ENTRY: u16 = 3; // OBJECT_FIELD_ENTRY
-    const STACK: u16 = 14; // ITEM_FIELD_STACK_COUNT
-    const NUM_SLOTS: u16 = 78; // CONTAINER_FIELD_NUM_SLOTS
-    const SLOT_1: u16 = 80; // CONTAINER_FIELD_SLOT_1 (2 fields per guid)
-    const INV_SLOT_HEAD: u16 = 486; // player slots 0..22
-    const PACK_SLOT_1: u16 = 532; // player slots 23..38
-    const BANK_SLOT_1: u16 = 1516; // player slots 39..66
-    const BANK_BAG_SLOT_1: u16 = 1572; // player slots 67..73
-    const KEYRING_SLOT_1: u16 = 648; // player slots 86..117
+    const ENTRY: u16 = benilla_protocol::field::FIELD_OBJECT_ENTRY; // OBJECT_FIELD_ENTRY
+    const STACK: u16 = benilla_protocol::field::FIELD_ITEM_STACK_COUNT; // ITEM_FIELD_STACK_COUNT
+    const NUM_SLOTS: u16 = benilla_protocol::field::FIELD_CONTAINER_NUM_SLOTS; // CONTAINER_FIELD_NUM_SLOTS
+    const SLOT_1: u16 = benilla_protocol::field::FIELD_CONTAINER_SLOT_1; // CONTAINER_FIELD_SLOT_1 (2 fields per guid)
+    const INV_SLOT_HEAD: u16 = benilla_protocol::field::FIELD_PLAYER_INV_SLOT_HEAD; // player slots 0..22
+    const PACK_SLOT_1: u16 = benilla_protocol::field::FIELD_PLAYER_PACK_SLOT_1; // player slots 23..38
+    const BANK_SLOT_1: u16 = benilla_protocol::field::FIELD_PLAYER_BANK_SLOT_1; // player slots 39..66
+    const BANK_BAG_SLOT_1: u16 = benilla_protocol::field::FIELD_PLAYER_BANK_BAG_SLOT_1; // player slots 67..73
+    const KEYRING_SLOT_1: u16 = benilla_protocol::field::FIELD_PLAYER_KEYRING_SLOT_1; // player slots 86..117
 
     const AMMO: u32 = 3_030; // the collect-quest item under test
 
@@ -1872,6 +2254,338 @@ mod count_of_tests {
             count_of(&store, &objs.get(), AMMO, InventoryScope::QUEST_ITEMS),
             2,
             "last backpack slot + last bank bag, with buyback between them untouched"
+        );
+    }
+
+    /// `0x754d00` -> `0x754792`: without mask `0x80`, broken non-wrapped items and items flagged
+    /// `0x10` are skipped; with `0x80` they are counted; a wrapped broken item always counts.
+    #[test]
+    fn broken_and_skipped_items_respect_mask_0x80() {
+        use benilla_protocol::field::{
+            FIELD_ITEM_DURABILITY, FIELD_ITEM_FLAGS, FIELD_ITEM_MAXDURABILITY,
+            FIELD_ITEM_STACK_COUNT, FIELD_OBJECT_ENTRY,
+        };
+        let store = player(&[(23, 0xA1), (24, 0xA2), (25, 0xA3), (26, 0xA4)]);
+        let mut objs = TestObjects::new();
+        // Plain unbroken copy.
+        stack(&mut objs, 0xA1, AMMO, 1);
+        // Broken (max > 0, durability 0), not wrapped.
+        objs.spawn(
+            0xA2,
+            ObjectFields::from_pairs(&[
+                (FIELD_OBJECT_ENTRY, AMMO),
+                (FIELD_ITEM_STACK_COUNT, 1),
+                (FIELD_ITEM_MAXDURABILITY, 50),
+                (FIELD_ITEM_DURABILITY, 0),
+            ]),
+        );
+        // Broken but wrapped (flag 0x8): always counted.
+        objs.spawn(
+            0xA3,
+            ObjectFields::from_pairs(&[
+                (FIELD_OBJECT_ENTRY, AMMO),
+                (FIELD_ITEM_STACK_COUNT, 1),
+                (FIELD_ITEM_MAXDURABILITY, 50),
+                (FIELD_ITEM_DURABILITY, 0),
+                (FIELD_ITEM_FLAGS, 0x8),
+            ]),
+        );
+        // Flagged 0x10: skipped without 0x80.
+        objs.spawn(
+            0xA4,
+            ObjectFields::from_pairs(&[
+                (FIELD_OBJECT_ENTRY, AMMO),
+                (FIELD_ITEM_STACK_COUNT, 1),
+                (FIELD_ITEM_FLAGS, 0x10),
+            ]),
+        );
+
+        assert_eq!(
+            count_of(&store, &objs.get(), AMMO, InventoryScope::DEFAULT),
+            2,
+            "plain + wrapped broken only"
+        );
+        assert_eq!(
+            count_of(
+                &store,
+                &objs.get(),
+                AMMO,
+                InventoryScope::DEFAULT.with_broken()
+            ),
+            4,
+            "mask 0x80 includes broken and 0x10"
+        );
+    }
+}
+
+/// The carried-count check (`0x754dd0`): the `MaxCount` leg over the stacks of the item, then the
+/// limit category's over every held item of the category, at the limit and below it.
+#[cfg(test)]
+mod carry_tests {
+    use super::{carry_refusal, TestObjects};
+    use benilla_formats::{ItemLimitCategory, ItemLimitCategoryCatalog};
+    use benilla_protocol::field::*;
+    use benilla_protocol::ObjectFields;
+    use benilla_ui::script::CarryRefusal;
+
+    const UNIQUE: u32 = 6_948; // a MaxCount 1 item
+    const STONE: u32 = 5_512; // a category item
+    const OTHER_STONE: u32 = 19_004; // another of its category
+    const CATEGORY: u32 = 7;
+
+    fn player(slots: &[(u16, u64)]) -> ObjectFields {
+        let mut pairs = Vec::new();
+        for &(slot, guid) in slots {
+            let base = match slot {
+                0..=22 => FIELD_PLAYER_INV_SLOT_HEAD + 2 * slot,
+                23..=38 => FIELD_PLAYER_PACK_SLOT_1 + 2 * (slot - 23),
+                39..=66 => FIELD_PLAYER_BANK_SLOT_1 + 2 * (slot - 39),
+                _ => FIELD_PLAYER_KEYRING_SLOT_1 + 2 * (slot - 86),
+            };
+            pairs.push((base, guid as u32));
+            pairs.push((base + 1, (guid >> 32) as u32));
+        }
+        ObjectFields::from_pairs(&pairs)
+    }
+
+    fn item(objects: &mut TestObjects, guid: u64, entry: u32, stack: u32, extra: &[(u16, u32)]) {
+        let mut pairs = vec![(FIELD_OBJECT_ENTRY, entry), (FIELD_ITEM_STACK_COUNT, stack)];
+        pairs.extend_from_slice(extra);
+        objects.spawn(guid, ObjectFields::from_pairs(&pairs));
+    }
+
+    fn items() -> crate::items::Items {
+        let mut items = crate::items::Items::default();
+        for entry in [STONE, OTHER_STONE] {
+            let mut t = crate::items::test_template("Healthstone");
+            t.item_limit_category = CATEGORY;
+            items.insert_template(entry, Some(t));
+        }
+        items
+    }
+
+    fn limits() -> ItemLimitCategoryCatalog {
+        ItemLimitCategoryCatalog::from_rows([ItemLimitCategory {
+            id: CATEGORY,
+            name: "Healthstone".into(),
+            quantity: 3,
+            // The row's flags are not read (`0x754e93` compares the quantity alone).
+            flags: 1,
+        }])
+    }
+
+    /// The arena refusal's arms (`0x708e42`-`0x708e86`), each on an otherwise ordinary item.
+    #[test]
+    fn the_arena_refusal_reads_each_arm() {
+        use benilla_protocol::messages::{ItemInfo, ItemSpellEntry, ItemUseSpell};
+        let with_use = |charges: i32, cooldown: i32, category: i32| {
+            let mut t = crate::items::test_template("Trinket");
+            t.spells = vec![ItemSpellEntry {
+                index: 0,
+                spell_id: 100,
+                trigger: 0,
+                charges,
+                cooldown_ms: cooldown,
+                category: 0,
+                category_cooldown_ms: category,
+            }];
+            t.use_spell = Some(ItemUseSpell {
+                spell_id: 100,
+                cooldown_ms: cooldown,
+                category: 0,
+                category_cooldown_ms: category,
+            });
+            t
+        };
+        let plain = with_use(0, 120_000, 0);
+        assert!(!super::refused_in_arena(&plain));
+        assert!(!super::refused_in_arena(&crate::items::test_template(
+            "No use"
+        )));
+        let quest = ItemInfo {
+            bonding: 4,
+            ..plain.clone()
+        };
+        assert!(super::refused_in_arena(&quest));
+        let flagged = ItemInfo {
+            flags: 0x0400_0000,
+            ..plain.clone()
+        };
+        assert!(super::refused_in_arena(&flagged));
+        assert!(super::refused_in_arena(&with_use(-1, 0, 0)));
+        assert!(!super::refused_in_arena(&with_use(3, 0, 0)));
+        assert!(!super::refused_in_arena(&with_use(0, 900_000, 0)));
+        assert!(super::refused_in_arena(&with_use(0, 900_001, 0)));
+        assert!(!super::refused_in_arena(&with_use(0, 0, 900_000)));
+        assert!(super::refused_in_arena(&with_use(0, 0, 900_001)));
+        // The exempt flag passes every arm (`0x708e42`).
+        for t in [quest, flagged, with_use(-1, 900_001, 900_001)] {
+            let exempt = ItemInfo {
+                flags: t.flags | 0x0020_0000,
+                ..t
+            };
+            assert!(!super::refused_in_arena(&exempt));
+        }
+    }
+
+    fn unique() -> benilla_protocol::messages::ItemInfo {
+        let mut t = crate::items::test_template("Ring");
+        t.max_count = 1;
+        t
+    }
+
+    fn stone() -> benilla_protocol::messages::ItemInfo {
+        let mut t = crate::items::test_template("Healthstone");
+        t.item_limit_category = CATEGORY;
+        t
+    }
+
+    /// `0x754e1d`: below `MaxCount` passes, at it the next one refuses, a bank copy counts.
+    #[test]
+    fn a_max_count_item_refuses_at_its_count() {
+        let mut objs = TestObjects::new();
+        let (items, limits) = (items(), limits());
+        let none = player(&[]);
+        assert_eq!(
+            carry_refusal(
+                &none,
+                &objs.get(),
+                &items,
+                Some(&limits),
+                UNIQUE,
+                &unique(),
+                1
+            ),
+            None,
+            "none held, one more is at the count"
+        );
+        assert_eq!(
+            carry_refusal(
+                &none,
+                &objs.get(),
+                &items,
+                Some(&limits),
+                UNIQUE,
+                &unique(),
+                2
+            ),
+            Some(CarryRefusal::MaxCount),
+            "a stack of two passes the count alone"
+        );
+        item(&mut objs, 0xB1, UNIQUE, 1, &[]);
+        let banked = player(&[(40, 0xB1)]);
+        assert_eq!(
+            carry_refusal(
+                &banked,
+                &objs.get(),
+                &items,
+                Some(&limits),
+                UNIQUE,
+                &unique(),
+                1
+            ),
+            Some(CarryRefusal::MaxCount),
+            "a banked copy counts (mask 0x4f)"
+        );
+    }
+
+    /// `0x754e49`-`0x754e93`: every held item of the category counts toward the row's quantity.
+    #[test]
+    fn a_category_item_refuses_at_the_rows_quantity() {
+        let mut objs = TestObjects::new();
+        let (items, limits) = (items(), limits());
+        item(&mut objs, 0xA1, STONE, 1, &[]);
+        item(&mut objs, 0xA2, OTHER_STONE, 1, &[]);
+        let two = player(&[(23, 0xA1), (24, 0xA2)]);
+        assert_eq!(
+            carry_refusal(&two, &objs.get(), &items, Some(&limits), STONE, &stone(), 1),
+            None,
+            "two held, a third is at the quantity"
+        );
+        let refused = Some(CarryRefusal::Category {
+            quantity: 3,
+            name: "Healthstone".into(),
+        });
+        assert_eq!(
+            carry_refusal(&two, &objs.get(), &items, Some(&limits), STONE, &stone(), 2),
+            refused,
+            "a stack of two passes it"
+        );
+        item(&mut objs, 0xA3, OTHER_STONE, 1, &[]);
+        let three = player(&[(23, 0xA1), (24, 0xA2), (86, 0xA3)]);
+        assert_eq!(
+            carry_refusal(
+                &three,
+                &objs.get(),
+                &items,
+                Some(&limits),
+                STONE,
+                &stone(),
+                1
+            ),
+            refused,
+            "the keyring's copy counts too, whatever its entry"
+        );
+        assert_eq!(
+            carry_refusal(&three, &objs.get(), &items, None, STONE, &stone(), 1),
+            None,
+            "no row, no refusal"
+        );
+    }
+
+    /// `0x754792`-`0x7547c7`: a broken item and one flagged `0x10` are passed over; a wrapped one
+    /// counts broken or not.
+    #[test]
+    fn the_walk_passes_over_a_broken_item() {
+        let mut objs = TestObjects::new();
+        let (items, limits) = (items(), limits());
+        let broken = [(FIELD_ITEM_MAXDURABILITY, 40), (FIELD_ITEM_DURABILITY, 0)];
+        item(&mut objs, 0xC1, UNIQUE, 1, &broken);
+        let held = player(&[(0, 0xC1)]);
+        assert_eq!(
+            carry_refusal(
+                &held,
+                &objs.get(),
+                &items,
+                Some(&limits),
+                UNIQUE,
+                &unique(),
+                1
+            ),
+            None,
+            "a broken copy is not counted"
+        );
+        let mut wrapped = broken.to_vec();
+        wrapped.push((FIELD_ITEM_FLAGS, 0x8));
+        item(&mut objs, 0xC2, UNIQUE, 1, &wrapped);
+        let held = player(&[(23, 0xC2)]);
+        assert_eq!(
+            carry_refusal(
+                &held,
+                &objs.get(),
+                &items,
+                Some(&limits),
+                UNIQUE,
+                &unique(),
+                1
+            ),
+            Some(CarryRefusal::MaxCount),
+            "a wrapped copy counts at any durability"
+        );
+        item(&mut objs, 0xC3, UNIQUE, 1, &[(FIELD_ITEM_FLAGS, 0x10)]);
+        let held = player(&[(23, 0xC3)]);
+        assert_eq!(
+            carry_refusal(
+                &held,
+                &objs.get(),
+                &items,
+                Some(&limits),
+                UNIQUE,
+                &unique(),
+                1
+            ),
+            None,
+            "a 0x10 item is not counted"
         );
     }
 }

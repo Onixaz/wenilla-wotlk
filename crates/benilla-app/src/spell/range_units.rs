@@ -2,6 +2,7 @@
 //! caster's auto-attack target, each as its combat reach, player bit, motion and whether the caster
 //! can assist it ([`benilla_formats::RangeUnit`]).
 
+use crate::creature_anim::move_flags::MoveFlags;
 use benilla_formats::{RangeUnit, UnitMotion};
 use benilla_protocol::messages::ObjectType;
 use benilla_protocol::MoveSpeeds;
@@ -21,27 +22,27 @@ use crate::target::{can_assist, Factions};
 pub(crate) const DEFAULT_REACH: f32 = 1.5;
 
 /// One unit's motion as the reference and the moving test read it: `flags` is the movement word
-/// (`[[unit+0x118]+0x40]`), and the current speed is 0 with no direction bit, then the live server
+/// (`[[unit+0xd8]+0x44]`), and the current speed is 0 with no direction bit, then the live server
 /// spline's speed, its length over its duration, then the swim, walk, run or run-back speed the
 /// flags pick ([`current_speed`]). A unit with no speeds streamed reads no current speed here, so
 /// it is not running; every unit's create block applies its speeds, so none is seen that way.
 pub(crate) fn unit_motion(
-    flags: u32,
+    flags: MoveFlags,
     speeds: Option<&MoveSpeeds>,
     spline: Option<&Spline>,
 ) -> UnitMotion {
     let Some(speeds) = speeds else {
         return UnitMotion {
-            flags,
+            flags: flags.bits(),
             ..UnitMotion::default()
         };
     };
     let speed = match spline {
-        Some(spline) if flags & move_flags::ANY_MOVE != 0 => spline.speed(),
+        Some(spline) if flags.intersects(move_flags::ANY_MOVE) => spline.speed(),
         _ => current_speed(speeds, flags),
     };
     UnitMotion {
-        flags,
+        flags: flags.bits(),
         speed,
         walk_speed: speeds.walk,
     }
@@ -87,9 +88,11 @@ impl RangeUnits<'_, '_> {
         let (store, remote, spline, modes, speeds, swimming, driven) =
             self.units.get(entity).ok()?;
         let flags = if driven {
-            self.player.as_deref().map_or(0, Player::move_flags)
+            self.player
+                .as_deref()
+                .map_or(MoveFlags::empty(), Player::move_flags)
         } else {
-            unify(None, remote, spline, swimming, modes).flags
+            unify(None, remote, spline, None, swimming, modes).flags
         };
         Some(RangeUnit {
             reach: store.0.unit_combat_reach(),
@@ -97,6 +100,18 @@ impl RangeUnits<'_, '_> {
             motion: unit_motion(flags, speeds.map(|s| &s.0), spline),
             assist: self.caster_assists(entity, store),
             ranged_mod_range: None,
+        })
+    }
+
+    /// `entity`'s movement flags as [`Self::unit`] reads them.
+    pub(crate) fn move_flags(&self, entity: Entity) -> Option<MoveFlags> {
+        let (_, remote, spline, modes, _, swimming, driven) = self.units.get(entity).ok()?;
+        Some(if driven {
+            self.player
+                .as_deref()
+                .map_or(MoveFlags::empty(), Player::move_flags)
+        } else {
+            unify(None, remote, spline, None, swimming, modes).flags
         })
     }
 
@@ -174,10 +189,10 @@ mod tests {
             grounded: true,
             catmull_rom: false,
             end_facing: benilla_protocol::MonsterMoveFacing::None,
-            run_mode: true,
             deck: None,
             arc: None,
             facing_fixed: false,
+            fall_from: None,
             cycle: None,
         }
     }
@@ -187,7 +202,10 @@ mod tests {
     #[test]
     fn a_forward_runner_is_running() {
         let m = unit_motion(f::FORWARD, Some(&speeds()), None);
-        assert_eq!((m.flags, m.speed, m.walk_speed), (f::FORWARD, 7.0, 2.5));
+        assert_eq!(
+            (m.flags, m.speed, m.walk_speed),
+            (f::FORWARD.bits(), 7.0, 2.5)
+        );
         assert!(m.moves_at_run_speed());
     }
 
@@ -197,8 +215,8 @@ mod tests {
     fn a_walker_a_stander_and_a_swimmer_are_not_running() {
         let s = speeds();
         for (name, flags) in [
-            ("walking", f::FORWARD | f::WALK_MODE),
-            ("standing", 0),
+            ("walking", f::FORWARD | f::WALKING),
+            ("standing", MoveFlags::empty()),
             ("jumping in place", f::FALLING),
             ("swimming", f::FORWARD | f::SWIMMING),
             ("backward", f::BACKWARD),
@@ -223,7 +241,10 @@ mod tests {
         let wandering = unit_motion(f::FORWARD, Some(&s), Some(&spline(5.0, 2)));
         assert_eq!(wandering.speed, 2.5);
         assert!(!wandering.moves_at_run_speed());
-        assert_eq!(unit_motion(0, Some(&s), Some(&spline(16.0, 2))).speed, 0.0);
+        assert_eq!(
+            unit_motion(MoveFlags::empty(), Some(&s), Some(&spline(16.0, 2))).speed,
+            0.0
+        );
     }
 
     /// No speeds streamed: not running.
@@ -234,13 +255,16 @@ mod tests {
 
     fn store(typemask: u32, reach: f32) -> ObjectStore {
         ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[
-            (2, typemask),
-            (22, 100),
-            (130, reach.to_bits()),
+            (benilla_protocol::field::FIELD_OBJECT_TYPE, typemask),
+            (benilla_protocol::field::FIELD_UNIT_HEALTH, 100),
+            (
+                benilla_protocol::field::FIELD_UNIT_COMBATREACH,
+                reach.to_bits(),
+            ),
         ]))
     }
 
-    fn remote(flags: u32) -> RemoteMotion {
+    fn remote(flags: MoveFlags) -> RemoteMotion {
         RemoteMotion {
             wow_pos: [0.0; 3],
             orientation: 0.0,
@@ -250,6 +274,7 @@ mod tests {
             vertical_velocity: 0.0,
             jump_xy_vel: [0.0; 2],
             fall_start_z: None,
+            fall: None,
             pending: Default::default(),
             relay: Default::default(),
             last_apply_ms: 0.0,
@@ -332,9 +357,12 @@ mod tests {
         // `OBJECT_FIELD_TYPE` 2, the template 35, `UNIT_FIELD_FLAGS` 46 (player-controlled 0x8).
         let unit = |typemask: u32, template: u32, flags: u32| {
             ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[
-                (2, typemask),
-                (35, template),
-                (46, flags),
+                (benilla_protocol::field::FIELD_OBJECT_TYPE, typemask),
+                (
+                    benilla_protocol::field::FIELD_UNIT_FACTIONTEMPLATE,
+                    template,
+                ),
+                (benilla_protocol::field::FIELD_UNIT_FLAGS, flags),
             ]))
         };
         let me = world.spawn((SelfPlayer, unit(0x19, 1, 0x8))).id();
@@ -369,9 +397,11 @@ mod tests {
         assert!(caster_at(Some(Player::with_move_flags(
             f::STRAFE_RIGHT | f::FALLING
         ))));
-        assert!(!caster_at(Some(Player::with_move_flags(0))));
+        assert!(!caster_at(Some(
+            Player::with_move_flags(MoveFlags::empty())
+        )));
         assert!(!caster_at(Some(Player::with_move_flags(
-            f::FORWARD | f::WALK_MODE
+            f::FORWARD | f::WALKING
         ))));
         assert!(!caster_at(Some(Player::with_move_flags(f::BACKWARD))));
         assert!(!caster_at(None));
@@ -392,7 +422,7 @@ mod tests {
             world.insert_resource(Player::with_move_flags(if caster_runs {
                 f::FORWARD
             } else {
-                0
+                MoveFlags::empty()
             }));
             world.init_resource::<crate::spell::AutoSelfCast>();
             world.insert_resource(crate::net::Reputations(Vec::new(), Vec::new()));

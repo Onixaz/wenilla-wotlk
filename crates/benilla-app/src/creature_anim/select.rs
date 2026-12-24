@@ -1,13 +1,13 @@
 //! The pure animation selection: the reference selector's gait picks, the one-shot tables, the rate
 //! math.
 
-use benilla_assets::AnimClip;
+use benilla_assets::{AnimClip, ModelAnimations};
 use bevy::prelude::*;
 
 use crate::net::{RemoteMotion, Spline};
 
 /// Walk speed (yd/s) for a unit whose movement block has none; Run starts above 2×.
-pub(super) const DEFAULT_WALK_SPEED: f32 = 2.5;
+pub(crate) const DEFAULT_WALK_SPEED: f32 = 2.5;
 
 /// At or above this speed (yd/s) a unit plays Sprint (143) over Run.
 const FAST_RUN_SPEED: f32 = 11.0;
@@ -34,9 +34,9 @@ pub(super) const STEALTH_WALK: u16 = 119;
 /// StealthStand (120), from the chain's last resolver, so every other one outranks it.
 pub(super) const STEALTH_STAND: u16 = 120;
 
-/// Mount (91), the rider's seat whatever the unit does: the client arms it outside the selector;
-/// benilla pins the gait slot, and the locomotion plays on the mount.
-pub(super) const MOUNT: u16 = 91;
+/// Mount (91), the unit's starting mount animation (`0x73f660`): a mount aura's state kit `AnimID`
+/// replaces it (`0x724820`), and benilla pins it in the gait slot while the locomotion plays on the mount.
+pub(crate) const MOUNT: u16 = 91;
 
 /// Loot (50), the kneel while a loot window is open: the loot leg, after locomotion and ahead of
 /// the cast pin and the Ready idle, declining when mounted or without the `[+0xd58] & 0x40` enable.
@@ -55,6 +55,57 @@ pub(super) const UNIT_FLAG_LOOT_SUPPRESS: u32 = 0x1000_0000;
 /// Birth (127), a CREATE_OBJECT2 creature's first animation when its model has it.
 pub(super) const BIRTH: u16 = 127;
 
+/// The stand state byte for `UNIT_SUBMERGED` (9).
+const UNIT_SUBMERGED: u8 = 9;
+/// Submerge (201): entering stand state 9.
+pub(super) const SUBMERGE: u16 = 201;
+/// Submerged (202): holding stand state 9.
+pub(super) const SUBMERGED: u16 = 202;
+/// Emerge (224): leaving stand state 9 when the model owns it.
+pub(super) const EMERGE: u16 = 224;
+
+/// `0x71dff0`'s submerge stage for a base pick with mask bit `0x2`: standing submerged enters
+/// Submerge (201) and holding it picks Submerged (202); leaving it picks Emerge (224) when the
+/// model owns the sequence (`0x825ee0`), else Birth (127). `Some(None)` claims the pick and holds
+/// what is playing (`0x71e08f`); `None` declines it.
+pub(super) fn submerge_pick(
+    anims: &ModelAnimations,
+    prev_stand: u8,
+    stand: u8,
+    torso: Option<u16>,
+    mounted: bool,
+) -> Option<Option<u16>> {
+    if mounted {
+        return None;
+    }
+    let submerge = if stand == UNIT_SUBMERGED {
+        if prev_stand == UNIT_SUBMERGED {
+            SUBMERGED
+        } else {
+            SUBMERGE
+        }
+    } else if prev_stand == UNIT_SUBMERGED {
+        if anims.owns(EMERGE) {
+            EMERGE
+        } else {
+            BIRTH
+        }
+    } else {
+        return None;
+    };
+    if !anims.owns(submerge) {
+        return None;
+    }
+    Some((torso != Some(submerge)).then_some(submerge))
+}
+
+/// Whether a submerge-stage pick is a base one-shot: Submerge (201), Emerge (224) or the Birth
+/// (127) it falls back to. Only Submerged (202) loops; a one-shot plays to its end before the
+/// next base pick in 12340 (`0x73b510`, `0x73ac30`).
+pub(super) fn is_submerge_oneshot(id: u16) -> bool {
+    matches!(id, SUBMERGE | EMERGE | BIRTH)
+}
+
 /// MountSpecial (94), the mount rearing: a one-shot on the mount model.
 pub(crate) const MOUNT_SPECIAL: u16 = 94;
 
@@ -65,87 +116,77 @@ pub(crate) const KNOCKDOWN: u16 = 121;
 pub(crate) const LIFT_OFF: u16 = 192;
 /// See [`KNOCKDOWN`].
 pub(crate) const LAND: u16 = 200;
+/// ToFly (458), ToHover (459), ToGround (460): the tier-transition behavior range that sets
+/// `0x2000000` in `0x737ef0` and locks base plays in `0x7385c0` until `0x73bbd0` clears it.
+pub(crate) const TO_FLY: u16 = 458;
+/// See [`TO_FLY`].
+pub(crate) const TO_GROUND: u16 = 460;
+/// FlyToGround (463), whose `AnimationData` BehaviorID is [`TO_GROUND`] and whose length times a
+/// landing (`0x73c8e0`).
+pub(crate) const FLY_TO_GROUND: u16 = 463;
 
-/// The client's `MOVEMENTFLAGS` bits (cached at `unit+0x9e8`), tested as the binary tests them.
+use move_flags::MoveFlags;
+
+/// The client's `MOVEMENTFLAGS` bits (the block's word at `unit+0x7cc`), tested as the binary
+/// tests them.
 pub(crate) mod move_flags {
-    pub const FORWARD: u32 = 0x1;
-    pub const BACKWARD: u32 = 0x2;
-    pub const STRAFE_LEFT: u32 = 0x4;
-    pub const STRAFE_RIGHT: u32 = 0x8;
-    /// The keyboard turn keys (with `TURN_RIGHT`), which rotate the facing.
-    pub const TURN_LEFT: u32 = 0x10;
-    pub const TURN_RIGHT: u32 = 0x20;
-    /// Walk mode: it scales only the rate numerator, never the id choice.
-    pub const WALK_MODE: u32 = 0x100;
-    /// `MOVEFLAG_LEVITATING`: the swim decision bails on it first, so liquid can neither latch nor
-    /// clear [`SWIMMING`]; GM flight sets both (`Player.cpp:4595`).
-    pub const LEVITATING: u32 = 0x400;
-    /// JUMPING/FALLING: set for the whole airborne arc.
-    pub const FALLING: u32 = 0x2000;
-    /// `MOVEFLAG_FALLINGFAR`: a jump latches it 1/9 yd below its launch height, a step-off fall
-    /// after 500 ms airborne; only the fall stop clears it.
-    pub const FALLING_FAR: u32 = 0x4000;
-    /// `MOVEFLAG_ROOT`: vmangos kicks a root-apply ack without it unless the ack still falls
-    /// (`MovementHandler.cpp:715-722`); a moving bit beside it freezes the 1.12 client.
-    pub const ROOT: u32 = 0x1000;
-    pub const SWIMMING: u32 = 0x20_0000;
-    /// 3.3.5a's `MOVEFLAG_ASCENDING` (`0x40_0000`), in an unused bit of this 1.12.1-shaped word
-    /// (`benilla_protocol::messages::CLASSIC_ASCENDING`).
-    pub const ASCENDING: u32 = benilla_protocol::messages::CLASSIC_ASCENDING;
-    /// 3.3.5a's `MOVEFLAG_DESCENDING` (`0x80_0000`).
-    pub const DESCENDING: u32 = benilla_protocol::messages::CLASSIC_DESCENDING;
-    /// 3.3.5a's `MOVEFLAG_CAN_FLY` (`0x100_0000`): the mover may take flight (`0x989890`).
-    pub const CAN_FLY: u32 = benilla_protocol::messages::CLASSIC_CAN_FLY;
-    /// 3.3.5a's `MOVEFLAG_FLYING` (`0x200_0000`): gravity off, the pitched stroke at flight speed.
-    pub const FLYING: u32 = benilla_protocol::messages::CLASSIC_FLYING;
-    /// `MOVEFLAG_ONTRANSPORT` (`MovementInfo.h:56`, not TBC's 0x200): every packet carrying it
-    /// also carries the transport-local pose.
-    pub const ON_TRANSPORT: u32 = 0x0200_0000;
-    /// `MOVEFLAG_WATERWALKING`: liquid is walkable ground; read by the liquid-mask selector (only
-    /// when not swimming) and the opcode 0x22 apply.
-    pub const WATER_WALKING: u32 = 0x1000_0000;
-    /// `MOVEFLAG_SAFE_FALL`, feather fall: its one effect is the terminal fall speed, 7.0 yd/s
-    /// instead of 60.148.
-    pub const SAFE_FALL: u32 = 0x2000_0000;
-    /// `MOVEFLAG_HOVER`: the body rests 1.0 yd above the ground (Levitate): the walk resolver adds
-    /// the offset and the step-down reach widens by it.
-    pub const HOVER: u32 = 0x4000_0000;
+    pub use benilla_protocol::messages::move_flags::*;
 
     /// The bits a server-authored move packet owns, the reference's merge mask. [`ON_TRANSPORT`] is
     /// outside it: a server pose relocates a rider but never boards or deboards them. 3.3.5a's
-    /// masks (`0x6eb730`: `0x77fffdff`, our own `0x77e00dff`) also hold [`ASCENDING`] and
-    /// [`CAN_FLY`].
-    pub const SERVER_AUTHORED: u32 = 0x75a0_7dff | ASCENDING | CAN_FLY;
+    /// masks (`0x6eb730`: `0x77fffdff`, our own `0x77e00dff`) differ in the pending bits and in
+    /// [`FALLING`] and [`FALLING_FAR`].
+    pub const SERVER_AUTHORED: MoveFlags = MoveFlags::from_bits(0x77e0_3dff);
 
     /// Merge a server-authored packet's flags under [`SERVER_AUTHORED`], for our mover and every
     /// watched one: all thirty relay opcodes take this mask.
-    pub const fn merge_server_authored(local: u32, wire: u32) -> u32 {
-        (local & !SERVER_AUTHORED) | (wire & SERVER_AUTHORED)
+    pub const fn merge_server_authored(local: MoveFlags, wire: MoveFlags) -> MoveFlags {
+        local
+            .difference(SERVER_AUTHORED)
+            .union(MoveFlags::from_bits(wire.bits() & SERVER_AUTHORED.bits()))
     }
 
-    /// Any horizontal direction bit: the client's `[9e8] & 0xf` gate.
-    pub const ANY_MOVE: u32 = FORWARD | BACKWARD | STRAFE_LEFT | STRAFE_RIGHT;
+    /// Any horizontal direction bit: the client's `[unit+0x7cc] & 0xf` gate (`0x73d36d`).
+    pub const ANY_MOVE: MoveFlags = DIRECTIONS;
 
     /// The low byte: forward, back, strafe, turn and pitch, the loot response's test.
-    pub const STEERING: u32 = 0xff;
+    pub const STEERING: MoveFlags = MoveFlags::from_bits(0xff);
 
     /// The bits that get a mover integrated at all, 3.3.5a's `0xc010ff` (`0x6eb730`, and the
     /// kernel's moving set `0x987b50`): without one a mover keeps its last packet's pose. Swim,
     /// flight and the mode bits are not among them.
-    pub const INTEGRATED: u32 = STEERING | FALLING | ASCENDING | DESCENDING;
+    pub const INTEGRATED: MoveFlags = STEERING.union(FALLING).union(ASCENDING).union(DESCENDING);
 
     /// The split test's move word for an upper-set id, `0x2e000ff` (`0x723f44`).
-    pub const SPLIT_MOVE: u32 = STEERING | SWIMMING | ASCENDING | DESCENDING | FLYING;
+    pub const SPLIT_MOVE: MoveFlags = STEERING
+        .union(SWIMMING)
+        .union(ASCENDING)
+        .union(DESCENDING)
+        .union(FLYING);
 
     /// The split test's move word for a held cast, `0x2e0000f` (`0x723fe0`).
-    pub const SPLIT_CAST_MOVE: u32 = ANY_MOVE | SWIMMING | ASCENDING | DESCENDING | FLYING;
+    pub const SPLIT_CAST_MOVE: MoveFlags = ANY_MOVE
+        .union(SWIMMING)
+        .union(ASCENDING)
+        .union(DESCENDING)
+        .union(FLYING);
 
     /// The bits that keep the turn latch off, `0x2e0100f`.
-    pub const TURN_LATCH_VOID: u32 = SPLIT_CAST_MOVE | FALLING;
+    pub const TURN_LATCH_VOID: MoveFlags = SPLIT_CAST_MOVE.union(FALLING);
 
-    /// The stationary-cast pin's moving test: no turn bits, so a caster turning in place keeps the
-    /// pin.
-    pub const CAST_PIN_MOVE: u32 = ANY_MOVE | SWIMMING;
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_masks_are_the_references_words() {
+            assert_eq!(INTEGRATED.bits(), 0xc0_10ff);
+            assert_eq!(SPLIT_MOVE.bits(), 0x2e0_00ff);
+            assert_eq!(SPLIT_CAST_MOVE.bits(), 0x2e0_000f);
+            assert_eq!(TURN_LATCH_VOID.bits(), 0x2e0_100f);
+            assert!(!SERVER_AUTHORED.intersects(ON_TRANSPORT));
+        }
+    }
 }
 
 /// The rate (/s) the strafing yaw eases at: the reference closes a quarter of the gap per frame,
@@ -164,16 +205,16 @@ pub(crate) fn ease_strafe_yaw(current_yaw: f32, aim: f32, offset: f32, dt: f32) 
 /// The strafe body heading's offset from the aim: ±π/2, ±π/4 with forward or back, left positive,
 /// mirrored while backpedaling. Both strafe bits give 0, as they cancel to no lateral motion, where
 /// the client's fold keys on the left bit alone: an unobservable edge.
-pub(crate) fn strafe_body_offset(flags: u32) -> f32 {
+pub(crate) fn strafe_body_offset(flags: MoveFlags) -> f32 {
     use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
-    let left = flags & move_flags::STRAFE_LEFT != 0;
-    let right = flags & move_flags::STRAFE_RIGHT != 0;
+    let left = flags.intersects(move_flags::STRAFE_LEFT);
+    let right = flags.intersects(move_flags::STRAFE_RIGHT);
     if left == right {
         return 0.0;
     }
-    let diagonal = flags & (move_flags::FORWARD | move_flags::BACKWARD) != 0;
+    let diagonal = flags.intersects(move_flags::FORWARD | move_flags::BACKWARD);
     let magnitude = if diagonal { FRAC_PI_4 } else { FRAC_PI_2 };
-    let back = flags & move_flags::BACKWARD != 0;
+    let back = flags.intersects(move_flags::BACKWARD);
     if left != back {
         magnitude
     } else {
@@ -184,9 +225,9 @@ pub(crate) fn strafe_body_offset(flags: u32) -> f32 {
 /// The swim body pitch for every mover with a reported pitch: the reference's `Rz(facing)·Ry(2π −
 /// pitch)` is `Ry(yaw)·Rx(pitch)` here, nose up positive, and only SWIMMING or FLYING with forward
 /// or back pitches (the model animate, `0x71fd80`).
-pub(crate) fn swim_body_rotation(yaw: f32, flags: u32, pitch: f32) -> Quat {
-    if flags & (move_flags::SWIMMING | move_flags::FLYING) != 0
-        && flags & (move_flags::FORWARD | move_flags::BACKWARD) != 0
+pub(crate) fn swim_body_rotation(yaw: f32, flags: MoveFlags, pitch: f32) -> Quat {
+    if flags.intersects(move_flags::SWIMMING | move_flags::FLYING)
+        && flags.intersects(move_flags::FORWARD | move_flags::BACKWARD)
     {
         Quat::from_rotation_y(yaw) * Quat::from_rotation_x(pitch)
     } else {
@@ -195,21 +236,21 @@ pub(crate) fn swim_body_rotation(yaw: f32, flags: u32, pitch: f32) -> Quat {
 }
 
 /// The active mover's swim/fly target pitch (`0x719b80`): a climb or dive is ±π/4, back inverted.
-fn swim_pitch_target(flags: u32, pitch: f32) -> f32 {
+fn swim_pitch_target(flags: MoveFlags, pitch: f32) -> f32 {
     use std::f32::consts::FRAC_PI_4;
-    if flags & (move_flags::FORWARD | move_flags::BACKWARD) == 0
-        || flags & (move_flags::STRAFE_LEFT | move_flags::STRAFE_RIGHT) != 0
+    if !flags.intersects(move_flags::FORWARD | move_flags::BACKWARD)
+        || flags.intersects(move_flags::STRAFE_LEFT | move_flags::STRAFE_RIGHT)
     {
         return 0.0;
     }
-    let back = if flags & move_flags::BACKWARD != 0 {
+    let back = if flags.intersects(move_flags::BACKWARD) {
         -1.0
     } else {
         1.0
     };
-    if flags & move_flags::ASCENDING != 0 {
+    if flags.intersects(move_flags::ASCENDING) {
         back * FRAC_PI_4
-    } else if flags & move_flags::DESCENDING != 0 {
+    } else if flags.intersects(move_flags::DESCENDING) {
         -back * FRAC_PI_4
     } else {
         pitch
@@ -217,8 +258,8 @@ fn swim_pitch_target(flags: u32, pitch: f32) -> f32 {
 }
 
 /// One frame of the active mover's eased swim/fly pitch (`0x719b80`, reset by `0x715810`).
-pub(crate) fn ease_swim_pitch(smoothed: f32, flags: u32, pitch: f32, dt: f32) -> f32 {
-    if flags & (move_flags::SWIMMING | move_flags::FLYING) == 0 {
+pub(crate) fn ease_swim_pitch(smoothed: f32, flags: MoveFlags, pitch: f32, dt: f32) -> f32 {
+    if !flags.intersects(move_flags::SWIMMING | move_flags::FLYING) {
         return 0.0;
     }
     let target = swim_pitch_target(flags, pitch);
@@ -241,16 +282,16 @@ pub(crate) fn smoothed_swim_rotation(yaw: f32, pitch: f32, roll: f32) -> Quat {
 /// zeroed (`0x71fd80`, `0x715810`). `facing_delta` is this frame's wrapped yaw step.
 pub(crate) fn ease_swim_roll(
     smoothed: f32,
-    flags: u32,
+    flags: MoveFlags,
     facing_delta: f32,
     dt: f32,
     pitch_easing: bool,
 ) -> f32 {
     use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
-    if flags & move_flags::FLYING == 0 {
+    if !flags.intersects(move_flags::FLYING) {
         return 0.0;
     }
-    let hover = flags & (move_flags::FORWARD | move_flags::BACKWARD) == 0;
+    let hover = !flags.intersects(move_flags::FORWARD | move_flags::BACKWARD);
     if hover && smoothed == 0.0 && !pitch_easing {
         return 0.0;
     }
@@ -273,10 +314,10 @@ pub(crate) fn ease_swim_roll(
 pub(crate) struct MovementState {
     /// Live directional speed (yd/s); for a swimmer the flag-scalar swim speed whatever its pitch.
     pub(crate) speed: f32,
-    /// Vertical speed (yd/s, up); its sign on the first airborne frame tells a jump from a fall.
+    /// Vertical speed (yd/s, up).
     pub(crate) vertical_speed: f32,
     /// `MOVEMENTFLAGS` ([`move_flags`]).
-    pub(crate) flags: u32,
+    pub(crate) flags: MoveFlags,
     /// `UNIT_FIELD_BYTES_1` byte 0: 0 Stand, 1 Sit, 3 Sleep, 4/5/6 chair low/medium/high, 8 Kneel.
     pub(crate) stand_state: u8,
     /// The CREEP bit, stamped from the unit's own descriptor every frame, self included.
@@ -284,6 +325,33 @@ pub(crate) struct MovementState {
     /// On a flying server spline (a taxi): the selector plays Fly 135 on its Flying bit 0x200;
     /// [`unify`] stamps it from the live [`Spline`].
     pub(crate) flying: bool,
+    /// What started the fall under way, `None` for a step-off or on the ground. A landing inside
+    /// the frame changes it even if `flags` stays airborne: 12340 runs its landing pick per move
+    /// (`0x73d2b0`), not once a frame.
+    pub(crate) fall: Option<FallStart>,
+}
+
+/// What started a fall that began with a vertical speed, which its animations follow.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FallStart {
+    /// The jump event, which plays JumpStart 37 (`0x73ed7b`), told apart by its time or its
+    /// path's id.
+    Jump(u32),
+    /// Our knockback's launch, which plays Fall 40 at once (`0x73eda7`).
+    Knockback,
+    /// A speed with no event, as on a unit first seen in mid-jump: the pose holds, and the landing
+    /// still plays its pick (`0x73d320`).
+    Speed,
+}
+
+impl FallStart {
+    /// The start of the fall `b` is in after its moves, `held` being what their events left.
+    pub(crate) fn of(held: Option<Self>, b: &benilla_movement::block::MoveBlock) -> Option<Self> {
+        if b.flags & benilla_movement::flags::FALLING == 0 {
+            return None;
+        }
+        held.or_else(|| b.falls_with_speed().then_some(Self::Speed))
+    }
 }
 
 /// A bracketed animation state: an enter one-shot, a loop, an exit one-shot.
@@ -292,7 +360,7 @@ pub(super) enum Special {
     /// JumpStart (37), armed directly by `MSG_MOVE_JUMP`, then the Jump (38) hang once 37's clip
     /// ends; a step-off fall never enters here.
     Jump,
-    /// The Fall (40) loop from the tick FALLINGFAR latches, with no enter one-shot.
+    /// The Fall (40) loop from the tick FALLING_FAR latches, with no enter one-shot.
     Fall,
     /// A stand-state pose (1 Sit, 3 Sleep, 8 Kneel): down, loop, up.
     Pose(u8),
@@ -342,13 +410,13 @@ impl Special {
 /// backpedaling or walking, else JumpLandRun 187. A rooted arc end is no landing: a root stops the
 /// fall in mid-air and the reference sends no land packet (gating opcode `0xc9`), the packet this
 /// dispatcher runs on.
-pub(super) fn jump_land_pick(flags: u32) -> Option<u16> {
+pub(super) fn jump_land_pick(flags: MoveFlags) -> Option<u16> {
     use move_flags::*;
-    if flags & (SWIMMING | ROOT) != 0 {
+    if flags.intersects(SWIMMING | ROOT) {
         None
-    } else if flags & ANY_MOVE == 0 {
+    } else if !flags.intersects(ANY_MOVE) {
         Some(39)
-    } else if flags & (BACKWARD | WALK_MODE) == 0 {
+    } else if !flags.intersects(BACKWARD | WALKING) {
         Some(187)
     } else {
         None
@@ -367,10 +435,10 @@ pub(super) enum Mode {
     Exiting(Special, u16),
     /// The jump landing ([`jump_land_pick`]), re-picked the instant a movement flag changes; it
     /// plays through to Gait only if they hold.
-    Land { id: u16, flags: u32 },
+    Land { id: u16, flags: MoveFlags },
     /// An action one-shot full-body on bone 0 (standing, or a mid-air cast or emote); `under` is
     /// the Special it replaced. Airborne, a finished clip holds and only a Special edge exits (the
-    /// FALLINGFAR Fall, or the landing); grounded, any movement-flag change since the base was
+    /// FALLING_FAR Fall, or the landing); grounded, any movement-flag change since the base was
     /// armed re-picks at once, as the client's base re-arm overwrites bone 0.
     Swing { id: u16, under: Option<Special> },
 }
@@ -427,7 +495,10 @@ pub(super) fn base_candidates(
 /// The idle fallback, the chain's last resolver (`0x71e340`): the swim idle on `SWIMMING` or
 /// `FLYING`, else the prowl idle, else Hover (193) for a hovering body ([`hovering`]), else Stand.
 fn idle_fallback(state: &MovementState) -> &'static [u16] {
-    if state.flags & (move_flags::SWIMMING | move_flags::FLYING) != 0 {
+    if state
+        .flags
+        .intersects(move_flags::SWIMMING | move_flags::FLYING)
+    {
         &[41, 0]
     } else if state.stealthed {
         &[STEALTH_STAND, STAND]
@@ -453,19 +524,19 @@ pub(crate) fn is_special_idle_anim(
 pub(crate) const HOVER: u16 = 193;
 
 /// `0x71c6c0`: on a flying spline only `MOVEFLAG_HOVER` counts; otherwise gravity off
-/// ([`move_flags::LEVITATING`]) or `MOVEFLAG_HOVER` does. The spline's `0x2000` and the second flags
+/// ([`move_flags::DISABLE_GRAVITY`]) or `MOVEFLAG_HOVER` does. The spline's `0x2000` and the second flags
 /// word's `0x4` legs are not read here.
 fn hovering(state: &MovementState) -> bool {
     let mask = if state.flying {
         move_flags::HOVER
     } else {
-        move_flags::LEVITATING | move_flags::HOVER
+        move_flags::DISABLE_GRAVITY | move_flags::HOVER
     };
-    state.flags & mask != 0
+    state.flags.intersects(mask)
 }
 
 /// The resolvers ahead of the state-emote resolver, `None` where none claims the base. The
-/// locomotion resolver runs on `[9e8] & 0xf` alone, so a stationary swimmer is not its: it falls
+/// locomotion resolver runs on `[unit+0x7cc] & 0xf` alone, so a stationary swimmer is not its: it falls
 /// through the standing resolvers to the swim idle in [`idle_fallback`].
 fn claimed_candidates(
     state: &MovementState,
@@ -477,16 +548,16 @@ fn claimed_candidates(
     let f = state.flags;
     // A flyer is a swimmer to every arm here (`0x717050`); a flying mount's flight cycles sit in
     // the swim slots.
-    let swimming = f & (SWIMMING | FLYING) != 0;
+    let swimming = f.intersects(SWIMMING | FLYING);
     // Swimming locomotion: turn, then strafe, then backward, then forward.
-    if swimming && f & ANY_MOVE != 0 {
-        return Some(if f & (TURN_LEFT | TURN_RIGHT) != 0 {
+    if swimming && f.intersects(ANY_MOVE) {
+        return Some(if f.intersects(LEFT | RIGHT) {
             &[41, 0]
-        } else if f & STRAFE_LEFT != 0 {
+        } else if f.intersects(STRAFE_LEFT) {
             &[43, 42, 41, 0]
-        } else if f & STRAFE_RIGHT != 0 {
+        } else if f.intersects(STRAFE_RIGHT) {
             &[44, 42, 41, 0]
-        } else if f & BACKWARD != 0 {
+        } else if f.intersects(BACKWARD) {
             &[45, 41, 0]
         } else {
             &[42, 41, 0]
@@ -496,17 +567,17 @@ fn claimed_candidates(
     if state.flying {
         return Some(&[135, 0]);
     }
-    // Backward dominates strafe (`[9e8] & 2` → WalkBackwards 13).
-    if f & BACKWARD != 0 {
+    // Backward dominates strafe (`[unit+0x7cc] & 2` → WalkBackwards 13).
+    if f.intersects(BACKWARD) {
         return Some(&[13, 4, 0]);
     }
     // Stealthed and moving, the prowl; Walk is row 119's AnimationData fallback.
-    if state.stealthed && f & ANY_MOVE != 0 {
+    if state.stealthed && f.intersects(ANY_MOVE) {
         return Some(&[STEALTH_WALK, 4, 0]);
     }
     // Ground gaits by live speed: Sprint at 11 and above, Run above twice walk, else Walk. Strafe
     // takes these too: the reference has no ground strafe branch.
-    if f & ANY_MOVE != 0 {
+    if f.intersects(ANY_MOVE) {
         let s = state.speed;
         return Some(if s >= FAST_RUN_SPEED {
             &[143, 5, 4, 0]
@@ -517,10 +588,10 @@ fn claimed_candidates(
         });
     }
     // Turning in place: the shuffle (11 left, 12 right); the fidget gate refuses a swimmer.
-    if !swimming && f & TURN_LEFT != 0 {
+    if !swimming && f.intersects(LEFT) {
         return Some(&[SHUFFLE_LEFT, STAND]);
     }
-    if !swimming && f & TURN_RIGHT != 0 {
+    if !swimming && f.intersects(RIGHT) {
         return Some(&[SHUFFLE_RIGHT, STAND]);
     }
     // Standing and engaged: the Ready idle, gated on engagement, not the sheath; a swimmer's is the
@@ -780,11 +851,11 @@ pub(super) fn wound_anim(hit_info: u32, engaged: bool) -> u16 {
 /// Whether the wound overlay takes the full body rather than the upper body: any id over a ready
 /// stance (25–29) on bone 0 (`base_anim` is the armed id, so mid-swing it masks), or StandWound (8)
 /// stationary and unmounted; the reference's transport-substate test is not modelled.
-pub(super) fn wound_full_body(id: u16, base_anim: u16, flags: u32, mounted: bool) -> bool {
+pub(super) fn wound_full_body(id: u16, base_anim: u16, flags: MoveFlags, mounted: bool) -> bool {
     matches!(base_anim, 25..=29)
         || (id == 8
             && !mounted
-            && flags & (move_flags::ANY_MOVE | move_flags::FALLING | move_flags::SWIMMING) == 0)
+            && !flags.intersects(move_flags::ANY_MOVE | move_flags::FALLING | move_flags::SWIMMING))
 }
 
 /// The wound overlay's amplitude λ₀, `+0x108 = 0.75` on op4's `linkFlag = 0` path: the flinch peaks
@@ -820,18 +891,18 @@ pub(super) fn ready_anim(main: Option<(u8, u8)>) -> u16 {
     }
 }
 
-/// The unit's Special: airborne, Fall once FALLINGFAR latches, else Jump for an upward launch (a
-/// step-off fall keeps its gait); still and sitting, sleeping or kneeling, a Pose.
-pub(super) fn current_special(mv: &MovementState, jump_arc: bool) -> Option<Special> {
-    if mv.flags & move_flags::FALLING != 0 {
-        if mv.flags & move_flags::FALLING_FAR != 0 {
-            Some(Special::Fall)
-        } else if jump_arc {
-            Some(Special::Jump)
-        } else {
-            None
+/// The unit's Special: airborne, Fall once FALLING_FAR latches or from a knockback's launch, else
+/// Jump from a jump event (any other fall keeps its gait); still and sitting, sleeping or
+/// kneeling, a Pose.
+pub(super) fn current_special(mv: &MovementState) -> Option<Special> {
+    if mv.flags.intersects(move_flags::FALLING) {
+        match mv.fall {
+            _ if mv.flags.intersects(move_flags::FALLING_FAR) => Some(Special::Fall),
+            Some(FallStart::Knockback) => Some(Special::Fall),
+            Some(FallStart::Jump(_)) => Some(Special::Jump),
+            Some(FallStart::Speed) | None => None,
         }
-    } else if mv.flags & move_flags::ANY_MOVE == 0 && matches!(mv.stand_state, 1 | 3 | 8) {
+    } else if !mv.flags.intersects(move_flags::ANY_MOVE) && matches!(mv.stand_state, 1 | 3 | 8) {
         Some(Special::Pose(mv.stand_state))
     } else {
         None
@@ -917,24 +988,38 @@ pub(super) fn replay_flags(kits: &[super::KitAnim]) -> super::AnimPlayFlags {
     P(0)
 }
 
+/// Drown, the death a swimmer plays.
+pub(super) const DROWN: u16 = 131;
+
+/// The death play a unit runs when it turns dead (`0x73af80`): Drown while swimming (`0x73afab`)
+/// or as a spline flyer bound under liquid, DeathStart otherwise, which the fallback walk takes to
+/// Death on a model without it.
+pub(super) fn death_play(flags: MoveFlags, spline_drowns: bool) -> u16 {
+    if flags.intersects(move_flags::SWIMMING) || spline_drowns {
+        DROWN
+    } else {
+        DEATH_START
+    }
+}
+
 /// The dead pose the base pick chooses past the raw kit (`0x724060`): a model with DeathStart
 /// (466) holds it in a fall and DeathEndHold (472) otherwise; else Dead (6), Drowned (132) when
 /// swimming, unless a far fall or a dying anim plays. `None` keeps what plays.
 pub(super) fn choose_death_pose(
-    flags: u32,
+    flags: MoveFlags,
     torso: Option<u16>,
     has_death_start: bool,
     catalog: Option<&benilla_formats::AnimDataCatalog>,
 ) -> Option<u16> {
-    let falling = flags & move_flags::FALLING != 0;
+    let falling = flags.intersects(move_flags::FALLING);
     if has_death_start {
         return Some(if falling { DEATH_START } else { 472 });
     }
-    let far = falling && flags & move_flags::FALLING_FAR != 0;
+    let far = falling && flags.intersects(move_flags::FALLING_FAR);
     if far || torso.is_some_and(|t| is_dying(t, catalog)) {
         return None;
     }
-    Some(if flags & move_flags::SWIMMING != 0 {
+    Some(if flags.intersects(move_flags::SWIMMING) {
         132
     } else {
         6
@@ -948,13 +1033,15 @@ pub(super) fn is_dying(id: u16, catalog: Option<&benilla_formats::AnimDataCatalo
         .is_some_and(|b| matches!(b, 1 | 131 | 466 | 467))
 }
 
+/// The special attacks (`0x71d550`).
+fn is_special_attack(behavior: u16) -> bool {
+    matches!(behavior, 57 | 58 | 118)
+}
+
 /// The BehaviorIDs forced full-body whatever the state: dead or dying (`0x71dde0`) and the special
-/// attacks (`0x71d550`).
+/// attacks.
 fn is_forced_full_body(behavior: u16) -> bool {
-    matches!(
-        behavior,
-        1 | 6 | 131 | 132 | 466..=468 | 472 | 57 | 58 | 118
-    )
+    matches!(behavior, 1 | 6 | 131 | 132 | 466..=468 | 472) || is_special_attack(behavior)
 }
 
 /// EmoteEat, the `/eat` and `/drink` loop.
@@ -967,36 +1054,44 @@ const EMOTE_WORK: u16 = 62;
 #[derive(Clone, Copy, Default)]
 pub(super) struct SplitState {
     /// `MOVEMENTFLAGS` ([`move_flags`]).
-    pub(super) flags: u32,
+    pub(super) flags: MoveFlags,
     pub(super) stand_state: u8,
     /// `[unit+0xa38] & 0x1800`, the model catching up with a facing change.
     pub(super) turn_latch: bool,
-    /// Falling (`0x723350`): the FALLING bit with FALLINGFAR or a vertical speed.
+    /// Falling (`0x723350`): the FALLING bit with FALLING_FAR or a vertical speed.
     pub(super) falling: bool,
     /// A cast's precast anim holds ([`super::CastHold`]), `[unit+0xa38] & 0x400`.
     pub(super) cast_anim: bool,
     pub(super) channeling: bool,
     /// An auto-attack target ([`super::Engaged`]).
     pub(super) attacking: bool,
+    /// A seated passenger whose seat has a ride lower anim
+    /// ([`crate::vehicle::SeatPose::seated_lower`]).
+    pub(super) seated_lower: bool,
 }
 
-/// The torso split test (`0x723e30`). Its vehicle arms are the seat pose's; its jump arm reads a
-/// jump request over a melee clip, which never reaches here (the jump is [`Special`]).
+/// The torso split test (`0x723e30`). Its first test splits every one-shot of a seated passenger
+/// whose seat has a ride lower anim, so a vehicle rider's swing never stands him up in the saddle.
+/// Its vehicle-host arms are the seat pose's; its jump arm reads a jump request over a melee clip,
+/// which never reaches here (the jump is [`Special`]).
 fn split_torso(behavior: u16, s: &SplitState) -> bool {
     use move_flags as f;
+    if s.seated_lower {
+        return true;
+    }
     let casting = s.cast_anim && !s.channeling;
     let upper = is_upper_set(behavior)
-        && (s.turn_latch || s.flags & f::SPLIT_MOVE != 0 || s.falling || s.stand_state != 0);
-    let melee_airborne = is_combat_anim(behavior) && s.flags & f::FALLING != 0;
-    let moving_cast = casting && s.flags & f::SPLIT_CAST_MOVE != 0;
+        && (s.turn_latch || s.flags.intersects(f::SPLIT_MOVE) || s.falling || s.stand_state != 0);
+    let melee_airborne = is_combat_anim(behavior) && s.flags.intersects(f::FALLING);
+    let moving_cast = casting && s.flags.intersects(f::SPLIT_CAST_MOVE);
     let is_land = matches!(behavior, 39 | 187);
     // Fishing keeps the split only in a standing or seated state (`0x715880`).
     let fishing_clear = matches!(behavior, 133 | 134) && !matches!(s.stand_state, 0 | 1 | 4..=6);
     // A fight or cast turning with neither strafe bit plays full body (`0x724014`-`0x724046`).
-    let turning = s.turn_latch || s.flags & (f::TURN_LEFT | f::TURN_RIGHT) != 0;
+    let turning = s.turn_latch || s.flags.intersects(f::LEFT | f::RIGHT);
     let turn_clear = (casting || s.channeling || s.attacking)
         && turning
-        && s.flags & (f::STRAFE_LEFT | f::STRAFE_RIGHT) == 0;
+        && !s.flags.intersects(f::STRAFE_LEFT | f::STRAFE_RIGHT);
     (upper || melee_airborne || moving_cast) && !is_land && !fishing_clear && !turn_clear
 }
 
@@ -1004,8 +1099,15 @@ fn split_torso(behavior: u16, s: &SplitState) -> bool {
 /// the key bone when the split test passes, else bone 0, so one Attack1H is full-body standing and
 /// masked running.
 pub(super) fn route_oneshot(id: u16, behavior: u16, state: &SplitState) -> OneShotRoute {
-    let swimming_or_flying = state.flags & (move_flags::SWIMMING | move_flags::FLYING) != 0;
+    let swimming_or_flying = state
+        .flags
+        .intersects(move_flags::SWIMMING | move_flags::FLYING);
     if id == EMOTE_EAT || (id == EMOTE_WORK && swimming_or_flying) {
+        return OneShotRoute::Masked;
+    }
+    // A seated passenger's base is its seat's lower anim, so a special attack forced onto the
+    // base moves to the torso (`0x738e47`).
+    if state.seated_lower && is_special_attack(behavior) {
         return OneShotRoute::Masked;
     }
     if !is_forced_full_body(behavior) && split_torso(behavior, state) {
@@ -1019,7 +1121,7 @@ pub(super) fn route_oneshot(id: u16, behavior: u16, state: &SplitState) -> OneSh
 const RATE_SCALED: &[u16] = &[4, 5, 11, 12, 13, 37, 38, 39, 42, 43, 44, 45, 135, 143, 187];
 
 /// Whether a requested clip is locomotion to the transplant tests. Fall (40) and SwimIdle (41) are
-/// not: a FALLINGFAR latch mid-cast replaces the cast on bone 0.
+/// not: a FALLING_FAR latch mid-cast replaces the cast on bone 0.
 pub(super) fn is_locomotion(id: u16) -> bool {
     RATE_SCALED.contains(&id)
 }
@@ -1052,11 +1154,14 @@ pub(super) fn scaled_rate(clip: &AnimClip, speed: f32, model_scale: f32) -> Opti
 /// The unified movement view, first present winning: the controller's [`MovementState`], a
 /// remote's relayed flags ([`RemoteMotion`]), a creature's spline, else still.
 /// `creature_swimming` supplies the `SWIMMING` the wire never sends for a creature; `modes`, the
-/// `SMSG_SPLINE_MOVE_*` grants, join the remote and creature flags (one word in the reference).
+/// word a create or movement block seeds and the `SMSG_SPLINE_MOVE_*` grants change, join the
+/// remote and creature flags (one word in the reference). `path` is a server-moved body's walk on
+/// its live path ([`crate::net::path_gait`]), which outranks the spline's own speed.
 pub(crate) fn unify(
     movement: Option<&MovementState>,
     remote: Option<&RemoteMotion>,
     spline: Option<&Spline>,
+    path: Option<crate::net::PathGait>,
     creature_swimming: bool,
     modes: Option<&crate::net::UnitMoveModes>,
 ) -> MovementState {
@@ -1065,12 +1170,13 @@ pub(crate) fn unify(
     if let Some(m) = movement {
         return MovementState { flying, ..*m };
     }
-    let granted = modes.map_or(0, |m| m.0);
+    let granted = modes.map_or(MoveFlags::empty(), |m| m.0);
     if let Some(r) = remote {
         return MovementState {
             speed: r.speed,
             flags: r.flags | granted,
             vertical_speed: r.vertical_velocity,
+            fall: r.fall,
             flying,
             ..default()
         };
@@ -1078,21 +1184,45 @@ pub(crate) fn unify(
     let swim = if creature_swimming {
         move_flags::SWIMMING
     } else {
-        0
+        MoveFlags::empty()
     };
+    // A falling path falls until it lands, as the fall start the install calls means to set
+    // (`0x98c872` -> `0x988370`: FALLING, swim/ascend/descend/fly cleared), though 12340 skips it
+    // there (`0x98838a`; docs/DEVIATIONS.md). A deck path is on a transport, which it refuses.
+    if let Some(s) = spline.filter(|s| s.fall_from.is_some() && s.deck.is_none()) {
+        let kept = granted
+            & !(move_flags::SWIMMING
+                | move_flags::ASCENDING
+                | move_flags::DESCENDING
+                | move_flags::FLYING);
+        let vz = s.fall_vertical_speed(bevy::platform::time::Instant::now());
+        return MovementState {
+            vertical_speed: vz.unwrap_or(0.0),
+            flags: kept
+                | if vz.is_some() {
+                    move_flags::FALLING
+                } else {
+                    MoveFlags::empty()
+                },
+            flying,
+            ..default()
+        };
+    }
     // A parabolic spline in flight falls (`0x6e96c0`): a knockback (fixed facing) enters Fall 40
-    // at once (`0x73eda7`), a jump JumpStart; its end stops the unit before the landing pick, so
-    // a knockback lands in JumpEnd 39 (`0x6eb0b0`, `0x73d383`).
+    // at once (`0x73eda7`), any other raises the jump event (`0x6e9769`, `0x6e9cfb`); its end stops
+    // the unit before the landing pick, so a knockback lands in JumpEnd 39 (`0x6eb0b0`,
+    // `0x73d383`).
     if let Some(s) = spline.filter(|s| s.arc.is_some()) {
         if let Some(vz) = s.airborne(bevy::platform::time::Instant::now()) {
             let far = if s.facing_fixed {
                 move_flags::FALLING_FAR
             } else {
-                0
+                MoveFlags::empty()
             };
             return MovementState {
                 vertical_speed: vz,
                 flags: granted | swim | move_flags::FALLING | far,
+                fall: (!s.facing_fixed).then_some(FallStart::Jump(s.id)),
                 flying,
                 ..default()
             };
@@ -1105,10 +1235,20 @@ pub(crate) fn unify(
             };
         }
     }
-    let s = spline.map(|s| s.speed()).filter(|s| *s > MOVING_EPSILON);
+    // A body walks at its block's speed (`0x987570`), backward on a backward path (`0x98c770`).
+    let backward = spline.and(path).is_some_and(|p| p.backward);
+    let s = spline
+        .map(|s| path.map_or_else(|| s.speed(), |p| p.speed))
+        .filter(|s| *s > MOVING_EPSILON);
     MovementState {
         speed: s.unwrap_or(0.0),
-        flags: granted | swim | if s.is_some() { move_flags::FORWARD } else { 0 },
+        flags: granted
+            | swim
+            | match (s.is_some(), backward) {
+                (false, _) => MoveFlags::empty(),
+                (true, false) => move_flags::FORWARD,
+                (true, true) => move_flags::BACKWARD,
+            },
         flying,
         ..default()
     }

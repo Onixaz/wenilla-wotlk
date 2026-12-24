@@ -24,10 +24,16 @@ pub struct DoodadFade {
     /// once for all its parts (the sphere cull, `0x791120`); `None` on a part that moves, which
     /// takes its own box.
     pub(crate) sphere: Option<(Vec3, f32)>,
+    /// Def flag `0x800` (`0x791d65`/`0x791d6a`) skips the feather, alpha 1.0 (`0x791d5a`) up to its
+    /// fade level's far edge; a cull (`0x7999bc`) cuts it beyond.
+    pub(crate) no_fade: bool,
     /// The steady material, in the submesh's authored blend mode.
     pub(crate) cutout: Handle<WowModelMaterial>,
     /// Its `AlphaMode::Blend` twin, drawn only while feathering.
     pub(crate) blend: Handle<WowModelMaterial>,
+    /// The base material blends above AlphaKey (`0x821f32`-`0x821f4c`), so the batch is
+    /// transparent on `0x821a20` at every alpha.
+    pub(crate) always_transparent: bool,
 }
 
 /// The default fade sizes' four bounds (`0xadf350`); a larger doodad is level 4.
@@ -106,16 +112,17 @@ pub fn doodad_fade_alpha_at(size: f32, dist: f32, scale: f32) -> f32 {
         return 1.0;
     };
     if dist > far {
-        return 0.0;
+        return 0.0; // `0x791daf` -> `0x791e8b`, past the fade level's far edge
     }
     if dist <= near {
-        return 1.0;
+        return 1.0; // `0x791dc0` -> `0x791e09`, inside the fade level's near edge
     }
+    // `0x791de9`-`0x791df7`; the SSE flag `0xcf08f8` picks sqrtss (`0x791dc9` -> `0x791dcb`) or fsqrt (`0x791de7`).
     let alpha = 1.0 - (dist - near) / (far - near);
     if alpha > 0.99 {
-        1.0
+        1.0 // `0x791e07` not taken -> `0x791e09`, the opaque clamp
     } else if alpha <= 0.01 {
-        0.0
+        0.0 // `0x791e1f` -> `0x791e98` and `0x791e28` -> `0x791e9c`, the culled floor
     } else {
         alpha
     }
@@ -124,6 +131,25 @@ pub fn doodad_fade_alpha_at(size: f32, dist: f32, scale: f32) -> f32 {
 /// [`doodad_fade_alpha_at`] at the live scale.
 pub fn doodad_fade_alpha(size: f32, dist: f32) -> f32 {
     doodad_fade_alpha_at(size, dist, fade_scale())
+}
+
+/// The alpha of a doodad whose def flag `0x800` skips the feather (`0x791d65`/`0x791d6a`, alpha
+/// 1.0 from `0x791d5a`): `1.0` up to its fade level's far edge, `0.0` beyond, where the cull's
+/// fade-level skip (`0x7999bc`) cuts it.
+pub fn doodad_fade_alpha_no_feather_at(size: f32, dist: f32, scale: f32) -> f32 {
+    let Some((_, far)) = fade_band_at(size, scale) else {
+        return 1.0;
+    };
+    if dist > far {
+        0.0
+    } else {
+        1.0
+    }
+}
+
+/// [`doodad_fade_alpha_no_feather_at`] at the live scale.
+pub fn doodad_fade_alpha_no_feather(size: f32, dist: f32) -> f32 {
+    doodad_fade_alpha_no_feather_at(size, dist, fade_scale())
 }
 
 /// The largest side of a model box `(min, max)` placed by `transform`: the rotated box's world
@@ -140,15 +166,16 @@ pub fn placed_box_size(min: Vec3, max: Vec3, transform: &Transform) -> f32 {
 }
 
 /// A render-alpha ramp on one part's `MeshTag`, drawn on the blend twin while `α < 1`
-/// ([`apply_render_fade`]). The appear ramp is the object's alpha fade, cubic over 2 s from first
-/// visibility; the teardown is the model fadeout pump on the model an object left behind
-/// ([`DespawnFade`]). The interior classifier keeps the light law through either.
+/// ([`apply_render_fade`]). The appear ramp is 12340's object alpha fade (`0x744a50`, `0x743e10`),
+/// linear over 1000 ms (`0x3e8`); the teardown is the model fadeout pump on the model an object
+/// left behind ([`DespawnFade`]), smoothstep over 2000 ms (`0x7d0`). The interior classifier keeps
+/// the light law through either.
 #[derive(Component, Clone)]
 pub struct RenderFade {
     /// `Time::elapsed_secs` the ramp runs from: its arming, or an appear ramp's arrival.
     pub started: f32,
-    /// Seconds; both reference ramps are 2000 ms (the alpha fade's `0x7d0`, the pump's
-    /// `age > 0x7d0`).
+    /// Seconds: [`APPEAR_FADE_SECS`] (1.0 s) for appear (`0x744a6b`), [`TEARDOWN_FADE_SECS`]
+    /// (2.0 s) for the fadeout pump.
     pub duration: f32,
     /// Appear `0 → 1`; teardown `live α → 0`, `from` being the pump's `startAlpha`.
     pub from: f32,
@@ -157,46 +184,60 @@ pub struct RenderFade {
     pub curve: FadeCurve,
 }
 
-/// The reference's two render-alpha ramps, two functions and not one curve: the game object's
-/// appear ease (`t³`) and the fadeout scheduler's teardown (`smoothstep(1 − t)`).
+/// The reference's two render-alpha ramps, two functions and not one curve: the object's linear
+/// alpha ramp (`0x743e10`) and the fadeout scheduler's teardown (`smoothstep(1 − t)`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum FadeCurve {
     #[default]
-    Cubic,
+    Linear,
     Smoothstep,
 }
 
 impl RenderFade {
+    /// This fade's alpha at `now`, the ramp the writers compose into the part's render alpha.
+    pub fn alpha_now(&self, now: f32) -> f32 {
+        let t = if self.duration > 0.0 {
+            (now - self.started) / self.duration
+        } else {
+            1.0
+        };
+        self.alpha_at(t)
+    }
+
     /// This fade's alpha at fractional age `t`, by its own curve.
     pub fn alpha_at(&self, t: f32) -> f32 {
         match self.curve {
-            FadeCurve::Cubic => fade_alpha(self.from, self.to, t),
+            FadeCurve::Linear => fade_alpha(self.from, self.to, t),
             FadeCurve::Smoothstep => teardown_fade_alpha(self.from, t),
         }
     }
 }
 
-/// The appear fade's length, a fade to 1.0 over 2000 ms on the wall clock (the OS millisecond
-/// clock).
-pub const APPEAR_FADE_SECS: f32 = 2.0;
+/// The appear fade's length (`0x744a67`-`0x744a6b`, `and eax, 0x3e8`), 1000 ms on the object's
+/// linear alpha ramp (`0x743e10`).
+pub const APPEAR_FADE_SECS: f32 = 1.0;
+
+/// The fadeout pump's teardown length (2000 ms, `age > 0x7d0`), kept apart from
+/// [`APPEAR_FADE_SECS`].
+pub const TEARDOWN_FADE_SECS: f32 = 2.0;
 
 impl RenderFade {
-    /// A spawn appear-fade armed at `now`: `α = t³` from 0 → 1 over [`APPEAR_FADE_SECS`].
+    /// A spawn appear-fade armed at `now`: linear `0 → 1` over [`APPEAR_FADE_SECS`] (`0x744a50`).
     pub fn appear(now: f32) -> Self {
         Self {
             started: now,
             duration: APPEAR_FADE_SECS,
             from: 0.0,
             to: 1.0,
-            curve: FadeCurve::Cubic,
+            curve: FadeCurve::Linear,
         }
     }
 }
 
-/// The appear ramp, `lerp(from, to, clamp(t, 0, 1)³)` at fractional age `t`.
+/// The object alpha ramp (`0x743e10`), `lerp(from, to, clamp(t, 0, 1))` at fractional age `t`.
 pub fn fade_alpha(from: f32, to: f32, t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
-    from + (to - from) * t * t * t
+    from + (to - from) * t
 }
 
 /// The teardown ramp, the model fadeout pump: `α = (3 − 2t) · t²` with
@@ -216,6 +257,14 @@ pub const TEARDOWN_MIN_ALPHA: f32 = 0.01;
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
 #[component(storage = "SparseSet")]
 pub struct ModelAlpha(pub f32);
+
+/// Set on a model once it has completed an animate pass at full opacity: `0x828f6d` compares its
+/// alpha `+0x198` with 1.0, and `0x828f7b` then stores 1 at `model+0x90`. The emitter animate's
+/// `0x82d3ec` reads that byte to hold every track sample while the enable byte is zero
+/// (`0x82d3e3`-`0x82d3f3`).
+#[derive(Component, Clone, Copy, Debug, Default)]
+#[component(storage = "SparseSet")]
+pub struct ModelAnimatedFullAlpha;
 
 /// A fade the game declares on an instance root (an aura's ramp, stealth, a ghost form); the engine
 /// folds it into the composed alpha and owns the write. Absent reads `1.0`.
@@ -280,7 +329,8 @@ impl ModelAlphas<'_, '_> {
 /// One streamed model's render alpha: the product of the appear ramp (0 while pending, hiding its
 /// effects too), the teardown, the self zoom feather and the declared fade, as the reference
 /// multiplies the transition alpha into `+0x180`; its aura recompute drives the appear fade's own
-/// start (`obj+0xf4` → `+0x180` → `+0x19c` → `emitter+0x1a8`).
+/// start (`obj+0xf4` → `+0x180` → `+0x19c`), and the emitter alpha reads model `+0x198`, clamped
+/// into `emitter+0x130` (`0x830c05`, `0x830c29`).
 pub fn model_render_alpha(
     now: f32,
     appear: Option<UnitAppearFade>,
@@ -297,7 +347,7 @@ pub fn model_render_alpha(
     };
     // The mesh channel's teardown smoothstep, so effects thin out with their geometry.
     let despawn = despawn_started.map_or(1.0, |started| {
-        teardown_fade_alpha(1.0, (now - started) / APPEAR_FADE_SECS)
+        teardown_fade_alpha(1.0, (now - started) / TEARDOWN_FADE_SECS)
     });
     (appear * despawn * self_fade * declared).clamp(0.0, 1.0)
 }
@@ -370,11 +420,11 @@ mod unit_render_alpha_tests {
             "pending: not shown yet, so nothing that rides this number may show either"
         );
         assert_eq!(
-            unit_at(11.0, |u| {
+            unit_at(10.5, |u| {
                 u.insert(UnitAppearFade::Live { started: 10.0 });
             }),
             fade_alpha(0.0, 1.0, 0.5),
-            "live: the same cubic the body's parts run"
+            "live: the same linear ramp the body's parts run (0.5 at 500 ms)"
         );
         assert_eq!(
             unit_at(10.0, |_| {}),
@@ -407,9 +457,11 @@ mod unit_render_alpha_tests {
     fn the_teardown_curve_is_not_the_appear_curve_reversed() {
         assert_eq!(teardown_fade_alpha(1.0, 0.0), 1.0, "opaque at the hand-off");
         assert_eq!(teardown_fade_alpha(1.0, 1.0), 0.0, "gone at the window end");
-        // Mid-window: 0.5, against the reversed cubic's 1 − 0.5³ = 0.875.
+        // Mid-window: smoothstep(0.5) = 0.5, while the linear ramp also crosses 0.5 at t = 0.5
+        // but differs at quarter-window (smoothstep(0.75) = 0.84375 vs linear 0.75).
         assert!((teardown_fade_alpha(1.0, 0.5) - 0.5).abs() < 1e-6);
-        assert!((fade_alpha(1.0, 0.0, 0.5) - 0.875).abs() < 1e-6);
+        assert!((teardown_fade_alpha(1.0, 0.25) - 0.84375).abs() < 1e-6);
+        assert!((fade_alpha(1.0, 0.0, 0.25) - 0.75).abs() < 1e-6);
         let mut prev = f32::INFINITY;
         for i in 0..=20 {
             let a = teardown_fade_alpha(1.0, i as f32 / 20.0);
@@ -445,9 +497,9 @@ mod unit_render_alpha_tests {
     }
 }
 
-/// Publish [`ModelAlpha`] on every streamed object. `PostUpdate`: after every fade writer and the
-/// self feather, before the effect sims that read it ([`crate::particles`], [`crate::ribbons`]).
-/// An object that never faded gets none.
+/// Publish [`ModelAlpha`] on every streamed object in the sorted models' update: after the world
+/// update's fade writers and the self feather, before the effect sims that read it
+/// ([`crate::particles`], [`crate::ribbons`]). An object that never faded gets none.
 #[allow(clippy::type_complexity)] // one query, five optional facets of the same entity
 pub(crate) fn publish_model_alpha(
     time: Res<Time>,
@@ -489,10 +541,16 @@ pub(crate) fn publish_model_alpha(
             appear.copied(),
             despawn.and_then(DespawnFade::armed),
             if is_self { viewer.self_fade } else { 1.0 },
-            // Ticked in `Update` (`apply_aura_alpha`), so fresh here. `self_fade` is the bare zoom
-            // feather, so the self body does not take the aura twice.
+            // Ticked in the world update (`tick_body_procs`), so fresh here. `self_fade` is the
+            // bare zoom feather, so the self body does not take the aura twice.
             declared.map_or(1.0, |d| d.0),
         );
+        // One `mal` line per change of a unit's published alpha: the frame clock beside the value.
+        if benilla_assets::trace::enabled_for("mal")
+            && current.as_ref().map_or(1.0, |c| c.0) != alpha
+        {
+            benilla_assets::trace::line("mal", &format!("{entity:?} {now:.3} {alpha:.4}"));
+        }
         match current {
             Some(mut c) => {
                 if c.0 != alpha {
@@ -511,6 +569,23 @@ pub(crate) fn publish_model_alpha(
 pub const SELF_FADE_WINDOW: f32 = 1.8315;
 /// The distance above the near clip at or below which the body hides: first person.
 pub const SELF_FADE_HIDE: f32 = 0.00278;
+
+/// Deviation: below this alpha the player's own body (and a vehicle fading with it) hides instead
+/// of drawing. 12340 draws it down to its fade byte's last step (`0x606f90`, hidden only at byte 0,
+/// `0x6e0840`), but every faded part is a full-screen blended layer: a camera wedged in a gunship
+/// hull at α≈0.03 cost 33–35 ms a frame against 15 ms hidden, on an M1 at 4K with 4× MSAA. At 5%
+/// the ghost is barely visible, so hiding it is a cheap trade, and it reaches only the last ~0.26 yd
+/// of the fade window.
+pub const SELF_FADE_FLOOR: f32 = 0.05;
+
+/// [`SELF_FADE_FLOOR`] applied to a self or vehicle fade alpha.
+pub fn floor_self_fade(alpha: f32) -> f32 {
+    if alpha < SELF_FADE_FLOOR {
+        0.0
+    } else {
+        alpha
+    }
+}
 
 /// The player's own body alpha by camera distance: `(1 − cos(π·D/window)) / 2` for
 /// `D = dist − nearclip`, 0 at or below [`SELF_FADE_HIDE`]. Pass the live `nearclip`
@@ -630,7 +705,7 @@ pub fn join_unit_appear_fade(unit: Option<UnitAppearFade>) -> JoinedFade {
 
 /// Arm each [`PendingAppearFade`] once the loading screen stops covering the world, or after
 /// [`PENDING_TIMEOUT_SECS`], and advance each root's [`UnitAppearFade`] on the same instant.
-pub(crate) fn arm_appear_fade(
+pub fn arm_appear_fade(
     time: Res<Time>,
     viewer: Res<crate::view::Viewer>,
     mut commands: Commands,
@@ -651,8 +726,8 @@ pub(crate) fn arm_appear_fade(
         *shown_at = None;
     }
     // The ramp runs from the unit's arrival, whatever its model and composite waited on: the create
-    // block's appear handler stamps it (`obj+0xec`) and the per-frame ramp is `t³` of the wall time
-    // since (called whether or not the body draws). Never from behind a cover: an arrival under the
+    // block's appear handler stamps `obj+0xc0` (`0x744a50` -> `0x744030`) and `0x743e10` advances
+    // it linearly over 1000 ms (`obj+0xc4`). Never from behind a cover: an arrival under the
     // loading screen starts when it lifts, and a backstop arm, which counts from the attach, starts
     // now.
     let origin = |arrived: f32| shown_at.map_or(now, |lifted| arrived.max(lifted));
@@ -718,6 +793,14 @@ pub struct FadeMaterials {
     /// z-writing, colour-masked child draws first, so the model blends as one layer. `None` where
     /// the material disables z-write or z-test, the reference's own gate.
     pub zfill: Option<Handle<WowModelMaterial>>,
+    /// The batch's base material blends above AlphaKey (`0x821f32`-`0x821f4c`), so it draws the
+    /// blend twin at every alpha.
+    pub always_transparent: bool,
+    /// The part's composed instance alpha this frame (the unit's aura ramp, the self feather or
+    /// the vehicle fade the writers last set), which the visibility authority multiplies with the
+    /// distance fade and the batch's colour alpha for the reference's product
+    /// `A = model alpha × colourAlpha × weight` (`0x821ea3`-`0x821efd`). `1.0` when nothing faded.
+    pub instance_alpha: f32,
 }
 
 impl FadeMaterials {
@@ -728,11 +811,23 @@ impl FadeMaterials {
         lit: Option<&'a crate::interior::InteriorLit>,
         feathering: bool,
     ) -> &'a Handle<WowModelMaterial> {
+        let feathering = feathering || self.always_transparent;
         match (feathering, lit) {
             (true, Some(l)) if l.is_bake() => self.bake_blend.as_ref().unwrap_or(&self.blend),
             (true, _) => &self.blend,
             (false, Some(l)) => l.steady_material(),
             (false, None) => &self.cutout,
+        }
+    }
+
+    /// Writes the material a part draws through by `feathering` into `material`: the blend twin
+    /// while translucent, the steady material at 1. The swap for a part whose alpha is its model
+    /// instance's or model frame's (`0x95fb8a` -> model `+0x178`, folded into `+0x19c` at
+    /// `0x82f288`), not a [`RenderFade`] ramp.
+    pub fn apply(&self, material: &mut MeshMaterial3d<WowModelMaterial>, feathering: bool) {
+        let want = self.material_for(None, feathering);
+        if material.0 != *want {
+            material.0 = want.clone();
         }
     }
 }
@@ -746,6 +841,8 @@ pub struct FadeSet<'a> {
     pub blend: Option<&'a Handle<WowModelMaterial>>,
     pub bake_blend: Option<&'a Handle<WowModelMaterial>>,
     pub zfill: Option<&'a Handle<WowModelMaterial>>,
+    /// The batch's base material blends above AlphaKey (`0x821f32`-`0x821f4c`).
+    pub always_transparent: bool,
 }
 
 /// One batch's appear-fade membership, which every batch spawn (billboard cards included) resolves
@@ -775,7 +872,13 @@ impl PartFade {
     /// [`apply_render_fade`].
     pub fn seed(self, set: &FadeSet<'_>, now: f32) -> (Handle<WowModelMaterial>, f32) {
         match self {
-            Self::Steady => (set.steady.clone(), 1.0),
+            Self::Steady => (
+                match set.blend {
+                    Some(blend) if set.always_transparent => blend.clone(),
+                    _ => set.steady.clone(),
+                },
+                1.0,
+            ),
             Self::Pending { .. } => (set.blend.cloned().unwrap_or_default(), 0.0),
             Self::Live(started) => (
                 set.blend.cloned().unwrap_or_default(),
@@ -793,6 +896,8 @@ impl PartFade {
                 blend: blend.clone(),
                 bake_blend: set.bake_blend.cloned(),
                 zfill: set.zfill.cloned(),
+                always_transparent: set.always_transparent,
+                instance_alpha: 1.0,
             });
         }
         match self {
@@ -807,7 +912,7 @@ impl PartFade {
                     duration: APPEAR_FADE_SECS,
                     from: 0.0,
                     to: 1.0,
-                    curve: FadeCurve::Cubic,
+                    curve: FadeCurve::Linear,
                 });
                 true
             }
@@ -841,7 +946,7 @@ impl DespawnFade {
 
 /// Arm a teardown [`RenderFade`] on every fadeable part in the tree (held items hang under joints,
 /// [`crate::entities::BoneAttach`]) and on the billboard cards following it, then despawn after
-/// [`APPEAR_FADE_SECS`]; with nothing fadeable, despawn at once.
+/// [`TEARDOWN_FADE_SECS`]; with nothing fadeable, despawn at once.
 pub(crate) fn apply_despawn_fade(
     time: Res<Time>,
     mut commands: Commands,
@@ -881,7 +986,7 @@ pub(crate) fn apply_despawn_fade(
             } else {
                 commands.entity(parent).try_despawn();
             }
-        } else if now - df.started >= APPEAR_FADE_SECS {
+        } else if now - df.started >= TEARDOWN_FADE_SECS {
             trace_fade(parent, "end", now - df.started);
             commands.entity(parent).try_despawn();
         }
@@ -902,7 +1007,7 @@ fn arm_fade_out(entity: Entity, now: f32, start_alpha: f32, commands: &mut Comma
         .entity(entity)
         .try_insert(RenderFade {
             started: now,
-            duration: APPEAR_FADE_SECS,
+            duration: TEARDOWN_FADE_SECS,
             from: start_alpha,
             to: 0.0,
             curve: FadeCurve::Smoothstep,
@@ -949,18 +1054,22 @@ pub fn plugin(app: &mut App) {
     // No ordering against the interior classifier or the doodad fade: a live fade owns the channel.
     app.add_systems(
         Update,
-        (
-            arm_appear_fade,
-            apply_despawn_fade,
-            apply_render_fade,
-            retire_unit_appear_fade,
-        )
-            .chain(),
+        (arm_appear_fade, apply_despawn_fade, retire_unit_appear_fade)
+            .chain()
+            // The objects' display (`0x4d4b30` at `0x4faa74`).
+            .in_set(crate::schedule::WorldWork::Update),
     )
-    // After every `Update` fade writer and the self feather, before the effect sims that read it.
+    // The scene render's animate (`0x821a20` at `0x79ac13`): the ramp's alpha times the batch's
+    // sampled colour alpha, after the advance and the key handlers.
     .add_systems(
         PostUpdate,
-        publish_model_alpha.before(crate::billboard::BillboardPlace),
+        apply_render_fade.in_set(crate::schedule::ModelAlphaComposeSet),
+    )
+    // Each object's pre-animate in the sorted models' update (`0x744030` at `0x73dc4e`): the
+    // model alpha the emitters read this frame, ahead of the advance's key walk.
+    .add_systems(
+        PostUpdate,
+        publish_model_alpha.in_set(crate::schedule::SceneModels),
     );
 }
 
@@ -1193,6 +1302,8 @@ mod tests {
             blend: blend.clone(),
             bake_blend: Some(bake_blend.clone()),
             zfill: None,
+            always_transparent: false,
+            instance_alpha: 1.0,
         };
 
         // Unclassified (a WMO-display part): the exterior pair.
@@ -1220,6 +1331,43 @@ mod tests {
             ..fm.clone()
         };
         assert_eq!(*no_twin.material_for(Some(&lit), true), blend);
+    }
+
+    /// A batch whose base material blends above AlphaKey draws the blend twin at every alpha
+    /// (`0x821f32`-`0x821f4c`-`0x821f68`), spawn included.
+    #[test]
+    fn a_base_transparent_part_keeps_its_blend_twin_at_full_alpha() {
+        let cutout: Handle<WowModelMaterial> =
+            bevy::asset::uuid_handle!("c0000000-0000-4000-8000-000000000011");
+        let blend: Handle<WowModelMaterial> =
+            bevy::asset::uuid_handle!("b1000000-0000-4000-8000-000000000012");
+        let fm = FadeMaterials {
+            cutout: cutout.clone(),
+            blend: blend.clone(),
+            bake_blend: None,
+            zfill: None,
+            always_transparent: true,
+            instance_alpha: 1.0,
+        };
+        assert_eq!(*fm.material_for(None, false), blend);
+        let set = FadeSet {
+            steady: &cutout,
+            blend: Some(&blend),
+            bake_blend: None,
+            zfill: None,
+            always_transparent: true,
+        };
+        assert_eq!(PartFade::Steady.seed(&set, 0.0).0, blend);
+        let steady = FadeMaterials {
+            always_transparent: false,
+            ..fm
+        };
+        assert_eq!(*steady.material_for(None, false), cutout);
+        let set = FadeSet {
+            always_transparent: false,
+            ..set
+        };
+        assert_eq!(PartFade::Steady.seed(&set, 0.0).0, cutout);
     }
 
     /// The default fade sizes' bounds pick the level, inclusive above.
@@ -1262,6 +1410,29 @@ mod tests {
             None,
             "WMO group geometry never fades"
         );
+    }
+
+    /// Def flag `0x800` (`0x791d65`/`0x791d6a`, alpha `0x791d5a`) skips the feather but the cull
+    /// (`0x7999bc`) still cuts the doodad past its level's far edge.
+    #[test]
+    fn the_no_feather_alpha_is_flat_inside_the_band_and_culled_past_its_far_edge() {
+        // Size 0.6 is level 0: the 25..30 yd band.
+        assert_eq!(doodad_fade_alpha_no_feather_at(0.6, 10.0, 1.0), 1.0);
+        assert_eq!(doodad_fade_alpha_no_feather_at(0.6, 27.0, 1.0), 1.0);
+        assert_eq!(doodad_fade_alpha_no_feather_at(0.6, 30.0, 1.0), 1.0);
+        assert_eq!(doodad_fade_alpha_no_feather_at(0.6, 31.0, 1.0), 0.0);
+        assert_eq!(doodad_fade_alpha_no_feather_at(0.6, 1000.0, 1.0), 0.0);
+        assert_eq!(
+            doodad_fade_alpha_no_feather_at(f32::INFINITY, 1000.0, 1.0),
+            1.0,
+            "WMO group geometry has no band"
+        );
+        assert_eq!(
+            doodad_fade_alpha_no_feather_at(2.0, 120.0, 1.5),
+            1.0,
+            "level 1's far edge scales with environmentDetail (to 150 yd)"
+        );
+        assert_eq!(doodad_fade_alpha_no_feather_at(2.0, 151.0, 1.5), 0.0);
     }
 
     /// Opaque over 0.99, culled at 0.01, linear between.
@@ -1311,19 +1482,19 @@ mod tests {
     }
 
     #[test]
-    fn appear_fade_is_cubic_0_to_1() {
+    fn appear_fade_is_linear_0_to_1() {
         assert_eq!(fade_alpha(0.0, 1.0, 0.0), 0.0);
-        assert!((fade_alpha(0.0, 1.0, 0.5) - 0.125).abs() < 1e-6); // t³
+        assert!((fade_alpha(0.0, 1.0, 0.5) - 0.5).abs() < 1e-6);
         assert_eq!(fade_alpha(0.0, 1.0, 1.0), 1.0);
         assert_eq!(fade_alpha(0.0, 1.0, -1.0), 0.0);
         assert_eq!(fade_alpha(0.0, 1.0, 2.0), 1.0);
     }
 
     #[test]
-    fn despawn_fade_eases_to_0() {
-        // The cubic run downward, `1 − t³`; the despawn itself runs `teardown_fade_alpha`.
+    fn object_fade_ramps_linearly_down_to_0() {
+        // Linear ramp downward (`0x743e10`); the despawn pump itself runs `teardown_fade_alpha`.
         assert_eq!(fade_alpha(1.0, 0.0, 0.0), 1.0);
-        assert!((fade_alpha(1.0, 0.0, 0.5) - 0.875).abs() < 1e-6);
+        assert!((fade_alpha(1.0, 0.0, 0.5) - 0.5).abs() < 1e-6);
         assert_eq!(fade_alpha(1.0, 0.0, 1.0), 0.0);
     }
 
@@ -1336,6 +1507,15 @@ mod tests {
             self_model_fade_alpha(nc + SELF_FADE_HIDE, nc, SELF_FADE_WINDOW),
             0.0
         );
+    }
+
+    #[test]
+    fn self_fade_floor_hides_the_last_ghost() {
+        assert_eq!(floor_self_fade(0.03), 0.0);
+        assert_eq!(floor_self_fade(0.049), 0.0);
+        assert_eq!(floor_self_fade(SELF_FADE_FLOOR), SELF_FADE_FLOOR);
+        assert_eq!(floor_self_fade(0.5), 0.5);
+        assert_eq!(floor_self_fade(1.0), 1.0);
     }
 
     #[test]
@@ -1390,7 +1570,7 @@ mod tests {
     }
 
     #[test]
-    fn a_units_render_alpha_is_zero_until_it_is_shown_then_rides_the_same_cubic() {
+    fn a_units_render_alpha_is_zero_until_it_is_shown_then_rides_the_same_linear_ramp() {
         assert_eq!(
             model_render_alpha(
                 10.0,
@@ -1416,10 +1596,10 @@ mod tests {
         };
         assert_eq!(live(10.0), 0.0, "the ramp starts at nothing");
         assert!(
-            (live(11.0) - fade_alpha(0.0, 1.0, 0.5)).abs() < 1e-6,
-            "mid-ramp is the mesh parts' own cubic, not a second curve"
+            (live(10.5) - 0.5).abs() < 1e-6,
+            "mid-ramp (500 ms) is 0.5 on the linear ramp"
         );
-        assert_eq!(live(12.0), 1.0, "…and latches opaque at the duration");
+        assert_eq!(live(11.0), 1.0, "…and latches opaque at 1000 ms");
         assert_eq!(
             model_render_alpha(10.0, None, None, 1.0, 1.0),
             1.0,
@@ -1436,7 +1616,7 @@ mod tests {
         assert_eq!(model_render_alpha(10.0, None, Some(10.0), 1.0, 1.0), 1.0);
         assert_eq!(model_render_alpha(12.0, None, Some(10.0), 1.0, 1.0), 0.0);
         let both = model_render_alpha(
-            11.0,
+            10.5,
             Some(UnitAppearFade::Live { started: 10.0 }),
             Some(10.0),
             0.5,
@@ -1483,6 +1663,8 @@ mod tests {
             blend: Handle::default(),
             bake_blend: None,
             zfill: None,
+            always_transparent: false,
+            instance_alpha: 1.0,
         };
         let mut app = App::new();
         app.add_plugins(MinimalPlugins);
@@ -1590,9 +1772,12 @@ mod inversion_tests {
     fn world_unit_for_test() -> crate::world_unit::WorldUnit {
         crate::world_unit::WorldUnit {
             wades: true,
+            character_light: true,
             scale: 1.0,
             height: 2.0,
             bound: None,
+            link: None,
+            head_links: false,
         }
     }
 }

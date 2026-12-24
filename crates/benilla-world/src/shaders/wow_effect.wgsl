@@ -65,7 +65,16 @@ struct VertexOutput {
     @location(1) color: vec4<f32>,
     // Planar eye-Z for fog and the farclip wall, positive in front of the camera.
     @location(2) view_z: f32,
+#ifdef EFFECT_GROUND_MAP
+    // The height above the map's own.
+    @location(3) rise: f32,
+#endif
 };
+
+#ifdef EFFECT_GROUND_MAP
+// The map's alpha-weighted sheet heights and slab half-heights (`shaders/ground_map.wgsl`).
+@group(2) @binding(0) var map_slab: texture_2d<f32>;
+#endif
 
 #ifdef EFFECT_PARTICLES
 // GPU-expanded particles: `particles/quads.rs::expand_quads` per vertex. A particle owns 12
@@ -75,8 +84,6 @@ struct GpuPool {
     mat: array<vec4<f32>, 3>,
     base_r: vec4<f32>,
     base_u: vec4<f32>,
-    cam_r: vec4<f32>,
-    cam_u: vec4<f32>,
     color_t: vec4<f32>,
     color_v: array<vec4<f32>, 4>,
     alpha_t: vec4<f32>,
@@ -111,6 +118,7 @@ struct GpuParticle {
 @group(2) @binding(0) var<storage, read> pools: array<GpuPool>;
 @group(2) @binding(1) var<storage, read> particles: array<GpuParticle>;
 @group(2) @binding(2) var<storage, read> twinkle: array<vec4<f32>, 32>;
+@group(2) @binding(3) var<storage, read> particle_order: array<u32>;
 
 const DRAWS_HEAD: u32 = 1u;
 const DRAWS_TAIL: u32 = 2u;
@@ -184,12 +192,14 @@ fn dead() -> VertexOutput {
 }
 
 @vertex
-fn vertex(@builtin(vertex_index) vi: u32) -> VertexOutput {
-    let p = particles[vi / 12u];
+fn vertex(
+    @builtin(vertex_index) local: u32,
+    @builtin(instance_index) instance: u32,
+) -> VertexOutput {
+    let p = particles[particle_order[instance]];
     let pool = pools[p.pool];
-    let local = vi % 12u;
     let is_tail = local >= 6u;
-    let k = local % 6u;
+    let k = select(local, local - 6u, is_tail);
     var corner = k;
     if (k == 3u) { corner = 0u; } else if (k == 4u) { corner = 2u; } else if (k == 5u) { corner = 3u; }
     let flags = pool.counts2.y;
@@ -234,8 +244,8 @@ fn vertex(@builtin(vertex_index) vi: u32) -> VertexOutput {
     );
     let tmin = pool.params2.x;
     let tmax = pool.params2.y;
-    var twk = noise * (tmax - tmin) + tmin;
-    if (abs(tmax - tmin) < 1e-6) { twk = 1.0; }
+    // `min + noise · (max − min)`, a steady `min` on a degenerate range (`0x97bf88`).
+    let twk = tmin + noise * (tmax - tmin);
     let kk = twk * pool.params.y;
     let half = vec2<f32>(size.x * p.size_mul.x * kk, size.y * p.size_mul.y * kk);
     let cols = pool.counts2.z;
@@ -293,8 +303,17 @@ fn vertex(@builtin(vertex_index) vi: u32) -> VertexOutput {
         var t_eff = pool.params2.z;
         if ((flags & TAIL_CLAMPS) != 0u) { t_eff = min(t_eff, p.age); }
         let tail = -vel_world * t_eff;
-        let cam_r = pool.cam_r.xyz;
-        let cam_u = pool.cam_u.xyz;
+        // Camera right and up are rows 0 and 1 of view_from_world's orthonormal rotation block.
+        let cam_r = vec3<f32>(
+            view.view_from_world[0].x,
+            view.view_from_world[1].x,
+            view.view_from_world[2].x,
+        );
+        let cam_u = vec3<f32>(
+            view.view_from_world[0].y,
+            view.view_from_world[1].y,
+            view.view_from_world[2].y,
+        );
         let tr = dot(tail, cam_r);
         let tu = dot(tail, cam_u);
         let l2 = tr * tr + tu * tu;
@@ -357,6 +376,9 @@ fn vertex(v: Vertex) -> VertexOutput {
 #endif
     out.uv = v.uv;
     out.color = v.color;
+#ifdef EFFECT_GROUND_MAP
+    out.rise = v.position.y - v.color.x;
+#endif
     return out;
 }
 #endif
@@ -383,6 +405,23 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     }
     // Texture bytes × authored vertex colour in gamma space; `view.mip_bias` is the render-scale
     // LOD compensation, 0.0 at native and above.
+#ifdef EFFECT_GROUND_MAP
+    // `(Σ rgb·a, Σ a)`: the fade is the sheets' own at their mean height, 1 within a quarter of the
+    // slab, and the fog mixes toward its colour times the summed alpha.
+    let map = textureSampleLevel(effect_texture, effect_sampler, in.uv, 0.0);
+    let slab = textureSampleLevel(map_slab, effect_sampler, in.uv, 0.0).xy / max(map.a, 1e-4);
+    let fade = clamp((slab.y - abs(in.rise - slab.x)) / max(0.75 * slab.y, 1e-4), 0.0, 1.0);
+    let sum = map * fade;
+    var fogged = sum.rgb;
+    if (wow_light.fog_color.w > 0.5 && wow_params.fog.x > 0.5) {
+        let denom = max(wow_light.fog_params.y - wow_light.fog_params.x, 0.001);
+        let factor = clamp((wow_light.fog_params.y - in.view_z) / denom, 0.0, 1.0);
+        var fog_rgb = wow_light.fog_color.xyz;
+        if (wow_params.fog.x > 1.5) { fog_rgb = vec3<f32>(0.0); }
+        fogged = mix(fog_rgb * sum.a, sum.rgb, factor);
+    }
+    return vec4<f32>(fogged, 0.0);
+#else
     let c = textureSampleBias(effect_texture, effect_sampler, in.uv, view.mip_bias) * in.color;
 #ifdef BLEND_ALPHAKEY
     // The fixed-function alpha test (render state 0x08, `glAlphaFunc(GL_GEQUAL, ref/255)`): the
@@ -407,8 +446,9 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     );
     rgb = rgb * lit;
 #endif
-    // Scene fog: the world's linear fog (same start and end, planar eye-Z) in gamma space before
-    // the blend; only its colour follows the per-blend policy in `wow_params.fog.x`.
+    // Scene fog: the world's start and end on planar eye-Z, in gamma space before the blend; only
+    // its colour follows the per-blend policy in `wow_params.fog.x`. Linear, without the world
+    // shaders' rate: this lane is fixed-function in the reference, with no vertex program.
     if (wow_light.fog_color.w > 0.5 && wow_params.fog.x > 0.5) {
         let denom = max(wow_light.fog_params.y - wow_light.fog_params.x, 0.001);
         let factor = clamp((wow_light.fog_params.y - in.view_z) / denom, 0.0, 1.0);
@@ -443,6 +483,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     return vec4<f32>(rgb, 1.0);
 #else
     return vec4<f32>(rgb, c.a);
+#endif
 #endif
 #endif
 #endif

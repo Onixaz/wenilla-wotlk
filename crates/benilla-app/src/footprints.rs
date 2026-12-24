@@ -35,7 +35,7 @@ use crate::net::{Embodied, NetEntity, ObjectStore};
 use crate::sound::footsteps::Footsteps;
 use benilla_assets::{AssetSet, LockRecover, WorldAssets};
 use benilla_world::decal::{DecalFrame, WorldDecal};
-use benilla_world::particles::buffer::{begin_effect_frame, EffectVertex};
+use benilla_world::particles::buffer::EffectVertex;
 use benilla_world::schedule::WorldStage;
 use benilla_world::view::WorldCamera;
 
@@ -80,8 +80,20 @@ impl Plugin for FootprintsPlugin {
         app.init_resource::<Footprints>()
             .add_systems(Startup, load_ink.after(AssetSet::Open))
             // Present: after animation and transforms settle the foot bones.
-            .add_systems(Update, spawn_footprints.in_set(WorldStage::Present))
-            .add_systems(PostUpdate, push_footprints.after(begin_effect_frame));
+            .add_systems(
+                PostUpdate,
+                spawn_footprints
+                    .in_set(WorldStage::Present)
+                    // Off the keys' bones, ahead of the emitters' pump that moves its own sounds.
+                    .before(crate::sound::EmitterPump),
+            )
+            // The render's effect stream (`0x4f8ea0`).
+            .add_systems(
+                PostUpdate,
+                push_footprints
+                    .in_set(benilla_world::schedule::WorldWork::Render)
+                    .after(spawn_footprints),
+            );
     }
 }
 
@@ -168,7 +180,7 @@ fn spawn_footprints(
             Ok(r) => r,
             Err(_) => continue,
         };
-        if movement.is_some_and(|m| m.flags & move_flags::HOVER != 0) {
+        if movement.is_some_and(|m| m.flags.intersects(move_flags::HOVER)) {
             continue;
         }
         if let Some(store) = store {

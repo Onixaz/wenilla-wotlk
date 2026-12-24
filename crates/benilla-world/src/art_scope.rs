@@ -17,9 +17,9 @@ use benilla_formats::TILE_SIZE;
 /// Real-clock seconds between sweeps (housekeeping, not world time); also the stamp's resolution.
 const SWEEP_SECS: f32 = 1.0;
 
-/// Five ADT tiles (2667 yd), the smallest round tile multiple clear of the residency window at the
-/// default view distance; a wider live `farclip` raises the sweep with it ([`live_floor`]).
-const DEFAULT_RADIUS_YD: f32 = 5.0 * TILE_SIZE;
+/// Eight ADT tiles (4267 yd): wide 64-bit residency that clears the streamer's reach even at the
+/// maximum view distance (`live_floor` ~3833 yd).
+const DEFAULT_RADIUS_YD: f32 = 8.0 * TILE_SIZE;
 
 /// The far corner of the tile block the residency window keeps at `farclip`, plus a tile: a stamp
 /// is where the viewer stood, so no smaller radius is safe.
@@ -220,7 +220,14 @@ impl Plugin for ArtScopePlugin {
         app.init_resource::<ArtCensus>()
             .init_resource::<ArtScopeState>()
             .add_systems(Startup, configure_art_scope)
-            .add_systems(Update, track_art_scope);
+            .add_systems(
+                Update,
+                // Art streaming, no 12340 counterpart: the scope follows the focus the stream
+                // publishes, ahead of every cache it sweeps and of the stream's own chain.
+                track_art_scope
+                    .in_set(crate::schedule::WorldStage::Stream)
+                    .before(crate::terrain_stream::finish_colliders),
+            );
     }
 }
 
@@ -235,10 +242,10 @@ mod tests {
             DEFAULT_RADIUS_YD > at_default,
             "default {DEFAULT_RADIUS_YD} must clear the floor {at_default}"
         );
-        // (26 + 1 + 16) chunks each way at farclip 777, to the corner, plus a tile: ~2560 yd.
-        assert!((at_default - 2560.0).abs() < 1.0, "{at_default}");
-        // (50 + 1 + 16) at the 1583 yd cap of the newer continents: ~3692 yd.
-        assert!((radius_floor() - 3692.0).abs() < 1.0, "{}", radius_floor());
+        // (26 + 4 + 16) chunks each way at farclip 777, to the corner, plus a tile: ~2702 yd.
+        assert!((at_default - 2702.0).abs() < 1.0, "{at_default}");
+        // (50 + 4 + 16) at the 1583 yd cap of the newer continents: ~3833 yd.
+        assert!((radius_floor() - 3833.0).abs() < 1.0, "{}", radius_floor());
     }
 
     /// `$WOW_ART_RADIUS` is unset in the test binary, as in every ordinary run.

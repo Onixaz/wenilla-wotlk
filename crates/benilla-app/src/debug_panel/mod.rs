@@ -134,10 +134,14 @@ impl Plugin for DebugPanelPlugin {
                 Update,
                 (inspect::toggle_inspect, inspect::update_mouseover)
                     .chain()
-                    .after(crate::ui_script::UiInput),
+                    .in_set(crate::ui_script::UiDrain),
             )
             // Always recording; messages persist two frames, so no ordering is needed.
-            .add_systems(Update, journal::record_casts)
+            .add_systems(
+                PostUpdate,
+                // The cast journal has no 12340 counterpart: it reads the frame's cast edges.
+                journal::record_casts.in_set(crate::game_loop::RenderStep::Read),
+            )
             .add_systems(
                 EguiPrimaryContextPass,
                 (inspect::inspect_ui, journal::journal_ui),
@@ -156,7 +160,13 @@ impl Plugin for DebugPanelPlugin {
                 (debug_panel_ui, track_pointer_over_ui),
             )
             // No ordering against `UiInput`: a dev chord cannot be typed text.
-            .add_systems(Update, (toggle_panel, gate_egui_lane).chain())
+            .add_systems(
+                Update,
+                // A dev chord with no 12340 counterpart, read with the frame's input.
+                (toggle_panel, gate_egui_lane)
+                    .chain()
+                    .in_set(crate::game_loop::GameLoop::Input),
+            )
             // bevy_egui's end-pass set builds two fresh `QueryState`s every frame
             // (`run_egui_context_pass_loop_system`), ~0.1 ms against this world's archetypes
             // even with every context on `run_manually`; the set waits for an open lane.
@@ -168,7 +178,9 @@ impl Plugin for DebugPanelPlugin {
             // skipped and the output consumer that still runs.
             .add_systems(
                 PostUpdate,
+                // An instrument with no 12340 counterpart, drawn with the render.
                 feed_gated_egui_output
+                    .in_set(crate::game_loop::RenderStep::Read)
                     .after(EguiPostUpdateSet::EndPass)
                     .before(EguiPostUpdateSet::ProcessOutput),
             );
@@ -357,8 +369,8 @@ fn debug_panel_ui(
                                     format!("{}  ·  {}", kind_label(k), kind_counts[kind_index(k)]),
                                 );
                             }
-                            // Doodad animation cost: anim hosts, ticking ones (hidden ones pause),
-                            // material-alpha samplers and UV-scrolling materials.
+                            // Doodad animation cost: anim hosts, ticking ones (those the scene culls
+                            // link), material-alpha samplers and UV-scrolling materials.
                             let ticking = anim_hosts.iter().filter(|h| h.active).count();
                             // Samplers at 0 are batches the reference culls (`A <= 0`), such as a
                             // voidwalker's death-only geometry; `dim` counts batches drawn below
@@ -582,35 +594,6 @@ fn debug_panel_ui(
                                     ui.label(line);
                                 }
                             }
-                        });
-                    // The step-up probe's last blocked-frame report, live, so a run can be seen
-                    // to fire at the intended spot.
-                    egui::CollapsingHeader::new("Step-up")
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            let (report, at) = crate::player::step_probe::latest();
-                            if report.is_empty() {
-                                ui.label(
-                                    egui::RichText::new(
-                                        "no blocked walk frame yet — walk square into the thing \
-                                         that will not step up",
-                                    )
-                                    .color(OVERLAY_TEXT_DIM),
-                                );
-                                return;
-                            }
-                            ui.label(
-                                egui::RichText::new(format!("last fired t={at:.1}s"))
-                                    .small()
-                                    .color(OVERLAY_TEXT_DIM),
-                            );
-                            egui::ScrollArea::horizontal()
-                                .id_salt("stepup_report")
-                                .show(ui, |ui| {
-                                    for line in report {
-                                        ui.label(egui::RichText::new(line).small().monospace());
-                                    }
-                                });
                         });
                 });
 

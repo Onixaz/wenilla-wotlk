@@ -19,6 +19,8 @@ dev = ["benilla-formats/dev", "benilla-assets/dev"]
 # Mutually exclusive — bevy asserts if both are on.
 webgl2 = ["bevy/webgl2"]
 webgpu = ["bevy/webgpu"]
+# Test-only constructors for dependent crates' tests, enabled by their dev-dependency.
+test-support = []
 
 [dependencies]
 avian3d = "0.6"
@@ -27,6 +29,8 @@ obvhs = "0.3"
 benilla-assets = { path = "../benilla-assets", default-features = false }
 benilla-formats = { path = "../benilla-formats", default-features = false }
 # No `benilla-protocol`: the engine renders a world and does not speak the protocol.
+# The map's facet query, which the streamed world answers.
+benilla-movement = { path = "../benilla-movement" }
 # For the portal audit, which re-parses a WMO group to check its decode against the file.
 benilla-wmo = { path = "../benilla-wmo" }
 bevy.workspace = true
@@ -55,3 +59,9 @@ objc2 = "0.5"
 # already carries it transitively (`default_platform` bundles it for every target), but named
 # explicitly on the wasm32 target table per the plan's feature-unification note — this crate and
 # `benilla-app` must resolve `bevy` to the SAME feature set or cargo builds two copies.
+
+[dev-dependencies]
+# The facet test reads the ADTs by their own parser, beside the app's.
+benilla-adt = { path = "../benilla-adt" }
+# The texture-pool tests build arrays on a device that renders nothing.
+wgpu = { workspace = true, features = ["noop"] }

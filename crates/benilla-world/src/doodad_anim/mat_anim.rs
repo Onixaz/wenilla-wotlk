@@ -6,8 +6,9 @@ use bevy::prelude::*;
 use benilla_assets::ModelAnimations;
 
 /// Per-submesh animated material alpha: the batch's per-sequence colour-alpha and weight loops,
-/// sampled into [`Self::current`]. The visibility authority multiplies that into the render-alpha
-/// `MeshTag` and hides the batch at 0, the reference's `A ≤ 0` cull.
+/// sampled into [`Self::current`]. The visibility authority multiplies that with the instance
+/// alpha into the render-alpha `MeshTag` and skips the batch below the reference's 0.0001 floor
+/// (`0x821ea3`-`0x821efd`, `0x9e8cd0`).
 #[derive(Component)]
 // Sparse: only alpha-animated batches carry it, and a column would split every part layout in two.
 #[component(storage = "SparseSet")]
@@ -15,9 +16,8 @@ pub struct MatAnim {
     anim: std::sync::Arc<benilla_formats::AlphaAnim>,
     /// The entity whose `AnimationPlayer` names the sequence to read, re-resolved every frame (the
     /// unit lane: a voidwalker's upper armour is weight 0 in Stand, 1 in Death). `None` pins the
-    /// instance to [`Self::seq`] on its spawn clock: a spell effect, or a placed doodad, which
-    /// reads slot 0 where the reference reads the sequence each arm picks (called from the load
-    /// build and again on every re-roll).
+    /// instance to [`Self::seq`] on its spawn clock: a spell effect, or a placed doodad whose model
+    /// arms no player.
     host: Option<Entity>,
     /// The file sequence slot to read: fixed when pinned, the last one resolved from
     /// [`Self::host`] otherwise; `None` reads slot 0.
@@ -34,6 +34,9 @@ pub struct MatAnim {
     /// Composed by the unit lane without a [`Self::host`]: an attach model (a held weapon, a helm),
     /// pinned like a doodad but ordered against the wearer's appear-fade. See [`Self::resting`].
     unit_lane: bool,
+    /// A placed doodad reading its anim host's armed variation: the visibility authority composes
+    /// it, as for a pinned doodad, never the unit lane. See [`Self::on_doodad_host`].
+    doodad_lane: bool,
     /// The gseq attach anchor (secs, shared clock), stamped by the first [`sample_mat_anim`] pass:
     /// the reference snapshots the scene clock once per instance at attach (model `+0x68`).
     gseq_attach: Option<f64>,
@@ -57,6 +60,7 @@ impl MatAnim {
             frozen,
             drives_tag: false,
             unit_lane: false,
+            doodad_lane: false,
             gseq_attach: None,
             current,
         }
@@ -102,10 +106,19 @@ impl MatAnim {
         }
     }
 
+    /// The placed-doodad lane on an armed host: sequence and clock come from `host`'s player, the
+    /// variation each re-roll picks, as colours and transparency sample bone 0's armed sequence
+    /// (`0x82f0f0`). `None` leaves it pinned to slot 0 on its spawn clock.
+    pub(crate) fn on_doodad_host(mut self, host: Option<Entity>) -> Self {
+        self.host = host;
+        self.doodad_lane = true;
+        self
+    }
+
     /// Whether the unit lane composes this instance's tag: a hosted or attach-model batch, never an
-    /// effect part that drives its own.
+    /// effect part that drives its own or a placed doodad.
     pub fn composes_unit_tag(&self) -> bool {
-        (self.host.is_some() || self.unit_lane) && !self.drives_tag
+        (self.host.is_some() || self.unit_lane) && !self.drives_tag && !self.doodad_lane
     }
 }
 
@@ -115,11 +128,16 @@ impl MatAnim {
 /// sequence at t = 0 ([`ModelAnimations::idle_seq`]): the reference arms that clip on every M2 at
 /// load, and slot 0 can be another sequence (a GameObject's Spawn).
 pub fn playing_seq(player: &AnimationPlayer, anims: &ModelAnimations) -> Option<(usize, f32)> {
+    let has_index = !anims.pose.node_seq.is_empty();
     player
         .playing_animations()
         .filter_map(|(node, active)| {
-            let clip = anims.clips.iter().find(|c| c.node == *node)?;
-            Some((clip.seq_index, active.seek_time(), active.weight()))
+            let seq_index = if has_index {
+                anims.pose.seq_for_node(*node)?
+            } else {
+                anims.clips.iter().find(|c| c.node == *node)?.seq_index
+            };
+            Some((seq_index, active.seek_time(), active.weight()))
         })
         .max_by(|a, b| a.2.total_cmp(&b.2))
         .map(|(seq, t, _)| (seq, t))
@@ -127,12 +145,15 @@ pub fn playing_seq(player: &AnimationPlayer, anims: &ModelAnimations) -> Option<
 }
 
 /// Sample every instance: a hosted one on its host's sequence and clip clock, a pinned one on its
-/// spawn clock; frozen ones keep their t = 0 sample. Hidden instances sample too, as the reference
-/// evaluates the tracks every frame regardless of the cull, or a batch born at weight 0 would stay
-/// hidden. Runs before the visibility authority.
+/// spawn clock; frozen ones keep their t = 0 sample. The reference samples the tracks of the
+/// models on the scene's animate list alone (`0x821a20` -> `0x82f0f0`), so an instance whose host
+/// the culls left off it keeps its last sample; its first is taken whatever the cull, or a batch
+/// born at weight 0 would stay hidden. Runs in the scene's animate after the culls, the advance and
+/// the key handlers, before the visibility authority, so a host back on the list samples first.
 pub fn sample_mat_anim(
     time: Res<Time>,
-    hosts: Query<(&AnimationPlayer, &ModelAnimations)>,
+    hosts: HostClocks,
+    links: Query<&crate::scene_list::SceneAnimLinked>,
     mut q: Query<&mut MatAnim>,
 ) {
     let now = time.elapsed_secs();
@@ -141,33 +162,74 @@ pub fn sample_mat_anim(
     // Each instance reads its host and writes only itself; a sample that lands where it stood
     // leaves the row unmarked, since the Visibility authority re-walks every marked batch. Reading
     // `frozen` through `Mut` marks nothing.
-    let mut rows: Vec<Mut<MatAnim>> = q.iter_mut().filter(|m| !m.frozen).collect();
-    crate::fanout::for_each_chunk_mut(&mut rows, SAMPLE_CHUNK, |chunk| {
-        chunk
-            .iter_mut()
-            .for_each(|m| sample_one(m, &hosts, now, shared));
-    });
+    q.par_iter_mut()
+        .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(SAMPLE_CHUNK))
+        .for_each(|mut m| {
+            if m.frozen {
+                return;
+            }
+            let left_out = |h| links.get(h).is_ok_and(|l| !l.0);
+            if m.gseq_attach.is_some() && m.host.is_some_and(left_out) {
+                return;
+            }
+            sample_one(&mut m, &hosts, now, shared);
+        });
 }
+
+/// What a hosted instance reads its sequence from: the host's player, its models, and for a placed
+/// doodad its arm.
+pub(crate) type HostClocks<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Option<&'static AnimationPlayer>,
+        &'static ModelAnimations,
+        Option<&'static super::DoodadAnimHost>,
+    ),
+>;
 
 /// Rows per [`sample_mat_anim`] task: a sample is well under a microsecond.
 const SAMPLE_CHUNK: usize = 512;
 
-/// One unfrozen instance's sample, written only where it moved.
-fn sample_one(
-    m: &mut Mut<MatAnim>,
-    hosts: &Query<(&AnimationPlayer, &ModelAnimations)>,
+/// The sequence slot and clip time an instance samples: its host's, else its last slot (`last`)
+/// on its spawn clock (`now - spawned_at`) when pinned.
+///
+/// A placed doodad (`doodad_lane`) reads its arm, a function of the clock that the re-roll keeps
+/// for a parked host too, as bone 0's armed sequence is (`0x82f0f0`): a stopped player would read
+/// slot 0, and an all-culled placement would park, show slot 0's batches and un-park. A host with
+/// no player yet keeps its last slot at t = 0, a bind-posed model's pose.
+pub(crate) fn instance_clock(
+    hosts: &HostClocks,
+    host: Option<Entity>,
+    doodad_lane: bool,
+    last: Option<usize>,
+    spawned_at: f32,
     now: f32,
-    shared: f64,
-) {
-    // A host with no player yet keeps its last slot at t = 0, a bind-posed model's pose.
-    let played = m
-        .host
-        .and_then(|h| hosts.get(h).ok().and_then(|(p, a)| playing_seq(p, a)));
-    let (seq, elapsed) = match played {
+) -> (Option<usize>, f32) {
+    let played = host
+        .and_then(|h| hosts.get(h).ok())
+        .and_then(|(p, a, arm)| {
+            let armed = arm
+                .filter(|_| doodad_lane)
+                .and_then(|arm| arm.arm_clock(now))
+                .and_then(|(node, t)| {
+                    a.pose
+                        .seq_for_node(node)
+                        .or_else(|| a.clips.iter().find(|c| c.node == node).map(|c| c.seq_index))
+                        .map(|seq| (seq, t))
+                });
+            armed.or_else(|| p.and_then(|p| playing_seq(p, a)))
+        });
+    match played {
         Some((seq, t)) => (Some(seq), t),
-        None if m.host.is_some() => (m.seq, 0.0),
-        None => (m.seq, now - m.spawned_at),
-    };
+        None if host.is_some() => (last, 0.0),
+        None => (last, now - spawned_at),
+    }
+}
+
+/// One unfrozen instance's sample, written only where it moved.
+fn sample_one(m: &mut Mut<MatAnim>, hosts: &HostClocks, now: f32, shared: f64) {
+    let (seq, elapsed) = instance_clock(hosts, m.host, m.doodad_lane, m.seq, m.spawned_at, now);
     // The gseq cursor is sceneNow − attach, the anchor stamped on the first pass.
     let attach = m.gseq_attach.unwrap_or(shared);
     let current = m.anim.sample(seq, elapsed, shared - attach);
@@ -486,6 +548,9 @@ fn attach_affine(
     let Some(entry) = reg.0.get_mut(&id) else {
         return;
     };
+    if entry.affine.is_some() {
+        return;
+    }
     match table.alloc() {
         Some(slot) => {
             crate::model_render::lazy::with_material_mut(materials, id, |mat| {
@@ -1344,6 +1409,46 @@ mod delta_tests {
         assert_eq!(entry.delta(0.0, 0.0, Some((0, 3.0))), [0.0; 4]);
         // An unresolvable host degrades to the same identity, never a shared-clock sample.
         assert_eq!(entry.delta(99.0, 99.0, None), [0.0; 4]);
+    }
+
+    /// Registering the same id twice with a UV rotation allocates its affine row once.
+    #[test]
+    fn a_second_registration_does_not_take_a_second_affine_row() {
+        use benilla_assets::materials::WowModelMaterial;
+        let mut reg = UvAnimMaterials::default();
+        let mut table = crate::mat_anim_table::MatAnimTable::default();
+        let mut materials = bevy::asset::Assets::<WowModelMaterial>::default();
+        let id = materials.reserve_handle().id();
+        // The entry `register_uv` leaves behind; the store has no GPU buffer in a unit test.
+        reg.0.insert(
+            id,
+            UvAnimEntry {
+                anim: UvLoop::Shared(None),
+                slot: table.alloc().expect("a fresh table has room"),
+                seed: [0.0, 0.0],
+                affine: None,
+                stage1: None,
+            },
+        );
+        let rot = Some(quarter_turn());
+        attach_affine(&mut reg, &mut table, &mut materials, id, rot.clone(), None);
+        let free_after_first = table.free_remaining();
+        let slot = reg.0[&id]
+            .affine
+            .as_ref()
+            .expect("the first call takes the affine row")
+            .slot;
+        attach_affine(&mut reg, &mut table, &mut materials, id, rot, None);
+        assert_eq!(
+            table.free_remaining(),
+            free_after_first,
+            "the second registration allocates nothing"
+        );
+        assert_eq!(
+            reg.0[&id].affine.as_ref().map(|a| a.slot),
+            Some(slot),
+            "and keeps the first row"
+        );
     }
 
     #[test]

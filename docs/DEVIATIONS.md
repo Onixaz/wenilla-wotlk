@@ -41,8 +41,9 @@ its opcode table and nowhere else, so no AzerothCore server ever sends it.
 
 ## Engine verbs
 
-Engine verbs the stock interface calls that benilla does not build, because no 3.3.5a server can
-serve what they ask for.
+Engine verbs that benilla does not build, because no 3.3.5a server can serve what they ask for or
+the feature behind them is not planned. Some are called by the stock interface. Others only an
+addon calls (#399).
 
 - **Battle.net (Real ID).** 12340 talks to Battle.net over its own login, apart from the realm. A
   3.3.5a server has no Battle.net service, so 12340 itself answers as disconnected. benilla builds
@@ -50,10 +51,19 @@ serve what they ask for.
   `BNFeaturesEnabled` and `BNFeaturesEnabledAndConnected` are false, and the friend, invite and
   block counts are 0 (`crates/benilla-ui/src/script/battle_net.rs`). The rest act on a Real ID
   friend, invite, conversation or block row, and with every count at 0 no such row exists.
+- **The console screen.** benilla has no drop-down console: a console line comes in through
+  `/console` and its output is a system line in chat. Of the console's own fourteen commands
+  (`0x766240`-`0x766265`) only `repeat` is built (`crates/benilla-app/src/console.rs`); the
+  thirteen that set the screen's look, size, font and history act on a screen benilla does not
+  draw and are not registered.
 - **Knowledge base.** The help frame downloads its articles over HTTP from a Blizzard web
   service, not from the realm: the setup request builds a `getKBSetup.xml` address for the locale
   (`0x550e10`). That service is gone and no 3.3.5a server stands in for it.
-- **Voice chat.** benilla has no voice chat (see the voice opcodes above).
+- **Voice chat.** Not planned: benilla has no voice chat (see the voice opcodes above). This covers the
+  channel and party silence verbs: they send `CMSG_CHANNEL_SILENCE_ALL`, `CMSG_CHANNEL_UNSILENCE_ALL`
+  and `CMSG_PARTY_SILENCE`, which are voice moderation.
+- **Arena spectating, minigames and the dance studio.** Their packets are not decoded (see the
+  opcodes above), so the `Commentator*`, minigame and `PlayDance` verbs have nothing to drive.
 
 | Verb | 12340 | Why |
 |---|---|---|
@@ -79,12 +89,14 @@ serve what they ask for.
 | `BNGetSelectedToonBlock` | `0x536d40` | no Battle.net |
 | `BNGetToonInfo` | `0x539f90` | no Battle.net |
 | `BNInviteToConversation` | `0x535eb0` | no Battle.net |
+| `BNIsBlocked` | `0x5364e0` | no Battle.net |
 | `BNIsFriend` | `0x537950` | no Battle.net |
 | `BNIsSelf` | `0x5378a0` | no Battle.net |
 | `BNIsToonBlocked` | `0x536a90` | no Battle.net |
 | `BNLeaveConversation` | `0x536030` | no Battle.net |
 | `BNListConversation` | `0x53a300` | no Battle.net |
 | `BNRemoveFriend` | `0x534ed0` | no Battle.net |
+| `BNReportFriendInvite` | `0x535700` | no Battle.net |
 | `BNReportPlayer` | `0x536e40` | no Battle.net |
 | `BNRequestFOFInfo` | `0x53a660` | no Battle.net |
 | `BNSendConversationMessage` | `0x536110` | no Battle.net |
@@ -95,6 +107,7 @@ serve what they ask for.
 | `BNSetBlocked` | `0x5365b0` | no Battle.net |
 | `BNSetCustomMessage` | `0x535920` | no Battle.net |
 | `BNSetDND` | `0x535860` | no Battle.net |
+| `BNSetFocus` | `0x535c60` | no Battle.net |
 | `BNSetFriendNote` | `0x534f80` | no Battle.net |
 | `BNSetSelectedBlock` | `0x5366a0` | no Battle.net |
 | `BNSetSelectedFriend` | `0x537510` | no Battle.net |
@@ -102,49 +115,80 @@ serve what they ask for.
 | `BNSetToonBlocked` | `0x536b60` | no Battle.net |
 | `KBArticle_BeginLoading` | `0x551d60` | no knowledge-base service |
 | `KBArticle_GetData` | `0x551dd0` | no knowledge-base service |
+| `KBArticle_IsLoaded` | `0x551da0` | no knowledge-base service |
 | `KBQuery_BeginLoading` | `0x552580` | no knowledge-base service |
 | `KBQuery_GetArticleHeaderCount` | `0x551bc0` | no knowledge-base service |
+| `KBQuery_GetArticleHeaderData` | `0x551c00` | no knowledge-base service |
 | `KBQuery_GetTotalArticleCount` | `0x551d10` | no knowledge-base service |
+| `KBQuery_IsLoaded` | `0x551b90` | no knowledge-base service |
 | `KBSetup_BeginLoading` | `0x551720` | no knowledge-base service |
 | `KBSetup_GetArticleHeaderCount` | `0x5519f0` | no knowledge-base service |
+| `KBSetup_GetArticleHeaderData` | `0x551a30` | no knowledge-base service |
 | `KBSetup_GetCategoryCount` | `0x5518c0` | no knowledge-base service |
 | `KBSetup_GetCategoryData` | `0x551900` | no knowledge-base service |
+| `KBSetup_GetLanguageCount` | `0x551790` | no knowledge-base service |
+| `KBSetup_GetLanguageData` | `0x5517d0` | no knowledge-base service |
 | `KBSetup_GetSubCategoryCount` | `0x5523a0` | no knowledge-base service |
 | `KBSetup_GetSubCategoryData` | `0x552440` | no knowledge-base service |
 | `KBSetup_GetTotalArticleCount` | `0x551b40` | no knowledge-base service |
 | `KBSetup_IsLoaded` | `0x551760` | no knowledge-base service |
 | `KBSystem_GetServerNotice` | `0x551ff0` | no knowledge-base service |
+| `KBSystem_GetServerStatus` | `0x551fd0` | no knowledge-base service |
+| `ChannelSilenceAll` | `0x501250` | no voice chat |
 | `ChannelSilenceVoice` | `0x501140` | no voice chat |
+| `ChannelUnSilenceAll` | `0x501400` | no voice chat |
 | `ChannelUnSilenceVoice` | `0x5012f0` | no voice chat |
+| `ChannelVoiceOff` | `0x4fea90` | no voice chat |
+| `ChannelVoiceOn` | `0x4fea70` | no voice chat |
+| `DisplayChannelVoiceOff` | `0x4fead0` | no voice chat |
+| `DisplayChannelVoiceOn` | `0x4feab0` | no voice chat |
+| `IsVoiceChatAllowed` | `0x4fcc60` | no voice chat |
 | `SetActiveVoiceChannelBySessionID` | `0x7db280` | no voice chat |
-
-## The browser build
-
-- **Which locale runs.** 12340 mounts the folder its `locale` CVar names, else the next existing
-  one in its table (`0x402d50`), and a change applies at the next start. The browser page has no
-  install to list, so it chooses before the client starts, out of the locales its host serves
-  (`GET /data/__locales`): `?locale=` in the address, then the choice saved in the browser
-  (`wenilla:locale`), then the browser's languages, then the host's default. A choice the host
-  does not serve falls through to the next of those, not to the next folder in the table. The
-  in-game `locale` setting saves that choice and offers a page reload, the web's restart
-  (`crates/benilla-app/src/webprogress.rs`, `web/boot.js`).
-
-## The Mac build
-
-On macOS benilla answers as the Mac build of 12340: `IsMacClient()` is 1, the `platform="mac"` rows
-of a binding file register, and the Mac build's own 23 verbs and 12 CVars exist
-(`crates/benilla-ui/src/script/mac_client.rs`, `REGISTERED_MAC` in
-`crates/benilla-app/src/cvars/table.rs`). What those verbs drive is left out. The addresses in this
-table are the Mac build's.
-
-| Verbs | Mac 12340 | What benilla answers | Why |
-|---|---|---|---|
-| `MovieRecording_IsSupported`, `MovieRecording_IsCursorRecordingSupported` | `0x508af0`, `0x508ba0` | `false`, the Mac client's answer on a machine below the recorder's requirements (`0x909f40`) | no movie recording |
-| `MovieRecording_Toggle` | `0x511840` | shows `MOVIE_RECORDING_WARNING_REQUIREMENTS`, as on such a machine | no movie recording |
-| `MovieRecording_Cancel`, `MovieRecording_SearchUncompressedMovie`, `MovieRecording_QueueMovieToCompress`, `MovieRecording_DeleteMovie` | `0x5088e0`, `0x508a50`, `0x508a90`, `0x508ac0` | nothing | no movie recording |
-| `MovieRecording_IsRecording`, `MovieRecording_IsCompressing`, `MovieRecording_GetProgress`, `MovieRecording_GetTime`, `MovieRecording_GetMovieFullPath`, `MovieRecording_MaxLength` | `0x508910`, `0x508940`, `0x5089a0`, `0x508c00`, `0x508bd0`, `0x508d00` | the idle recorder's values | no movie recording |
-| `MovieRecording_IsCodecSupported` | `0x508b20` | `false` for every codec | no QuickTime |
-| `MusicPlayer_PlayPause`, `MusicPlayer_VolumeUp`, `MusicPlayer_VolumeDown`, `MusicPlayer_BackTrack`, `MusicPlayer_NextTrack` | `0x51c100`, `0x51c150`, `0x51c1a0`, `0x51c1f0`, `0x51c240` | nothing | no music player remote |
+| `SilenceMember` | `0x52d9c0` | no voice chat |
+| `UnSilenceMember` | `0x52daf0` | no voice chat |
+| `VoiceGetCurrentCaptureDevice` | `0x7dafe0` | no voice chat |
+| `VoiceGetCurrentOutputDevice` | `0x7daf90` | no voice chat |
+| `VoicePushToTalkStart` | `0x511d20` | no voice chat |
+| `VoicePushToTalkStop` | `0x511d20` | no voice chat |
+| `CommentatorAddPlayer` | `0x56a640` | arena spectating not planned (#795) |
+| `CommentatorEnterInstance` | `0x5696e0` | arena spectating not planned (#795) |
+| `CommentatorExitInstance` | `0x5697b0` | arena spectating not planned (#795) |
+| `CommentatorFollowPlayer` | `0x569b50` | arena spectating not planned (#795) |
+| `CommentatorGetCamera` | `0x56a2a0` | arena spectating not planned (#795) |
+| `CommentatorGetCurrentMapID` | `0x56a380` | arena spectating not planned (#795) |
+| `CommentatorGetInstanceInfo` | `0x569520` | arena spectating not planned (#795) |
+| `CommentatorGetMapInfo` | `0x5693e0` | arena spectating not planned (#795) |
+| `CommentatorGetMode` | `0x569230` | arena spectating not planned (#795) |
+| `CommentatorGetNumMaps` | `0x568730` | arena spectating not planned (#795) |
+| `CommentatorGetNumPlayers` | `0x569820` | arena spectating not planned (#795) |
+| `CommentatorGetPlayerInfo` | `0x569910` | arena spectating not planned (#795) |
+| `CommentatorGetSkirmishMode` | `0x56af00` | arena spectating not planned (#795) |
+| `CommentatorGetSkirmishQueueCount` | `0x56af60` | arena spectating not planned (#795) |
+| `CommentatorGetSkirmishQueuePlayerInfo` | `0x56afc0` | arena spectating not planned (#795) |
+| `CommentatorLookatPlayer` | `0x569cd0` | arena spectating not planned (#795) |
+| `CommentatorRemovePlayer` | `0x56a860` | arena spectating not planned (#795) |
+| `CommentatorRequestSkirmishMode` | `0x56ae50` | arena spectating not planned (#795) |
+| `CommentatorRequestSkirmishQueueData` | `0x56ada0` | arena spectating not planned (#795) |
+| `CommentatorSetBattlemaster` | `0x56aa10` | arena spectating not planned (#795) |
+| `CommentatorSetCamera` | `0x56a0f0` | arena spectating not planned (#795) |
+| `CommentatorSetCameraCollision` | `0x56ab70` | arena spectating not planned (#795) |
+| `CommentatorSetMapAndInstanceIndex` | `0x569e50` | arena spectating not planned (#795) |
+| `CommentatorSetMode` | `0x5690a0` | arena spectating not planned (#795) |
+| `CommentatorSetMoveSpeed` | `0x56aaf0` | arena spectating not planned (#795) |
+| `CommentatorSetPlayerIndex` | `0x569fa0` | arena spectating not planned (#795) |
+| `CommentatorSetSkirmishMatchmakingMode` | `0x56ac90` | arena spectating not planned (#795) |
+| `CommentatorSetTargetHeightOffset` | `0x56ac10` | arena spectating not planned (#795) |
+| `CommentatorStartInstance` | `0x56a410` | arena spectating not planned (#795) |
+| `CommentatorStartSkirmishMatch` | `0x56b0b0` | arena spectating not planned (#795) |
+| `CommentatorToggleMode` | `0x569180` | arena spectating not planned (#795) |
+| `CommentatorUpdateMapInfo` | `0x569340` | arena spectating not planned (#795) |
+| `CommentatorUpdatePlayerInfo` | `0x5692a0` | arena spectating not planned (#795) |
+| `CommentatorZoomIn` | `0x568770` | arena spectating not planned (#795) |
+| `CommentatorZoomOut` | `0x568810` | arena spectating not planned (#795) |
+| `GetMinigameState` | `0x5c55f0` | minigames not planned (#806) |
+| `GetMinigameType` | `0x5c5500` | minigames not planned (#806) |
+| `MakeMinigameMove` | `0x5c5550` | minigames not planned (#806) |
+| `PlayDance` | `0x5761f0` | dance studio not planned (#801) |
 
 ## DBC tables
 
@@ -166,3 +210,470 @@ issues in `NOT_READ` (`crates/benilla-formats/tests/dbc_coverage.rs`), not here.
 | `SoundWaterType` | 12340 loads it and never reads it |
 | `UISoundLookups` | 12340 loads it and never reads it |
 | `WorldSafeLocs` | read only by the admin `worldport` console command (`0x407210`), not planned (#1119); the graveyard branch of `GetMapLandmarkInfo` (`0x545a30`) never runs, since the landmark builder (`0x546310`) never sets its flag |
+
+## The Mac build
+
+On macOS benilla answers as the Mac build of 12340: `IsMacClient()` is 1, the `platform="mac"` rows
+of a binding file register, and the Mac build's own 23 verbs and 12 CVars exist
+(`crates/benilla-ui/src/script/mac_client.rs`, `REGISTERED_MAC` in
+`crates/benilla-app/src/cvars/table.rs`). What those verbs drive is left out, and the UI layer
+(`crates/benilla-app/assets/ui/FrameXMLFixes.xml`) hides `GameMenuButtonMacOptions` and restores
+`GameMenuFrame`'s height and `GameMenuButtonUIOptions`'s anchor so the game menu is the same on
+every platform. The addresses in this table are the Mac build's.
+
+| Verbs | Mac 12340 | What benilla answers | Why |
+|---|---|---|---|
+| `MovieRecording_IsSupported`, `MovieRecording_IsCursorRecordingSupported` | `0x508af0`, `0x508ba0` | `false`, the Mac client's answer on a machine below the recorder's requirements (`0x909f40`) | no movie recording |
+| `MovieRecording_Toggle` | `0x511840` | shows `MOVIE_RECORDING_WARNING_REQUIREMENTS`, as on such a machine | no movie recording |
+| `MovieRecording_Cancel`, `MovieRecording_SearchUncompressedMovie`, `MovieRecording_QueueMovieToCompress`, `MovieRecording_DeleteMovie` | `0x5088e0`, `0x508a50`, `0x508a90`, `0x508ac0` | nothing | no movie recording |
+| `MovieRecording_IsRecording`, `MovieRecording_IsCompressing`, `MovieRecording_GetProgress`, `MovieRecording_GetTime`, `MovieRecording_GetMovieFullPath`, `MovieRecording_MaxLength` | `0x508910`, `0x508940`, `0x5089a0`, `0x508c00`, `0x508bd0`, `0x508d00` | the idle recorder's values | no movie recording |
+| `MovieRecording_IsCodecSupported` | `0x508b20` | `false` for every codec | no QuickTime |
+| `MusicPlayer_PlayPause`, `MusicPlayer_VolumeUp`, `MusicPlayer_VolumeDown`, `MusicPlayer_BackTrack`, `MusicPlayer_NextTrack` | `0x51c100`, `0x51c150`, `0x51c1a0`, `0x51c1f0`, `0x51c240` | nothing | no music player remote |
+
+**`ReportBug`'s machine lines.** The bug report's processor, memory and host lines are read with
+the `sysinfo` crate, and on Apple silicon, which 3.3.5a predates, the processor speed comes from
+macOS's IOKit power manager table instead, as `sysinfo` reports none there.
+
+## The browser build
+
+- **Which locale runs.** 12340 mounts the folder its `locale` CVar names, else the next existing
+  one in its table (`0x402d50`), and a change applies at the next start. The browser page has no
+  install to list, so it chooses before the client starts, out of the locales its host serves
+  (`GET /data/__locales`): `?locale=` in the address, then the choice saved in the browser
+  (`wenilla:locale`), then the browser's languages, then the host's default. A choice the host
+  does not serve falls through to the next of those, not to the next folder in the table. The
+  in-game `locale` setting saves that choice and offers a page reload, the web's restart
+  (`crates/benilla-app/src/webprogress.rs`, `web/boot.js`).
+- **No movies.** 12340 opens on its intro (`movie` CVar, `0x404234`) and plays the pre-rendered
+  movies from loose files. The page starts at the login screen and `StartMovie` fails there, which
+  the stock files take as a movie the install lacks: the host does not serve those files, and the
+  page has no thread to decode them on (`crates/benilla-app/src/ui_movie/player.rs`).
+- **A server's only realm.** 12340 asks for a realm, on the wizard or the list, when `realmName`
+  names none of the list. The page joins the realm unasked where the server lists just one; with
+  more it asks as 12340 does, and Change Realm opens the list either way
+  (`crates/benilla-app/src/ui_script/glue_mgr.rs`).
+
+## Model widgets
+
+- **12340:** A `<Model>` widget draws its model in the UI pass at its pane's rect, with no cap on
+  how many panes draw at once (`0x960240` queues `0x95fc30` for each).
+- **benilla:** at most 32 panes draw at once (`UI_MODEL_FRAMES` in
+  `crates/benilla-app/src/portrait/mod.rs`); a pane past the pool draws nothing. Each pane's model
+  frame camera is spawned up front on a render layer of its own, so the pool is fixed.
+
+## Performance gates
+
+Gates 12340 does not have, kept because they cost less than what they skip. None hides anything
+12340 would show on screen, and none stops a rig 12340's culls set animating.
+
+| Where | 12340 | benilla |
+|---|---|---|
+| Static doodads (`crates/benilla-world/src/static_gx/cull.rs`) | tests each placement's sphere (`0x799980`) | bakes a 133 yd cell into one draw and tests the cell's box, so a kept cell draws the placements 12340 would have culled |
+| Terrain (`crates/benilla-world/src/scene_draw/terrain.rs`) | draws each chunk of the render-chunk list by itself (`0x799e80`-`0x799ee2`) | draws a cell of 4 by 4 chunks as one mesh when the list names any of them |
+| A kept model's batches (`crates/benilla-world/src/scene_draw/views.rs`) | draws them all (`0x821c7f`) | drops the ones whose own box is off screen |
+| A culled rig (`crates/benilla-app/src/creature_anim/lod.rs`) | unlinks the model at once (`0x823f10`) | stops posing it after half a second out of the list, so a camera swing costs no table moves |
+| A hidden batch, or one of a unit or GameObject the culls left out (`crates/benilla-world/src/model_render/park.rs`) | leaves it in place (`0x793205` moves the model alone) | puts its mesh down after 30 frames undrawn, which takes it out of every per-mesh pass, and takes it up on the frame it is drawn again |
+| A left-out doodad's batches (`crates/benilla-world/src/model_render/visibility.rs`) | not reached at all (`0x821a20` walks the linked models) | one walk in 32 tests each for range, fade and window, so the hidden ones put their meshes down |
+| A culled body's shade (`crates/benilla-world/src/entity_shade.rs`) | samples it in every world object update (`0x7a06a0` at `0x7a1e44`) | keeps the sample running and writes the parts on the frame a cull keeps the body |
+
+## Bugs in 12340
+
+Where 12340's code does something other than what it is written to do, benilla does what the code
+means and records the difference here.
+
+### World map: an instance's entrance on its continent's zone grid
+
+- **12340:** For an instance with no `WorldMapArea` row, the current-zone lookup (`0x547170`)
+  carries the `Map.dbc` entrance to its continent and reads the `.zmp` cell under it, to open that
+  zone. Before the read, its range test clamps each grid coordinate to [0, 1], stores it as a float
+  and compares it back with the unrounded value (`0x547649`, `0x547661`). The client's x87 runs at
+  double precision, so the test fails unless the coordinate is exactly a float. None of the 71
+  entrances that land on a continent passes, so 12340 falls through to the zone walk, finds no zone
+  for the instance's area and opens the continent: Outland in Hellfire Ramparts and the Underbog
+  (`GetCurrentMapAreaID()` 467, `GetCurrentMapZone()` 0).
+- **benilla:** runs the test in single precision, where it passes, and opens the zone the lookup is
+  written to find: Hellfire Peninsula and Zangarmarsh. An instance whose `Map.dbc` entrance is zero
+  (Tempest Keep) opens the cosmic map in both.
+- **The Mac build:** opens the zone as benilla does: its copy of the lookup (`0x6286d0`, i386) works
+  each coordinate out in SSE single precision (`0x628f38`–`0x628f65`) and compares the clamped value
+  with it as floats (`0x629485` for x, `0x6295ff` for y), so the cell read at `0x62960e` is reached.
+
+### Chat log: a channel notice's line
+
+- **12340:** While `LoggingChat` is on, the chat add writes each channel notice
+  (`CHAT_MSG_CHANNEL_NOTICE`, `CHAT_MSG_CHANNEL_NOTICE_USER`) to `WoWChatLog.txt` with the global
+  string `CHAT_<TOKEN>_NOTICE` as the format. Earlier it prints the channel's `"%d. %s"` name into a
+  stack buffer (`0x50a44e`); the log arm (`0x50aa65`–`0x50aaa9`) then passes that buffer's address,
+  the sender and the target as the format's arguments. In enUS, `CHAT_YOU_JOINED_NOTICE` is `Joined
+  Channel: |Hchannel:%d|h[%s]|h`, so the `%d` takes the buffer's address and the brackets the
+  sender, which a notice leaves empty: 12340 logs `Joined Channel: |Hchannel:<address>|h[]|h`, with
+  a stack address that changes from run to run.
+- **benilla:** fills every `CHAT_<TOKEN>_NOTICE` in the log the way the chat window fills it for the
+  same event (`ChatFrame.lua`: the channel number, arg8, for `%d` and the channel's display name,
+  arg4, for `[%s]`, then the sender and target for a user notice), so the log reads `Joined Channel:
+  |Hchannel:1|h[1. General - Stormwind City]|h`, the line the player saw.
+
+### Honor line: a victim with no side
+
+- **12340:** The honor-gain line (`0x50b6d0`) names a ranked victim by the global string
+  `PVP_RANK_<rank>_<side>`, printed into a stack buffer at `0x50b789`–`0x50b799`. The side comes
+  from the victim's faction template group: 0 for the `0x4` bit, 1 for the `0x2` bit
+  (`0x50b755`–`0x50b784`). When the template has neither bit, or no record (`0x50b76e`), the code
+  jumps past the print (`0x50b787`) and still looks the buffer up as a global string name
+  (`0x50b7b0`), so 12340 reads whatever the stack held.
+- **benilla:** names such a victim with side 0. Every faction template a server sends for a player
+  carries one of the two bits.
+
+### Chat log: a language with no record
+
+- **12340:** When a line's language is not the active player's default, the log arm prints its
+  `[Language] ` header from the `Languages.dbc` record's name (`0x50abcb`–`0x50abeb`). It reads the
+  name at `0x50abd6` without testing the record, and the lookup returns null for an id outside the
+  table (`0x65c2ae`), so 12340 faults writing that log line.
+- **benilla:** writes an empty name. Every language a server sends in chat has its record.
+
+### Duel countdown: a zero count
+
+- **12340:** The countdown packet's handler (`0x5cfa50`) stores the count in whole seconds
+  (`0x5cfa6f`) and calls the countdown's timer callback without testing it (`0x5cfa75`). The callback
+  (`0x5cf870`) adds its line, takes one off the count (`0x5cf8cd`) and arms its next run a second on
+  unless the count is now zero (`0x5cf8d4`). A packet under 1000 ms stores zero, so 12340 shows
+  "Duel starting: 0", wraps the count below zero and shows a line every second (-1, -2, ...) until
+  the duel completes or the world is left.
+- **benilla:** shows no line and arms no timer for a zero count. A server sends 3000 ms.
+
+### Duel countdown: a second packet while one runs
+
+- **12340:** The handler (`0x5cfa50`) does not kill a countdown timer already armed, and the
+  callback's arm only overwrites the stored handle (`0x5cf8e7`), so both timers stay queued and
+  share the one count. The interleaved lines run it down twice as fast; the timer that takes it to
+  zero stops (`0x5cf8d4`) and the other then shows 0 and counts on below zero as above. The duel's
+  end kills only the timer whose handle is stored (`0x5cfae0`-`0x5cfaf4`).
+- **benilla:** drops the running countdown when a new one arrives, so one timer counts the new
+  packet's seconds down.
+
+### `GetTradeSkillCooldown` across a clock tick
+
+- **12340:** The cooldown history keeps a record whose time left, read against the OS clock
+  (`0x807a7f`), is not negative (`0x807ae5`); the verb then reads the clock again (`0x5daa17`) and
+  pushes the end less it as an unsigned count of milliseconds (`0x5daa24`-`0x5daa36`). When the
+  clock ticks past the end between the two reads, the difference is -1 and the verb answers about
+  4294967 seconds.
+- **benilla:** answers nil for a cooldown already past its end at the call, and 0 at its end's
+  millisecond.
+
+### `EquipItemByName` with a slot name
+
+- **12340:** The verb (`0x51cdb0`) takes its target slot as a number or as a slot name. A number is
+  made 0-based (`0x51cf23`); a name's slot id is used as it is (`0x51cfb4`), so 12340 equips the
+  item one slot past the one named: `HeadSlot` to the neck, `Trinket0Slot` to the second trinket,
+  and `TabardSlot` (19) fails the range test (`0x51cfbf`) with "Invalid inventory dstSlot".
+- **benilla:** makes a name 0-based as it does a number, so a name equips to the slot it names.
+
+### Item tooltip: a token's bind line
+
+- **12340:** The tooltip builder prints a token's (item class 10) bind line only when the requester
+  guid it was handed equals the loot window's source (`0x627ef7`–`0x627f17`), so the loot window
+  (`0x62e638`) shows it. A tooltip built from an id or a link hands it a zero requester (a chat link
+  `0x62dbbc`, an unheld token `0x630750`), which equals the loot source only while no loot window is
+  open, its guid then being 0. So 12340 shows "Binds when picked up" on a linked token, and drops it
+  while any loot window is open.
+- **benilla:** shows it on every tooltip built with a zero requester; a held token, whose requester
+  is the player (`0x630789`), still shows none.
+
+### GameObject tooltip: a drop item's late name
+
+- **12340:** A GameObject's tooltip lists the quest drop items the object can hold. When such an
+  item's record is not cached, the builder asks for it with the unit tooltip's callback (`0x626cb7`)
+  where its other lookups leave the GameObject's (`0x61dce0`). The unit callback builds again only
+  for the unit the tooltip shows (`0x61dde1`-`0x61ddf2`), and this one shows none, so the item's
+  line stays missing until the object is hovered again.
+- **benilla:** builds the tooltip again when the record lands, as for the object's other quest
+  lines.
+
+### Inventory verbs with a slot name
+
+- **12340:** The inventory slot reader (`0x5e7c00`) behind `GetInventoryItemLink`,
+  `GetInventoryItemID`, `GetInventoryItemTexture`, `GetInventoryItemQuality`,
+  `GetInventoryItemCount`, `GetInventoryItemBroken`, `SocketInventoryItem`,
+  `ShowInventorySellCursor`, `SetInventoryPortraitTexture` and the other verbs that take a slot
+  makes a number 0-based (`0x5e7c2c`) but keeps a slot name's id (`0x5e7c9e`), so
+  `GetInventoryItemLink("player", "HeadSlot")` reads the neck. `GetInventoryItemsForSlot` does the
+  same in its own read (a number less one at `0x5e95e8`, a name's id kept at `0x5e967f`), listing
+  what fits the slot after the one named.
+- **benilla:** makes a name 0-based in both, as a number is, so a name reads the slot it names.
+
+### `ListChannels`: the line's length check
+
+- **12340:** `ListChannels` (`0x50dae0`) prints each joined channel as `[%d. %s] ` and packs it
+  into a 3000-byte line, adding the line as `CHAT_MSG_CHANNEL_LIST` first when the entry would not
+  fit. The fit test (`0x50db51`–`0x50db63`) takes the length of the string at the line's address
+  plus the entry's length, where it means the line's length plus the entry's length. While the line
+  is shorter than the entry, that reads past the line's end into stack bytes nothing wrote, so
+  whether 12340 adds the line before that entry (an empty one, at the first) depends on what the
+  stack held; once the line is longer, the test passes later than the 3000-byte limit means.
+- **benilla:** compares the line's length plus the entry's length with 3000. Ten channels never
+  reach it, so benilla lists them all on one line.
+
+### Group chat: the battleground test with no map record
+
+- **12340:** `SendChatMessage`'s `PARTY` check asks whether the current map is a battleground or
+  an arena (`0x572f50`, `InstanceType` 3 or 4). When the map id is outside `Map.dbc`'s range
+  (`0x572f5d`, `0x572f65` → `0x572f88`) or its row is missing (`0x572f74`), it still reads the
+  instance type through the null record (`0x572f7c`), so 12340 faults. In the world the current
+  map is always a `Map.dbc` row, so the fault is not reached.
+- **benilla:** treats a map with no record as neither.
+
+### Combat log: an entry queued behind a waiting one
+
+- **12340:** A new combat log entry hides the spawn counter of a creature whose template has type
+  flag `0x4000` (`0x74d210`, called at `0x74ff54` and `0x74ff5f`). When another entry is already
+  waiting for a name, the queue returns before that step (`0x74ff39`–`0x74ff40`) and the send loop
+  later sends the new entry as it is (`0x74fa1b`–`0x74fa25`), so that one `COMBAT_LOG_EVENT` shows
+  the counter every other entry hides.
+- **benilla:** hides it on every entry once its names are in.
+
+### Combat log: a listener's `CombatLogClearEntries`
+
+- **12340:** The send loop raises `COMBAT_LOG_EVENT_UNFILTERED` and `COMBAT_LOG_EVENT` for the
+  entry at its cursor. A listener that calls `CombatLogClearEntries` recycles every entry
+  (`0x751120`, `0x75113b` -> `0x750390`); each recycle moves the cursor on and the last sets it to
+  null (`0x7503a8`). The loop then reads the cursor back and dereferences it (`0x74fa09` ->
+  `0x74fa0f`), and passes it to the log file's pack while `LoggingCombat` is on (`0x74f9e3`), so
+  12340 faults. Addons work around it by delaying the clear.
+- **benilla:** ends the send loop when no entry is left; the next entry logs as the first.
+
+### Combat log: recycling the waiting entry
+
+- **12340:** When no entry is free, a new combat log entry recycles the oldest one once it is past
+  `combatLogRetentionTime` (`0x750400`, `0x75043f` -> `0x750390`). If that entry is the one still
+  waiting for a name, the recycle moves the send cursor to the next entry (`0x7503a0`–`0x7503b0`)
+  and sends nothing. Only two places send after that: the queue, and only when no entry is waiting
+  (`0x74ff39`–`0x74ff46`), and the waiting entry's own name callback (`0x74fe90`, `0x74ff01`). A
+  next entry that already has its names has no callback and every new entry finds the cursor set,
+  so `COMBAT_LOG_EVENT` and `COMBAT_LOG_EVENT_UNFILTERED` stop until a login or a
+  `CombatLogClearEntries` nulls the cursor (`0x7503a8`). A name that never answers, such as a
+  despawned pet's, is enough. Addons work around it by clearing the log.
+- **benilla:** when the recycle moves the cursor onto an entry that has its names, sends from it at
+  once and walks on to the next waiting entry, as the send loop does (`0x74fa09`–`0x74fa25`).
+
+### `Minimap:PingLocation` on a minimap with no set size
+
+- **12340:** `PingLocation` divides the Lua y by the frame's width slot and the Lua x by its height
+  slot (`0x57ee5f`, `0x57ee71`) with no test. A minimap sized only by its anchors keeps 0 there, so
+  the offsets are infinite or not a number, and that point is seated and sent in
+  `MSG_MINIMAP_PING` (`0x57ef25`).
+- **benilla:** divides by the frame's resolved span where the slot is 0, as `GetWidth` and
+  `GetHeight` answer it (`0x49d436`), and pings the player's own point when that is 0 too.
+
+### Minimap zoom: a zoom CVar past the six levels
+
+- **12340:** The world entry copies the `minimapZoom` and `minimapInsideZoom` ints into the live
+  indices as they are (`0x7f6957`–`0x7f696f`); both CVars register with no callback (`0x51dd07`,
+  `0x51dd2c`), so nothing bounds them, where `SetZoom` clamps its index at 5 (`0x7f3afb`). The view
+  radius (`0x7f3b90`) and the minimap's update (`0x7f5a95`, `0x7f5d86`) then index the six-entry
+  zoom tables with it, so `minimapZoom 9` or `-1` reads the words around them: 9 outdoors takes the
+  bits of the indoor table's 60.0 as a chunk count, 9 indoors a 0.25 yd radius, and `GetZoom`
+  answers 9.
+- **benilla:** clamps the CVar's int at the entry as `SetZoom` clamps a level, unsigned against 5,
+  so 9 and -1 both land on 5.
+
+### `CanShowResetInstances`: the last instance's terms read the current map
+
+- **12340:** The predicate (`0x5194e0`) loads the current map's record (`[0xbd088c]`, `0x519514`)
+  and returns nil while it is a dungeon or raid that resets (`0x519528`-`0x519540`). Its later
+  terms are meant for the last instance left (`[0xbd0888]`): it checks that map has a row
+  (`0x519548`-`0x519565`), then reads the type and reset time off the current map's record again
+  (`0x519567`, `0x51957e`), which the first term has just ruled out, so the row never shows; with
+  no current map row the read at `0x519567` goes through a null record.
+- **benilla:** reads the last instance's record for those terms, so the SELF menu offers the reset
+  after leaving a resettable instance, inside the 25 hours (`0x51959e`).
+
+### Instance lines: a reason or flag with no text
+
+- **12340:** `SMSG_INSTANCE_RESET_FAILED` (`0x50cda0`) prints a text for reasons 0-2 only; any other
+  reason skips the print (`0x50ce2b`) and adds the uninitialized stack buffer as a system line
+  (`0x50cea7`). `SMSG_INSTANCE_SAVE_CREATED` (`0x52bb10`) does the same for a flag past 1
+  (`0x52bb61` -> `0x52bb8b`).
+- **benilla:** adds no line for them.
+
+### Mirror timers: a timer type with no bar
+
+- **12340:** `SMSG_START_MIRROR_TIMER` past type 2 fires `MIRROR_TIMER_START` with the token
+  `"UNKNOWN"` (`0x519c06` over `0x513e00`) and keeps no record (`0x519c2b`); the stock
+  `MirrorTimer_Show` then indexes `MirrorTimerColors` with it and errors on the nil colour before
+  its `Show()`, so no bar shows either way. The pause and stop arms fire the same way.
+- **benilla:** drops the edge, firing nothing.
+
+### Targeting cursor: a stop whose caster is gone
+
+- **12340:** The targeting stop (`0x809a60`) cancels the cursor's cast (`0x806200`), which looks
+  the caster up (`0x80633b`) and, finding none, skips the cast's end (`0x806345` -> `0x80636e`).
+  The stop clears the cursor's word only through that end (`0x7fee7c`-`0x7fee85`), so `[0xd3f4e4]`
+  stays set: a pet cursor whose pet has gone stays up, and every later stop finds it again and skips
+  again. It has two exits: a pick's send, finding the caster gone, clears the word
+  (`0x80ad1f`-`0x80ad27`), and a new press re-arms it (`0x80d7f1`).
+- **benilla:** clears the word at the stop all the same, firing no `UNIT_SPELLCAST_FAILED_QUIET`
+  and no selection update; the repeat stop still runs (`0x806375`).
+
+### Targeting cursor: a stop inside a stop's end
+
+- **12340:** A targeting stop's cancel (`0x806200`) ends the cursor's cast (`0x806358` ->
+  `0x7fecc0`), which signals `UNIT_SPELLCAST_FAILED_QUIET` (`0x7fee2c`) before it clears
+  `[0xd3f4e4]` (`0x7fee85`). A listener's stop finds the same record there, `SpellStopTargeting`
+  (`0x809e41`, `0x809e5b`) or `UseInventoryItem` with a cursor that takes no item (`0x5e8ab2` ->
+  `0x5e8ac4` -> `0x809a60`), and cancels it again (`0x806200`), whose end signals again: a
+  listener that stops on every `UNIT_SPELLCAST_FAILED_QUIET` recurses without bound.
+- **benilla:** runs the nested stop of the record whose end is signalling without its signal: the
+  word is cleared, the item release, the finish's chain and selection update and the repeat stop
+  run as in 12340's nested stop (`0x806258`, `0x806366`, `0x806375`), and `SpellStopTargeting`
+  still answers 1 (`0x809e7c`). A stop of a record a listener armed is signalled as any other.
+
+### Screenshots: the outcome and a second capture in one second
+
+- **12340:** The capture (`0x4a8570`) answers success when it read the frame's pixels
+  (`0x4a86cd`-`0x4a86d3`, `0x4a8713`-`0x4a8719`), whatever the file write did, so the callback
+  fires `SCREENSHOT_SUCCEEDED` for a write that failed (`0x512e34`). The file is named by the
+  second (`0x4a85d7` -> `0x86d490`), so two captures in one second write the same file and the
+  first is lost.
+- **benilla:** fires `SCREENSHOT_FAILED` when the write fails, and names a second capture in the
+  same second `_2`, a third `_3`.
+
+### Falling path: where the drop starts
+
+- **12340:** A path flagged `SPLINEFLAG_FALLING` (`0x200`), the server's corpse drop, takes its Z
+  from a kept fall start less the fall from rest (`0x987d20`). The path install sets the flags
+  (`0x98c77f`) and then calls the fall start (`0x98c872`), meant to set that start to the unit's
+  Z, but the fall start returns at once on a falling path (`0x98838a` -> `0x9883dc`). The drop
+  then starts from whatever start the unit last kept: its Z at creation (`0x98c5fa`), from its last
+  movement status (`0x988990`) or a jump arc's take-off (`0x98ce89`). A unit that has since moved
+  up or down snaps to that old height first, or lands on the spot.
+- **benilla:** starts the drop from the unit's drawn Z when the path arrives (a created unit's
+  from its path's first point), and sets the unit falling until it lands, as the fall start means
+  to.
+
+### Stopping transport: a turn back to the stop from the far leg
+
+- **12340:** A transport with a stop (a non-zero `GAMEOBJECT_LEVEL`) whose GO state changes before
+  95% of its leg keeps the leg and runs back along it (`0x710820`). The per-frame step ends such a
+  turn once the car is back at rest (`0x7106f7`–`0x710722`) and puts it on the new state's leg
+  (`0x70da40`). It tests for the stop only on the near leg under state 0 (`0x710702`–`0x710710`)
+  and for path time 0 in every other case (`0x710718`). A car on the far leg (stop to end) turned
+  back by state 0 comes to rest at the stop, which is never path time 0 (`0x7106bc` adds the stop),
+  so its turn never ends: it keeps the far leg, the turn's start time and the path time it had
+  covered. The next change back to the far state matches the kept leg and is dropped (`0x710846`),
+  and the path time reads the stale clock forward (`0x71068d`): the car jumps as far along the far
+  leg as all the time since the turn takes it, to the path's end once that is past the leg's
+  length, with no ride.
+- **benilla:** ends that turn at the stop as well (`LiftStops::settle`), so the car rests on the
+  near leg and the next change runs the far leg from the stop.
+
+### Mounted collision box: the radius compounds
+
+- **12340:** The mounted box (`0x6d7720`) passes the setter (`0x6e9570`) a width of twice the
+  current radius (`0x6d7882`–`0x6d7888`), not the display's `CollisionWidth` as the unmounted box
+  does (`0x6d78c0`, `0x6d7a53`). The setter multiplies that width by the scale, so each call
+  multiplies the radius by it again. It runs at the mount's model load (`0x73d8be`) and at every
+  scale update while mounted (`0x72a5f1`). Seen in 12340 on a Human on the Brown Horse aura
+  (458): radius 0.30555 at scale 1; 0.458325 at 1.5 (right); 0.91665 at 2, against 0.6111;
+  still 0.91665 back at 1; and 0.687488 when mounting at 1.5, the scale applied twice. Only a
+  dismount resets it.
+- **benilla:** derives the radius afresh from the display's `CollisionWidth` and the scale at every
+  box call, mounted or not, so the radius follows the scale both ways.
+
+### `SelectAvailableQuest` and `SelectActiveQuest`: the row past the last
+
+- **12340:** Both verbs take the 1-based row less one and refuse it only when it is above the
+  greeting's row count (`0x58cc27`, `0x58cc2d`; `0x58ccb7`, `0x58ccbd`), where the title getters
+  refuse it at the count (`0x58be6f`, `0x58be78`). Row count + 1 so passes: the verb reads the row
+  after the last, which the greeting's clear left zeroed (`0x58b720`), sends
+  `CMSG_QUESTGIVER_QUERY_QUEST` or `CMSG_QUESTGIVER_COMPLETE_QUEST` for quest 0 and sets the
+  already-acted latch (`0x58cc99`, `0x58cd0d`), so the panel's real rows are refused until the next
+  panel.
+- **benilla:** refuses a row past the last as it refuses every other one out of range: nothing is
+  sent and the latch stays clear.
+
+### Nameplate cast bar: feeding a newly selected target
+
+- **12340:** The target setter (`0x524bf0`) returns early when the new guid already matches the
+  current target (`[0xbd07b0]`), then calls the nameplate cast feed (`0x524dc9` → `0x720e50`) on
+  the newly selected unit before writing the new guid into `[0xbd07b0]` (`0x524f38`, after the
+  clear at `0x524f2b`). Because `0x720e50` gates on `unit->guid == [0xbd07b0]` (`0x720e6d`–`0x720e82`),
+  the call at `0x524dc9` can never succeed: targeting a unit that is already mid-cast leaves its
+  nameplate cast bar hidden until the next cast write (delay, channel update, aura read, or plate
+  re-bind).
+- **benilla:** feeds the newly selected target's nameplate cast bar at the selection (`target_set_tail`),
+  so targeting a unit mid-cast shows its cast bar at once.
+
+### Occlusion volumes: bounds starting from the zero box
+
+- **12340:** The volume-list build (`0x7cd850` calls `0x7ccd20` once, at `0x7cd87a`) min/maxes each
+  static volume's vertices into the bounding box left in its table entry (`0x00af0048` onward, one
+  box per 0x28-byte entry) rather than starting from a vertex. The boxes are zero in the image, so
+  every box keeps the origin (`0x7ccd50`-`0x7ccdbc` only widens it with the vertices). The
+  frustum box test at `0x7cd8d0` then treats the volume as reaching the origin, and a volume the
+  view frustum misses can still be added when its box spans toward the origin.
+- **benilla:** takes each volume's bounds from its vertices alone (`bounds_of`), so the box is the
+  polygon's own and the frustum test culls it as written.
+
+### Model batch transparency: a layer count above the material index
+
+- **12340:** The scene animate's transparent pick reads a layered batch's base material at the
+  batch's material index minus its layer count (`0x821f32`-`0x821f40`) with no check that the layer
+  count is at most the index. A model whose layer count is larger gets a negative index and reads
+  a blend mode from before the material array (`0x821f4c`). Shipped models keep the layer count at
+  or below the index.
+- **benilla:** a layer count above the index picks the batch's own material.
+
+### Area query: a Map.dbc row that is absent or out of range
+
+- **12340:** On a single-WMO map (`[0xcf08f4]` nonzero, `0x77fa06`), the position area query
+  (`0x77fa00`) reads the current map's `Map.dbc` record for its area id: a map id outside the
+  table's range clears the record pointer (`0x77fa1c`/`0x77fa24` -> `0x77fa33`), and an in-range
+  slot holding no row loads a null pointer (`0x77fa2e`). Either way `0x77fa35` reads `[eax+0x18]`
+  through it, a read of address `0x18`, where the code is written to fall to the zero test at
+  `0x77fa38`/`0x77fa3a` and the terrain query at `0x77fa4a`. A loaded single-WMO map has its
+  `Map.dbc` row, so the world does not reach the read.
+- **benilla:** answers no map area id for a row absent or out of range and falls through
+  (`0x77fa3a`).
+
+### Zone step: a leaf whose parent zone has no AreaTable row
+
+- **12340:** When the leaf's `AreaTable` row names a parent (`0x78f082` nonzero, `0x78f08a`), the
+  zone step (`0x78f020`) fetches the parent's record through `0x65c290`, which returns null for
+  an id outside the table's range (`0x65c2ae`) or with no row. `0x78f095` stores it and `0x78f097`
+  reads `[ebx]` with no null test, so a leaf whose parent id names no row faults.
+- **benilla:** takes the parent id as the zone id and treats a missing parent row as absent: its
+  name is empty and a sound fallback naming it is 0.
+
+### Water sounds: a liquid type with no LiquidType row
+
+- **12340:** The water-sounds idle (`0x4d2390`) looks up each candidate's `LiquidType` record: an
+  id outside the table's range clears the record pointer (`0x4d247b`/`0x4d2483` -> `0x4d2492`),
+  and an in-range slot with no row loads null (`0x4d248d`). `0x4d2494` then tests its flags with
+  `test BYTE PTR [esi+0x8],0x80`, a read of address `0x8` through null.
+- **benilla:** drops the candidate when its liquid type has no record.
+
+### Terrain shadow query: a reduced bitmap's row stride
+
+- **12340:** The shadow query (`0x7a06a0`) shifts the 0x3f-masked texel row and column right by the
+  MHDR byte `0x30` shift (`0x7a07c5`, `0x7a07ce`) and steps rows by `8 >> shift` bytes
+  (`0x7a07c7` `mov esi,0x8`, `0x7a07cc` `sar esi,cl`), so its byte index is
+  `(8 >> shift) * (row >> shift) + ((col >> shift) >> 3)` (`0x7a07d0`-`0x7a07d8`). From shift 4
+  the stride is zero, so every row reads bits `0..7` of the bitmap's first byte: texel `(3, 1)` at
+  shift 4 reads bit 1. The bitmap's expansion (`0x7b7930`, called at `0x7b9995` with `64 >> shift`
+  bits a row at `0x7b997f`-`0x7b9984`) packs the reduced map at `64 >> shift` bits a row, four bits
+  a row at shift 4.
+- **benilla:** indexes dense rows of `64 >> shift` bits, as `0x7b7930` packs them, and clamps a
+  shift past 6 to one bit a row, so texel `(3, 1)` at shift 4 reads bit 13.
+
+### `PickupPetAction` without control: a spell slot emptied with nothing picked up
+
+- **12340:** The verb (`0x5d65c0`) clears the cursor (`0x5d6692`) and, holding nothing, hands the
+  slot's action to the cursor setter (`0x5d66bf`), which refuses without player control
+  (`0x520a80`: `[0xbcfb8c]` at `0x520a89`). The verb does not look at the refusal: for a spell
+  slot it still empties the slot and sends it (`0x5d66c4`-`0x5d66d5` -> `0x5d64a0`), so a pickup
+  while feared, charmed or possessed loses the ability from the pet bar, server-side, with nothing
+  on the cursor.
+- **benilla:** leaves the slot when the setter refuses: nothing is picked up and nothing is
+  written. The clear and a held action's drop run as in 12340.

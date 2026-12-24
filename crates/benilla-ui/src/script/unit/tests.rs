@@ -1,5 +1,6 @@
 //! The `Unit*` binding tests.
 
+use crate::script::live::TestTargeting;
 use crate::script::{PartyState, PlayerRecord, UiScript, UnitGuids, UnitState};
 
 fn player() -> UnitState {
@@ -26,52 +27,57 @@ fn player() -> UnitState {
 /// The reference's order: the `Usage:` check, the not-targeting no-op, the queue.
 #[test]
 fn spell_target_unit_checks_in_the_references_order() {
-    let mut s = UiScript::new().unwrap();
-    let usage = |s: &mut UiScript, call: &str| {
-        let err = s.run(call).expect_err(call).to_string();
-        assert!(
-            err.contains(r#"Usage: SpellTargetUnit("unit")"#),
-            "{call}: {err}"
+    crate::script::live::lending(&mut crate::script::live::TestView::default(), || {
+        let mut s = UiScript::new().unwrap();
+        let usage = |s: &mut UiScript, call: &str| {
+            let err = s.run(call).expect_err(call).to_string();
+            assert!(
+                err.contains(r#"Usage: SpellTargetUnit("unit")"#),
+                "{call}: {err}"
+            );
+        };
+
+        // Not targeting: the argument is still type-checked, then nothing, not even the token check.
+        usage(&mut s, "SpellTargetUnit({})");
+        usage(&mut s, "SpellTargetUnit()");
+        s.run(r#"SpellTargetUnit("not-a-unit") SpellTargetUnit("player")"#)
+            .expect("a bad token is no error while not targeting");
+        assert!(s.take_spell_target_unit().is_empty(), "and nothing queues");
+
+        // Targeting: a known token queues, resolved or not.
+        s.set_spell_targeting(true);
+        usage(&mut s, "SpellTargetUnit(nil)");
+        s.run(r#"SpellTargetUnit("player") SpellTargetUnit("party1")"#)
+            .unwrap();
+        assert_eq!(
+            s.take_spell_target_unit(),
+            vec!["player".to_string(), "party1".to_string()]
         );
-    };
-
-    // Not targeting: the argument is still type-checked, then nothing, not even the token check.
-    usage(&mut s, "SpellTargetUnit({})");
-    usage(&mut s, "SpellTargetUnit()");
-    s.run(r#"SpellTargetUnit("not-a-unit") SpellTargetUnit("player")"#)
-        .expect("a bad token is no error while not targeting");
-    assert!(s.take_spell_target_unit().is_empty(), "and nothing queues");
-
-    // Targeting: a known token queues, resolved or not.
-    s.set_spell_targeting(true);
-    usage(&mut s, "SpellTargetUnit(nil)");
-    s.run(r#"SpellTargetUnit("player") SpellTargetUnit("party1")"#)
-        .unwrap();
-    assert_eq!(
-        s.take_spell_target_unit(),
-        vec!["player".to_string(), "party1".to_string()]
-    );
+    });
 }
 
 #[test]
 fn spell_can_target_unit_answers_per_validated_token() {
-    let mut s = UiScript::new().unwrap();
-    s.set_unit_guids(&UnitGuids {
-        player: 0x10,
-        party: [0x21, 0, 0, 0],
-        target: 0x30,
-        ..Default::default()
+    crate::script::live::lending(&mut crate::script::live::TestView::default(), || {
+        let mut s = UiScript::new().unwrap();
+        s.set_unit_guids(&UnitGuids {
+            player: 0x10,
+            party: [0x21, 0, 0, 0],
+            target: 0x30,
+            ..Default::default()
+        });
+        s.set_spell_targeting(true);
+        s.set_spell_targetable_units([0x10, 0x21]);
+        assert!(s
+            .eval::<bool>(r#"return SpellCanTargetUnit("player") == 1"#)
+            .unwrap());
+        assert!(s
+            .eval::<bool>(r#"return SpellCanTargetUnit("PARTY1") == 1"#)
+            .unwrap());
+        assert!(s
+            .eval::<bool>(r#"return SpellCanTargetUnit("target") == nil"#)
+            .unwrap());
     });
-    s.set_spell_targetable_units([0x10, 0x21]);
-    assert!(s
-        .eval::<bool>(r#"return SpellCanTargetUnit("player") == 1"#)
-        .unwrap());
-    assert!(s
-        .eval::<bool>(r#"return SpellCanTargetUnit("PARTY1") == 1"#)
-        .unwrap());
-    assert!(s
-        .eval::<bool>(r#"return SpellCanTargetUnit("target") == nil"#)
-        .unwrap());
 }
 
 /// `0x60e630`: `0x` and sixteen upper-case hex digits, nil for nobody, a counter-hidden
@@ -348,7 +354,19 @@ fn unit_level_reads_minus_one_when_the_level_cant_be_told() {
         }),
     );
     assert_eq!(s.eval::<i64>(r#"return UnitLevel("target")"#).unwrap(), 13);
-    // A world boss (rank 3) at any gap: -1.
+    // A creature with the boss type flag (`0x715d70`) at any gap: -1, regardless of rank.
+    s.set_unit(
+        "target",
+        Some(UnitState {
+            exists: true,
+            level: 5,
+            reaction: 4,
+            is_boss: true,
+            ..Default::default()
+        }),
+    );
+    assert_eq!(s.eval::<i64>(r#"return UnitLevel("target")"#).unwrap(), -1);
+    // Rank 3 without the boss type flag reads its own level (`0x60f9e0`, `0x715d70`).
     s.set_unit(
         "target",
         Some(UnitState {
@@ -356,16 +374,30 @@ fn unit_level_reads_minus_one_when_the_level_cant_be_told() {
             level: 5,
             reaction: 4,
             rank: 3,
+            is_boss: false,
             ..Default::default()
         }),
     );
-    assert_eq!(s.eval::<i64>(r#"return UnitLevel("target")"#).unwrap(), -1);
+    assert_eq!(s.eval::<i64>(r#"return UnitLevel("target")"#).unwrap(), 5);
+    // A hostile player 10+ levels above also answers -1 (`0x60fa83`-`0x60fabf`, no player skip).
     s.set_unit(
         "target",
         Some(UnitState {
             exists: true,
             level: 60,
             reaction: 2,
+            is_player: true,
+            ..Default::default()
+        }),
+    );
+    assert_eq!(s.eval::<i64>(r#"return UnitLevel("target")"#).unwrap(), -1);
+    // A friendly player 10+ levels above answers their level.
+    s.set_unit(
+        "target",
+        Some(UnitState {
+            exists: true,
+            level: 60,
+            reaction: 5,
             is_player: true,
             ..Default::default()
         }),
@@ -382,6 +414,18 @@ fn unit_level_reads_minus_one_when_the_level_cant_be_told() {
         }),
     );
     assert_eq!(s.eval::<i64>(r#"return UnitLevel("target")"#).unwrap(), 0);
+    // The boss leg runs before the level test (`0x60fab4`-`0x60face`): a boss at level 0 is -1.
+    s.set_unit(
+        "target",
+        Some(UnitState {
+            exists: true,
+            level: 0,
+            reaction: 4,
+            is_boss: true,
+            ..Default::default()
+        }),
+    );
+    assert_eq!(s.eval::<i64>(r#"return UnitLevel("target")"#).unwrap(), -1);
 }
 
 #[test]
@@ -568,7 +612,7 @@ fn target_unit_reads_a_name_past_the_tokens() {
 fn target_nearest_queues_its_mode_and_reverse_flag() {
     use crate::script::NearestMode::{Enemy, Friend, PartyMember, RaidMember};
     let mut s = UiScript::new().unwrap();
-    assert!(s.take_target_nearest_requests().is_empty());
+    assert!(nearest_calls(&mut s).is_empty());
     s.eval::<()>("TargetNearestFriend()").unwrap();
     s.eval::<()>("TargetNearestFriend(1)").unwrap();
     s.eval::<()>("TargetNearestFriend(true)").unwrap();
@@ -579,7 +623,7 @@ fn target_nearest_queues_its_mode_and_reverse_flag() {
     s.eval::<()>("TargetNearestPartyMember()").unwrap();
     s.eval::<()>("TargetNearestRaidMember(1)").unwrap();
     assert_eq!(
-        s.take_target_nearest_requests(),
+        nearest_calls(&mut s),
         vec![
             (Friend, false),
             (Friend, true),
@@ -592,7 +636,7 @@ fn target_nearest_queues_its_mode_and_reverse_flag() {
             (RaidMember, true),
         ]
     );
-    assert!(s.take_target_nearest_requests().is_empty());
+    assert!(nearest_calls(&mut s).is_empty());
 }
 
 #[test]
@@ -1073,33 +1117,117 @@ fn unit_classification_reads_the_five_word_table() {
 
 // ── `UnitAffectingCombat` and `TargetByName` ────────────────────────────────────────────────────
 
-/// Not in combat and no such unit share one nil arm: both jump to it in the reference.
+/// The death verbs read the held unit at call time (`0x60f480`, `0x60f580`, `0x60f680`): health at
+/// zero, the dead-looking dynamic flag `0x20` outside our group and its pets (`0x512a30`), and the
+/// ghost bit on a player; a unit with no object answers its party record, the pushed snapshot.
+#[test]
+fn the_death_verbs_read_the_held_unit_live() {
+    let mut s = UiScript::new().unwrap();
+    s.set_unit_guids(&crate::script::UnitGuids {
+        player: 1,
+        target: 2,
+        party: [3, 0, 0, 0],
+        held: [(1, 0), (2, 0), (3, 0)].into(),
+        ..Default::default()
+    });
+    let ask = |s: &mut UiScript, call: &str| {
+        s.eval::<String>(&format!("return tostring({call})"))
+            .unwrap()
+    };
+    // A corpse, a feigning stranger, a feigning party member and a ghost.
+    let mut live = crate::script::live::TestView {
+        player: Some(1),
+        units: [(1, (0, 1)), (2, (0, 50)), (3, (0, 50))].into(),
+        dynamic_flags: [(2, 0x20), (3, 0x20)].into(),
+        player_flags: [(1, 0x10), (3, 0)].into(),
+        ..Default::default()
+    };
+    s.with_live(&mut live, |s| {
+        assert_eq!(
+            ask(s, r#"UnitIsDead("player")"#),
+            "nil",
+            "a ghost has health 1"
+        );
+        assert_eq!(ask(s, r#"UnitIsGhost("player")"#), "1");
+        assert_eq!(ask(s, r#"UnitIsDeadOrGhost("player")"#), "1");
+        assert_eq!(
+            ask(s, r#"UnitIsDead("target")"#),
+            "1",
+            "a stranger's flag reads dead"
+        );
+        assert_eq!(ask(s, r#"UnitIsGhost("target")"#), "nil", "no player");
+        assert_eq!(ask(s, r#"UnitIsDeadOrGhost("target")"#), "1");
+        assert_eq!(
+            ask(s, r#"UnitIsDead("party1")"#),
+            "nil",
+            "a member's flag is waived"
+        );
+        assert_eq!(ask(s, r#"UnitIsDeadOrGhost("party1")"#), "nil");
+    });
+    let mut dead = crate::script::live::TestView {
+        player: Some(1),
+        units: [(1, (0, 0))].into(),
+        player_flags: [(1, 0)].into(),
+        ..Default::default()
+    };
+    s.with_live(&mut dead, |s| {
+        assert_eq!(ask(s, r#"UnitIsDead("player")"#), "1");
+        assert_eq!(ask(s, r#"UnitIsGhost("player")"#), "nil");
+        assert_eq!(ask(s, r#"UnitIsDeadOrGhost("player")"#), "1");
+        assert_eq!(
+            ask(s, r#"UnitIsDead("target")"#),
+            "nil",
+            "not held: no record"
+        );
+    });
+}
+
+/// Bit 19 of the named unit's live flags word (`0x60f8ac`); not in combat and no such unit share
+/// one nil arm: both jump to it in the reference.
 #[test]
 fn unit_affecting_combat_is_one_or_nil_and_hides_the_missing_unit() {
     let mut s = UiScript::new().unwrap();
-    let mut hot = player();
-    hot.in_combat = true;
-    s.set_unit("player", Some(hot));
-    s.set_unit("target", Some(player())); // exists, peaceful
-
-    assert_eq!(
-        s.eval::<i64>(r#"return UnitAffectingCombat("player")"#)
-            .unwrap(),
-        1,
-        "the number 1, never a boolean"
-    );
-    assert!(s
-        .eval::<bool>(r#"return UnitAffectingCombat("target") == nil"#)
-        .unwrap());
+    s.set_unit_guids(&crate::script::UnitGuids {
+        player: 1,
+        target: 2,
+        held: [(1, 0), (2, 0)].into(),
+        ..Default::default()
+    });
     assert!(
-        s.eval::<bool>(r#"return UnitAffectingCombat("party3") == nil"#)
+        s.eval::<bool>(r#"return UnitAffectingCombat("player") == nil"#)
             .unwrap(),
-        "an unresolvable token is the SAME nil a peaceful unit gives"
+        "no view lent reads nobody"
     );
-    // A number passes the gate as the token "5", which matches no prefix: nobody.
-    assert!(s
-        .eval::<bool>("return UnitAffectingCombat(5) == nil")
-        .unwrap());
+    let mut live = crate::script::live::TestView {
+        units: [(1, (1 << 19, 72)), (2, (1 << 20, 1))].into(),
+        ..Default::default()
+    };
+    s.with_live(&mut live, |s| {
+        assert_eq!(
+            s.eval::<String>(r#"return type(UnitAffectingCombat("player"))"#)
+                .unwrap(),
+            "number",
+            "the number 1, never a boolean"
+        );
+        assert_eq!(
+            s.eval::<i64>(r#"return UnitAffectingCombat("player")"#)
+                .unwrap(),
+            1
+        );
+        // Held, its flags word without the combat bit.
+        assert!(s
+            .eval::<bool>(r#"return UnitAffectingCombat("target") == nil"#)
+            .unwrap());
+        assert!(
+            s.eval::<bool>(r#"return UnitAffectingCombat("party3") == nil"#)
+                .unwrap(),
+            "an unresolvable token is the SAME nil a peaceful unit gives"
+        );
+        // A number passes the gate as the token "5", which matches no prefix: nobody.
+        assert!(s
+            .eval::<bool>("return UnitAffectingCombat(5) == nil")
+            .unwrap());
+    });
 }
 
 /// The usage raise is `luaL_error`, which does not return.
@@ -1122,7 +1250,7 @@ fn unit_affecting_combat_raises_on_a_bad_argument() {
 #[test]
 fn target_by_name_queues_the_name_and_the_exact_flag() {
     let mut s = UiScript::new().unwrap();
-    assert!(s.take_target_by_name_requests().is_empty());
+    assert!(by_name_calls(&mut s).is_empty());
 
     s.run(r#"TargetByName("Rag")"#).unwrap();
     s.run(r#"TargetByName("Ragnaros", 1)"#).unwrap();
@@ -1130,7 +1258,7 @@ fn target_by_name_queues_the_name_and_the_exact_flag() {
     s.run(r#"TargetByName("Ragnaros", true)"#).unwrap();
     s.run("TargetByName(5)").unwrap(); // a number stringifies, as the reference does
     assert_eq!(
-        s.take_target_by_name_requests(),
+        by_name_calls(&mut s),
         vec![
             ("Rag".to_string(), false),
             ("Ragnaros".to_string(), true),
@@ -1139,7 +1267,7 @@ fn target_by_name_queues_the_name_and_the_exact_flag() {
             ("5".to_string(), false),
         ]
     );
-    assert!(s.take_target_by_name_requests().is_empty());
+    assert!(by_name_calls(&mut s).is_empty());
 
     // A missing name raises: the gate call fails.
     let err = s.eval::<mlua::Value>("return TargetByName()").unwrap_err();
@@ -1904,15 +2032,6 @@ fn every_unit_predicate_is_one_or_nil_and_never_a_boolean() {
             },
         ),
         (
-            "UnitAffectingCombat",
-            r#"UnitAffectingCombat("target")"#,
-            UnitState {
-                exists: true,
-                in_combat: true,
-                ..Default::default()
-            },
-        ),
-        (
             "UnitIsConnected",
             r#"UnitIsConnected("target")"#,
             UnitState {
@@ -2080,30 +2199,41 @@ fn the_equals_one_idiom_branches_correctly_on_a_live_and_a_dead_token() {
     );
 }
 
-/// `UnitOnTaxi`, registered with the taxi module's ride flag, has the family's shape and raises
-/// `Usage:` from its gate.
+/// `UnitOnTaxi` reads the lent view's flags word for the named unit, has the family's shape and
+/// raises `Usage:` from its gate.
 #[test]
 fn unit_on_taxi_is_one_or_nil_and_raises_the_reference_usage() {
     let mut s = UiScript::new().unwrap();
     s.set_unit("player", Some(player()));
+    s.set_unit_guids(&crate::script::UnitGuids {
+        player: 1,
+        target: 2,
+        held: [(1, 0), (2, 0)].into(),
+        ..Default::default()
+    });
 
     assert!(s
         .eval::<bool>(r#"return UnitOnTaxi("player") == nil"#)
         .unwrap());
-    s.set_on_taxi(true);
-    assert_eq!(
-        s.eval::<String>(r#"return type(UnitOnTaxi("player"))"#)
-            .unwrap(),
-        "number"
-    );
-    assert_eq!(s.eval::<i64>(r#"return UnitOnTaxi("player")"#).unwrap(), 1);
-    assert!(!s
-        .eval::<bool>(r#"return UnitOnTaxi("player") == true"#)
-        .unwrap());
-    // Only the player's ride is tracked: any other token is nil.
-    assert!(s
-        .eval::<bool>(r#"return UnitOnTaxi("target") == nil"#)
-        .unwrap());
+    let mut riding = crate::script::live::TestView {
+        units: [(1, (1 << 20, 72)), (2, (0, 1))].into(),
+        ..Default::default()
+    };
+    s.with_live(&mut riding, |s| {
+        assert_eq!(
+            s.eval::<String>(r#"return type(UnitOnTaxi("player"))"#)
+                .unwrap(),
+            "number"
+        );
+        assert_eq!(s.eval::<i64>(r#"return UnitOnTaxi("player")"#).unwrap(), 1);
+        assert!(!s
+            .eval::<bool>(r#"return UnitOnTaxi("player") == true"#)
+            .unwrap());
+        // The target's own flags word, which has no ride.
+        assert!(s
+            .eval::<bool>(r#"return UnitOnTaxi("target") == nil"#)
+            .unwrap());
+    });
 
     let err = s.eval::<mlua::Value>("return UnitOnTaxi()").unwrap_err();
     assert!(
@@ -2129,6 +2259,7 @@ fn the_player_record_outlives_every_snapshot() {
         race: Some(("Night Elf".into(), "NightElf".into())),
         class: Some(("Priest".into(), "PRIEST".into())),
         sex: 2,
+        faction_group: Some(("Alliance".into(), "Allianz".into())),
     });
     assert_eq!(
         s.eval::<String>(r#"return UnitName("player")"#).unwrap(),
@@ -2136,8 +2267,15 @@ fn the_player_record_outlives_every_snapshot() {
         "the buffer answers with no player snapshot at all — the reference runs addon OnUpdate \
          for many frames with no local player object and this verb still answers"
     );
+    assert_eq!(
+        s.eval::<(String, String)>(r#"return UnitFactionGroup("player")"#)
+            .unwrap(),
+        ("Alliance".into(), "Allianz".into()),
+        "UnitFactionGroup(\"player\") (0x60d0a0) reads the record's race before any object exists"
+    );
 
-    // The descriptor has landed, but the name cache missed our own guid.
+    // The descriptor has landed, but the name cache missed our own guid and GM template 35 has
+    // no faction group.
     let nameless = UnitState {
         exists: true,
         has_object: true,
@@ -2154,7 +2292,13 @@ fn the_player_record_outlives_every_snapshot() {
     assert_eq!(
         s.eval::<String>(r#"return UnitRace("player")"#).unwrap(),
         "Night Elf",
-        "the same holds for the other three fields of the record"
+        "the same holds for the other fields of the record"
+    );
+    assert_eq!(
+        s.eval::<(String, String)>(r#"return UnitFactionGroup("player")"#)
+            .unwrap(),
+        ("Alliance".into(), "Allianz".into()),
+        "a snapshot without a faction group (e.g. GM template 35) must not blank the record"
     );
     assert_eq!(
         s.eval::<String>(r#"local _, t = UnitClass("player"); return t"#)
@@ -2171,6 +2315,11 @@ fn the_player_record_outlives_every_snapshot() {
     assert_eq!(
         s.eval::<String>(r#"return UnitName("player")"#).unwrap(),
         "Nelprifour"
+    );
+    assert_eq!(
+        s.eval::<(String, String)>(r#"return UnitFactionGroup("player")"#)
+            .unwrap(),
+        ("Alliance".into(), "Allianz".into()),
     );
     assert!(
         s.eval::<bool>(r#"return UnitExists("player") == nil"#)
@@ -2448,17 +2597,22 @@ fn threat_situation_reads_the_held_mobs_list() {
             entries: vec![entry(TANK, 4, 255, 20_000), entry(ME, 1, 65, 13_000)],
         },
     );
-    s.set_threat(view);
-    let all = |s: &UiScript, call: &str| {
-        s.eval::<mlua::MultiValue>(&format!("return {call}"))
-            .unwrap()
-            .into_iter()
-            .map(|v| match v {
-                mlua::Value::Number(n) => Some(n),
-                mlua::Value::Integer(n) => Some(n as f64),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
+    let mut live = crate::script::live::TestView {
+        threat: view,
+        ..Default::default()
+    };
+    let mut all = |s: &UiScript, call: &str| {
+        crate::script::live::lending(&mut live, || {
+            s.eval::<mlua::MultiValue>(&format!("return {call}"))
+        })
+        .unwrap()
+        .into_iter()
+        .map(|v| match v {
+            mlua::Value::Number(n) => Some(n),
+            mlua::Value::Integer(n) => Some(n as f64),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
     };
     assert_eq!(
         all(&s, r#"UnitThreatSituation("player", "target")"#),
@@ -2542,16 +2696,17 @@ fn unit_in_battleground_reads_the_raid_row_on_a_pvp_map() {
         ],
         ..Default::default()
     });
-    let row = |s: &mut UiScript| {
-        s.eval::<Option<i64>>(r#"return UnitInBattleground("player")"#)
-            .unwrap()
+    let row = |s: &mut UiScript, ty: u32| {
+        let mut view = crate::script::live::TestView::default();
+        view.instance.current_map = Some(crate::script::live::map_of_type(ty));
+        s.with_live(&mut view, |s| {
+            s.eval::<Option<i64>>(r#"return UnitInBattleground("player")"#)
+                .unwrap()
+        })
     };
-    s.set_instance_type(Some(0));
-    assert_eq!(row(&mut s), None, "the open world");
-    s.set_instance_type(Some(3));
-    assert_eq!(row(&mut s), Some(1), "the second row, 0-based");
-    s.set_instance_type(Some(4));
-    assert_eq!(row(&mut s), Some(1), "an arena too");
+    assert_eq!(row(&mut s, 0), None, "the open world");
+    assert_eq!(row(&mut s, 3), Some(1), "the second row, 0-based");
+    assert_eq!(row(&mut s, 4), Some(1), "an arena too");
     assert_eq!(
         s.eval::<Option<i64>>(r#"return UnitInBattleground("bogus")"#)
             .unwrap(),
@@ -2666,7 +2821,11 @@ fn is_refer_a_friend_linked_reads_a_held_player_s_dynamic_flag() {
     let friend = |raf| crate::script::SocialState {
         friends: vec![crate::script::FriendInfo {
             guid: 2,
-            raf,
+            flags: if raf {
+                crate::script::friend_flag::RECRUIT_A_FRIEND
+            } else {
+                0
+            },
             ..Default::default()
         }],
         ..Default::default()
@@ -2719,4 +2878,169 @@ fn tapped_by_all_threat_list_reads_its_dynamic_flag() {
         );
     }
     assert!(s.run("UnitIsTappedByAllThreatList({})").is_err());
+}
+
+/// The per-token fan-out compares against the interact target itself (`0x60bece`): the held target names `"npc"` over the guid last pushed; none held, nothing does, the last window's NPC included; no view lent, the pushed guid alone.
+#[test]
+fn the_fan_out_names_npc_by_the_interact_target() {
+    use crate::script::LiveState;
+    const VENDOR: u64 = 0xF130_0000_0000_0036;
+    const QUESTER: u64 = 0xF130_0000_0000_0097;
+    struct Target(Option<u64>);
+    impl LiveState for Target {
+        fn unit_flags(&self, _: u64) -> Option<u32> {
+            None
+        }
+        fn unit_health(&self, _: u64) -> Option<u32> {
+            None
+        }
+        fn active_player(&self) -> Option<u64> {
+            None
+        }
+        fn has_control(&self) -> bool {
+            true
+        }
+        fn far_sight(&self) -> bool {
+            false
+        }
+        fn interact_target(&self) -> Option<u64> {
+            self.0
+        }
+    }
+    let mut s = UiScript::new().unwrap();
+    s.set_unit_guids(&UnitGuids {
+        npc: QUESTER,
+        ..Default::default()
+    });
+    let naming = |s: &mut UiScript, held: Option<u64>, guid: u64| {
+        s.with_live(&mut Target(held), |s| s.unit_tokens(guid))
+    };
+    assert_eq!(naming(&mut s, Some(VENDOR), VENDOR), ["npc"]);
+    assert!(
+        naming(&mut s, Some(VENDOR), QUESTER).is_empty(),
+        "the held target wins"
+    );
+    assert!(
+        naming(&mut s, None, QUESTER).is_empty(),
+        "none held: the last pushed NPC is nobody's, as after a window's close"
+    );
+    assert!(s.unit_tokens(VENDOR).is_empty(), "no view lent");
+    assert_eq!(s.unit_tokens(QUESTER), ["npc"]);
+}
+
+/// `"npc"` is the interact target read at the call (`0xbd07a8`): a window's show reads the NPC its open just took, found by guid among the snapshots, though the pushed `"npc"` snapshot still names the last window's; with no target held, nobody, the last window's NPC still pushed included; no view lent, the pushed one.
+#[test]
+fn the_npc_token_reads_the_interact_target_at_the_call() {
+    use crate::script::LiveState;
+    const OLD: u64 = 0xF130_0000_0000_0097;
+    const NEW: u64 = 0xF130_0000_0000_0036;
+    struct Target(Option<u64>);
+    impl LiveState for Target {
+        fn unit_flags(&self, _: u64) -> Option<u32> {
+            None
+        }
+        fn unit_health(&self, _: u64) -> Option<u32> {
+            None
+        }
+        fn active_player(&self) -> Option<u64> {
+            None
+        }
+        fn has_control(&self) -> bool {
+            true
+        }
+        fn far_sight(&self) -> bool {
+            false
+        }
+        fn interact_target(&self) -> Option<u64> {
+            self.0
+        }
+    }
+    let named = |guid: u64, name: &str| UnitState {
+        exists: true,
+        guid,
+        name: Some(name.into()),
+        ..Default::default()
+    };
+    let mut s = UiScript::new().unwrap();
+    s.set_unit("npc", Some(named(OLD, "Brog Hamfist")));
+    s.set_unit("target", Some(named(NEW, "Corina Steele")));
+    let read = |s: &mut UiScript, held: Option<u64>| {
+        s.with_live(&mut Target(held), |s| {
+            s.eval::<(Option<String>, Option<String>)>(r#"return UnitName("npc"), UnitGUID("npc")"#)
+                .unwrap()
+        })
+    };
+    assert_eq!(
+        read(&mut s, Some(NEW)),
+        (
+            Some("Corina Steele".into()),
+            Some("0xF130000000000036".into())
+        ),
+        "the target the open just took, ahead of the snapshot's push"
+    );
+    // 12340 reads the zeroed target as nobody (`0x60af67`): the snapshot's last NPC is not the token's.
+    assert_eq!(
+        read(&mut s, None),
+        (None, None),
+        "no target held, no fallback window"
+    );
+    s.set_unit_guids(&UnitGuids {
+        npc: OLD,
+        ..Default::default()
+    });
+    assert_eq!(
+        read(&mut s, None),
+        (None, None),
+        "a window just closed: its NPC, still the guid last pushed, is not the token's (`0x512e89`)"
+    );
+    assert_eq!(
+        s.eval::<Option<String>>(r#"return UnitName("npc")"#)
+            .unwrap()
+            .as_deref(),
+        Some("Brog Hamfist"),
+        "no view lent: the pushed snapshot"
+    );
+}
+
+/// The `TargetNearest*` calls a fixture recorded with no host lent, in call order.
+fn nearest_calls(s: &mut UiScript) -> Vec<(crate::script::NearestMode, bool)> {
+    s.take_script_calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            crate::script::ScriptCall::TargetNearest { mode, reverse } => Some((mode, reverse)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The `TargetByName` calls a fixture recorded with no host lent, in call order.
+fn by_name_calls(s: &mut UiScript) -> Vec<(String, bool)> {
+    s.take_script_calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            crate::script::ScriptCall::TargetByName { name, exact } => Some((name, exact)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `DropItemOnUnit` (`0x51bdd0`): an argument `lua_isstring` refuses raises the usage text
+/// (`0x51bde9`); a token is the call the host runs, a number taken as its string.
+#[test]
+fn drop_item_on_unit_raises_its_usage_text_or_makes_its_call() {
+    let mut s = UiScript::new().unwrap();
+    for call in [
+        "DropItemOnUnit()",
+        "DropItemOnUnit(nil)",
+        "DropItemOnUnit({})",
+    ] {
+        let err = s.run(call).unwrap_err().to_string();
+        assert!(
+            err.contains("Usage: DropItemOnUnit(\"unit\")"),
+            "{call}: {err}"
+        );
+    }
+    assert!(s.take_drop_item_on_unit().is_empty());
+    s.run("DropItemOnUnit(\"pet\") DropItemOnUnit(7)").unwrap();
+    assert_eq!(s.take_drop_item_on_unit(), ["pet", "7"]);
 }

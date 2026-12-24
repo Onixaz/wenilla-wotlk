@@ -18,7 +18,6 @@ use anyhow::{Context, Result};
 #[cfg(not(target_arch = "wasm32"))]
 use benilla_mpq::Archive;
 
-#[cfg(not(target_arch = "wasm32"))]
 use crate::locale::{self, ClientLocale};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -97,8 +96,9 @@ pub struct ChainEntry {
     pub size: u64,
 }
 
-/// A priority-ordered patch chain of MPQ archives (`Send + Sync`; reads are `&self` and lock-free).
+/// A priority-ordered patch chain of MPQ archives (`Clone + Send + Sync`; reads are `&self` and lock-free).
 #[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
 pub struct Chain {
     /// Ascending priority: later archives win.
     archives: Vec<Archive>,
@@ -119,6 +119,7 @@ pub struct Chain {
 /// other read had been prefetched. One 4.9 MB name list, parsed once, answers all of them from
 /// memory; the `HEAD` stays only as the fallback for a host whose index route fails.
 #[cfg(target_arch = "wasm32")]
+#[derive(Clone)]
 pub struct Chain {
     base: String,
 }
@@ -459,6 +460,11 @@ impl Chain {
             crate::web::encode_name(&crate::web::index_key(name)),
             crate::web::version_query()
         )
+    }
+
+    /// The locale the web host's archives run as.
+    pub fn locale(&self) -> &ClientLocale {
+        locale::client_locale()
     }
 
     /// Whether the web host has `name` — from the name index when it loaded, else a `HEAD`

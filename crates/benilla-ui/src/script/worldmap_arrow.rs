@@ -184,19 +184,14 @@ fn arrow_wrappers(lua: &Lua, which: Arrow) -> mlua::Result<Option<[Table; 2]>> {
 }
 
 /// `UpdateWorldMapArrowFrames()` (`0x545fe0`, `0x5449f0`): re-centre all four frames and copy
-/// the camera-tracked object's facing, the player's; with no player the facing stays.
+/// the held camera target's facing; with no held target the facing stays.
 fn update(lua: &Lua) -> mlua::Result<()> {
+    let facing = super::live::read_live(|l| l.world_map_arrow_facing()).flatten();
     for which in [Arrow::World, Arrow::Mini] {
         let Some(wrappers) = arrow_wrappers(lua, which)? else {
             continue;
         };
-        let (facing, facts) = {
-            let mut model = crate::script::model_mut_of(lua);
-            (
-                model.worldmap.player_facing(),
-                model.model_facts_for(ARROW_MODEL),
-            )
-        };
+        let facts = crate::script::model_mut_of(lua).model_facts_for(ARROW_MODEL);
         for wrapper in &wrappers {
             super::modelframe::with_model(lua, wrapper, |m| {
                 m.position = centre_of(facts.as_deref());
@@ -348,8 +343,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 }
 
 /// `InitWorldMapPing(parent)` (`0x545ff0`): the parent checked as the arrow's create checks it,
-/// then its `WorldMapPing` child's half size handed to the arrow effect as the ping's centre
-/// (`0x542f80`). benilla's effect model plays no ping, so only the checks are observable.
+/// then the `WorldMapPing` model's position set to half its size, so the ping model sits on the
+/// pane's centre and not its bottom-left corner. The name has no `$parent`, so it resolves as the
+/// global; with no such region the call does nothing.
 fn init_ping(lua: &Lua, parent: Value) -> mlua::Result<()> {
     let Value::Table(t) = parent else {
         return Err(mlua::Error::runtime("Usage: InitWorldMapPing(parent)"));
@@ -364,6 +360,24 @@ fn init_ping(lua: &Lua, parent: Value) -> mlua::Result<()> {
             "InitWorldMapPing(): Wrong object type, expected frame",
         ));
     }
+    let Some(ping) = lua
+        .globals()
+        .get::<Option<Table>>("WorldMapPing")?
+        .filter(|t| frame_handle_of(lua, t).is_ok())
+    else {
+        return Ok(());
+    };
+    let h = frame_handle_of(lua, &ping)?;
+    // `m_width`, `m_height` over the layout unit: the size in `SetPosition`'s units.
+    let centre = {
+        let model = crate::script::model_mut_of(lua);
+        let unit = model.layout_unit();
+        model.layout_inputs.get(&h).map_or((0.0, 0.0, 0.0), |i| {
+            (i.width * 0.5 / unit, i.height * 0.5 / unit, 0.0)
+        })
+    };
+    // The reference casts the region to a model unchecked; a non-model here is left alone.
+    let _ = super::modelframe::with_model(lua, &ping, |m| m.position = centre);
     Ok(())
 }
 
@@ -399,6 +413,42 @@ mod tests {
         )
         .unwrap();
         s
+    }
+
+    /// The stock `WorldMapPing` is a 50 x 50 `<Model>`; the call puts its model on the pane's centre,
+    /// 25 FrameXML units in on each axis, 25/1280 layout units at 4:3.
+    #[test]
+    fn init_ping_centres_the_ping_model_on_its_pane() {
+        let s = vm();
+        for (call, want) in [
+            ("InitWorldMapPing(5)", "Usage: InitWorldMapPing(parent)"),
+            (
+                "InitWorldMapPing({})",
+                "InitWorldMapPing(): Couldn't find 'this' in parent object",
+            ),
+            (
+                "InitWorldMapPing(WM:CreateTexture())",
+                "InitWorldMapPing(): Wrong object type, expected frame",
+            ),
+        ] {
+            let err = s.run(call).unwrap_err().to_string();
+            assert!(err.contains(want), "{call}: {err}");
+        }
+        s.run("InitWorldMapPing(WM)").unwrap(); // no `WorldMapPing` yet: nothing to do
+        s.run(
+            r#"local p = CreateFrame("Model", "WorldMapPing", WM)
+               p:SetWidth(50); p:SetHeight(50); p:SetPoint("CENTER", WM)
+               InitWorldMapPing(WM)"#,
+        )
+        .unwrap();
+        let (x, y, z) = s
+            .eval::<(f32, f32, f32)>("return WorldMapPing:GetPosition()")
+            .unwrap();
+        let want = 25.0 / 1280.0;
+        assert!(
+            (x - want).abs() < 1e-6 && (y - want).abs() < 1e-6 && z == 0.0,
+            "half the pane in layout units: {x} {y} {z}"
+        );
     }
 
     #[test]
@@ -553,26 +603,43 @@ mod tests {
         s.run("ShowWorldMapArrowFrame(1)").unwrap();
         assert!(s.eval::<bool>("return arrow:IsShown()").unwrap());
 
-        s.set_world_map_feed(crate::script::WorldMapFeed {
-            player: Some(crate::script::WorldMapPlayer {
-                facing: 1.25,
-                ..Default::default()
-            }),
-            ..Default::default()
+        struct Facing(Option<f32>);
+        impl crate::script::LiveState for Facing {
+            fn unit_flags(&self, _: u64) -> Option<u32> {
+                None
+            }
+            fn unit_health(&self, _: u64) -> Option<u32> {
+                None
+            }
+            fn active_player(&self) -> Option<u64> {
+                None
+            }
+            fn has_control(&self) -> bool {
+                true
+            }
+            fn far_sight(&self) -> bool {
+                false
+            }
+            fn world_map_arrow_facing(&self) -> Option<f32> {
+                self.0
+            }
+        }
+        s.with_live(&mut Facing(Some(1.25)), |s| {
+            s.run("UpdateWorldMapArrowFrames()").unwrap();
+            let (facing, effect) = s
+                .eval::<(f32, f32)>("return arrow:GetFacing(), PlayerArrowEffectFrame:GetFacing()")
+                .unwrap();
+            assert!(
+                (facing - 1.25).abs() < 1e-6 && facing == effect,
+                "the tracked object's facing, on both: {facing} {effect}"
+            );
         });
-        s.run("UpdateWorldMapArrowFrames()").unwrap();
-        let (facing, effect) = s
-            .eval::<(f32, f32)>("return arrow:GetFacing(), PlayerArrowEffectFrame:GetFacing()")
-            .unwrap();
-        assert!(
-            (facing - 1.25).abs() < 1e-6 && facing == effect,
-            "the tracked object's facing, on both: {facing} {effect}"
-        );
-        s.set_world_map_feed(crate::script::WorldMapFeed::default());
-        s.run("UpdateWorldMapArrowFrames()").unwrap();
-        assert!(
-            (s.eval::<f32>("return arrow:GetFacing()").unwrap() - 1.25).abs() < 1e-6,
-            "no tracked object: the facing does not move"
-        );
+        s.with_live(&mut Facing(None), |s| {
+            s.run("UpdateWorldMapArrowFrames()").unwrap();
+            assert!(
+                (s.eval::<f32>("return arrow:GetFacing()").unwrap() - 1.25).abs() < 1e-6,
+                "no tracked object: the facing does not move"
+            );
+        });
     }
 }

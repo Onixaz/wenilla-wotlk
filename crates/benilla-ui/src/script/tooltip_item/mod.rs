@@ -13,12 +13,13 @@
 use mlua::{Lua, MultiValue, Table, Value};
 
 use super::item_link::{item_hyperlink, reference_atoi, ItemLinkFields};
+use super::item_stats::{ask_item_record, item_record, item_tooltip_record, wait_item_record};
 use super::item_summary::StatSummary;
 use super::object::frame_handle_of;
 use super::tooltip::{
     append_line, clear_content, fire_cleared, hide_tooltip, show_or_hide_empty, tip_mut,
 };
-use super::ItemTemplateView;
+use super::{ItemRecordWait, ItemTemplateView};
 
 mod names;
 mod render;
@@ -30,9 +31,9 @@ mod wait;
 #[cfg(test)]
 pub(super) use render::bind_key;
 pub(super) use render::Sell;
-use render::{render_view, BuilderFlags};
+use render::{render_view, BuilderFlags, Requester};
 use wait::{note_item_miss, retrieving};
-pub(crate) use wait::{note_set_miss, wrap_setters, ItemRender, ItemWait};
+pub(crate) use wait::{note_name_miss, wrap_setters, ItemRender, ItemWait};
 
 /// The body both compare bindings run: walk the slots the reference's mask table gives the
 /// `InventoryType`, skipping empty ones uncounted and ones whose worn item's class differs, until
@@ -58,10 +59,8 @@ fn compare_against_worn(
             else {
                 continue; // an empty slot is not counted
             };
-            let same_class = model
-                .item_templates
-                .get(&worn.item_id)
-                .is_some_and(|w| w.class == offered.class);
+            let same_class =
+                item_record(&model, worn.item_id).is_some_and(|w| w.class == offered.class);
             if !same_class {
                 continue;
             }
@@ -96,9 +95,12 @@ fn view_of(lua: &Lua, item_id: u32) -> Option<ItemTemplateView> {
             t.item_id = item_id;
         }
     }
-    let v = model.item_templates.get(&item_id).cloned();
+    let v = item_tooltip_record(lua, &model, item_id);
     if v.is_none() && item_id != 0 {
-        model.item_stat_asks.insert(item_id);
+        if let Some(h) = model.item_render.as_ref().map(wait::ItemRender::tooltip) {
+            wait_item_record(&mut model, item_id, ItemRecordWait::Tooltip(h));
+        }
+        ask_item_record(&mut model, item_id);
         note_item_miss(&mut model, item_id);
     }
     v
@@ -106,10 +108,14 @@ fn view_of(lua: &Lua, item_id: u32) -> Option<ItemTemplateView> {
 
 /// A link block's enchant lines: the enchant and gems in their slots, then the roll's five in
 /// slots 7..11, as the reference copies a block source's row.
-fn link_enchants(lua: &Lua, f: &ItemLinkFields) -> Vec<crate::script::EnchantView> {
-    let model = lua
-        .app_data_ref::<crate::script::ModelCell>()
-        .expect("model app_data");
+fn link_enchants(f: &ItemLinkFields) -> Vec<crate::script::EnchantView> {
+    crate::script::item_stats::with_item_tables(|t| link_enchants_in(t, f))
+}
+
+fn link_enchants_in(
+    model: &crate::script::ItemTables,
+    f: &ItemLinkFields,
+) -> Vec<crate::script::EnchantView> {
     let line = |slot: u8, id: i32| {
         let row = model.enchant_rows.get(&id.unsigned_abs())?;
         let mut e = row.line.clone()?;
@@ -142,41 +148,15 @@ fn link_enchants(lua: &Lua, f: &ItemLinkFields) -> Vec<crate::script::EnchantVie
 }
 
 /// A block source's instance (p6=1): its name and what its link names, no placeholder line.
-fn block_instance(lua: &Lua, name: Option<String>, link: Option<&str>) -> render::ItemInstance {
+fn block_instance(name: Option<String>, link: Option<&str>) -> render::ItemInstance {
     let link = link
         .and_then(ItemLinkFields::parse)
         .map_or_else(Default::default, |(_, f)| f);
     render::ItemInstance {
         name,
-        enchants: link_enchants(lua, &link),
+        enchants: link_enchants(&link),
         link,
         ..Default::default()
-    }
-}
-
-/// The item's name with its roll's suffix (`0x706d70`).
-fn rolled_name(model: &crate::script::Model, lua: &Lua, name: &str, roll: i32) -> String {
-    let suffix = match roll {
-        1.. => model
-            .random_properties
-            .get(&(roll as u32))
-            .map(|r| r.suffix.clone())
-            .filter(|s| !s.is_empty()),
-        0 => None,
-        _ => Some(
-            model
-                .random_suffixes
-                .get(&roll.unsigned_abs())
-                .map(|r| r.name.clone())
-                .unwrap_or_default(),
-        ),
-    };
-    match (suffix, crate::strings::global(lua, "ITEM_SUFFIX_TEMPLATE")) {
-        (Some(sfx), Some(t)) => crate::strings::fill(
-            &t,
-            &[crate::strings::Arg::S(name), crate::strings::Arg::S(&sfx)],
-        ),
-        _ => name.to_string(),
     }
 }
 
@@ -217,6 +197,21 @@ fn fire_add_money(lua: &Lua, h: crate::widget::FrameHandle, cost: u64, max: Opti
 /// The id-keyed render; on a miss, the ask and the retrieving line. The engine's own item hovers
 /// reach it from Rust (the action bar's, `SetTrainerService`, `SetTradeSkillItem`).
 pub(super) fn render_by_id(lua: &Lua, this: &Table, item_id: u32, sell: Sell) -> mlua::Result<()> {
+    let flags = BuilderFlags {
+        sell,
+        ..Default::default()
+    };
+    render_item(lua, this, item_id, flags, None)
+}
+
+/// Clear, build `item_id` from its template and `inst`, or the retrieving line, then show.
+fn render_item(
+    lua: &Lua,
+    this: &Table,
+    item_id: u32,
+    flags: BuilderFlags,
+    inst: Option<&render::ItemInstance>,
+) -> mlua::Result<()> {
     let h = frame_handle_of(lua, this)?;
     {
         let mut model = crate::script::model_mut_of(lua);
@@ -224,17 +219,94 @@ pub(super) fn render_by_id(lua: &Lua, this: &Table, item_id: u32, sell: Sell) ->
     }
     fire_cleared(lua, h);
     match view_of(lua, item_id) {
-        Some(v) => {
-            let flags = BuilderFlags {
-                sell,
-                ..Default::default()
-            };
-            render_view(lua, this, &v, flags, None)?;
-        }
+        Some(v) => render_view(lua, this, &v, flags, inst)?,
         None => retrieving(lua, this)?,
     }
     show_or_hide_empty(lua, h);
     Ok(())
+}
+
+/// A held item object's instance: its link, live fields and enchants. `openable` is the
+/// reference's p6 = 0.
+fn slot_instance(s: &super::ContainerSlot, openable: bool) -> render::ItemInstance {
+    render::ItemInstance {
+        // The link's name: the reference builds both with its name builder.
+        name: s.link.as_deref().and_then(link_name).map(str::to_string),
+        link: s
+            .link
+            .as_deref()
+            .and_then(ItemLinkFields::parse)
+            .map_or_else(Default::default, |(_, f)| f),
+        durability: s.durability,
+        creator: s.creator.clone(),
+        has_text: s.readable,
+        flags: s.flags,
+        already_bound: s.already_bound,
+        petition: s.petition.clone(),
+        enchants: s.enchants.clone(),
+        openable_source: openable,
+        duration_ms: s.duration_ms,
+        guid: s.guid,
+        is_object: true,
+        ..Default::default()
+    }
+}
+
+/// A token's tooltip: the held object with the player as requester (`0x630789`), else the id with
+/// a zero one (`0x630750`); `price_held` prices the held stack, as `SetBackpackToken` (`0x63097d`).
+pub(super) fn render_token(
+    lua: &Lua,
+    this: &Table,
+    item_id: u32,
+    price_held: bool,
+) -> mlua::Result<()> {
+    let held = {
+        let model = crate::script::model_mut_of(lua);
+        crate::script::container::live_bag(&model, -4).and_then(|c| {
+            (1..=c.num_slots)
+                .filter_map(|i| c.slots.get(&i))
+                .find(|s| s.item_id == item_id)
+                .cloned()
+        })
+    };
+    match held {
+        Some(s) => {
+            let flags = BuilderFlags {
+                sell: if price_held {
+                    Sell::Object {
+                        stack: s.count.max(1),
+                        repair_cost: 0,
+                        worn: false,
+                    }
+                } else {
+                    Sell::Skip
+                },
+                ..Default::default()
+            };
+            render_item(lua, this, item_id, flags, Some(&slot_instance(&s, true)))
+        }
+        None => {
+            let flags = BuilderFlags {
+                requester: Requester::Zero,
+                ..Default::default()
+            };
+            render_item(lua, this, item_id, flags, None)
+        }
+    }
+}
+
+/// A dungeon finder reward by entry, its count as the link-info stack, with a zero requester
+/// (`0x630b6b`, `0x630c58`).
+fn render_reward(lua: &Lua, this: &Table, item_id: u32, count: u32) -> mlua::Result<()> {
+    let flags = BuilderFlags {
+        sell: Sell::Block {
+            stack: count,
+            max: None,
+        },
+        requester: Requester::Zero,
+        ..Default::default()
+    };
+    render_item(lua, this, item_id, flags, None)
 }
 
 /// An action-bar item's money source: the copy `SetAction` (`0x631000`) finds through the
@@ -244,10 +316,7 @@ pub(super) fn carried_sell(lua: &Lua, item_id: u32) -> Sell {
     let model = lua
         .app_data_ref::<crate::script::ModelCell>()
         .expect("model app_data");
-    let equippable = model
-        .item_templates
-        .get(&item_id)
-        .is_some_and(|t| t.inventory_type != 0);
+    let equippable = item_record(&model, item_id).is_some_and(|t| t.inventory_type != 0);
     if equippable {
         for slot in 1..=19 {
             if let Some(s) = model
@@ -263,19 +332,17 @@ pub(super) fn carried_sell(lua: &Lua, item_id: u32) -> Sell {
         }
     }
     for bag in 0..=4 {
-        let Some(c) = model.containers.get(&bag) else {
+        let Some(c) = crate::script::container::live_bag(&model, bag) else {
             continue;
         };
         for slot in 1..=c.num_slots {
             if let Some(s) = c.slots.get(&slot).filter(|s| s.item_id == item_id) {
                 return Sell::Object {
                     stack: s.count.max(1),
-                    repair_cost: model
-                        .repair_costs
-                        .bags
-                        .get(&(bag, slot))
-                        .copied()
-                        .unwrap_or(0),
+                    repair_cost: crate::script::merchant::repair_cost(
+                        &model,
+                        crate::script::RepairAt::Bag(bag, slot),
+                    ),
                     worn: false,
                 };
             }
@@ -288,18 +355,21 @@ fn set_quest_item_view(
     lua: &Lua,
     this: &Table,
     item: Option<crate::script::quest::QuestItemView>,
+    requester: Requester,
 ) -> mlua::Result<()> {
     match item {
         // The count as the link-info stack (`0x62e670`, `0x62e790`).
-        Some(it) => render_by_id(
-            lua,
-            this,
-            it.item_id,
-            Sell::Block {
-                stack: it.count,
-                max: None,
-            },
-        ),
+        Some(it) => {
+            let flags = BuilderFlags {
+                sell: Sell::Block {
+                    stack: it.count,
+                    max: None,
+                },
+                requester,
+                ..Default::default()
+            };
+            render_item(lua, this, it.item_id, flags, None)
+        }
         None => {
             let h = frame_handle_of(lua, this)?;
             {
@@ -386,12 +456,7 @@ fn compare_slot(
     // An off-hand item against an empty off hand meets a worn two-hander.
     worn(OFF_HAND).map(|_| OFF_HAND).or_else(|| {
         worn(MAIN_HAND)
-            .filter(|id| {
-                model
-                    .item_templates
-                    .get(id)
-                    .is_some_and(|t| t.inventory_type == 17)
-            })
+            .filter(|&id| item_record(model, id).is_some_and(|t| t.inventory_type == 17))
             .map(|_| MAIN_HAND)
     })
 }
@@ -500,8 +565,13 @@ fn set_hyperlink(
             .map_or(-1, |c| reference_atoi(&rest[c + 1..]));
         return super::talent::set_talent_link(lua, this, id as u32, rank as i32);
     }
-    // Not built: a `trade:` link opening the linked book.
-    if link.contains("trade:") {
+    // `trade:` (`0x62dddd`-`0x62de03`): everything after `"trade:"` goes straight to the
+    // tradeskill link setter (`0x5de300`); no tooltip is built.
+    if let Some(at) = link.find("trade:") {
+        crate::script::calls::make(
+            lua,
+            crate::script::ScriptCall::SetTradeSkillLink(link[at + 6..].to_string()),
+        );
         return Ok(());
     }
     if super::achievement::set_achievement_link(lua, this, link)? {
@@ -537,22 +607,19 @@ fn set_item_link(
         clear_content(&mut model, h);
     }
     fire_cleared(lua, h);
+    // A zero requester (`0x62dbbc`).
     let flags = BuilderFlags {
         sell: Sell::ONE,
+        requester: Requester::Zero,
         ..Default::default()
     };
     match view_of(lua, id) {
         Some(v) => {
-            let name = {
-                let model = lua
-                    .app_data_ref::<crate::script::ModelCell>()
-                    .expect("model app_data");
-                rolled_name(&model, lua, &v.name, fields.random_property)
-            };
+            let name = crate::script::item_stats::rolled_name(lua, &v.name, fields.random_property);
             // The link block rides to the builder, so a scaling item shows the link's level.
             let inst = render::ItemInstance {
                 name: Some(name),
-                enchants: link_enchants(lua, &fields),
+                enchants: link_enchants(&fields),
                 link: fields,
                 link_level: fields.level,
                 ..Default::default()
@@ -586,13 +653,10 @@ fn add_compare_delta(
         let Ok((b_id, b_fields, b_level)) = tip_mut(&mut model, h).map(|t| shown(t)) else {
             return Ok(());
         };
-        match (
-            model.item_templates.get(&a_id),
-            model.item_templates.get(&b_id),
-        ) {
+        match (item_record(&model, a_id), item_record(&model, b_id)) {
             (Some(a), Some(b)) => Some(StatSummary::delta(
-                &StatSummary::of_at(&model, a, &a_fields, a_level),
-                &StatSummary::of_at(&model, b, &b_fields, b_level),
+                &StatSummary::of_at(&model, &a, &a_fields, a_level),
+                &StatSummary::of_at(&model, &b, &b_fields, b_level),
             )),
             _ => None,
         }
@@ -630,12 +694,18 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                 let (id, fields) = tip_mut(&mut model, h)
                     .map_or((0, ItemLinkFields::default()), |t| (t.item_id, t.item_link));
                 (id != 0).then(|| {
-                    let view = model.item_templates.get(&id);
-                    let name = view.map_or_else(String::new, |v| {
-                        rolled_name(&model, lua, &v.name, fields.random_property)
+                    let view = item_record(&model, id);
+                    let name = view.as_ref().map_or_else(String::new, |v| {
+                        crate::script::item_stats::rolled_name(lua, &v.name, fields.random_property)
                     });
                     let quality = view.map_or(1, |v| v.quality);
-                    (id, name, quality, fields, model.player_req.level)
+                    (
+                        id,
+                        name,
+                        quality,
+                        fields,
+                        crate::script::item_stats::player_level(),
+                    )
                 })
             };
             let Some((id, name, quality, fields, level)) = shown else {
@@ -709,7 +779,8 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                     return Ok(Value::Nil);
                 };
                 if offset == 2 {
-                    let merchant_open = crate::script::model_mut_of(lua).merchant.is_some();
+                    let merchant_open =
+                        crate::script::merchant::merchant_open(&crate::script::model_mut_of(lua));
                     if offered.scaling_value == 0 || !merchant_open || shift {
                         return Ok(Value::Nil);
                     }
@@ -721,6 +792,7 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                     let flags = BuilderFlags {
                         sell: Sell::ONE,
                         minimum_level: true,
+                        requester: Requester::Merchant { item_id },
                         ..Default::default()
                     };
                     render_view(lua, &this, &offered, flags, None)?;
@@ -768,7 +840,15 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                         .cloned()
                 })
             };
-            set_quest_item_view(lua, &this, item)
+            // The panel's row read first, its miss leaving the panel's callback (`0x62e71e` -> `0x58d26d`).
+            if let Some(it) = item.as_ref() {
+                let mut model = crate::script::model_mut_of(lua);
+                if item_record(&model, it.item_id).is_none() {
+                    wait_item_record(&mut model, it.item_id, ItemRecordWait::QuestItem);
+                }
+            }
+            // The quest giver as requester (`0x62e754`).
+            set_quest_item_view(lua, &this, item, Requester::Object)
         })?,
     )?;
     m.set(
@@ -788,7 +868,8 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                         .cloned()
                 })
             };
-            set_quest_item_view(lua, &this, item)
+            // A zero requester (`0x62e8cf`).
+            set_quest_item_view(lua, &this, item, Requester::Zero)
         })?,
     )?;
 
@@ -805,22 +886,15 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                 let model = lua
                     .app_data_ref::<crate::script::ModelCell>()
                     .expect("model app_data");
-                let lfg = &model.lfg;
-                lfg.catalog.dungeon(id).and_then(|d| {
-                    let slot = (d.id as u32 & 0xff_ffff) | ((d.type_id as u32) << 24);
-                    lfg.reward_item(slot, i64::from(index) - 1)
+                crate::script::lfg::with(&model, |lfg| {
+                    lfg.catalog.dungeon(id).and_then(|d| {
+                        let slot = (d.id as u32 & 0xff_ffff) | ((d.type_id as u32) << 24);
+                        lfg.reward_item(slot, i64::from(index) - 1)
+                    })
                 })
             };
             match item {
-                Some(it) => render_by_id(
-                    lua,
-                    &this,
-                    it.item,
-                    Sell::Block {
-                        stack: it.count,
-                        max: None,
-                    },
-                ),
+                Some(it) => render_reward(lua, &this, it.item, it.count),
                 None => Ok(()),
             }
         })?,
@@ -837,20 +911,14 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                 let model = lua
                     .app_data_ref::<crate::script::ModelCell>()
                     .expect("model app_data");
-                usize::try_from(index - 1)
-                    .ok()
-                    .and_then(|i| model.lfg.reward.items.get(i).copied())
+                crate::script::lfg::with(&model, |lfg| {
+                    usize::try_from(index - 1)
+                        .ok()
+                        .and_then(|i| lfg.reward.items.get(i).copied())
+                })
             };
             match item {
-                Some(it) => render_by_id(
-                    lua,
-                    &this,
-                    it.item,
-                    Sell::Block {
-                        stack: it.count,
-                        max: None,
-                    },
-                ),
+                Some(it) => render_reward(lua, &this, it.item, it.count),
                 None => Ok(()),
             }
         })?,
@@ -929,6 +997,9 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                                         .as_deref()
                                         .and_then(ItemLinkFields::parse)
                                         .map_or_else(Default::default, |(_, f)| f),
+                                    // An inspected unit has no item object (`0x62e050`): its
+                                    // tooltip reads the link block's seed, not `RandPropPoints`.
+                                    is_object: unit.eq_ignore_ascii_case("player"),
                                     ..Default::default()
                                 },
                             )
@@ -966,6 +1037,7 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                     name_only,
                     sell,
                     minimum_level: false,
+                    requester: Requester::Object,
                 };
                 {
                     let mut model = crate::script::model_mut_of(lua);
@@ -1014,11 +1086,12 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
             let h = frame_handle_of(lua, &this)?;
             let (item_id, count, has_cd, inst, repair_cost) = {
                 let model = crate::script::model_mut_of(lua);
-                let cost = model.repair_costs.bags.get(&(bag, slot)).copied();
-                match model
-                    .containers
-                    .get(&bag)
-                    .and_then(|c| c.slots.get(&slot))
+                let cost = Some(crate::script::merchant::repair_cost(
+                    &model,
+                    crate::script::RepairAt::Bag(bag, slot),
+                ))
+                .filter(|&c| c != 0);
+                match crate::script::container::index_slot(&model, bag, slot)
                     .filter(|s| s.item_id != 0)
                 {
                     // The reference takes the p6=1 leg iff the cooldown query reports enable, start
@@ -1032,30 +1105,9 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                             s.item_id,
                             s.count.max(1),
                             has_cd,
-                            render::ItemInstance {
-                                // The link's name: the reference builds both with its name builder.
-                                name: s.link.as_deref().and_then(link_name).map(str::to_string),
-                                link: s
-                                    .link
-                                    .as_deref()
-                                    .and_then(ItemLinkFields::parse)
-                                    .map_or_else(Default::default, |(_, f)| f),
-                                durability: s.durability,
-                                creator: s.creator.clone(),
-                                has_text: s.readable,
-                                flags: s.flags,
-                                already_bound: s.already_bound,
-                                petition: s.petition.clone(),
-                                enchants: s.enchants.clone(),
-                                // p6 = 0 iff no cooldown runs; mid-cooldown the reference shows
-                                // ITEM_COOLDOWN_TIME instead, which is not built.
-                                openable_source: !has_cd,
-                                duration_ms: s.duration_ms,
-                                guid: s.guid,
-                                socket_preview: None,
-                                inspected: false,
-                                ..Default::default()
-                            },
+                            // p6 = 0 iff no cooldown runs; mid-cooldown the reference shows
+                            // ITEM_COOLDOWN_TIME instead, which is not built.
+                            slot_instance(&s, !has_cd),
                             cost.unwrap_or(0),
                         )
                     }
@@ -1091,25 +1143,14 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
     )?;
 
     // GameTooltip:SetTradePlayerItem(slot) / SetTradeTargetItem(slot) (`TradeFrame.xml:150`,
-    // `TradeFrame.xml:106`), no returns: the slot's item, the target side off the partner's slot
-    // guids (a guid table indexed by slot). An empty or out-of-range slot leaves the tooltip
-    // untouched. The enchant line is not rendered: the trade view has no enchant id.
+    // `TradeFrame.xml:106`), no returns: our slot's item object, or the partner's slot in the
+    // window's copy, read at the call. An empty or out-of-range slot leaves the tooltip untouched.
     for (name, player_side) in [("SetTradePlayerItem", true), ("SetTradeTargetItem", false)] {
         m.set(
             name,
             lua.create_function(move |lua, (this, slot): (Table, usize)| {
                 let h = frame_handle_of(lua, &this)?;
-                let item = {
-                    let model = lua
-                        .app_data_ref::<crate::script::ModelCell>()
-                        .expect("model app_data");
-                    model.trade.as_ref().and_then(|t| {
-                        let side = if player_side { &t.player } else { &t.target };
-                        slot.checked_sub(1)
-                            .and_then(|n| side.slots.get(n))
-                            .and_then(|s| s.clone())
-                    })
-                };
+                let item = crate::script::trade::shown_slot(lua, player_side, slot);
                 let Some(item) = item.filter(|i| i.item_id != 0) else {
                     return Ok(());
                 };
@@ -1118,8 +1159,9 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                     clear_content(&mut model, h);
                 }
                 fire_cleared(lua, h);
-                let inst = block_instance(lua, item.name.clone(), item.link.as_deref());
+                let mut inst = block_instance(item.name.clone(), item.link.as_deref());
                 // Ours is an item object (`0x62eff0`), theirs a block of its count (`0x62f1e0`).
+                inst.is_object = player_side;
                 let sell = if player_side {
                     Sell::Object {
                         stack: item.count,
@@ -1152,12 +1194,18 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
     // is the 1-based row; coin and cleared rows have no tooltip.
     m.set(
         "SetLootItem",
-        lua.create_function(|lua, (this, slot): (Table, usize)| {
+        lua.create_function(|lua, (this, slot): (Table, Value)| {
             let h = frame_handle_of(lua, &this)?;
+            let slot = crate::script::binding_abi::number_arg(
+                lua,
+                slot,
+                "Invalid loot slot in SetInventoryItem",
+            )?;
             let found = {
                 let model = crate::script::model_mut_of(lua);
-                model.loot.as_ref().and_then(|l| {
-                    let row = slot.checked_sub(1).and_then(|n| l.rows.get(n))?.clone()?;
+                crate::script::loot::window(&model).and_then(|l| {
+                    let idx = usize::try_from(slot - 1).ok()?;
+                    let row = l.rows.get(idx)?.clone()?;
                     (!row.is_coin && row.item_id != 0).then_some((row, l.source_level))
                 })
             };
@@ -1174,9 +1222,8 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
             // The requester is the loot's source (`0x62e638`), which keeps a class 10 item's bind
             // line and shows a scaling item at a source unit's level.
             let inst = render::ItemInstance {
-                loot_window: true,
                 requester_level: source_level as i32,
-                ..block_instance(lua, row.name.clone(), row.link.as_deref())
+                ..block_instance(row.name.clone(), row.link.as_deref())
             };
             // The slot's count as the block's stack (`0x62e520`).
             let flags = BuilderFlags {
@@ -1184,6 +1231,7 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                     stack: row.quantity,
                     max: None,
                 },
+                requester: Requester::LootSource,
                 ..Default::default()
             };
             match view_of(lua, row.item_id) {
@@ -1208,14 +1256,12 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
             else {
                 return Err(mlua::Error::runtime(BAD));
             };
-            let s = {
-                let model = crate::script::model_mut_of(lua);
-                let (tab, slot) = ((tab - 1.0) as i64, (slot - 1.0) as i64);
-                usize::try_from(tab)
-                    .ok()
-                    .zip(usize::try_from(slot).ok())
-                    .and_then(|(t, s)| model.guild_bank.slots.get(t)?.get(s)?.clone())
-            };
+            // The slot read at the call (`0x5a4c10`).
+            let (tab, slot) = ((tab - 1.0) as i64, (slot - 1.0) as i64);
+            let s = u8::try_from(tab)
+                .ok()
+                .zip(u8::try_from(slot).ok())
+                .and_then(|(t, s)| crate::script::read_live(|l| l.guild_bank_slot(t, s)).flatten());
             let Some(s) = s else {
                 return Ok(());
             };
@@ -1235,11 +1281,13 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                 flags: s.flags & 0x4,
                 ..Default::default()
             };
+            // A zero requester (`0x6305fb`).
             let flags = BuilderFlags {
                 sell: Sell::Block {
                     stack: s.count.max(1),
                     max: None,
                 },
+                requester: Requester::Zero,
                 ..Default::default()
             };
             match view_of(lua, s.item_id) {
@@ -1256,16 +1304,18 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
     // slot zero and no item object, so the suffix-row copy is the only enchant source.
     m.set(
         "SetLootRollItem",
-        lua.create_function(|lua, (this, roll_id): (Table, u32)| {
+        lua.create_function(|lua, (this, roll_id): (Table, Value)| {
             let h = frame_handle_of(lua, &this)?;
+            let Some(roll_id) = lua.coerce_number(roll_id)? else {
+                return Err(mlua::Error::runtime(format!(
+                    "Usage: {}:SetLootRollItem(id)",
+                    frame_name(lua, h)
+                )));
+            };
+            let roll_id = roll_id as i64 as i32;
             let entry = {
                 let model = crate::script::model_mut_of(lua);
-                model
-                    .loot_rolls
-                    .rolls
-                    .iter()
-                    .find(|r| r.roll_id == roll_id)
-                    .cloned()
+                crate::script::loot_roll::find(&model, i64::from(roll_id))
                     .filter(|r| r.item_id != 0)
             };
             let Some(entry) = entry else {
@@ -1276,12 +1326,14 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                 clear_content(&mut model, h);
             }
             fire_cleared(lua, h);
-            let inst = block_instance(lua, entry.name.clone(), entry.link.as_deref());
+            let inst = block_instance(entry.name.clone(), entry.link.as_deref());
+            // A zero requester (`0x63018b`).
             let flags = BuilderFlags {
                 sell: Sell::Block {
                     stack: entry.quantity,
                     max: None,
                 },
+                requester: Requester::Zero,
                 ..Default::default()
             };
             match view_of(lua, entry.item_id) {
@@ -1341,11 +1393,13 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                     let model = lua
                         .app_data_ref::<crate::script::ModelCell>()
                         .expect("model app_data");
-                    model
-                        .merchant
-                        .as_ref()
-                        .and_then(|m| m.items.get(row))
-                        .map(|it| it.item_id)
+                    crate::script::merchant::merchant_row(
+                        &model,
+                        crate::script::MerchantList::Items,
+                        row,
+                        false,
+                    )
+                    .map(|it| it.item_id)
                 }) else {
                     return Ok(Value::Nil);
                 };
@@ -1408,13 +1462,7 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                     let model = lua
                         .app_data_ref::<crate::script::ModelCell>()
                         .expect("model app_data");
-                    let list = super::auction::list_index_of(&kind);
-                    model
-                        .auction
-                        .as_ref()
-                        .zip(list)
-                        .and_then(|(a, l)| a.lists[l].rows.get(row))
-                        .map(|r| r.item_id)
+                    super::auction::row_for_tooltip(&model, &kind, row + 1).map(|r| r.item_id)
                 }) else {
                     return Ok(Value::Nil);
                 };
@@ -1435,15 +1483,15 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                 let h = frame_handle_of(lua, &this)?;
                 let row = {
                     let model = crate::script::model_mut_of(lua);
-                    let Some(merchant) = &model.merchant else {
+                    let list = if buyback {
+                        crate::script::MerchantList::Buyback
+                    } else {
+                        crate::script::MerchantList::Items
+                    };
+                    let Some(index) = index.checked_sub(1) else {
                         return Ok(());
                     };
-                    let list = if buyback {
-                        &merchant.buyback
-                    } else {
-                        &merchant.items
-                    };
-                    list.get(index.saturating_sub(1)).cloned()
+                    crate::script::merchant::merchant_row(&model, list, index, false)
                 };
                 let Some(row) = row else { return Ok(()) };
                 {
@@ -1460,6 +1508,14 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                         }
                     } else {
                         Sell::Skip
+                    },
+                    // The vendor's goods are asked for by the merchant (`0x62ed70`).
+                    requester: if buyback {
+                        Requester::Object
+                    } else {
+                        Requester::Merchant {
+                            item_id: row.item_id,
+                        }
                     },
                     ..Default::default()
                 };
@@ -1498,16 +1554,16 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                     .expect("model app_data");
                 let at = |n: f64| usize::try_from((n - 1.0).round() as i64).ok();
                 at(index).zip(at(item_index)).and_then(|(row, item)| {
-                    model
-                        .merchant
-                        .as_ref()?
-                        .items
-                        .get(row)?
-                        .extended_cost
-                        .as_ref()?
-                        .items
-                        .get(item)
-                        .map(|c| c.item_id)
+                    crate::script::merchant::merchant_row(
+                        &model,
+                        crate::script::MerchantList::Items,
+                        row,
+                        false,
+                    )?
+                    .extended_cost?
+                    .items
+                    .get(item)
+                    .map(|c| c.item_id)
                 })
             };
             let Some(item_id) = cost_item else {
@@ -1544,7 +1600,7 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
             let index = usize::try_from(crate::script::binding_abi::ftol(index)).unwrap_or(0);
             let attachment = {
                 let model = crate::script::model_mut_of(lua);
-                crate::script::mail::inbox_attachment(&model, index, slot)
+                crate::script::mail::inbox_attachment(lua, &model, index, slot)
             };
             let Some(a) = attachment.filter(|a| a.item_id != 0) else {
                 return Ok(Value::Nil);
@@ -1556,10 +1612,11 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
             }
             fire_cleared(lua, h);
             // A block source (p6=1) carrying the attachment's roll: no placeholder.
-            let inst = block_instance(lua, name, link.as_deref());
-            // The attachment's count as the block's stack (`0x62f9e0`).
+            let inst = block_instance(name, link.as_deref());
+            // The attachment's count as the block's stack and a zero requester (`0x62fbdb`).
             let flags = BuilderFlags {
                 sell: Sell::Block { stack, max: None },
+                requester: Requester::Zero,
                 ..Default::default()
             };
             match view_of(lua, item_id) {
@@ -1580,14 +1637,8 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
             let h = frame_handle_of(lua, &this)?;
             let (item_id, link, name) = {
                 let model = crate::script::model_mut_of(lua);
-                let Some(auction) = &model.auction else {
-                    return Ok(());
-                };
-                let Some(list) = super::auction::list_index_of(&kind) else {
-                    return Ok(());
-                };
-                match auction.lists[list].rows.get(index.saturating_sub(1)) {
-                    Some(r) => (r.item_id, r.link.clone(), r.name.clone()),
+                match super::auction::row_for_tooltip(&model, &kind, index) {
+                    Some(r) => (r.item_id, r.link, r.name),
                     None => (0, None, None),
                 }
             };
@@ -1600,7 +1651,7 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
             }
             fire_cleared(lua, h);
             // A block source (p6=1) carrying the listing's roll: no placeholder.
-            let inst = block_instance(lua, name, link.as_deref());
+            let inst = block_instance(name, link.as_deref());
             // A listing skips the sell price (`0x62fcf0`).
             match view_of(lua, item_id) {
                 Some(v) => render_view(lua, &this, &v, BuilderFlags::default(), Some(&inst))?,
@@ -1713,20 +1764,18 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                     Spell(u32),
                 }
                 let hover = {
-                    let model = lua
-                        .app_data_ref::<crate::script::ModelCell>()
-                        .expect("model app_data");
-                    let recipe = super::tradeskill::recipe_at(&model, index).ok_or_else(invalid)?;
+                    let (spell, recipe) =
+                        super::tradeskill::recipe_at(lua, index).ok_or_else(invalid)?;
                     match reagent {
                         Some(ri) => {
-                            let r = usize::try_from(ri - 1)
+                            let &(item, need) = usize::try_from(ri - 1)
                                 .ok()
                                 .and_then(|i| recipe.reagents.get(i))
                                 .ok_or_else(invalid)?;
                             Hover::Item(
-                                r.item,
+                                item,
                                 Sell::Block {
-                                    stack: r.need,
+                                    stack: need,
                                     max: None,
                                 },
                             )
@@ -1738,7 +1787,7 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                                 max: Some(recipe.max_made),
                             },
                         ),
-                        None => Hover::Spell(recipe.spell_id),
+                        None => Hover::Spell(spell),
                     }
                 };
                 match hover {

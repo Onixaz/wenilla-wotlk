@@ -1,13 +1,18 @@
-//! Where the WoW install is: the one resolver for the `Data` folder. The first candidate that
-//! exists wins:
+//! Where the WoW install is: the one resolver for the `Data` folder and the install root around
+//! it. The first `Data` candidate that exists wins:
 //!
 //! 1. `$WOW_DATA`. Set and empty (`WOW_DATA=`) means no install and ends the search, so the
 //!    no-install path runs on a machine that has one.
-//! 2. `<project folder>/WoW/Data`, `dev` builds only ([`project_folder`]).
-//! 3. `<exe dir>/Data`, then `<exe dir>/WoW/Data`, the release layouts.
+//! 2. `$WOW_INSTALL/Data`. Set and empty (`WOW_INSTALL=`) with no `$WOW_DATA` is no install too.
+//! 3. `<project folder>/WoW/Data`, `dev` builds only ([`project_folder`]).
+//! 4. `<exe dir>/Data`, then `<exe dir>/WoW/Data`, the release layouts.
+//!
+//! The install root ([`wow_install`]), where `Wow.exe` sits, is `$WOW_INSTALL`, else the folder
+//! the chosen `Data` sits in.
 //!
 //! A drop-in `Wow.exe` (the `standalone` launcher, [`set_drop_in_install`]) has one candidate,
-//! `<install>/Data`, and never reads `$WOW_DATA` or a `WoW` link: it is the install's own client.
+//! `<install>/Data`, and never reads `$WOW_DATA`, `$WOW_INSTALL` or a `WoW` link: it is the
+//! install's own client.
 //!
 //! `dev` is a default feature here, so every dependent declares `default-features = false` and
 //! re-exports it; otherwise feature unification puts the source-tree path in a player build.
@@ -95,6 +100,7 @@ pub fn candidates() -> Vec<PathBuf> {
     }
     candidates_from(
         std::env::var_os("WOW_DATA").map(PathBuf::from),
+        std::env::var_os("WOW_INSTALL").map(PathBuf::from),
         project_folder(),
         std::env::current_exe()
             .ok()
@@ -111,13 +117,15 @@ fn drop_in_candidates(root: &Path) -> Vec<PathBuf> {
 /// answer for every test running beside it. `tests/wow_data_env.rs` covers the real read.
 fn candidates_from(
     override_dir: Option<PathBuf>,
+    install_dir: Option<PathBuf>,
     project: Option<&Path>,
     exe_dir: Option<PathBuf>,
 ) -> Vec<PathBuf> {
-    let mut out = Vec::with_capacity(4);
+    let mut out = Vec::with_capacity(5);
 
     // 1. The override; set and empty is no install at all, even in a dev build
     // (`WOW_DATA= cargo dev` runs as a player without data).
+    let data_named = override_dir.is_some();
     if let Some(over) = override_dir {
         if over.as_os_str().is_empty() {
             return Vec::new();
@@ -125,18 +133,99 @@ fn candidates_from(
         out.push(over);
     }
 
-    // 2. The project folder, dev builds only.
+    // 2. The install root's `Data`; set and empty is no install unless `$WOW_DATA` named one.
+    if let Some(root) = install_dir {
+        if root.as_os_str().is_empty() {
+            if !data_named {
+                return Vec::new();
+            }
+        } else {
+            out.push(root.join("Data"));
+        }
+    }
+
+    // 3. The project folder, dev builds only.
     if let Some(root) = project {
         out.push(root.join("WoW/Data"));
     }
 
-    // 3. Beside the binary; a failed `current_exe` adds nothing.
+    // 4. Beside the binary; a failed `current_exe` adds nothing.
     if let Some(dir) = exe_dir {
         out.push(dir.join("Data"));
         out.push(dir.join("WoW/Data"));
     }
 
     out
+}
+
+/// The install root, the folder `Wow.exe` and `Data` sit in, or `None` with no install: the drop-in's
+/// own folder, else `$WOW_INSTALL` (set and empty: none), else the parent of [`wow_data`]'s answer.
+pub fn wow_install() -> Option<PathBuf> {
+    if let Some(root) = drop_in_install() {
+        return Some(root.to_path_buf());
+    }
+    install_from(
+        std::env::var_os("WOW_INSTALL").map(PathBuf::from),
+        wow_data(),
+    )
+}
+
+/// [`wow_install`] with the environment and the resolved `Data` passed in.
+fn install_from(install_dir: Option<PathBuf>, data: Option<PathBuf>) -> Option<PathBuf> {
+    match install_dir {
+        Some(root) if root.as_os_str().is_empty() => None,
+        Some(root) if root.is_dir() => Some(root),
+        _ => data.and_then(|d| d.parent().map(Path::to_path_buf)),
+    }
+}
+
+/// The install's reference executable, or `None` when the install root has none or only the
+/// running executable under that name (a drop-in binary renamed over the original): the file the
+/// Warden memory checks read, never written and never run.
+pub fn wow_exe() -> Option<PathBuf> {
+    let root = wow_install()?;
+    let running = std::env::current_exe().ok();
+    wow_exe_in(&root, running.as_deref())
+}
+
+/// [`wow_exe`] in `root`, with `running` the executable currently executing: that file is never
+/// returned as the reference.
+fn wow_exe_in(root: &Path, running: Option<&Path>) -> Option<PathBuf> {
+    let running = running.and_then(|p| std::fs::canonicalize(p).ok());
+    let is_running = |p: &Path| {
+        matches!(
+            (&running, std::fs::canonicalize(p).ok()),
+            (Some(r), Some(c)) if *r == c
+        )
+    };
+    ["Wow.exe", "WoW.exe", "wow.exe"]
+        .iter()
+        .map(|name| root.join(name))
+        .find(|p| p.is_file() && !is_running(p))
+}
+
+/// Every place [`wow_exe`] looks, for a skip message.
+pub fn wow_exe_candidates() -> Vec<PathBuf> {
+    wow_install()
+        .map(|root| vec![root.join("Wow.exe")])
+        .unwrap_or_default()
+}
+
+/// The install's `Wow.exe`, or skip this test, spelled and refused as [`wow_data_or_skip`] is.
+#[macro_export]
+macro_rules! wow_exe_or_skip {
+    () => {
+        $crate::wow_exe_or_skip!(())
+    };
+    ($ret:expr) => {
+        match $crate::wow_exe() {
+            Some(exe) => exe,
+            None => {
+                $crate::skipped("no Wow.exe in the install", &$crate::wow_exe_candidates());
+                return $ret;
+            }
+        }
+    };
 }
 
 /// The install, or skip this test: `wow_data_or_skip!()` in a `-> ()` test,
@@ -158,12 +247,26 @@ macro_rules! wow_data_or_skip {
     };
 }
 
-/// A data-gated test's skip, printed; a panic under `BENILLA_REQUIRE_DATA=1`, which the gate sets
-/// where the data is, since libtest hides a passing test's stderr and a lost install reads green.
+/// An install-gated test's skip, printed; a panic under `BENILLA_REQUIRE_DATA=1`, which the gate
+/// sets where the install resolves, since libtest hides a passing test's stderr and a lost install
+/// reads green.
 #[doc(hidden)]
 pub fn skipped(what: &str, looked_in: &[PathBuf]) {
+    skipped_by("BENILLA_REQUIRE_DATA", what, looked_in);
+}
+
+/// A corpus-gated test's skip, as [`skipped`], refused under `BENILLA_REQUIRE_CORPUS=1`, which the
+/// gate sets where the addon corpus resolves: a machine with the install and no corpus still
+/// requires every install-gated test.
+#[doc(hidden)]
+pub fn skipped_corpus(what: &str, looked_in: &[PathBuf]) {
+    skipped_by("BENILLA_REQUIRE_CORPUS", what, looked_in);
+}
+
+fn skipped_by(switch: &str, what: &str, looked_in: &[PathBuf]) {
     skipped_under(
-        std::env::var_os("BENILLA_REQUIRE_DATA").is_some_and(|v| !v.is_empty() && v != "0"),
+        std::env::var_os(switch).is_some_and(|v| !v.is_empty() && v != "0"),
+        switch,
         what,
         looked_in,
     );
@@ -182,18 +285,18 @@ pub fn skipped(what: &str, looked_in: &[PathBuf]) {
 }
 
 /// [`skipped`] with the switch passed in, testable without the process environment.
-fn skipped_under(required: bool, what: &str, looked_in: &[PathBuf]) {
+fn skipped_under(required: bool, switch: &str, what: &str, looked_in: &[PathBuf]) {
     let msg = format!("skipping: {what} — looked in {looked_in:?}");
     assert!(
         !required,
-        "{msg} — and BENILLA_REQUIRE_DATA is set: the gate resolved this data on this machine, \
-         so a skip here is a broken resolver or a missing link, not a missing install"
+        "{msg} — and {switch} is set: the gate resolved this data on this machine, so a skip \
+         here is a broken resolver or a missing link, not missing data"
     );
     eprintln!("{msg}");
 }
 
 /// The third-party addon corpus the UI engine's real-addon tests run against, or `None`:
-/// `$BENILLA_ADDON_CORPUS` (set and empty: none), then `<benilla's checkout>/wow-addons-vanilla`
+/// `$BENILLA_ADDON_CORPUS` (set and empty: none), then `<benilla's checkout>/wow-addons-wotlk`
 /// (`dev` only), a gitignored link beside `WoW`. Never a folder beside the checkout, which depends
 /// on where the checkout sits.
 pub fn addon_corpus() -> Option<PathBuf> {
@@ -218,7 +321,7 @@ fn addon_corpus_candidates_from(override_dir: Option<PathBuf>) -> Vec<PathBuf> {
     // benilla's checkout, dev builds only, whoever the launcher is: the corpus tests are benilla's.
     #[cfg(feature = "dev")]
     if let Some(root) = benilla_checkout() {
-        out.push(root.join("wow-addons-vanilla"));
+        out.push(root.join("wow-addons-wotlk"));
     }
     out
 }
@@ -233,8 +336,8 @@ macro_rules! addon_corpus_or_skip {
         match $crate::addon_corpus() {
             Some(root) => root,
             None => {
-                $crate::skipped(
-                    "no vanilla addon corpus (set $BENILLA_ADDON_CORPUS)",
+                $crate::skipped_corpus(
+                    "no 3.3.5a addon corpus (set $BENILLA_ADDON_CORPUS)",
                     &$crate::addon_corpus_candidates(),
                 );
                 return $ret;
@@ -252,6 +355,7 @@ mod tests {
     fn probe(over: Option<&str>, exe: Option<&str>) -> Vec<PathBuf> {
         candidates_from(
             over.map(PathBuf::from),
+            None,
             project_folder(),
             exe.map(PathBuf::from),
         )
@@ -285,9 +389,14 @@ mod tests {
 
         // The winner depends on the build (dev puts the project folder first), so assert only
         // that it is not the ghost and exists.
-        let chosen = candidates_from(Some(ghost.clone()), project_folder(), Some(tmp.clone()))
-            .into_iter()
-            .find(|c| c.is_dir());
+        let chosen = candidates_from(
+            Some(ghost.clone()),
+            None,
+            project_folder(),
+            Some(tmp.clone()),
+        )
+        .into_iter()
+        .find(|c| c.is_dir());
         assert_ne!(
             chosen,
             Some(ghost),
@@ -301,6 +410,29 @@ mod tests {
         std::fs::remove_dir_all(&tmp).ok();
     }
 
+    /// A drop-in binary renamed to the reference executable's file name cannot stand in for the
+    /// reference it replaced: the resolver never returns the running file.
+    #[test]
+    fn the_running_executable_is_never_the_reference_executable() {
+        let tmp = std::env::temp_dir().join(format!("benilla-we-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let wow = tmp.join(concat!("Wow", ".exe"));
+        let drop_in = tmp.join("benilla.exe");
+        std::fs::write(&wow, b"MZ").unwrap();
+        std::fs::write(&drop_in, b"MZ").unwrap();
+        assert_eq!(
+            wow_exe_in(&tmp, Some(&drop_in)),
+            Some(wow.clone()),
+            "the drop-in beside the original reads it"
+        );
+        assert_eq!(
+            wow_exe_in(&tmp, Some(&wow)),
+            None,
+            "a drop-in renamed over the reference must not read itself as the reference"
+        );
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
     /// A drop-in reads its own install's `Data` and nothing else: no override, no `WoW` link.
     #[test]
     fn a_drop_in_has_one_candidate_its_own_data() {
@@ -308,6 +440,58 @@ mod tests {
             drop_in_candidates(Path::new("/games/wotlk")),
             vec![PathBuf::from("/games/wotlk/Data")]
         );
+    }
+
+    /// `$WOW_INSTALL` names the root: its `Data` follows `$WOW_DATA`, and set empty it is no
+    /// install unless `$WOW_DATA` named one.
+    #[test]
+    fn the_install_root_adds_its_data_after_the_override() {
+        let c = candidates_from(
+            Some(PathBuf::from("/opt/wow/Data")),
+            Some(PathBuf::from("/games/wotlk")),
+            None,
+            None,
+        );
+        assert_eq!(
+            c,
+            vec![
+                PathBuf::from("/opt/wow/Data"),
+                PathBuf::from("/games/wotlk/Data")
+            ]
+        );
+        assert_eq!(
+            candidates_from(None, Some(PathBuf::new()), None, Some("/x".into())),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(
+            candidates_from(Some("/d".into()), Some(PathBuf::new()), None, None),
+            vec![PathBuf::from("/d")]
+        );
+    }
+
+    /// The root is `$WOW_INSTALL` when it exists, else the folder `Data` sits in; set empty, none.
+    #[test]
+    fn the_install_root_is_the_override_else_the_data_folders_parent() {
+        let tmp = std::env::temp_dir().join(format!("benilla-wi-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert_eq!(
+            install_from(Some(tmp.clone()), Some("/games/wotlk/Data".into())),
+            Some(tmp.clone())
+        );
+        assert_eq!(
+            install_from(Some(tmp.join("nope")), Some("/games/wotlk/Data".into())),
+            Some(PathBuf::from("/games/wotlk"))
+        );
+        assert_eq!(
+            install_from(None, Some("/games/wotlk/Data".into())),
+            Some(PathBuf::from("/games/wotlk"))
+        );
+        assert_eq!(
+            install_from(Some(PathBuf::new()), Some("/g/Data".into())),
+            None
+        );
+        assert_eq!(install_from(None, None), None);
+        std::fs::remove_dir_all(&tmp).ok();
     }
 
     #[test]
@@ -360,7 +544,12 @@ mod tests {
         );
 
         let launcher = Path::new("/home/player/hello-mod");
-        let c = candidates_from(None, Some(launcher), Some(PathBuf::from("/games/benilla")));
+        let c = candidates_from(
+            None,
+            None,
+            Some(launcher),
+            Some(PathBuf::from("/games/benilla")),
+        );
         assert_eq!(
             c,
             vec![
@@ -382,10 +571,7 @@ mod tests {
         let c = addon_corpus_candidates_from(Some(PathBuf::from("/opt/corpus")));
         assert_eq!(
             c,
-            vec![
-                PathBuf::from("/opt/corpus"),
-                root.join("wow-addons-vanilla")
-            ],
+            vec![PathBuf::from("/opt/corpus"), root.join("wow-addons-wotlk")],
             "{c:?}"
         );
         for c in addon_corpus_candidates_from(None) {
@@ -414,12 +600,33 @@ mod tests {
 
     #[test]
     fn a_skip_is_a_skip_where_nothing_requires_the_data() {
-        skipped_under(false, "no WoW install found", &[PathBuf::from("/nowhere")]);
+        skipped_under(
+            false,
+            "BENILLA_REQUIRE_DATA",
+            "no WoW install found",
+            &[PathBuf::from("/nowhere")],
+        );
     }
 
     #[test]
     #[should_panic(expected = "BENILLA_REQUIRE_DATA is set")]
     fn a_skip_is_refused_where_the_gate_says_the_data_is_present() {
-        skipped_under(true, "no WoW install found", &[PathBuf::from("/nowhere")]);
+        skipped_under(
+            true,
+            "BENILLA_REQUIRE_DATA",
+            "no WoW install found",
+            &[PathBuf::from("/nowhere")],
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "BENILLA_REQUIRE_CORPUS is set")]
+    fn a_corpus_skip_is_refused_by_its_own_switch() {
+        skipped_under(
+            true,
+            "BENILLA_REQUIRE_CORPUS",
+            "no 3.3.5a addon corpus",
+            &[PathBuf::from("/nowhere")],
+        );
     }
 }

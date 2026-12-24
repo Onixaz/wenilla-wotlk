@@ -10,52 +10,53 @@ use bevy::prelude::*;
 use benilla_formats::SpellCatalog;
 use benilla_protocol::messages::ActionButton;
 
-use crate::ui_script::UiInput;
 use crate::ui_unit::UnitFeed;
 use benilla_assets::{AssetSet, LockRecover, WorldAssets};
 
+pub(crate) mod bonus;
 pub(crate) mod cast_fail;
+mod cast_refusal;
 mod drain;
-mod equipment_sets;
+pub(crate) use drain::cast_go_opener;
+pub(crate) mod equipment_sets;
 // A `UseAction` press, applied in call order by `crate::script_calls`.
-pub(crate) use drain::{attack_nearest_probe, use_action, ActionPress, AttackPress, UseOutcome};
+pub(crate) use drain::{
+    attack_icon_in_world, attack_nearest_probe, use_action, ActionPress, AttackPress, UseOutcome,
+};
 #[cfg(test)]
 mod drain_tests;
 pub(crate) mod drop_item;
 mod errors;
-mod feed;
 #[cfg(test)]
 mod feed_tests;
 mod net;
 mod ranks;
-mod state;
+pub(crate) mod signals;
+pub(crate) mod slots;
 pub(crate) mod toggle;
+pub(crate) mod usable_cache;
+#[cfg(test)]
+mod verb_tests;
 mod weapon_icon;
-
-/// Every feed that pushes cooldown triples runs `.before` this set: [`state::feed_action_state`]
-/// fires the cooldown events synchronously, so a triple pushed later goes unread until the next
-/// cooldown change. The pet list's flush, `ui_pet::bar::fire_pet_cooldown_events`, runs `.after`
-/// it on the same rule.
-#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct CooldownEvents;
-
-/// The slot-identity feed ([`feed::feed_actions`]), which fires `ACTIONBAR_SLOT_CHANGED`. The
-/// spellbook feed runs `.before` it: the registrar `0x542030` re-sorts the book and fires
-/// `SPELLS_CHANGED` (`0x542cd4`) and `LEARNED_SPELL_IN_TAB` (`0x542d16`) before it places the
-/// spell (`0x542de2`), so a slot's `GetActionInfo` book index resolves at its own event.
-#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct SlotIdentityFeed;
 
 /// The rank pass over the bar's spell slots, which a local slot writer follows.
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ActionRanks;
 
-pub(crate) use errors::{
-    attack_actor_blocked, attack_actor_refusal, keyed_line, keyed_line_s, reagent_totem_refusal,
-    show_messages, ui_error_text, CastErrors, CastFail, Caster, FillArg, MessageSink, MountErrors,
-    PetTameFailures, Shown, ToolCheck, UiError, UiErrorKeys, UiErrorTexts,
+pub(crate) use cast_refusal::{
+    note_dont_report, refuse_then_end, show_refusal, CastRefusals, LastFailure,
 };
-pub(crate) use weapon_icon::{melee_auto_attack_icon, ranged_weapon_icon};
+#[cfg(test)]
+pub(crate) use cast_refusal::{take_refusals, RefusalsSeen};
+#[cfg(test)]
+pub(crate) use errors::take_lines_in_turn;
+pub(crate) use errors::{
+    attack_actor_blocked, attack_actor_refusal, reagent_totem_refusal, show_at_step,
+    show_custom_fail_in_world, show_in_turn, show_in_turn_then, show_line_in_world,
+    show_line_with_vm, ui_error_text, CastFail, Caster, FillArg, Shown, TextSink, ToolCheck,
+    UiError,
+};
+pub(crate) use weapon_icon::{auto_attack_icon, melee_auto_attack_icon, ranged_weapon_icon};
 
 /// `Attack`, the auto-attack pseudo-spell: it toggles melee rather than casting. The use path
 /// keys on this id; the icon keys on `SPELL_EFFECT_ATTACK`, which only 6603 carries.
@@ -68,24 +69,24 @@ pub(crate) const ACTION_KIND_PET: u8 = 0x10;
 /// The first temporary bar slot (wire 120, `0x5ab800`), twelve long.
 pub(crate) const TEMP_BAR_FIRST_SLOT: u8 = 120;
 
-/// The temporary bar's owners (`CGActionBar::m_tempPageActiveFlags`, `0x5a7c20`): bit `0x1` the
-/// pet's bar (`0x5d4ad0`). Any set pages the bonus bar to 5 (`0x5a83c0`) and pins
-/// `GetActionBarPage` to 1 (`0x5a7fd0`).
+/// The bar's pages, which the verbs read at the call ([`bonus`]).
 #[derive(Resource, Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TempActionBar {
+    /// The temporary bar's owners `[0xc1e5a0]` (`0x5a7c20`): bit `0x1` the pet's bar
+    /// (`0x5d4ad0`), `0x2` a form's preset bar (`0x5abac0`), `0x4` the override bar (`0x5abb40`).
+    /// Any set pages the bonus bar to 5 (`0x5a83c0`) and pins `GetActionBarPage` to 1
+    /// (`0x5a7fd0`).
     pub(crate) flags: u32,
+    /// The bonus offset `[0xc1e59c]` the bonus update stores (`0x5a83c0`), `GetBonusBarOffset`.
+    pub(crate) bonus_offset: u8,
 }
 
 /// The pet bar's temporary-bar flag.
 pub(crate) const TEMP_BAR_PET: u32 = 0x1;
 
-/// The action slots (wire 0..143) and the known spells. The bar is client-authoritative:
-/// [`drain::drain_action_sets`] writes it directly, and vmangos stores a slot without a reply
-/// (`MasterPlayer::addActionButton`).
+/// The known spells and the saved equipment sets, which the packet handlers write.
 #[derive(Resource, Default)]
 pub(crate) struct PlayerActions {
-    /// Wire slot (0-based) to its packed action; the Lua action id is slot + 1.
-    pub buttons: HashMap<u8, ActionButton>,
     /// The spell book (`SMSG_INITIAL_SPELLS`), ordered on purpose: the reference's first-hit scans
     /// pick between equal spells, 6478 and 22810 "Opening", by array order, which is ascending id:
     /// the server sends the book from a `std::map`.
@@ -94,9 +95,18 @@ pub(crate) struct PlayerActions {
     pub equipment_sets: Vec<benilla_protocol::messages::EquipmentSet>,
     /// A list has arrived this session, empty or not: a new VM starts loaded from it.
     pub equipment_sets_listed: bool,
-    /// Set by every book or bar change, cleared once the feed re-resolves slot identity, which a
-    /// landed item template ([`crate::items::Items::template_epoch`]) also triggers. Item counts
-    /// refresh every frame regardless.
+    /// Set by every book change, cleared by the rank pass ([`ranks`]) that it wakes.
+    pub dirty: bool,
+}
+
+/// The action slots (wire 0..143), lent to every VM holder: the verbs read them at the call and
+/// the bar verbs write them in it ([`ActionSlots::write_slot`]). The bar is client-authoritative:
+/// the server stores a slot without a reply.
+#[derive(Resource, Default)]
+pub(crate) struct ActionSlots {
+    /// Wire slot (0-based) to its packed action; the Lua action id is slot + 1.
+    pub buttons: HashMap<u8, ActionButton>,
+    /// Set by every bar change, cleared by the rank pass ([`ranks`]) that it wakes.
     pub dirty: bool,
     /// The last `SMSG_ACTION_BUTTONS` table (`0xad9f6c`), which the player's init puts on the bar.
     pub table: Option<Vec<ActionButton>>,
@@ -105,7 +115,7 @@ pub(crate) struct PlayerActions {
     pub locked: bool,
 }
 
-impl PlayerActions {
+impl ActionSlots {
     /// A local write that the server never hears of, as the temporary bar's (`0x5ab800`); returns
     /// whether the slot moved.
     pub(crate) fn set_local(&mut self, slot: u8, packed: u32) -> bool {
@@ -129,14 +139,19 @@ impl PlayerActions {
         true
     }
 
-    /// One button write, the tail every `PlaceAction` shares (`0x5aae80`, then
-    /// `CMSG_SET_ACTION_BUTTON`): the store, `dirty` for the feed (which fires
-    /// `ACTIONBAR_SLOT_CHANGED`), and the send. `packed == 0` clears; vmangos and AzerothCore
-    /// store the slot without a reply.
-    pub(crate) fn write_slot(&mut self, slot: u8, packed: u32, net: &crate::net::NetCommands) {
+    /// One button write (`0x5aae80`, `0x5aaa90` for 0, then `CMSG_SET_ACTION_BUTTON`): the store,
+    /// `dirty` for the rank pass, and the send; whether it was written, as a locked bar refuses
+    /// (`0x5aaec1`, `0x5aaac2`). The caller signals `ACTIONBAR_SLOT_CHANGED`. AzerothCore stores
+    /// the slot without a reply.
+    pub(crate) fn write_slot(
+        &mut self,
+        slot: u8,
+        packed: u32,
+        net: &crate::net::NetCommands,
+    ) -> bool {
         if self.locked {
             debug!("ui_action: bar locked — slot {slot} write refused");
-            return;
+            return false;
         }
         if packed == 0 {
             self.buttons.remove(&slot);
@@ -155,14 +170,9 @@ impl PlayerActions {
             button: slot,
             packed,
         });
+        true
     }
 }
-
-/// The world right-click's GameObject openers, queued one frame for the cast ladder: the click
-/// system cannot also hold the ladder's resources, and only the ladder sends a cast, so a chest
-/// right-clicked mid-cast takes the reference's silent same-spell bail.
-#[derive(Resource, Default)]
-pub(crate) struct GoOpenerCasts(pub(crate) Vec<GoOpener>);
 
 /// A right-click's resolved opener ([`crate::target::click::resolve_go_action`]).
 #[derive(Clone, Copy, Debug)]
@@ -267,30 +277,36 @@ impl Spells {
     }
 }
 
-/// The 5875 spell data; `None` skips where the install is absent.
+impl Spells {
+    /// Every spell table off `chain`, the set the startup load reads; `Err` on the first that fails.
+    pub(crate) fn load(chain: &mut benilla_formats::Chain) -> anyhow::Result<Self> {
+        Ok(Spells {
+            catalog: benilla_formats::load_spell_catalog(chain)?,
+            forms: benilla_formats::load_shapeshift_forms(chain)?,
+            ranges: benilla_formats::load_spell_ranges(chain)?,
+            cast_times: benilla_formats::load_spell_cast_times(chain)?,
+            power_displays: benilla_formats::load_power_displays(chain)?,
+            difficulties: benilla_formats::load_spell_difficulties(chain)?,
+            instance_difficulty: Default::default(),
+            durations: benilla_formats::load_spell_durations(chain)?,
+            radii: benilla_formats::load_spell_radii(chain)?,
+        })
+    }
+}
+
+/// The 12340 spell data; `None` skips where the install is absent.
 #[cfg(test)]
 pub(crate) fn real_spells() -> Option<Spells> {
     let data = benilla_formats::wow_data_or_skip!(None);
     let mut chain = benilla_formats::open_chain(&data).expect("open chain");
-    Some(Spells {
-        catalog: benilla_formats::load_spell_catalog(&mut chain).expect("Spell.dbc"),
-        forms: benilla_formats::load_shapeshift_forms(&mut chain).expect("forms"),
-        ranges: benilla_formats::load_spell_ranges(&mut chain).expect("ranges"),
-        cast_times: benilla_formats::load_spell_cast_times(&mut chain).expect("cast times"),
-        power_displays: benilla_formats::load_power_displays(&mut chain).expect("power displays"),
-        difficulties: benilla_formats::load_spell_difficulties(&mut chain)
-            .expect("spell difficulties"),
-        instance_difficulty: Default::default(),
-        durations: benilla_formats::load_spell_durations(&mut chain).expect("durations"),
-        radii: benilla_formats::load_spell_radii(&mut chain).expect("radii"),
-    })
+    Some(Spells::load(&mut chain).expect("the spell tables"))
 }
 
 /// The reference's learned-ability latches: at learn time the spell book's learn hook (`0x542030`)
 /// stores a spell's id by its `Effect[0]` (switch `0x54209e`), and unlearning clears it
 /// (`0x53fb37`..`0x53fb77`). The skin cursor and click read the slots through the skinning lookup
 /// (`0x53bce0`, [`Self::skinning_spell`]), so a corpse whose slot is empty gets neither.
-#[derive(Resource, Default)]
+#[derive(Resource, Default, PartialEq, Debug)]
 pub(crate) struct LearnedAbilities {
     /// `[0xbe5d6c + 4 × EffectMiscValue[0]]` (`0x5420c7`): the known `SPELL_EFFECT_SKINNING` spell
     /// of each [`skinning_type`], leather (the Skinning ranks), herb (32605), rock (32606) and
@@ -302,7 +318,13 @@ pub(crate) struct LearnedAbilities {
     /// The known `SPELL_EFFECT_FEED_PET` spell, latched; gate 3 of [`drop_item::drop_item_on_unit`]
     /// and the spell it casts.
     pub(crate) feed_pet: Option<u32>,
+    /// `[0xbe5d84]` (`0x542286`): the known `AttributesEx4 & 0x1000000` spell, the one the
+    /// auto-ranged combat mode repeats (Auto Shot).
+    pub(crate) auto_ranged: Option<u32>,
 }
+
+/// The auto-ranged spell's attribute (`0x54227c`).
+const ATTR_EX4_AUTO_RANGED: u32 = 0x100_0000;
 
 /// What the skinning lookup (`0x53bce0`) tells apart by the object's type mask.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -398,18 +420,20 @@ fn track_learned_abilities(
         last_with(SPELL_EFFECT_SKIN_PLAYER_CORPSE, None),
         last_with(SPELL_EFFECT_FEED_PET, None),
     );
-    if (skinning, skin_player_corpse, feed_pet)
-        != (
-            learned.skinning,
-            learned.skin_player_corpse,
-            learned.feed_pet,
-        )
-    {
-        *learned = LearnedAbilities {
-            skinning,
-            skin_player_corpse,
-            feed_pet,
-        };
+    let auto_ranged = actions.spells.iter().copied().rfind(|&id| {
+        spells
+            .catalog
+            .get(id)
+            .is_some_and(|d| d.attributes_ex4 & ATTR_EX4_AUTO_RANGED != 0)
+    });
+    let next = LearnedAbilities {
+        skinning,
+        skin_player_corpse,
+        feed_pet,
+        auto_ranged,
+    };
+    if next != *learned {
+        *learned = next;
     }
 }
 
@@ -444,43 +468,24 @@ impl Plugin for UiActionPlugin {
         net::register(app);
         equipment_sets::register(app);
         app.init_resource::<PlayerActions>()
+            .init_resource::<ActionSlots>()
+            .init_resource::<usable_cache::UsableCaches>()
             .init_resource::<TempActionBar>()
             .init_resource::<LearnedAbilities>()
-            .init_resource::<CastErrors>()
-            .init_resource::<MountErrors>()
-            .init_resource::<PetTameFailures>()
-            .init_resource::<UiErrorKeys>()
-            .init_resource::<UiErrorTexts>()
-            .init_resource::<GoOpenerCasts>()
             .add_systems(Startup, load_spells.after(AssetSet::Open))
             .add_systems(Startup, load_spell_mechanics.after(AssetSet::Open))
             .add_systems(
                 Update,
                 (
-                    // The feeds ride with the unit feed, before the VM ticks: the rank pass before
-                    // the identity feed that consumes its `dirty`, the state feed after it, so a
-                    // slot's rank fix and first state land the same frame. The drains follow the
-                    // input pass, in any order: a gesture fills only one of their queues.
+                    // The rank pass writes the store every lent view reads, right after the packets
+                    // that dirty it. The drains follow the input pass, in any order: a gesture
+                    // fills only one of their queues.
                     ranks::normalize_action_ranks
-                        .in_set(UnitFeed)
                         .in_set(ActionRanks)
-                        .before(feed::feed_actions),
-                    feed::feed_actions.in_set(UnitFeed).in_set(SlotIdentityFeed),
-                    state::feed_action_state
-                        .in_set(UnitFeed)
-                        .in_set(CooldownEvents)
-                        .after(feed::feed_actions),
-                    state::fire_combat_edges
-                        .in_set(UnitFeed)
-                        .after(state::feed_action_state),
-                    drain::drain_action_sets.after(UiInput),
-                    equipment_sets::drain_equipment_sets.after(UiInput),
-                    // The target chain queues the openers earlier in the frame.
-                    drain::drain_go_openers.after(UiInput),
+                        .after(benilla_world::schedule::WorldStage::Net)
+                        .before(crate::ui_script::UiFeed),
                     // The latches must be current before the target chain's cursor reads them.
-                    track_learned_abilities
-                        .in_set(UnitFeed)
-                        .after(feed::feed_actions),
+                    track_learned_abilities.in_set(UnitFeed),
                 ),
             );
     }
@@ -538,6 +543,16 @@ fn load_spells(mut commands: Commands, assets: Option<Res<WorldAssets>>) {
                     Default::default()
                 })
             };
+            let race_res_sickness = {
+                let mut chain = assets.chain.lock_recover();
+                benilla_formats::load_race_res_sickness_spells(&mut chain).unwrap_or_else(|e| {
+                    warn!(
+                        "ui_action: ChrRaces.dbc failed — resurrection sickness defaults to 15007: {e:#}"
+                    );
+                    Default::default()
+                })
+            };
+            commands.insert_resource(crate::death::RaceResSickness(race_res_sickness));
             let radii = {
                 let mut chain = assets.chain.lock_recover();
                 benilla_formats::load_spell_radii(&mut chain).unwrap_or_else(|e| {
@@ -604,5 +619,25 @@ mod learned_tests {
             miner.skinning_spell(SkinSubject::Creature { type_flags: 0 }),
             None
         );
+    }
+
+    /// The install's auto-ranged spell carries `AttributesEx4 & 0x1000000` (`0x54227c`): Auto Shot
+    /// 75 fills the slot; the wand's Shoot 5019 and the strike Raptor Strike 2973 do not.
+    #[test]
+    fn the_auto_ranged_spell_files_by_its_attribute() {
+        let Some(spells) = real_spells() else { return };
+        let mut app = App::new();
+        app.insert_resource(spells);
+        app.init_resource::<PlayerActions>();
+        app.init_resource::<LearnedAbilities>();
+        app.add_systems(Update, track_learned_abilities);
+        let mut learned = |book: &[u32]| {
+            app.world_mut().resource_mut::<PlayerActions>().spells = book.iter().copied().collect();
+            app.update();
+            app.world().resource::<LearnedAbilities>().auto_ranged
+        };
+        assert_eq!(learned(&[2973, 75]), Some(75));
+        assert_eq!(learned(&[5019]), None);
+        assert_eq!(learned(&[2973]), None);
     }
 }

@@ -133,7 +133,8 @@ struct GxVsOut {
     @location(1) world_normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) @interpolate(flat) word: u32,
-    @location(4) point_lit: vec3<f32>,
+    // The lit primary colour (`gx_lit_primary`), per vertex as wow_model.wgsl's `lit_primary`.
+    @location(4) lit_primary: vec3<f32>,
     @location(5) color: vec4<f32>,
 }
 
@@ -148,20 +149,22 @@ fn vertex(v: GxVertex) -> GxVsOut {
         out.world_normal = vec3<f32>(0.0, 1.0, 0.0);
         out.uv = vec2<f32>(0.0);
         out.word = v.word;
-        out.point_lit = vec3<f32>(0.0);
+        out.lit_primary = vec3<f32>(0.0);
         out.color = vec4<f32>(1.0);
         return out;
     }
     // Camera-relative for f32 precision: the recentred vertex plus (cell origin - camera).
     let p_cam = v.position + (cell.origin.xyz - view.world_position);
     let world = v.position + cell.origin.xyz;
-    out.world_position = vec4<f32>(world, 1.0);
     let view_rot = mat3x3<f32>(
         view.view_from_world[0].xyz,
         view.view_from_world[1].xyz,
         view.view_from_world[2].xyz,
     );
-    out.position = view.clip_from_view * vec4<f32>(view_rot * p_cam, 1.0);
+    let view_pos = view_rot * p_cam;
+    // Pack planar eye-Z in world_position.w so the fragment skips a mat4x4 multiply.
+    out.world_position = vec4<f32>(world, -view_pos.z);
+    out.position = view.clip_from_view * vec4<f32>(view_pos, 1.0);
     // Authored MOBA batch order (record x high half, 0 on cells): a later coplanar batch wins
     // reverse-Z GreaterEqual in any draw order, because the draw sort does not keep authored order.
     out.position.z *= 1.0 + f32(recs[v.word & 0xffffu].x >> 16u) * 1.1920929e-7;
@@ -171,66 +174,27 @@ fn vertex(v: GxVertex) -> GxVsOut {
     out.color = v.color;
     // Up to 3 nearest point lights, chosen from the placement origin. WMO surfaces take none,
     // as in the reference; interior props neither: the probe holds their group's MOLR lights.
-    if ((v.word & (WORD_WMO | WORD_INTERIOR)) != 0u) {
-        out.point_lit = vec3<f32>(0.0);
-    } else {
-        out.point_lit = point_light_sum(world, v.normal, v.anchor);
+    var point_lit = vec3<f32>(0.0);
+    if ((v.word & (WORD_WMO | WORD_INTERIOR)) == 0u) {
+        point_lit = point_light_sum(world, v.normal, v.anchor);
     }
+    out.lit_primary = gx_lit_primary(v.word, recs[v.word & 0xffffu], v.normal, point_lit, v.color);
     return out;
 }
 
-@fragment
-fn fragment(in: GxVsOut) -> @location(0) vec4<f32> {
-    // The hard farclip wall: per-pixel planar eye-Z, the same plane as the entity path.
-    let eye_z = -(view.view_from_world * vec4<f32>(in.world_position.xyz, 1.0)).z;
-    if (wow_light.fog_params.w > 0.0 && eye_z > wow_light.fog_params.w) {
-        discard;
-    }
-    // The sampler follows the wrap flags; a mixed batch clamps its clamped axis a half texel in.
-    // The derivatives are taken unconditionally (see below) and the select is per fragment.
-    var base = vec4<f32>(1.0);
-    let wrap_x = (in.word & WORD_WRAP_X) != 0u;
-    let wrap_y = (in.word & WORD_WRAP_Y) != 0u;
-    // The samples below sit inside a per-fragment branch (`WORD_TEXTURED` is per vertex), where
-    // WGSL's uniformity rule forbids implicit derivatives — naga lets it through, the browser's
-    // compiler does not. So the derivatives are taken HERE, in uniform flow, and the samples use
-    // `textureSampleGrad`; `mip_bias` folds in as a scale of 2^bias on the footprint, which is
-    // exactly what the bias form does to the LOD.
-    let grad_scale = exp2(view.mip_bias);
-    let uv_dx = dpdx(in.uv) * grad_scale;
-    let uv_dy = dpdy(in.uv) * grad_scale;
-    if ((in.word & WORD_TEXTURED) != 0u) {
-        let layer = i32(recs[in.word & 0xffffu].x & 0xffffu);
-        let dims = vec2<f32>(textureDimensions(tex_array).xy);
-        let inset = 0.5 / dims;
-        var uv_mixed = in.uv;
-        if (!wrap_x) {
-            uv_mixed.x = clamp(uv_mixed.x, inset.x, 1.0 - inset.x);
-        }
-        if (!wrap_y) {
-            uv_mixed.y = clamp(uv_mixed.y, inset.y, 1.0 - inset.y);
-        }
-        // The render-scale LOD bias: bevy's material path applies it for free, this lane by hand
-        // (folded into the gradients above).
-        let c_repeat = textureSampleGrad(tex_array, samp_repeat, in.uv, layer, uv_dx, uv_dy);
-        let c_clamp = textureSampleGrad(tex_array, samp_clamp, in.uv, layer, uv_dx, uv_dy);
-        let c_mixed = textureSampleGrad(tex_array, samp_repeat, uv_mixed, layer, uv_dx, uv_dy);
-        if (wrap_x && wrap_y) {
-            base = c_repeat;
-        } else if (!wrap_x && !wrap_y) {
-            base = c_clamp;
-        } else {
-            base = c_mixed;
-        }
-    }
-#ifdef GX_CUTOUT
-    if (base.a < VANILLA_ALPHA_KEY) {
-        discard;
-    }
-#endif
-    // Both faces light from the submitted normal (no GL_LIGHT_MODEL_TWO_SIDE in the reference);
-    // this pipeline never negates back faces, so it has no front-face select like wow_model.wgsl.
-    let n_lit = wow_normalize(in.world_normal);
+// The lit primary colour of one vertex: wow_model.wgsl's `wow_lit_primary` (which cites the
+// reference's vertex programs) over this pass's flag words. The fragment modulates the texel by it.
+// A unified WMO item (MOHD 0x2) gets its lit pass's V instead.
+fn gx_lit_primary(
+    word: u32,
+    rec: vec4<u32>,
+    normal: vec3<f32>,
+    point_lit: vec3<f32>,
+    color: vec4<f32>,
+) -> vec3<f32> {
+    // Both faces light from the submitted normal (no GL_LIGHT_MODEL_TWO_SIDE in the reference).
+    // A zero normal lights with the DC terms alone.
+    let n_lit = wow_normalize(normal);
     let L = -normalize(wow_light.light_sun.xyz);
     let ndotl = max(dot(n_lit, L), 0.0);
     let lit_nl = clamp(
@@ -238,30 +202,38 @@ fn fragment(in: GxVsOut) -> @location(0) vec4<f32> {
         vec3<f32>(0.0),
         vec3<f32>(1.0),
     );
-    // Order-2 SH basis terms of the fragment normal, for the doodad lobe and the probe lane.
-    let quad = vec4<f32>(n_lit.x * n_lit.y, n_lit.y * n_lit.z, n_lit.z * n_lit.z, n_lit.x * n_lit.z);
-    let x2y2 = n_lit.x * n_lit.x - n_lit.y * n_lit.y;
-    // A colour-less batch takes a constant 1.0, not interpolated white: interpolating a constant
-    // attribute gives 1.0±ε, and base × 0.99999994 rounds about half the pixels one byte down.
-    let has_vc = (in.word & WORD_HAS_VC) != 0u;
-    let vc = select(vec4<f32>(1.0), in.color, has_vc);
-    let folded = select(base.rgb, base.rgb * vc.rgb, has_vc);
-    var rgb: vec3<f32>;
-    if ((in.word & WORD_WMO) != 0u) {
+    let has_vc = (word & WORD_HAS_VC) != 0u;
+    let vc = select(vec4<f32>(1.0), color, has_vc);
+    let window = (word & WORD_WINDOW) != 0u;
+    // WINDOW (MOMT 0x20), interior drawer only: GL_LIGHT0 becomes the Direct/Ambient
+    // midpoint pair, ambient +16/255 saturating.
+    let window_mid = 0.5 * (wow_light.light_ambient.rgb + wow_light.light_diffuse.rgb);
+    let lit_window = clamp(
+        window_mid + vec3<f32>(16.0 / 255.0) + window_mid * ndotl,
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
+    let sidn_rgb = vec3<f32>(
+        f32(rec.z & 0xffu),
+        f32((rec.z >> 8u) & 0xffu),
+        f32((rec.z >> 16u) & 0xffu),
+    ) / 255.0;
+    if ((word & WORD_WMO) != 0u) {
+        if ((rec.y & 16777216u) != 0u) {
+            // A unified WMO item (MOHD 0x2): the lit pass's V(L) = clamp(L·127/255 + M + e/2).
+            // No MOCV adds no light.
+            let mocv = select(vec3<f32>(0.0), color.rgb, has_vc);
+            let e = 0.5 * sidn_rgb * wow_light.grade.x;
+            let lit_dn = clamp(lit_nl + point_lit, vec3<f32>(0.0), vec3<f32>(1.0));
+            let lit_a = select(lit_dn, lit_window, window);
+            return clamp(lit_a * (127.0 / 255.0) + mocv + e, vec3<f32>(0.0), vec3<f32>(1.0));
+        }
         // ---- WMO surfaces: wow_model.wgsl's is_wmo branch ----
-        let interior = (in.word & WORD_INTERIOR) != 0u;
-        let class_int = (in.word & WORD_CLASS_INT) != 0u;
-        let class_trans = (in.word & WORD_CLASS_TRANS) != 0u;
+        let interior = (word & WORD_INTERIOR) != 0u;
+        let class_int = (word & WORD_CLASS_INT) != 0u;
+        let class_trans = (word & WORD_CLASS_TRANS) != 0u;
         let trans_a = vc.a; // 1.0 where no MOCV is authored
-        // WINDOW (MOMT 0x20), interior drawer only: GL_LIGHT0 becomes the Direct/Ambient
-        // midpoint pair, ambient +16/255 saturating.
-        let window_mid = 0.5 * (wow_light.light_ambient.rgb + wow_light.light_diffuse.rgb);
-        let lit_window = clamp(
-            window_mid + vec3<f32>(16.0 / 255.0) + window_mid * ndotl,
-            vec3<f32>(0.0),
-            vec3<f32>(1.0),
-        );
-        let lit_int_base = select(lit_nl, lit_window, (in.word & WORD_WINDOW) != 0u);
+        let lit_int_base = select(lit_nl, lit_window, window);
         // Interior batch classes: INT is unlit (the bake is the room's light), TRANS lerps lit
         // to bake by MOCV alpha, EXT is plain lit_nl. Exterior groups take lit_nl at sun scale 1,
         // no terrain shade and no SH lobe (prog 198/VS 151).
@@ -274,12 +246,6 @@ fn fragment(in: GxVsOut) -> @location(0) vec4<f32> {
         let lit_wmo = select(lit_nl, lit_wmo_interior, interior);
         // SIDN night glow (MOMT 0x10): authored emissive × night fraction, an emission term
         // inside the clamp and never MOCV-multiplied; zero on INT, MOCV-alpha weighted on TRANS.
-        let rec = recs[in.word & 0xffffu];
-        let sidn_rgb = vec3<f32>(
-            f32(rec.z & 0xffu),
-            f32((rec.z >> 8u) & 0xffu),
-            f32((rec.z >> 16u) & 0xffu),
-        ) / 255.0;
         var sidn_w = 1.0;
         if (interior) {
             if (class_trans) {
@@ -290,28 +256,15 @@ fn fragment(in: GxVsOut) -> @location(0) vec4<f32> {
         }
         let sidn_e = sidn_rgb * (wow_light.grade.x * sidn_w);
         // GL_COLOR_MATERIAL: MOCV multiplies the lit terms inside the clamp; emission adds beside.
-        let primary = clamp(
-            vc.rgb * (lit_wmo + in.point_lit) + sidn_e,
-            vec3<f32>(0.0),
-            vec3<f32>(1.0),
-        );
-        // The entity path's algebra: (tex×vc)/max(vc, 1/255) is not tex in floats; keep it.
-        let tex_rgb = folded / max(vc.rgb, vec3<f32>(1.0 / 255.0));
-        rgb = tex_rgb * primary;
-        if (interior && class_int && has_vc) {
-            // INT self-illumination, the reference's interior pixel shader (literal 4.0):
-            // tex·MOCV·(1 + 4·MOCV.a), clamped once. A colour-less INT batch keeps tex × lit.
-            rgb = clamp(
-                tex_rgb * vc.rgb * (1.0 + 4.0 * trans_a),
-                vec3<f32>(0.0),
-                vec3<f32>(1.0),
-            );
-        }
-    } else if ((in.word & WORD_INTERIOR) != 0u) {
+        return clamp(vc.rgb * (lit_wmo + point_lit) + sidn_e, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    let quad = vec4<f32>(n_lit.x * n_lit.y, n_lit.y * n_lit.z, n_lit.z * n_lit.z, n_lit.x * n_lit.z);
+    let x2y2 = n_lit.x * n_lit.x - n_lit.y * n_lit.y;
+    if ((word & WORD_INTERIOR) != 0u) {
         // ---- interior M2 props: wow_model.wgsl's interior-prop branch ----
-        // The spawn-folded SH probe (MODD ambient, fixed-axis diffuse, the group's MOLR lobes)
-        // over the fragment normal; its soft wrap is the reference's, not a hard max(N·L, 0).
-        let probe = 7u * ((recs[in.word & 0xffffu].w >> 1u) & 0x1fffu);
+        // The spawn-folded SH probe (MODD ambient, fixed-axis diffuse, the group's MOLR lobes);
+        // its soft wrap is the reference's, not a hard max(N·L, 0).
+        let probe = 7u * ((rec.w >> 1u) & 0x1fffu);
         let n1 = vec4<f32>(n_lit, 1.0);
         let lit_prop = clamp(
             vec3<f32>(
@@ -328,39 +281,106 @@ fn fragment(in: GxVsOut) -> @location(0) vec4<f32> {
             vec3<f32>(0.0),
             vec3<f32>(1.0),
         );
-        let primary = clamp(lit_prop + in.point_lit, vec3<f32>(0.0), vec3<f32>(1.0));
-        rgb = folded * primary;
-    } else {
-        // ---- exterior ADT doodads and exterior MODD props ----
-        // Model2.bls order-2 SH sun lobe at intensity 0.5 Shaded (MCSH), 1.0 Matte, 2.5 Lit.
-        // Deviation: the `min(I, 1)` cap, as in wow_model.wgsl, since lifting it takes sun-facing
-        // surfaces past 1.0; Matte keeps its own bit so it stays 1.0 if the cap goes.
-        let shade_t = select(1.0, 0.0, (in.word & WORD_SHADE_LIT) != 0u);
-        let intensity = min(
-            select(mix(2.5, 0.5, shade_t), 1.0, (in.word & WORD_MATTE) != 0u),
-            1.0,
-        );
-        let sun_dc = wow_light.grade.yzw * intensity;
-        let sun_lobe = vec3<f32>(
-            wow_light.sh_c10_r.w + sun_dc.x
-                + intensity
-                    * (dot(wow_light.sh_c10_r.xyz, n_lit) + dot(wow_light.sh_c13_r, quad)
-                        + wow_light.sh_c16.x * x2y2),
-            wow_light.sh_c10_g.w + sun_dc.y
-                + intensity
-                    * (dot(wow_light.sh_c10_g.xyz, n_lit) + dot(wow_light.sh_c13_g, quad)
-                        + wow_light.sh_c16.y * x2y2),
-            wow_light.sh_c10_b.w + sun_dc.z
-                + intensity
-                    * (dot(wow_light.sh_c10_b.xyz, n_lit) + dot(wow_light.sh_c13_b, quad)
-                        + wow_light.sh_c16.z * x2y2),
-        );
-        let lit_doodad = clamp(sun_lobe, vec3<f32>(0.0), vec3<f32>(1.0));
-        // Sun disabled (light_sun.w) falls back to the FFP matte, like the entity path.
-        let lit = select(lit_nl, lit_doodad, wow_light.light_sun.w > 0.5);
-        // FFP combine: the light sum saturates first, then the texture modulates it.
-        let primary = clamp(lit + in.point_lit, vec3<f32>(0.0), vec3<f32>(1.0));
-        rgb = folded * primary;
+        return clamp(lit_prop + point_lit, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    // ---- exterior ADT doodads and exterior MODD props ----
+    // Model2.bls order-2 SH sun lobe at intensity 0.5 Shaded (MCSH), 1.0 Matte, 2.5 Lit.
+    // Deviation: the `min(I, 1)` cap, as in wow_model.wgsl, since lifting it takes sun-facing
+    // surfaces past 1.0; Matte keeps its own bit so it stays 1.0 if the cap goes.
+    let shade_t = select(1.0, 0.0, (word & WORD_SHADE_LIT) != 0u);
+    let intensity = min(select(mix(2.5, 0.5, shade_t), 1.0, (word & WORD_MATTE) != 0u), 1.0);
+    let sun_dc = wow_light.grade.yzw * intensity;
+    let sun_lobe = vec3<f32>(
+        wow_light.sh_c10_r.w + sun_dc.x
+            + intensity
+                * (dot(wow_light.sh_c10_r.xyz, n_lit) + dot(wow_light.sh_c13_r, quad)
+                    + wow_light.sh_c16.x * x2y2),
+        wow_light.sh_c10_g.w + sun_dc.y
+            + intensity
+                * (dot(wow_light.sh_c10_g.xyz, n_lit) + dot(wow_light.sh_c13_g, quad)
+                    + wow_light.sh_c16.y * x2y2),
+        wow_light.sh_c10_b.w + sun_dc.z
+            + intensity
+                * (dot(wow_light.sh_c10_b.xyz, n_lit) + dot(wow_light.sh_c13_b, quad)
+                    + wow_light.sh_c16.z * x2y2),
+    );
+    let lit_doodad = clamp(sun_lobe, vec3<f32>(0.0), vec3<f32>(1.0));
+    // Sun disabled (light_sun.w) falls back to the FFP matte, like the entity path.
+    let lit = select(lit_nl, lit_doodad, wow_light.light_sun.w > 0.5);
+    // FFP combine: the light sum saturates first, then the texture modulates it.
+    return clamp(lit + point_lit, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// The reference's fog curve (every world vertex program, `0x7ecd80`): the linear factor
+// `(end - z) / (end - start)` clamped to [0, 1], raised to the rate (row 20; 0 reads as 1). The
+// reference raises per vertex and interpolates; per pixel here, which agrees exactly only at rate 1.
+fn fog_curve(span: vec2<f32>, rate: f32, eye_z: f32) -> f32 {
+    let linear = clamp((span.y - eye_z) / max(span.y - span.x, 0.001), 0.0, 1.0);
+    let r = select(1.0, rate, rate > 0.0);
+    return select(pow(linear, r), linear, r == 1.0);
+}
+
+@fragment
+fn fragment(in: GxVsOut) -> @location(0) vec4<f32> {
+    let eye_z = in.world_position.w;
+    // The hard farclip wall: per-pixel planar eye-Z, compiled out (`GX_FAR_WALL`) for opaque
+    // regions wholly inside farclip so tile GPUs keep hardware hidden-surface removal.
+#ifdef GX_FAR_WALL
+    if (wow_light.fog_params.w > 0.0 && eye_z > wow_light.fog_params.w) {
+        discard;
+    }
+#endif
+    let rec = recs[in.word & 0xffffu];
+    // Explicit gradients computed once in uniform control flow, scaled by render-scale mip_bias,
+    // so only the active wrap mode samples `tex_array` (1× instead of 3×).
+    let lod_scale = exp2(view.mip_bias);
+    let uv_ddx = dpdx(in.uv) * lod_scale;
+    let uv_ddy = dpdy(in.uv) * lod_scale;
+    var base = vec4<f32>(1.0);
+    if ((in.word & WORD_TEXTURED) != 0u) {
+        let layer = i32(rec.x & 0xffffu);
+        let wrap_x = (in.word & WORD_WRAP_X) != 0u;
+        let wrap_y = (in.word & WORD_WRAP_Y) != 0u;
+        if (wrap_x && wrap_y) {
+            base = textureSampleGrad(tex_array, samp_repeat, in.uv, layer, uv_ddx, uv_ddy);
+        } else if (!wrap_x && !wrap_y) {
+            base = textureSampleGrad(tex_array, samp_clamp, in.uv, layer, uv_ddx, uv_ddy);
+        } else {
+            let dims = vec2<f32>(textureDimensions(tex_array).xy);
+            let inset = 0.5 / dims;
+            let uv_mixed = vec2<f32>(
+                select(clamp(in.uv.x, inset.x, 1.0 - inset.x), in.uv.x, wrap_x),
+                select(clamp(in.uv.y, inset.y, 1.0 - inset.y), in.uv.y, wrap_y),
+            );
+            base = textureSampleGrad(tex_array, samp_repeat, uv_mixed, layer, uv_ddx, uv_ddy);
+        }
+    }
+#ifdef GX_CUTOUT
+    if (base.a < VANILLA_ALPHA_KEY) {
+        discard;
+    }
+#endif
+    // A colour-less batch takes a constant 1.0, not interpolated white: interpolating a constant
+    // attribute gives 1.0±ε, and base × 0.99999994 rounds about half the pixels one byte down.
+    let has_vc = (in.word & WORD_HAS_VC) != 0u;
+    let vc = select(vec4<f32>(1.0), in.color, has_vc);
+    let folded = select(base.rgb, base.rgb * vc.rgb, has_vc);
+    // The pixel combiner: the texel modulated by the interpolated vertex light (`gx_lit_primary`).
+    var rgb = folded * in.lit_primary;
+    if ((in.word & WORD_WMO) != 0u) {
+        // The entity path's algebra: (tex×vc)/max(vc, 1/255) is not tex in floats; keep it.
+        let tex_rgb = folded / max(vc.rgb, vec3<f32>(1.0 / 255.0));
+        rgb = tex_rgb * in.lit_primary;
+        let interior = (in.word & WORD_INTERIOR) != 0u;
+        if (interior && (in.word & WORD_CLASS_INT) != 0u && has_vc) {
+            // INT self-illumination, the reference's interior pixel shader (literal 4.0):
+            // tex·MOCV·(1 + 4·MOCV.a), clamped once. A colour-less INT batch keeps tex × lit.
+            rgb = clamp(
+                tex_rgb * vc.rgb * (1.0 + 4.0 * vc.a),
+                vec3<f32>(0.0),
+                vec3<f32>(1.0),
+            );
+        }
     }
     // Unlit (M2 UNLIT 0x01, WMO UNLIT on an exterior group): texture × vertex colour, no light.
     if ((in.word & WORD_UNLIT) != 0u) {
@@ -368,8 +388,13 @@ fn fragment(in: GxVsOut) -> @location(0) vec4<f32> {
     }
     // A unified WMO item (MOHD 0x2): wow_model.wgsl's unified branch, which documents the law.
     // `base` is the bare texel here; no MOCV adds no light.
-    var fog_weight = 1.0;
-    let unified = recs[in.word & 0xffffu].y;
+    // A TRANS item's two passes, kept apart for their own fogs (wow_model.wgsl's `two_pass`).
+    var two_pass = false;
+    var pass_lit = vec3<f32>(0.0);
+    var pass_amb = vec3<f32>(0.0);
+    var trans_w = 1.0;
+    var shade_k = 1.0;
+    let unified = rec.y;
     if ((in.word & WORD_WMO) != 0u && (unified & 16777216u) != 0u) {
         let mocv = select(vec4<f32>(0.0, 0.0, 0.0, 1.0), in.color, has_vc);
         let amb = vec3<f32>(
@@ -377,7 +402,6 @@ fn fragment(in: GxVsOut) -> @location(0) vec4<f32> {
             f32((unified >> 8u) & 0xffu),
             f32((unified >> 16u) & 0xffu),
         ) / 255.0;
-        let rec = recs[in.word & 0xffffu];
         let sidn_rgb = vec3<f32>(
             f32(rec.z & 0xffu),
             f32((rec.z >> 8u) & 0xffu),
@@ -387,30 +411,33 @@ fn fragment(in: GxVsOut) -> @location(0) vec4<f32> {
         let e = 0.5 * sidn_rgb * wow_light.grade.x;
         let window = (in.word & WORD_WINDOW) != 0u;
         let unlit = (in.word & WORD_UNLIT) != 0u;
-        let window_mid = 0.5 * (wow_light.light_ambient.rgb + wow_light.light_diffuse.rgb);
-        let lit_window = clamp(
-            window_mid + vec3<f32>(16.0 / 255.0) + window_mid * ndotl,
-            vec3<f32>(0.0),
-            vec3<f32>(1.0),
-        );
-        let lit_dn = clamp(lit_nl + in.point_lit, vec3<f32>(0.0), vec3<f32>(1.0));
-        let lit_a = select(lit_dn, lit_window, window);
         let v_unlit = clamp(mocv.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
         let v_amb = clamp(amb * k + mocv.rgb + e, vec3<f32>(0.0), vec3<f32>(1.0));
-        let v_lit = clamp(lit_a * k + mocv.rgb + e, vec3<f32>(0.0), vec3<f32>(1.0));
-        var v: vec3<f32>;
+        // The lit pass's V, per vertex (`gx_lit_primary`).
+        let v_lit = in.lit_primary;
         if ((in.word & WORD_CLASS_TRANS) != 0u) {
-            v = mix(v_amb, select(v_lit, v_unlit, unlit), mocv.a);
-            fog_weight = mocv.a;
-        } else if ((in.word & WORD_INTERIOR) != 0u) {
-            v = select(v_amb, v_lit, window);
+            two_pass = true;
+            trans_w = mocv.a;
+            pass_lit = clamp(
+                2.0 * base.rgb * select(v_lit, v_unlit, unlit),
+                vec3<f32>(0.0),
+                vec3<f32>(1.0),
+            );
+            pass_amb = clamp(2.0 * base.rgb * v_amb, vec3<f32>(0.0), vec3<f32>(1.0));
+            rgb = mix(pass_amb, pass_lit, trans_w);
         } else {
-            v = select(v_lit, v_unlit, unlit);
+            let v = select(
+                select(v_lit, v_unlit, unlit),
+                select(v_amb, v_lit, window),
+                (in.word & WORD_INTERIOR) != 0u,
+            );
+            rgb = clamp(2.0 * base.rgb * v, vec3<f32>(0.0), vec3<f32>(1.0));
         }
-        rgb = clamp(2.0 * base.rgb * v, vec3<f32>(0.0), vec3<f32>(1.0));
     }
-    // The shadow maps on a lit item, wow_model.wgsl's receive (`benilla_world::ext_shadow`).
+    // The shadow maps on a lit item, wow_model.wgsl's receive (`benilla_world::ext_shadow`); its
+    // edge-on ease reads the pixel's normal.
     if ((in.word & WORD_UNLIT) == 0u) {
+        let n_lit = wow_normalize(in.world_normal);
         let shadow = wow_shadow::model_term(
             in.world_position.xyz,
             (in.word & WORD_INTERIOR) != 0u,
@@ -418,7 +445,8 @@ fn fragment(in: GxVsOut) -> @location(0) vec4<f32> {
             wow_light.fog_params.z,
         );
         if (shadow < 1.0) {
-            rgb = rgb * wow_shadow::shadow_scale(wow_shadow::grazing_fade(shadow, n_lit));
+            shade_k = wow_shadow::shadow_scale(wow_shadow::grazing_fade(shadow, n_lit));
+            rgb = rgb * shade_k;
         }
     }
     // Planar eye-Z fog; other fog modes belong to blends never admitted here. The interior triple
@@ -426,14 +454,24 @@ fn fragment(in: GxVsOut) -> @location(0) vec4<f32> {
     //.
     var fog_color = wow_light.fog_color;
     var fog_span = wow_light.fog_params.xy;
-    if ((recs[in.word & 0xffffu].w & 16384u) != 0u) {
+    var fog_rate = wow_light.point_count.z;
+    if ((rec.w & 16384u) != 0u) {
         fog_color = wow_light.wmo_fog_color;
         fog_span = wow_light.wmo_fog_params.xy;
+        fog_rate = wow_light.point_count.w;
     }
     if (fog_color.w > 0.5 && (in.word & WORD_FOG_OFF) == 0u) {
-        let denom = max(fog_span.y - fog_span.x, 0.001);
-        let factor = clamp((fog_span.y - eye_z) / denom, 0.0, 1.0);
-        rgb = mix(fog_color.xyz * fog_weight, rgb, factor);
+        let factor = fog_curve(fog_span, fog_rate, eye_z);
+        rgb = mix(fog_color.xyz, rgb, factor);
+        if (two_pass) {
+            // The lit pass always takes the scene fog (mode 2), the ambient pass the item's.
+            let lit_factor = fog_curve(wow_light.fog_params.xy, wow_light.point_count.z, eye_z);
+            rgb = mix(
+                mix(fog_color.xyz, pass_amb * shade_k, factor),
+                mix(wow_light.fog_color.xyz, pass_lit * shade_k, lit_factor),
+                trans_w,
+            );
+        }
     }
     // Gamma-space output; alpha pinned 1.0, every draw here is opaque.
     return vec4<f32>(rgb, 1.0);

@@ -1,88 +1,75 @@
-//! The stable window's app side: [`StableOpen`] holds the `MSG_LIST_STABLED_PETS` rows, which the
-//! server sends unprompted for the gossip stable option, [`feed_stable`] pushes them and
-//! [`drain_stable`] sends the four stable verbs.
-//!
-//! A row's family, and with it the icon, talent tree and diet, is not on the wire: it comes from
-//! the creature query, so those fill in a frame or two after the name and level, as on a reference
-//! cache miss. The current pet's record is read from the wire like every row, because a dismissed
-//! pet still has one; the stock window prefers the live pet and falls back to it.
+//! The stable window's app side: the list handler's globals (`0x5a11a0`), the view the verbs read and send through, and the window's events; a row's family comes from its creature record, whose answer fires `PET_STABLE_UPDATE` (`0x5a0e80`).
 
-use benilla_formats::TalentCatalog;
 use benilla_protocol::messages::StabledPet;
 use bevy::prelude::*;
 
-use benilla_ui::script::{StableIntent, StablePetSlot, StableState, UiScript};
+use benilla_ui::script::{
+    StableCallback, StableFamily, StableIntent, StableList, StableRow, UiScript,
+};
 
 use crate::names::NameCache;
-use crate::net::{ClientCommand, NetCommands};
+use crate::net::{ClientCommand, NetCommands, SelfPlayer};
 use crate::ui_pet_stats::PetFamilyTables;
-use crate::ui_script::{UiFeed, UiInput};
-use crate::ui_session::{close_npc_session_out_of_range, npc_switched, NpcSession};
+use crate::ui_script::live::UiEvents;
+
+use crate::ui_session::NpcSession;
+use crate::unit_auras::UnitAuras;
 
 mod net;
+pub(crate) use net::creature_callback;
+
+/// `SPELL_AURA_OPEN_STABLE`: while one is up, a stable verb goes out with no master held.
+pub(crate) const SPELL_AURA_OPEN_STABLE: u32 = 292;
 
 pub(crate) struct UiStablePlugin;
 
 impl Plugin for UiStablePlugin {
     fn build(&self, app: &mut App) {
         net::register(app);
-        app.init_resource::<StableOpen>()
-            .init_resource::<StableErrors>()
-            .add_systems(
-                Update,
-                (
-                    // Range-close first so the clear fires `PET_STABLE_CLOSED` the same frame.
-                    close_npc_session_out_of_range::<StableOpen>.before(feed_stable),
-                    feed_stable.in_set(UiFeed),
-                    drain_stable.after(UiInput),
-                    // After the VM ticks: the selection is written by a click during `UiInput`
-                    // and by `PetStable_Update`'s re-pick (`PetStable.lua:48-63`) inside the
-                    // feed's events, so an earlier read shows the previous pet for a frame.
-                    feed_stable_booth
-                        .after(UiInput)
-                        // Gated: the feed starts with a name lookup over every UI frame.
-                        .run_if(
-                            |open: Res<StableOpen>, booth: Res<crate::portrait::StableBooth>| {
-                                // One more run after the close, which empties the booth.
-                                open.npc.is_some()
-                                    || booth.unit.is_some()
-                                    || booth.display_id.is_some()
-                            },
-                        ),
+        app.init_resource::<StableOpen>().add_systems(
+            PostUpdate,
+            // The model frame's render (`0x960240`), in the UI render after every `OnUpdate`.
+            sync_stable_booth
+                .in_set(crate::game_loop::RenderStep::UiRender)
+                .run_if(crate::ui_script::ingame_ui_up)
+                // Gated: the read looks the pane up by name; one more run after the close empties it.
+                .run_if(
+                    |open: Res<StableOpen>, booth: Res<crate::portrait::StableBooth>| {
+                        open.npc().is_some() || booth.display_id.is_some()
+                    },
                 ),
-            );
+        );
     }
 }
 
-/// The open stable: its master and the list's rows as the wire gave them, until a close or a
-/// disconnect.
+/// The stable globals: the master `[0xc0f6c0]`, cleared inside `ClosePetStables`, the bought slots and the list's rows as the wire gave them, which outlive a close until the next world entry (`0x5a0ec0`).
 #[derive(Resource, Default)]
 pub(crate) struct StableOpen {
-    pub(crate) npc: Option<u64>,
+    master: u64,
     /// Slots bought (0..=4), not slots occupied.
     pub(crate) num_stable_slots: u8,
     /// The wire rows in wire order.
     pub(crate) pets: Vec<StabledPet>,
-    /// A list landed and `PET_STABLE_SHOW` is owed: the reference fires it after every list, and
-    /// `PET_STABLE_UPDATE`/`_PAPERDOLL` only from its creature-cache callbacks.
-    pub(crate) fresh_list: bool,
-    /// `SMSG_STABLE_RESULT` 11 owes a bare `PET_STABLE_UPDATE`, window open or not (`0x5a18ff`).
-    pub(crate) update_owed: bool,
 }
 
 impl StableOpen {
+    /// The list handler's writes (`0x5a11a0`).
     pub(crate) fn open(&mut self, npc: u64, num_stable_slots: u8, pets: Vec<StabledPet>) {
-        self.npc = Some(npc);
+        self.master = npc;
         self.num_stable_slots = num_stable_slots;
         self.pets = pets;
-        self.fresh_list = true;
     }
 
+    /// The close (`0x5a0f10`, the verb's `0x5a1996`): the master cleared; whether one was held.
+    pub(crate) fn close(&mut self) -> bool {
+        std::mem::take(&mut self.master) != 0
+    }
+
+    /// The world entry's reset (`0x5a0ec0`).
     pub(crate) fn clear(&mut self) {
-        self.npc = None;
+        self.master = 0;
         self.num_stable_slots = 0;
         self.pets.clear();
-        self.fresh_list = false;
     }
 
     /// The current pet's record: each current row is copied into it, so the last one stands
@@ -95,188 +82,186 @@ impl StableOpen {
     pub(crate) fn stabled(&self) -> impl Iterator<Item = &StabledPet> {
         self.pets.iter().filter(|p| !p.is_current())
     }
+
+    /// The globals as the verbs read them.
+    fn list(&self) -> StableList {
+        let row = |p: &StabledPet| StableRow {
+            pet_number: p.pet_number,
+            entry: p.creature_entry,
+            level: p.level,
+            name: p.name.clone(),
+        };
+        StableList {
+            master: self.master,
+            num_slots: u32::from(self.num_stable_slots),
+            current: self.current().map(row).unwrap_or_default(),
+            stabled: self.stabled().map(row).collect(),
+        }
+    }
 }
 
-/// The range guard closes the stable when its master is out of range or gone; the server checks
-/// range on every verb (`CheckStableMaster`), failing with code 6, which shows nothing.
+/// The portrait and the interaction close find the stable by its master.
 impl NpcSession for StableOpen {
     fn npc(&self) -> Option<u64> {
-        self.npc
+        Some(self.master).filter(|&m| m != 0)
     }
 
     fn close(&mut self) {
-        self.clear();
+        StableOpen::close(self);
     }
 }
 
-/// One wire row as a Lua record; icon, family, talent tree and diet stay empty until the creature
-/// query answers.
-fn resolve_pet(
-    wire: &StabledPet,
-    names: &NameCache,
-    families: Option<&PetFamilyTables>,
-    talents: Option<&TalentCatalog>,
-    commands: &NetCommands,
-) -> StablePetSlot {
-    // Guid 0 asks for the template alone: a stabled pet has no spawn.
-    let _ = names.resolve_creature(wire.creature_entry, 0, commands);
-    let family_id = names
-        .creature_record(wire.creature_entry)
-        .map(|r| r.pet_family)
-        .unwrap_or(0);
-    let family_row = families.and_then(|t| t.families.get(family_id));
-    StablePetSlot {
-        pet_number: wire.pet_number,
-        // The family's `CreatureFamily.dbc` icon; `SetItemButtonTexture` draws `None` as empty.
-        icon: families
-            .and_then(|t| t.families.icon(family_id))
-            .map(str::to_string),
-        // The given name from the wire, not the template's.
-        name: wire.name.clone(),
-        level: wire.level,
-        family: family_row.map(|f| f.name.clone()),
-        // The first `TalentTab.dbc` row admitting the family's talent type, in file order.
-        talent_tree: family_row
-            .zip(talents)
-            .and_then(|(f, t)| Some(t.tabs_for_pet(f.pet_talent_type).first()?.name.clone())),
-        // The food mask as diet names, as `GetPetFoodTypes` gives them; empty for a zero mask.
-        diet: family_row
-            .map(|f| {
-                families
-                    .map(|t| {
-                        t.foods
-                            .for_mask(f.pet_food_mask)
-                            .into_iter()
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default(),
-    }
-}
-
-fn snapshot(
-    open: &StableOpen,
-    names: &NameCache,
-    families: Option<&PetFamilyTables>,
-    talents: Option<&TalentCatalog>,
-    next_slot_cost: u32,
-    has_live_pet: bool,
-    commands: &NetCommands,
-) -> Option<StableState> {
-    open.npc?;
-    let resolve = |wire| resolve_pet(wire, names, families, talents, commands);
-    Some(StableState {
-        num_stable_slots: u32::from(open.num_stable_slots),
-        next_slot_cost,
-        current: open.current().map(resolve),
-        stabled: open.stabled().map(resolve).collect(),
-        has_live_pet,
-    })
-}
-
-/// Push the stable into the VM and fire its events on a change.
-fn feed_stable(
-    script: Option<NonSendMut<UiScript>>,
-    // Mutable only to take the fresh-list latch.
-    mut open: ResMut<StableOpen>,
-    bar: Res<crate::ui_pet::PetBar>,
-    families: Option<Res<PetFamilyTables>>,
-    talents: Option<Res<crate::ui_talent::Talents>>,
-    prices: Option<Res<StableSlotPrices>>,
-    commands: Res<NetCommands>,
-    names: Res<NameCache>,
-    mut errors: ResMut<StableErrors>,
-    mut last: Local<crate::ui_script::VmMemo<Option<StableState>>>,
-    mut last_npc: Local<crate::ui_script::VmMemo<Option<u64>>>,
-    mut sink: crate::ui_action::MessageSink,
-) {
-    let Some(mut script) = script else {
-        return;
-    };
-    let last = last.get(&script);
-    let last_npc = last_npc.get(&script);
-    // Refusals show, and speak, as their message rows say.
-    let lines: Vec<_> = errors
-        .0
-        .drain(..)
-        .filter_map(|key| {
-            let text = script.lua().globals().get::<String>(key).ok()?;
-            (!text.is_empty()).then(|| crate::ui_action::Shown::keyed(key, text))
-        })
-        .collect();
-    crate::ui_action::show_messages(&mut script, &mut sink, "ui_stable", lines);
-    if std::mem::take(&mut open.update_owed) {
-        script.fire_event("PET_STABLE_UPDATE", vec![]);
-    }
-
-    // The next slot's price: `StableSlotPrices.dbc` row `purchased + 1`, 0 past the table.
-    let next_slot_cost = prices
-        .as_deref()
-        .and_then(|p| p.0.next_slot_price(open.num_stable_slots))
-        .unwrap_or(0);
-
-    // The reference's live-pet test; a dismissed pet fails it.
-    let has_live_pet = bar.spells.pet_guid != 0;
-    let fresh = snapshot(
-        &open,
-        &names,
-        families.as_deref(),
-        talents.as_deref().map(|t| &*t.catalog),
-        next_slot_cost,
-        has_live_pet,
-        &commands,
-    );
-    let switched = npc_switched(*last_npc, open.npc);
-    let fresh_list = std::mem::take(&mut open.fresh_list);
-    if fresh == *last && !switched && !fresh_list {
+/// The stable window's close (`0x5a0f10`): with a master held, or `forced`, the interact target cleared on the master (`0x5a0f2c`), whose interaction close re-enters this through the stable leg while the master held it (`0x513065`), then the master zeroed and `PET_STABLE_CLOSED` fired (`0x5a0f4c`).
+pub(crate) fn close_stables(world: &mut World, forced: bool) {
+    let master = world.get_resource::<StableOpen>().and_then(|o| o.npc());
+    if master.is_none() && !forced {
         return;
     }
-    // Push before firing: `fire_event` runs the Lua handlers synchronously.
-    script.set_stable(fresh.clone());
-    if switched {
-        // A new stable master while open is a close then an open; consume the close intent
-        // OnHide queues so the drain keeps the new stable.
-        script.fire_event("PET_STABLE_CLOSED", vec![]);
-        script.fire_event("PET_STABLE_SHOW", vec![]);
-        let _ = script.take_stable_close();
-    } else if fresh_list && fresh.is_some() {
-        // Every list fires `PET_STABLE_SHOW`; on the visible window it only repaints.
-        script.fire_event("PET_STABLE_SHOW", vec![]);
-    } else {
-        match (&*last, &fresh) {
-            // A change with no new list is a creature-query answer, the reference's callback edge.
-            (Some(_), Some(_)) => {
-                script.fire_event("PET_STABLE_UPDATE", vec![]);
-                script.fire_event("PET_STABLE_UPDATE_PAPERDOLL", vec![]);
-            }
-            (Some(_), None) => script.fire_event("PET_STABLE_CLOSED", vec![]),
-            // A first snapshot always comes with the list latch.
-            (None, _) => {}
+    if let Some(master) = master {
+        crate::ui_session::clear_interact_target(world, master);
+    }
+    if let Some(mut open) = world.get_resource_mut::<StableOpen>() {
+        open.close();
+    }
+    if let Some(mut ui) = world.get_resource_mut::<UiEvents>() {
+        ui.fire("PET_STABLE_CLOSED", vec![]);
+    }
+}
+
+/// The interaction close's stable leg (`0x513065`), its target already zeroed: the close with a master held.
+pub(crate) fn close_by_interaction(world: &mut World) {
+    close_stables(world, false);
+}
+
+/// The forced close an open-stable aura's removal runs (`0x71ea25`): `PET_STABLE_CLOSED` fired held or not, twice with a master held.
+pub(crate) fn close_forced(world: &mut World) {
+    close_stables(world, true);
+}
+
+/// The world leave's stable part (`0x528d5a`, `0x5a1160`): a held master closes, firing `PET_STABLE_CLOSED` twice.
+pub(crate) fn leave_world(world: &mut World) {
+    close_stables(world, false);
+}
+
+/// `MSG_LIST_STABLED_PETS`' master (`0x5a11b9`-`0x5a11ed`): another master than the held one takes the interact target, whose interaction close takes the window bound to the old one, then is stored.
+pub(crate) fn set_master(world: &mut World, npc: u64) {
+    if world.get_resource::<StableOpen>().and_then(|o| o.npc()) == Some(npc) {
+        return;
+    }
+    crate::ui_session::set_interact_target(world, npc);
+    crate::ui_script::live::in_turn(world, move |w| {
+        if let Some(mut open) = w.get_resource_mut::<StableOpen>() {
+            open.master = npc;
         }
-    }
-    *last = fresh;
-    *last_npc = open.npc;
+    });
 }
 
-/// Drain the Lua intents into the four stable verbs, each aimed at the open session's NPC; a close
-/// clears locally, as there is no close opcode.
-pub(crate) fn drain_stable(
-    script: Option<NonSendMut<UiScript>>,
-    mut open: ResMut<StableOpen>,
-    commands: Res<NetCommands>,
-) {
-    let Some(mut script) = script else {
-        return;
-    };
-    for intent in script.take_stable_intents() {
-        let Some(npc) = open.npc else {
-            debug!("ui_stable: {intent:?} with no open stable — ignored");
-            continue;
+/// The UI world entry's stable reset (`0x528244`): the globals and the selection zeroed.
+pub(crate) fn enter_world(world: &mut World) {
+    if let Some(mut open) = world.get_resource_mut::<StableOpen>() {
+        open.clear();
+    }
+    if let Some(mut ui) = world.get_resource_mut::<UiEvents>() {
+        ui.write(UiScript::reset_stable_selection);
+    }
+}
+
+/// What the stable verbs read and send through when called, part of the VM's live view.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct StableView<'w, 's> {
+    /// Written inside `ClosePetStables` and by a miss's ask, through the lent view.
+    open: Option<ResMut<'w, StableOpen>>,
+    names: Option<Res<'w, NameCache>>,
+    commands: Option<Res<'w, NetCommands>>,
+    families: Option<Res<'w, PetFamilyTables>>,
+    talents: Option<Res<'w, crate::ui_talent::Talents>>,
+    prices: Option<Res<'w, StableSlotPrices>>,
+    spells: Option<Res<'w, crate::ui_action::Spells>>,
+    self_auras: Query<'w, 's, &'static UnitAuras, With<SelfPlayer>>,
+}
+
+impl StableView<'_, '_> {
+    /// The stable globals, read by a system between its calls into Lua.
+    pub(crate) fn open(&self) -> Option<&StableOpen> {
+        self.open.as_deref()
+    }
+
+    pub(crate) fn list(&self) -> StableList {
+        self.open.as_ref().map(|o| o.list()).unwrap_or_default()
+    }
+
+    /// Creature `entry`'s family parts; a miss asks with our guid as the requester and queues `callback` (`0x5a13c1`).
+    pub(crate) fn family(
+        &mut self,
+        entry: u32,
+        callback: Option<StableCallback>,
+        me: u64,
+        name_waits: Option<&mut crate::names::NameWaits>,
+    ) -> Option<StableFamily> {
+        let names = self.names.as_deref()?;
+        let Some(record) = names.creature_record(entry) else {
+            // With no callback the cache asks nothing (`0x67b6d0`).
+            let callback = callback?;
+            if let Some(commands) = self.commands.as_deref() {
+                let _ = names.resolve_creature(entry, me, commands);
+            }
+            if let Some(waits) = name_waits {
+                waits.wait(
+                    crate::names::NameKey::Creature(entry),
+                    crate::names::NameWait::Stable(callback),
+                );
+            }
+            return None;
         };
-        debug!("ui_stable: {intent:?} (stable master {npc:#x})");
-        let command = match intent {
+        let tables = self.families.as_deref()?;
+        let row = tables.families.get(record.pet_family)?;
+        Some(StableFamily {
+            icon: tables
+                .families
+                .icon(record.pet_family)
+                .unwrap_or_default()
+                .to_string(),
+            name: row.name.clone(),
+            // The first `TalentTab.dbc` row admitting the family's talent type, in file order.
+            talent_tree: self.talents.as_deref().and_then(|t| {
+                Some(
+                    t.catalog
+                        .tabs_for_pet(row.pet_talent_type)
+                        .first()?
+                        .name
+                        .clone(),
+                )
+            }),
+            diet: tables
+                .foods
+                .for_mask(row.pet_food_mask)
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        })
+    }
+
+    /// Creature `entry`'s record is cached.
+    pub(crate) fn has_record(&self, entry: u32) -> bool {
+        self.names
+            .as_deref()
+            .is_some_and(|n| n.creature_record(entry).is_some())
+    }
+
+    /// `StableSlotPrices.dbc` row `slot`'s price.
+    pub(crate) fn slot_price(&self, slot: u32) -> Option<u32> {
+        let purchased = u8::try_from(slot.checked_sub(1)?).ok()?;
+        self.prices.as_deref()?.0.next_slot_price(purchased)
+    }
+
+    /// Send `verb` to the held master, guid 0 with none, as the verbs put it (`0x5a19c0`).
+    pub(crate) fn send(&self, verb: StableIntent) {
+        let Some(commands) = self.commands.as_deref() else {
+            return;
+        };
+        let npc = self.list().master;
+        debug!("ui_stable: {verb:?} (stable master {npc:#x})");
+        let command = match verb {
             StableIntent::Stable => ClientCommand::StablePet { npc },
             StableIntent::Unstable(pet_number) => ClientCommand::UnstablePet { npc, pet_number },
             StableIntent::Swap(pet_number) => ClientCommand::StableSwapPet { npc, pet_number },
@@ -284,71 +269,71 @@ pub(crate) fn drain_stable(
         };
         let _ = commands.0.send(command);
     }
-    if script.take_stable_close() {
-        debug!("ui_stable: client-side close (no packet)");
-        open.clear();
+
+    /// Our auras with an open-stable effect, `cancelable` keeping only those (`0x726e8c`).
+    fn open_stable_auras(&self, cancelable: bool) -> Vec<u32> {
+        let (Ok(auras), Some(spells)) = (self.self_auras.single(), self.spells.as_deref()) else {
+            return Vec::new();
+        };
+        auras
+            .iter()
+            .filter(|a| {
+                !cancelable
+                    || a.flags & benilla_protocol::messages::AURA_UPDATE_FLAG_CANCELABLE != 0
+            })
+            .filter(|a| {
+                spells
+                    .catalog
+                    .get(a.spell_id)
+                    .is_some_and(|rec| rec.effect_apply_aura.contains(&SPELL_AURA_OPEN_STABLE))
+            })
+            .map(|a| a.spell_id)
+            .collect()
+    }
+
+    /// An open-stable aura is on us, `StablePet`'s second gate (`0x5a19c0`).
+    pub(crate) fn open_stable_aura(&self) -> bool {
+        !self.open_stable_auras(false).is_empty()
+    }
+
+    /// `ClosePetStables`' writes (`0x5a1971`, `0x5a1996`): our open-stable auras cancelled, then the master cleared; whether one was held.
+    pub(crate) fn close(&mut self) -> bool {
+        if let Some(commands) = self.commands.as_deref() {
+            for spell_id in self.open_stable_auras(true) {
+                let _ = commands.0.send(ClientCommand::CancelAura { spell_id });
+            }
+        }
+        self.open.as_deref_mut().is_some_and(StableOpen::close)
     }
 }
 
-/// Point the model pane at the pet `GetSelectedStablePet()` names, as the reference's
-/// `SetPetStablePaperdoll` does: the summoned pet shows its live body (`[unit+0xb30]`), and
-/// anything else, or a failed live resolve, shows the row's creature display, whose late cache
-/// answer re-points the pane.
-fn feed_stable_booth(
-    script: Option<NonSendMut<UiScript>>,
+/// The stable pane as its model frame renders (`0x960240`): its facing, and the creature record
+/// `SetPetStablePaperdoll` set on it inside its call (`0x597840` at `0x5a1679`), drawn by the
+/// record's display.
+pub(crate) fn sync_stable_booth(
+    script: Option<NonSend<UiScript>>,
     open: Res<StableOpen>,
-    bar: Res<crate::ui_pet::PetBar>,
-    pet: crate::ui_pet::PetUnit,
     names: Res<NameCache>,
     mut booth: ResMut<crate::portrait::StableBooth>,
 ) {
-    let Some(mut script) = script else {
+    let Some(script) = script else {
         return;
     };
-    // Every frame, so a stale yaw cannot snap the model when a pet is picked.
-    booth.yaw = script.model_pane_facing("PetStableModel");
-
-    // `GetSelectedStablePet()`: 0 the current pet, `1..=n` a stabled pet, -1 nothing, including a
-    // pet the latest list no longer holds.
-    let slot = script.stable_selection();
-
-    let live_pet = bar.spells.pet_guid;
-    let (unit, display_id) = stable_subject(
-        slot,
-        (live_pet != 0).then(|| pet.entity(live_pet)).flatten(),
-        &open,
-        |entry| names.creature_record(entry).map(|r| r.display_id),
-    );
-    booth.unit = unit;
-    booth.display_id = display_id;
-}
-
-/// The selection's `(live unit, display id)`. The live arm reads the pet guid and no row; the
-/// display is resolved too, as the reference falls through to it when the live resolve fails.
-/// Display 0 reads as no answer.
-fn stable_subject(
-    slot: i32,
-    live_pet: Option<Entity>,
-    open: &StableOpen,
-    display_of: impl Fn(u32) -> Option<u32>,
-) -> (Option<Entity>, Option<u32>) {
-    let unit = if slot == 0 { live_pet } else { None };
-    let row = match slot {
-        0 => open.current(),
-        k => usize::try_from(k - 1)
-            .ok()
-            .and_then(|k| open.stabled().nth(k)),
-    };
-    let display = row
-        .and_then(|row| display_of(row.creature_entry))
+    // A closed stable hides the pane, which draws nothing.
+    let pane = open.npc().and_then(|_| script.model_pane("PetStableModel"));
+    let yaw = pane.as_ref().map_or(0.61, |m| m.facing);
+    let display = pane
+        .and_then(|m| m.creature)
+        .and_then(|entry| names.creature_record(entry))
+        .map(|r| r.display_id)
         .filter(|&d| d != 0);
-    (unit, display)
+    if booth.yaw != yaw {
+        booth.yaw = yaw;
+    }
+    if booth.display_id != display {
+        booth.display_id = display;
+    }
 }
-
-/// Stable refusals as message keys: only `ERR_NOT_ENOUGH_MONEY`, the error display's message
-/// `0x25` in the `SMSG_STABLE_RESULT` handler, whose row also speaks (line `0x28`).
-#[derive(Resource, Default)]
-pub(crate) struct StableErrors(pub(crate) Vec<&'static str>);
 
 /// `StableSlotPrices.dbc`, the purchase row's prices; absent, the row quotes 0.
 #[derive(Resource)]
@@ -375,90 +360,16 @@ mod tests {
         open
     }
 
-    /// One display per entry; entry `9` is the template that ships none.
-    fn display_of(entry: u32) -> Option<u32> {
-        match entry {
-            1 => Some(4449),
-            2 => Some(822),
-            9 => Some(0),
-            _ => None,
-        }
-    }
-
+    /// The close clears the master and keeps the list; the world entry zeroes both.
     #[test]
-    fn the_selection_forks_between_a_live_body_and_a_bare_display() {
-        // The stabled row first on the wire: indices follow the flags, not the position.
-        let pets = open_with(vec![row(1, 2, false), row(0, 1, true)]);
-        let live = Entity::from_raw_u32(7).expect("a test entity id");
-
-        // Nothing selected: neither source, so the pane empties.
-        assert_eq!(
-            stable_subject(-1, Some(live), &pets, display_of),
-            (None, None)
-        );
-
-        // Slot 0 with the pet out: the body, and the display beside it so a dismiss keeps the pane.
-        assert_eq!(
-            stable_subject(0, Some(live), &pets, display_of),
-            (Some(live), Some(4449))
-        );
-
-        // Slot 0 with the pet dismissed: the display alone.
-        assert_eq!(
-            stable_subject(0, None, &pets, display_of),
-            (None, Some(4449))
-        );
-
-        // A stabled slot never takes the live body: the live arm is gated on the selection.
-        assert_eq!(
-            stable_subject(1, Some(live), &pets, display_of),
-            (None, Some(822))
-        );
-
-        // An index past the stabled pets: nothing.
-        assert_eq!(
-            stable_subject(2, Some(live), &pets, display_of),
-            (None, None)
-        );
-    }
-
-    #[test]
-    fn an_unanswered_or_display_less_template_empties_the_pane() {
-        assert_eq!(
-            stable_subject(1, None, &open_with(vec![row(1, 404, false)]), display_of),
-            (None, None),
-            "the query has not landed yet"
-        );
-        assert_eq!(
-            stable_subject(1, None, &open_with(vec![row(1, 9, false)]), display_of),
-            (None, None),
-            "the template ships no display"
-        );
-    }
-
-    /// The range guard cannot close it: after the drop there is no self player to measure from.
-    #[test]
-    fn the_session_end_closes_the_stable() {
-        let mut app = App::new();
-        app.init_resource::<StableOpen>()
-            .init_resource::<StableErrors>()
-            .init_resource::<crate::names::NameCache>();
-        net::register(&mut app);
-        {
-            let mut open = app.world_mut().resource_mut::<StableOpen>();
-            open.npc = Some(0xF130_0000_0000_0042);
-            open.num_stable_slots = 2;
-        }
-
-        crate::net::handlers::dispatch(
-            app.world_mut(),
-            vec![benilla_protocol::SessionEvent::Disconnected {
-                reason: "socket".into(),
-                end: benilla_protocol::SessionEnd::Lost,
-            }],
-        );
-
-        let open = app.world().resource::<StableOpen>();
-        assert_eq!((open.npc, open.num_stable_slots), (None, 0));
+    fn the_close_keeps_the_list_and_the_world_entry_zeroes_it() {
+        let mut open = open_with(vec![row(1, 2, false), row(0, 1, true)]);
+        assert!(open.close());
+        assert!(!open.close(), "a second close finds no master");
+        let list = open.list();
+        assert_eq!((list.master, list.stabled.len()), (0, 1));
+        assert_eq!(list.current.pet_number, 100);
+        open.clear();
+        assert_eq!(open.list(), StableList::default());
     }
 }

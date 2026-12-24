@@ -1,7 +1,7 @@
 //! The soulbind confirmations other than loot's: `EQUIP_BIND`, `AUTOEQUIP_BIND` and `USE_BIND`.
 //! They are client-local: the client reads the cached template's bonding and defers its own send,
-//! and an accept re-issues that action with a suppress flag, as 1.12 has no confirm packet. The
-//! app owns the pending records; this module holds only the intents.
+//! and an accept re-issues that action with a suppress flag; there is no confirm packet. The app
+//! owns the pending records, and each answer runs inside the call that gave it.
 
 use mlua::Lua;
 
@@ -16,17 +16,6 @@ pub struct PendingEquipAnswer {
 }
 
 impl super::UiScript {
-    /// The equip answers in call order. The app ignores an index it holds no record for, as the
-    /// reference's bounds-checks it and returns.
-    pub fn take_pending_equip_answers(&mut self) -> Vec<PendingEquipAnswer> {
-        drain_field!(self, pending_equip_answers)
-    }
-
-    /// `ConfirmBindOnUse()` calls since the last drain.
-    pub fn take_bind_on_use_confirms(&mut self) -> u32 {
-        drain_field!(self, bind_on_use_confirms)
-    }
-
     /// The client's item-usable predicate, which the app's equip deferral asks: an item the player
     /// cannot equip is never asked about. Entry `0` and an unanswered template read usable.
     pub fn item_usable(&self, item_id: u32) -> bool {
@@ -42,10 +31,21 @@ impl super::UiScript {
     /// The player's value in a skill as the item-use checks read it (`0x51a250`), 0 for a skill
     /// not held; `None` until the requirement state is pushed.
     pub fn skill_value(&self, skill: u32) -> Option<u32> {
-        let model = self.model_ref();
-        let req = &model.player_req;
-        (req.level != 0).then(|| req.skills.get(&skill).copied().unwrap_or(0))
+        use crate::script::ReqFields;
+        let req = crate::script::item_stats::player_req();
+        (req.level() != 0).then(|| req.skill(skill).unwrap_or(0))
     }
+}
+
+/// A pending equip's answer, run inside the call that gave it.
+fn answer(lua: &Lua, index: u32, accept: bool) {
+    super::calls::make(
+        lua,
+        super::ScriptCall::Bag(super::BagRequest::EquipAnswer(PendingEquipAnswer {
+            index,
+            accept,
+        })),
+    );
 }
 
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
@@ -55,11 +55,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "EquipPendingItem",
         lua.create_function(|lua, index: u32| {
-            let mut model = crate::script::model_mut_of(lua);
-            model.pending_equip_answers.push(PendingEquipAnswer {
-                index,
-                accept: true,
-            });
+            // The accept re-runs the equip inside the call (`0x51a530` -> `0x6e01a0`); an index
+            // with no record does nothing, as the reference bounds-checks it.
+            answer(lua, index, true);
             Ok(())
         })?,
     )?;
@@ -69,11 +67,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "CancelPendingEquip",
         lua.create_function(|lua, index: u32| {
-            let mut model = crate::script::model_mut_of(lua);
-            model.pending_equip_answers.push(PendingEquipAnswer {
-                index,
-                accept: false,
-            });
+            // The cancel unlocks the record's items inside the call (`0x51a5c0` -> `0x6e0273`, `0x6e02cd`).
+            answer(lua, index, false);
             Ok(())
         })?,
     )?;
@@ -83,8 +78,11 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "ConfirmBindOnUse",
         lua.create_function(|lua, ()| {
-            let mut model = crate::script::model_mut_of(lua);
-            model.bind_on_use_confirms += 1;
+            // The use is re-issued inside the call (`0x510db0` -> `0x7093f0`).
+            super::calls::make(
+                lua,
+                super::ScriptCall::Bag(super::BagRequest::ConfirmBindOnUse),
+            );
             Ok(())
         })?,
     )?;
@@ -94,31 +92,39 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use crate::script::UiScript;
+    use crate::script::{BagRequest, PendingEquipAnswer, UiScript};
 
-    /// Order matters: a supersede is a cancel of one record arriving between two others.
+    /// Order matters: a supersede is a cancel of one record arriving between two others. With no
+    /// host lent a fixture records each answer, in call order.
     #[test]
-    fn the_equip_answers_queue_in_call_order_with_their_verdicts() {
+    fn the_equip_answers_wait_in_call_order_with_their_verdicts() {
         let mut s = UiScript::new().unwrap();
-        s.run("EquipPendingItem(0) CancelPendingEquip(1) EquipPendingItem(2)")
+        s.run("EquipPendingItem(0) CancelPendingEquip(1) EquipPendingItem(2) ConfirmBindOnUse()")
             .unwrap();
-        let answers = s.take_pending_equip_answers();
+        let answer = |index, accept| BagRequest::EquipAnswer(PendingEquipAnswer { index, accept });
         assert_eq!(
-            answers
-                .iter()
-                .map(|a| (a.index, a.accept))
-                .collect::<Vec<_>>(),
-            vec![(0, true), (1, false), (2, true)]
+            s.take_bag_requests(),
+            vec![
+                answer(0, true),
+                answer(1, false),
+                answer(2, true),
+                BagRequest::ConfirmBindOnUse,
+            ]
         );
-        assert!(s.take_pending_equip_answers().is_empty(), "drained");
+        assert!(s.take_bag_requests().is_empty(), "taken");
     }
 
+    /// With a host lent each answer applies inside its call, before the next line runs.
     #[test]
-    fn confirm_bind_on_use_counts() {
+    fn each_answer_applies_inside_its_call() {
         let mut s = UiScript::new().unwrap();
-        assert_eq!(s.take_bind_on_use_confirms(), 0);
-        s.run("ConfirmBindOnUse() ConfirmBindOnUse()").unwrap();
-        assert_eq!(s.take_bind_on_use_confirms(), 2);
-        assert_eq!(s.take_bind_on_use_confirms(), 0, "drained");
+        crate::script::tick::fired::take();
+        crate::script::calls::in_call::run(&mut s, None, "EquipPendingItem(3) ConfirmBindOnUse()");
+        let applied: Vec<String> = crate::script::tick::fired::names()
+            .into_iter()
+            .filter(|n| n.starts_with("APPLIED"))
+            .collect();
+        assert_eq!(applied.len(), 2, "{applied:?}");
+        assert!(s.take_bag_requests().is_empty(), "nothing waits");
     }
 }

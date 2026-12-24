@@ -1,20 +1,20 @@
 //! The engine unit tooltip, in the reference builder's line order: the name (gold, decorated as
-//! `UnitPVPName`'s is; FrameXML recolours it by reaction), the creature subtitle, the level line,
-//! the faction name, then "PvP", "Skinnable", "Civilian" and "Leader", with health on the
-//! `<name>StatusBar` child. The world mouseover drives it through
+//! `UnitPVPName`'s is; FrameXML recolours it by reaction), a player's guild, the creature subtitle,
+//! the owner line, the level line,
+//! the faction name, then "PvP", "Skinnable", "Civilian" and "Leader", then the quests it counts
+//! for, with health on the `<name>StatusBar` child. The world mouseover drives it through
 //! [`super::UiScript::world_tooltip_unit`]; unit-frame hovers call `SetUnit` from Lua.
 
 use mlua::{Lua, Table};
 
 use super::object::frame_handle_of;
 use super::tooltip::{
-    add_texture, append_line, clear_content, fire_cleared, show_or_hide_empty, tip_mut,
+    add_texture, append_line, clear_content, fire_cleared, set_owner_core, show_or_hide_empty,
 };
 use super::unit::{is_civilian_kill, level_reads_unknown, unknownobject};
 use super::{KindState, UnitState};
-use crate::layout::{Anchor, Point};
 use crate::strings::{fill, Arg};
-use crate::widget::FrameHandle;
+use crate::widget::{FrameHandle, TooltipAnchor};
 
 const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 const GREEN: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
@@ -31,9 +31,8 @@ const SKILL_RAMP: [[f32; 4]; 5] = [
 ];
 /// `0xffffd200`, the unit name's colour until FrameXML recolours it by reaction.
 const GOLD: [f32; 4] = [1.0, 210.0 / 255.0, 0.0, 1.0];
-/// The threat line's mark and its tints by status (`0xad2d70`), as RGB.
+/// The threat line's mark, tinted by status.
 const THREAT_MARK: &str = "Interface\\RaidFrame\\UI-RaidFrame-Threat";
-const THREAT_STATUS_COLORS: [u32; 5] = [0xffffff, 0xb0b0b0, 0xffff77, 0xff9900, 0xff0000];
 
 /// A GameObject tooltip line's colour, as the tooltip's object setter (`0x626720`) picks it; the
 /// app picks the tint for each line.
@@ -72,12 +71,27 @@ pub fn skill_rung_suffix(rung: u8) -> &'static str {
         .unwrap_or("")
 }
 
-/// The rank word's GlobalString key, from the builder's table: ranks 1 and 2 (elite, rare elite)
-/// are `ELITE`, 3 is `BOSS`, and 0 and 4 (rare) are the empty string.
-fn rank_key(rank: u32) -> Option<&'static str> {
+/// The owner line's text (`0x61e830`): `UNITNAME_SUMMON_TITLE<title>` as a format with the owner's
+/// name in its `%s` (`0x61e9e3`); `None` where the VM defines no such string, as an empty
+/// `GetText` prints no line.
+pub fn summon_title_line(
+    title: i32,
+    owner: &str,
+    global: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let template = global(&format!("UNITNAME_SUMMON_TITLE{title}"))?;
+    Some(fill(&template, &[Arg::S(owner)])).filter(|line| !line.is_empty())
+}
+
+/// The type word's GlobalString key (`0x621932`-`0x6219aa`): the boss type flag (`0x715d70`)
+/// yields `BOSS` (`0xa2541c`); otherwise the builder's rank table (`0xad2e6c`) maps ranks 1 and 2
+/// (elite, rare elite) to `ELITE` and 0, 3 and 4 to nothing.
+fn rank_key(is_boss: bool, rank: u32) -> Option<&'static str> {
+    if is_boss {
+        return Some("BOSS");
+    }
     match rank {
         1 | 2 => Some("ELITE"),
-        3 => Some("BOSS"),
         _ => None,
     }
 }
@@ -112,7 +126,7 @@ fn level_line(lua: &Lua, u: &UnitState, player_level: u32) -> Option<String> {
     let type_slot = if u.is_player {
         get("PLAYER")
     } else {
-        rank_key(u.rank).and_then(&get)
+        rank_key(u.is_boss, u.rank).and_then(&get)
     };
     let (key, args): (&str, Vec<Arg<'_>>) = match (&class_slot, &type_slot) {
         (Some(c), Some(t)) => (
@@ -132,16 +146,29 @@ fn level_line(lua: &Lua, u: &UnitState, player_level: u32) -> Option<String> {
     Some(fill(&get(key)?, &args))
 }
 
-/// Render the unit tooltip for `token`'s current snapshot; returns whether the unit existed.
+/// Render the unit tooltip for the unit `token` names at the call; returns whether it existed.
 fn render_unit(lua: &Lua, this: &Table, token: &str) -> mlua::Result<bool> {
+    let unit = crate::script::model_mut_of(lua)
+        .unit(token)
+        .map(std::borrow::Cow::into_owned);
+    render_unit_state(lua, this, unit)
+}
+
+/// Render the unit tooltip for `guid` itself, as the builder's callers that pass the held guid do
+/// (`0x61de0d`, `0x512af1`): its object looked up by guid (`0x62109d`), else its group record.
+fn render_unit_guid(lua: &Lua, this: &Table, guid: u64) -> mlua::Result<bool> {
+    let unit = crate::script::model_mut_of(lua)
+        .unit_of_guid(guid)
+        .map(std::borrow::Cow::into_owned);
+    render_unit_state(lua, this, unit)
+}
+
+/// Build the unit tooltip from `unit`; with no unit, clear and hide (`0x621206`). Not built: the
+/// leg that builds from a cached name or creature record alone (#1657).
+fn render_unit_state(lua: &Lua, this: &Table, unit: Option<UnitState>) -> mlua::Result<bool> {
     let h = frame_handle_of(lua, this)?;
-    let (unit, player_level) = {
-        let model = crate::script::model_mut_of(lua);
-        (
-            model.unit(token).cloned().filter(|u| u.exists),
-            model.player_req.level,
-        )
-    };
+    let unit = unit.filter(|u| u.exists);
+    let player_level = crate::script::item_stats::player_level();
     {
         let mut model = crate::script::model_mut_of(lua);
         clear_content(&mut model, h);
@@ -155,13 +182,46 @@ fn render_unit(lua: &Lua, this: &Table, token: &str) -> mlua::Result<bool> {
     // The name, every miss falling to `UNKNOWNOBJECT` as `UnitName`'s does, then the chosen title
     // with titles on, as `UnitPVPName` (the chosen-title lookup, `0x72a290`), so no CVar gates it.
     // A token with no object never reaches the builder: no plate, and `SetUnit` answers nil.
-    let title = match &u.name {
+    // The name is the name cache's, asked for on a miss (`0x62138e` -> `0x72a000`).
+    let name = crate::script::read_live(|l| l.unit_name(u.guid))
+        .flatten()
+        .flatten()
+        .or_else(|| u.name.clone());
+    let title = match &name {
         Some(name) => super::pvp::pvp_name(lua, &u, name),
         None => unknownobject(lua)?.to_str()?.to_string(),
     };
     append_line(lua, this, (title, GOLD), None, false)?;
+    // A player's guild under the name, white (`0x621468`): the guild cache's record, asked on a
+    // miss with this tooltip's rebuild as the callback (`0x62145b`, `0x61ddd0`).
+    if u.is_player {
+        let id = crate::script::model_mut_of(lua).frame_id(h);
+        let guild = match crate::script::write_live(|l| l.tooltip_unit_guild(u.guid, id)).flatten()
+        {
+            Some(guild) => guild,
+            None => u.guild.as_ref().map(|g| g.name.clone()),
+        };
+        if let Some(guild) = guild {
+            append_line(lua, this, (guild, WHITE), None, false)?;
+        }
+    }
     if let Some(sub) = &u.subtitle {
         append_line(lua, this, (sub.clone(), WHITE), None, false)?;
+    }
+    // The owner line under the subtitle, in its colour (`0x621610`-`0x621638`).
+    if let Some((title, owner)) =
+        crate::script::read_live(|l| l.tooltip_owner_line(u.guid)).flatten()
+    {
+        let owner = match owner {
+            Some(owner) => owner,
+            None => crate::strings::global(lua, "UNKNOWNOBJECT")
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "UKNOWNOBJECT".to_owned()),
+        };
+        let get = |key: &str| crate::strings::global(lua, key);
+        if let Some(line) = summon_title_line(title, &owner, &get) {
+            append_line(lua, this, (line, WHITE), None, false)?;
+        }
     }
     if let Some(level) = level_line(lua, &u, player_level) {
         append_line(lua, this, (level, WHITE), None, false)?;
@@ -186,6 +246,7 @@ fn render_unit(lua: &Lua, this: &Table, token: &str) -> mlua::Result<bool> {
     if u.racial_leader && u.pvp {
         append_line(lua, this, ("Leader".into(), WHITE), None, false)?;
     }
+    super::tooltip_quest::append_tracked_quests(lua, this, u.guid)?;
     // A dead unit's looters (`0x621070`): "MASTER_LOOTER: name", then "LOOT: name".
     if u.dead {
         for (key, name) in [("MASTER_LOOTER", &u.master_looter), ("LOOT", &u.looter)] {
@@ -206,14 +267,12 @@ fn render_unit(lua: &Lua, this: &Table, token: &str) -> mlua::Result<bool> {
                 None,
                 false,
             )?;
-            let rgb = THREAT_STATUS_COLORS[usize::from(status)];
-            let channel = |shift: u32| ((rgb >> shift) & 0xff) as f32 / 255.0;
             add_texture(
                 lua,
                 this,
                 Some(THREAT_MARK.to_string()),
                 None,
-                [channel(16), channel(8), channel(0), 1.0],
+                super::threat::threat_status_color(status),
             )?;
         }
     }
@@ -250,101 +309,41 @@ fn set_subject(lua: &Lua, h: FrameHandle, guid: Option<u64>) {
     }
 }
 
-/// Drive the `<name>StatusBar` child from a unit snapshot (`None` hides it); FrameXML's
-/// `HealthBar_OnValueChanged` colours the fill.
+/// Drive the `<name>StatusBar` child from the unit and show it (`0x621369`): `SetMinMaxValues(0,
+/// MAXHEALTH)` raw (`0x6212fa`), then `SetValue(HEALTH)`, 0 while `UNIT_DYNAMIC_FLAGS` has the
+/// dead bit `0x20` (`0x62132f`-`0x62133d`), both read signed (`fild`).
 fn update_bar(lua: &Lua, h: FrameHandle, unit: Option<&UnitState>) {
+    let Some(u) = unit else { return };
+    let value = if u.dynamic_flags & 0x20 != 0 {
+        0.0
+    } else {
+        u.health as i32 as f32
+    };
+    drive_bar(lua, h, u.max_health as i32 as f32, value, true);
+}
+
+/// Set the `<name>StatusBar` child through its own setters: `SetMinMaxValues(0, max)` (`0x961800`:
+/// `OnMinMaxChanged` on a new range, then the held value re-applied) and `SetValue(value)`
+/// (`0x961890`: gated on a range, `OnValueChanged` when stored). A builder then shows the bar (`0x626de7`);
+/// a field watcher (`0x61bf10`, `0x61bf80`) leaves it as Lua left it.
+fn drive_bar(lua: &Lua, h: FrameHandle, max: f32, value: f32, show: bool) {
     let bar = {
         let model = crate::script::model_mut_of(lua);
         let name = model.arena.frame(h).and_then(|f| f.name.clone());
         name.and_then(|n| model.arena.lookup(&format!("{n}StatusBar")))
     };
     let Some(bar) = bar else { return };
-    let (changed, shown) = {
-        let mut model = crate::script::model_mut_of(lua);
-        let Some(f) = model.arena.frame_mut(bar) else {
-            return;
-        };
-        match (&mut f.kind_state, unit) {
-            (KindState::StatusBar(sb), Some(u)) => {
-                sb.min = 0.0;
-                sb.max = u.max_health.max(1) as f32;
-                let v = u.health.min(u.max_health.max(1)) as f32;
-                let changed = (sb.value - v).abs() > f32::EPSILON;
-                sb.value = v;
-                (changed, true)
-            }
-            _ => (false, false),
-        }
-    };
-    {
-        let mut model = crate::script::model_mut_of(lua);
-        model.arena.set_shown(bar, shown);
+    super::statusbar::engine_set_min_max(lua, bar, 0.0, max);
+    super::statusbar::engine_set_value(lua, bar, value);
+    if show {
+        crate::script::model_mut_of(lua).arena.set_shown(bar, true);
     }
-    if changed {
-        let (id, value) = {
-            let mut model = crate::script::model_mut_of(lua);
-            let v = match model.arena.frame(bar).map(|f| &f.kind_state) {
-                Some(KindState::StatusBar(sb)) => sb.value,
-                _ => 0.0,
-            };
-            (model.frame_id(bar), v)
-        };
-        if let Err(e) = super::event::fire_widget_handler(
-            lua,
-            id,
-            "OnValueChanged",
-            vec![mlua::Value::Number(f64::from(value))],
-        ) {
-            crate::script::model_mut_of(lua).record_lua_error(&e);
-        }
-    }
-}
-
-/// A `set_unit` push of the unit a tooltip shows updates its health bar without rebuilding the
-/// lines, as the reference's HEALTH field watcher does: it is keyed on the unit's guid (it
-/// registers on `+0x368`/`+0x36c`), so a token that stops naming the unit, as `"mouseover"` does
-/// when the hover ends, leaves a fading plate's bar standing.
-pub(super) fn on_unit_push(lua: &Lua, token: &str) {
-    let (unit, hits): (UnitState, Vec<FrameHandle>) = {
-        let model = crate::script::model_mut_of(lua);
-        let Some(unit) = model.pushed_unit(token).filter(|u| u.exists && u.guid != 0) else {
-            return;
-        };
-        // Registered frames only, as `update_bar` writes layout.
-        let hits: Vec<FrameHandle> = model
-            .arena
-            .tooltip_kinds()
-            .iter()
-            .copied()
-            .filter(|&h| {
-                model.frame_to_id.contains_key(&h)
-                    && matches!(
-                        model.arena.frame(h).map(|f| &f.kind_state),
-                        Some(KindState::Tooltip(t)) if t.unit_guid == Some(unit.guid)
-                    )
-            })
-            .collect();
-        if hits.is_empty() {
-            return;
-        }
-        (unit.clone(), hits)
-    };
-    for h in hits {
-        update_bar(lua, h, Some(&unit));
-    }
-}
-
-/// A root-unit cursor point over the tooltip's own scale, as the anchor offset multiplies it back
-/// (`0x61b2e0`).
-fn own_units(model: &super::Model, h: FrameHandle, (x, y): (f32, f32)) -> (f32, f32) {
-    let scale = super::object::layout_methods::eff_scale(model, h);
-    (x / scale, y / scale)
 }
 
 impl super::UiScript {
     /// Show the world-mouseover unit tooltip: fire `OnTooltipSetDefaultAnchor`, render `token`,
-    /// fire `UPDATE_MOUSEOVER_UNIT`. Call on a hover-target change; a re-show mid-fade returns to
-    /// full alpha. `false` when there is no tooltip frame or no such unit.
+    /// fire `UPDATE_MOUSEOVER_UNIT` whether the plate built or not. Call on a hover-target change;
+    /// a re-show mid-fade returns to full alpha. `false` when there is no tooltip frame or no plate.
     pub fn world_tooltip_unit(&mut self, token: &str) -> bool {
         let h = {
             let mut model = self.model_mut();
@@ -376,22 +375,15 @@ impl super::UiScript {
         };
         if shown {
             set_world_owned(&self.lua, h);
-            let mut model = self.model_mut();
-            if let Some(f) = model.arena.frame_mut(h) {
-                if let KindState::Tooltip(t) = &mut f.kind_state {
-                    if t.fade_start.take().is_some() {
-                        model.arena.set_alpha(h, 1.0);
-                    }
-                }
-            }
-            drop(model);
-            self.fire_event("UPDATE_MOUSEOVER_UNIT", vec![]);
         }
+        // The event follows every unit pick, the plate built or not (`0x51f8c0`-`0x51f8c6`).
+        self.fire_event("UPDATE_MOUSEOVER_UNIT", vec![]);
         shown
     }
 
     /// Rebuild a shown `GameTooltip` that holds `guid` and is not fading, as a threat change does
-    /// (`0x512ab0`), through a token naming the unit; a world hover keeps its ownership.
+    /// (`0x512ab0`): the builder on the held guid itself (`0x512af1`); a world hover keeps its
+    /// ownership.
     pub fn refresh_unit_tooltip(&mut self, guid: u64) {
         let found = {
             let model = self.model_ref();
@@ -404,22 +396,41 @@ impl super::UiScript {
             let KindState::Tooltip(t) = &f.kind_state else {
                 return;
             };
-            if t.unit_guid != Some(guid) || t.fade_start.is_some() {
+            if t.unit_guid != Some(guid) || t.fade.is_some() {
                 return;
             }
-            let world_owned = t.world_owned;
-            let token = std::iter::once("mouseover".to_string())
-                .chain(model.unit_guids.tokens_naming(guid))
-                .find(|token| {
-                    model
-                        .unit(token)
-                        .is_some_and(|u| u.exists && u.guid == guid)
-                });
-            token.map(|token| (h, model.frame_to_id.get(&h).copied(), world_owned, token))
+            (h, model.frame_to_id.get(&h).copied(), t.world_owned)
         };
-        let Some((h, Some(id), world_owned, token)) = found else {
+        let (h, Some(id), world_owned) = found else {
             return;
         };
+        self.build_unit_tooltip(h, id, guid, world_owned);
+    }
+
+    /// The guild record's callback on tooltip `id` (`0x61ddd0`, success only): the guid the tooltip
+    /// holds (`0x61dde1`-`0x61ddf2`), none skipping, built again by guid (`0x61de0d`), so a unit no
+    /// token names any more is rebuilt while its object is held, and hidden once it is gone
+    /// (`0x621206`); a world hover keeps its ownership.
+    pub fn rebuild_unit_tooltip(&mut self, id: u32) {
+        let found = {
+            let model = self.model_ref();
+            let Some(&h) = model.id_to_frame.get(&id) else {
+                return;
+            };
+            let Some(KindState::Tooltip(t)) = model.arena.frame(h).map(|f| &f.kind_state) else {
+                return;
+            };
+            let Some(guid) = t.unit_guid else {
+                return;
+            };
+            (h, guid, t.world_owned)
+        };
+        let (h, guid, world_owned) = found;
+        self.build_unit_tooltip(h, id, guid, world_owned);
+    }
+
+    /// Run the unit builder on tooltip `h` for `guid`, keeping a world hover's ownership.
+    fn build_unit_tooltip(&mut self, h: FrameHandle, id: u32, guid: u64, world_owned: bool) {
         let wrapper = match super::object::frame_wrapper(&self.lua, id) {
             Ok(w) => w,
             Err(e) => {
@@ -427,7 +438,7 @@ impl super::UiScript {
                 return;
             }
         };
-        if let Err(e) = render_unit(&self.lua, &wrapper, &token) {
+        if let Err(e) = render_unit_guid(&self.lua, &wrapper, guid) {
             self.push_error(e);
         }
         if world_owned {
@@ -436,18 +447,17 @@ impl super::UiScript {
     }
 
     /// Show the world-mouseover GameObject tooltip: the name in gold, then the caller's lock lines.
-    /// The anchor forks on the object's `[vtbl+0x5c]`: true seats it at the cursor, anchor state 6
-    /// (the anchor set with `(owner, 6, 0, 0)`); false keeps the default corner, as units always
-    /// do. `cursor` is that verdict, and [`Self::world_tooltip_move`] follows a cursor-seated
-    /// plate. Hover loss arms the unit flow's fade, where the reference's loss path hides an
-    /// anchor-state-6 plate at once.
+    /// The mouseover change forks on the object's floating-tooltip test (`0x51f936`): `cursor`
+    /// takes the `SetOwner` core with `(UIParent, ANCHOR_CURSOR, 0, 0)` (`0x51f956`), whose layer
+    /// update then follows the pointer, else `OnTooltipSetDefaultAnchor` seats the corner
+    /// (`0x51f96c`). Hover loss is `FadeOut` ([`Self::world_tooltip_fade`]).
     pub fn world_tooltip_gameobject(
         &mut self,
         name: &str,
         lines: &[(String, TooltipTint)],
-        cursor: Option<(f32, f32)>,
+        cursor: bool,
     ) -> bool {
-        let (h, id, root, root_id) = {
+        let (h, id, root) = {
             let mut model = self.model_mut();
             let Some(h) = model.arena.lookup("GameTooltip") else {
                 return false;
@@ -455,43 +465,28 @@ impl super::UiScript {
             let Some(root) = model.arena.lookup("UIParent") else {
                 return false;
             };
-            let (id, root_id) = (model.frame_id(h), model.frame_id(root));
-            (h, id, root, root_id)
+            (h, model.frame_id(h), root)
         };
-        match cursor {
-            // The cursor arm: centred above the pointer; compare-then-touch, so a still pointer
-            // never re-layouts.
-            Some(cursor) => {
-                let mut model = self.model_mut();
-                let (ui_x, ui_y) = own_units(&model, h, cursor);
-                // The owner: this arm is the SetOwner core, which stores it at `+0x314`; the other
-                // arms get theirs from FrameXML's `OnTooltipSetDefaultAnchor`. Without one, any Lua
-                // `GameTooltip:Show()` hides the plate: the reference's show runs only when
-                // `+0x314` and `+0x31c` are both set, else it takes the hide.
-                if let Ok(t) = tip_mut(&mut model, h) {
-                    t.owner = Some(root);
-                }
-                let input = model.layout_inputs.entry(h).or_default();
-                let new = Anchor::new(Point::Bottom, root_id, Point::BottomLeft, ui_x, ui_y);
-                let same = input.anchors.len() == 1
-                    && super::object::anchor_bits_eq(&input.anchors[0], &new);
-                if !same {
-                    input.anchors = vec![new];
-                    model.touch_layout();
-                }
-            }
-            // The corner arm: the default-anchor handler the unit flow fires too.
-            None => {
-                if let Err(e) = super::event::fire_widget_handler(
-                    &self.lua,
-                    id,
-                    "OnTooltipSetDefaultAnchor",
-                    vec![],
-                ) {
-                    self.push_error(e);
-                }
-            }
+        if cursor {
+            set_owner_core(&self.lua, h, Some(root), TooltipAnchor::Cursor, (0.0, 0.0));
+        } else if let Err(e) =
+            super::event::fire_widget_handler(&self.lua, id, "OnTooltipSetDefaultAnchor", vec![])
+        {
+            self.push_error(e);
         }
+        self.rebuild_object_tooltip(name, lines)
+    }
+
+    /// The GameObject builder alone, as its record callbacks run it (`0x61dd0e`): the plate stays
+    /// where it is seated.
+    pub fn rebuild_object_tooltip(&mut self, name: &str, lines: &[(String, TooltipTint)]) -> bool {
+        let (h, id) = {
+            let mut model = self.model_mut();
+            let Some(h) = model.arena.lookup("GameTooltip") else {
+                return false;
+            };
+            (h, model.frame_id(h))
+        };
         let wrapper = match super::object::frame_wrapper(&self.lua, id) {
             Ok(w) => w,
             Err(e) => {
@@ -523,36 +518,119 @@ impl super::UiScript {
             return false;
         }
         set_world_owned(&self.lua, h);
-        {
-            let mut model = self.model_mut();
-            if let Some(f) = model.arena.frame_mut(h) {
-                if let KindState::Tooltip(t) = &mut f.kind_state {
-                    if t.fade_start.take().is_some() {
-                        model.arena.set_alpha(h, 1.0);
-                    }
-                }
-            }
-        }
         show_or_hide_empty(&self.lua, h);
         true
     }
 
-    /// Show the minimap blip tooltip (an `AreaPOI` or quest-dot name): one gold line, faint gold
-    /// for a cross-interior dot, its bottom at the given UI point above the cursor.
-    /// [`Self::world_tooltip_move`] follows the pointer, and hover loss arms
-    /// [`Self::world_tooltip_fade`].
-    pub fn minimap_tooltip(&mut self, text: &str, ui_x: f32, ui_y: f32, grey: bool) -> bool {
-        let (h, id, root, root_id) = {
+    /// Add the quests the GameObject counts for under the plate just built (`0x626aa5`), which holds
+    /// it from here on.
+    pub fn world_tooltip_object_quests(&mut self, guid: u64) {
+        let (h, id) = {
+            let mut model = self.model_mut();
+            let Some(h) = model.arena.lookup("GameTooltip") else {
+                return;
+            };
+            if let Some(KindState::Tooltip(t)) = model.arena.frame_mut(h).map(|f| &mut f.kind_state)
+            {
+                t.object_guid = Some(guid);
+            }
+            (h, model.frame_id(h))
+        };
+        let added = super::object::frame_wrapper(&self.lua, id)
+            .and_then(|w| super::tooltip_quest::append_tracked_quests(&self.lua, &w, guid));
+        if let Err(e) = added {
+            self.push_error(e);
+        }
+        show_or_hide_empty(&self.lua, h);
+    }
+
+    /// Whether `GameTooltip` holds the GameObject `guid` and a record its quest lines missed has
+    /// landed (`0x61dce0`).
+    pub fn object_tooltip_stale(&self, guid: u64) -> bool {
+        let model = self.model_ref();
+        let tip = model
+            .arena
+            .lookup("GameTooltip")
+            .and_then(|h| model.arena.frame(h));
+        matches!(
+            tip.map(|f| &f.kind_state),
+            Some(KindState::Tooltip(t)) if t.object_stale && t.object_guid == Some(guid)
+        )
+    }
+
+    /// Put a destructible building's health under the GameObject plate just shown, as 12340's
+    /// plate does for type 33 (`0x626720`): the bar on `0..1` at `health`, the building's
+    /// `GAMEOBJECT_BYTES_1` byte 3 over 255, and the building kept as the bar's subject for
+    /// [`Self::object_health`]. `false` when no plate is up.
+    pub fn world_tooltip_object_health(&mut self, guid: u64, health: f32) -> bool {
+        let h = {
             let mut model = self.model_mut();
             let Some(h) = model.arena.lookup("GameTooltip") else {
                 return false;
             };
-            let Some(root) = model.arena.lookup("UIParent") else {
+            match model.arena.frame_mut(h).map(|f| &mut f.kind_state) {
+                Some(KindState::Tooltip(t)) => t.health_object = Some(guid),
+                _ => return false,
+            }
+            h
+        };
+        drive_bar(&self.lua, h, 1.0, health, true);
+        true
+    }
+
+    /// The unit `guid`'s `UNIT_FIELD_HEALTH` moved: the watcher every tooltip holding it registered
+    /// (`0x61bf10`) sets the bar to `0..max` (`0x61bf51`) at `health` (`0x61bf6d`), fading ones
+    /// too, with no line rebuild and no dead test.
+    pub fn unit_health(&mut self, guid: u64, health: u32, max: u32) {
+        let hits: Vec<FrameHandle> = {
+            let model = self.model_ref();
+            model
+                .arena
+                .tooltip_kinds()
+                .iter()
+                .copied()
+                .filter(|&h| {
+                    model.frame_to_id.contains_key(&h)
+                        && matches!(
+                            model.arena.frame(h).map(|f| &f.kind_state),
+                            Some(KindState::Tooltip(t)) if t.unit_guid == Some(guid)
+                        )
+                })
+                .collect()
+        };
+        for h in hits {
+            // Both read signed (`0x61bf3c`, `0x61bf5c`).
+            drive_bar(&self.lua, h, max as i32 as f32, health as i32 as f32, false);
+        }
+    }
+
+    /// The corpse plate (`0x622410`): `OnTooltipSetDefaultAnchor` when `anchor` (the track's, not
+    /// the name callback's), the content cleared (`0x62241d`); with no corpse object, hidden
+    /// (`0x622449`); else the corpse held (`0x622458`) and, with its owner's name, `line` added in
+    /// white (`0xad2d30`) and the plate shown (`0x6224d8`, `0x6224df`). `false` with no tooltip.
+    pub fn world_tooltip_corpse(
+        &mut self,
+        corpse: Option<u64>,
+        line: Option<&str>,
+        anchor: bool,
+    ) -> bool {
+        let (h, id) = {
+            let mut model = self.model_mut();
+            let Some(h) = model.arena.lookup("GameTooltip") else {
                 return false;
             };
-            let (id, root_id) = (model.frame_id(h), model.frame_id(root));
-            (h, id, root, root_id)
+            (h, model.frame_id(h))
         };
+        if anchor {
+            if let Err(e) = super::event::fire_widget_handler(
+                &self.lua,
+                id,
+                "OnTooltipSetDefaultAnchor",
+                vec![],
+            ) {
+                self.push_error(e);
+            }
+        }
         let wrapper = match super::object::frame_wrapper(&self.lua, id) {
             Ok(w) => w,
             Err(e) => {
@@ -561,88 +639,125 @@ impl super::UiScript {
             }
         };
         {
-            let mut model = self.model_mut();
+            let mut model = crate::script::model_mut_of(&self.lua);
             clear_content(&mut model, h);
-            // The owner, the Minimap's `SetOwner(this, ANCHOR_CURSOR)`: without one the show
-            // override (`0x61cff0`) hides the plate.
-            let owner = model.arena.lookup("Minimap").unwrap_or(root);
-            if let Ok(t) = tip_mut(&mut model, h) {
-                t.owner = Some(owner);
-            }
-            let (ui_x, ui_y) = own_units(&model, h, (ui_x, ui_y));
-            let input = model.layout_inputs.entry(h).or_default();
-            // Anchor only: the frame's own clamp flag (`Frame::clamped_to_screen`, G flags bit 4)
-            // slides a plate near the window edge back on screen.
-            let new = Anchor::new(Point::Bottom, root_id, Point::BottomLeft, ui_x, ui_y);
-            // Compare-then-touch, so a still cursor does not dirty the layout.
-            let same =
-                input.anchors.len() == 1 && super::object::anchor_bits_eq(&input.anchors[0], &new);
-            if !same {
-                input.anchors = vec![new];
-                model.touch_layout();
-            }
         }
         fire_cleared(&self.lua, h);
-        // A cross-interior entry's `|cffb0b0b0` wrap modulates the gold: faint gold, not grey.
-        let dim = 0xb0 as f32 / 255.0;
-        let color = if grey {
-            [GOLD[0] * dim, GOLD[1] * dim, GOLD[2] * dim, 1.0]
-        } else {
-            GOLD
+        let Some(guid) = corpse else {
+            super::tooltip::hide_tooltip(&self.lua, h);
+            return true;
         };
-        if let Err(e) = append_line(&self.lua, &wrapper, (text.to_string(), color), None, false) {
+        {
+            let mut model = self.model_mut();
+            if let Some(KindState::Tooltip(t)) = model.arena.frame_mut(h).map(|f| &mut f.kind_state)
+            {
+                t.corpse_guid = Some(guid);
+            }
+        }
+        let Some(line) = line else {
+            return true;
+        };
+        if let Err(e) = append_line(&self.lua, &wrapper, (line.to_string(), WHITE), None, false) {
             self.push_error(e);
             return false;
         }
         set_world_owned(&self.lua, h);
-        {
-            let mut model = self.model_mut();
-            if let Some(f) = model.arena.frame_mut(h) {
-                if let KindState::Tooltip(t) = &mut f.kind_state {
-                    if t.fade_start.take().is_some() {
-                        model.arena.set_alpha(h, 1.0);
-                    }
-                }
-            }
-        }
         show_or_hide_empty(&self.lua, h);
         true
     }
 
-    /// Re-seat the shown world-owned tooltip at a new pointer point, anchor only; else a no-op.
-    pub fn world_tooltip_move(&mut self, ui_x: f32, ui_y: f32) {
-        let mut model = self.model_mut();
-        let Some(h) = model.arena.lookup("GameTooltip") else {
-            return;
-        };
-        let Some(root) = model.arena.lookup("UIParent") else {
-            return;
-        };
-        let owned_shown = model
-            .arena
-            .frame(h)
-            .map(|f| matches!(&f.kind_state, KindState::Tooltip(t) if t.world_owned) && f.shown)
-            .unwrap_or(false);
-        if !owned_shown {
-            return;
+    /// The corpse `GameTooltip` holds (`+0x348`), which its owner's name callback builds again
+    /// (`0x61dd30`); `None` with no tooltip or no corpse on it.
+    pub fn tooltip_corpse_guid(&self) -> Option<u64> {
+        let model = self.model_ref();
+        let h = model.arena.lookup("GameTooltip")?;
+        match &model.arena.frame(h)?.kind_state {
+            KindState::Tooltip(t) => t.corpse_guid,
+            _ => None,
         }
-        let root_id = model.frame_id(root);
-        let (ui_x, ui_y) = own_units(&model, h, (ui_x, ui_y));
-        let input = model.layout_inputs.entry(h).or_default();
-        let new = Anchor::new(Point::Bottom, root_id, Point::BottomLeft, ui_x, ui_y);
-        // Compare-then-touch: this runs on every pointer event.
-        let same =
-            input.anchors.len() == 1 && super::object::anchor_bits_eq(&input.anchors[0], &new);
-        if !same {
-            input.anchors = vec![new];
-            model.touch_layout();
+    }
+
+    /// A building's health moved: re-drive the bar of every tooltip whose subject it is, fading
+    /// ones too, as the field watcher (`0x61bf80`) does.
+    pub fn object_health(&mut self, guid: u64, health: f32) {
+        let hits: Vec<FrameHandle> = {
+            let model = self.model_ref();
+            model
+                .arena
+                .tooltip_kinds()
+                .iter()
+                .copied()
+                .filter(|&h| {
+                    model.frame_to_id.contains_key(&h)
+                        && matches!(
+                            model.arena.frame(h).map(|f| &f.kind_state),
+                            Some(KindState::Tooltip(t)) if t.health_object == Some(guid)
+                        )
+                })
+                .collect()
+        };
+        for h in hits {
+            drive_bar(&self.lua, h, 1.0, health, false);
+        }
+    }
+
+    /// Show the minimap blip tooltip (every hovered blip's name, a line each): one gold text, its
+    /// own colour codes inside, through the SetOwner core with `(Minimap, ANCHOR_CURSOR, 0, 0)`
+    /// (`0x57d181`), whose layer update follows the pointer. Hover loss is
+    /// [`Self::minimap_tooltip_hide`].
+    pub fn minimap_tooltip(&mut self, text: &str) -> bool {
+        let (h, id, owner) = {
+            let mut model = self.model_mut();
+            let Some(h) = model.arena.lookup("GameTooltip") else {
+                return false;
+            };
+            let Some(root) = model.arena.lookup("UIParent") else {
+                return false;
+            };
+            let owner = model.arena.lookup("Minimap").unwrap_or(root);
+            (h, model.frame_id(h), owner)
+        };
+        let wrapper = match super::object::frame_wrapper(&self.lua, id) {
+            Ok(w) => w,
+            Err(e) => {
+                self.push_error(e);
+                return false;
+            }
+        };
+        set_owner_core(&self.lua, h, Some(owner), TooltipAnchor::Cursor, (0.0, 0.0));
+        if let Err(e) = append_line(&self.lua, &wrapper, (text.to_string(), GOLD), None, false) {
+            self.push_error(e);
+            return false;
+        }
+        set_world_owned(&self.lua, h);
+        show_or_hide_empty(&self.lua, h);
+        true
+    }
+
+    /// The blip hover's loss: `Hide` on `GameTooltip`, whoever owns it, not a fade (`0x57d15e`,
+    /// `0x57c7c4`).
+    pub fn minimap_tooltip_hide(&mut self) {
+        let Some(h) = self.model_ref().arena.lookup("GameTooltip") else {
+            return;
+        };
+        super::tooltip::hide_tooltip(&self.lua, h);
+    }
+
+    /// The guid `GameTooltip` holds (`+0x328`, stored at `0x62125f`), which its rebuild callbacks
+    /// read; `None` with no tooltip or no unit on it.
+    pub fn unit_tooltip_guid(&self) -> Option<u64> {
+        let model = self.model_ref();
+        let h = model.arena.lookup("GameTooltip")?;
+        match &model.arena.frame(h)?.kind_state {
+            KindState::Tooltip(t) => t.unit_guid,
+            _ => None,
         }
     }
 
     /// Whether `GameTooltip` is still the shown plate a world hover put up, with no Lua
     /// `SetOwner`, content `Set*` or `Hide` since.
-    pub fn world_tooltip_up(&mut self) -> bool {
-        let model = self.model_mut();
+    pub fn world_tooltip_up(&self) -> bool {
+        let model = self.model_ref();
         let Some(h) = model.arena.lookup("GameTooltip") else {
             return false;
         };
@@ -653,21 +768,23 @@ impl super::UiScript {
             .unwrap_or(false)
     }
 
-    /// On hover loss, arm the world tooltip's timed fade (the reference's unit plate fades rather
-    /// than hiding); a no-op unless a world-owned plate is shown.
+    /// On hover loss, `FadeOut` the world tooltip, as the mouseover change does (`0x51f807`); a
+    /// no-op unless a world-owned plate is shown.
     pub fn world_tooltip_fade(&mut self) {
-        let now = self.now();
-        let mut model = self.model_mut();
-        let Some(h) = model.arena.lookup("GameTooltip") else {
-            return;
-        };
-        if let Some(f) = model.arena.frame_mut(h) {
-            if let KindState::Tooltip(t) = &mut f.kind_state {
-                if t.world_owned && f.shown && t.fade_start.is_none() {
-                    t.fade_start = Some(now);
-                }
+        let h = {
+            let model = self.model_mut();
+            let Some(h) = model.arena.lookup("GameTooltip") else {
+                return;
+            };
+            let up = model.arena.frame(h).is_some_and(|f| {
+                f.shown && matches!(&f.kind_state, KindState::Tooltip(t) if t.world_owned)
+            });
+            if !up {
+                return;
             }
-        }
+            h
+        };
+        super::tooltip::fade_out(&self.lua, h);
     }
 }
 
@@ -690,10 +807,7 @@ pub(super) fn set_unit_link(
         let same = shown
             && crate::script::tooltip::tip_mut(&mut model, h)
                 .is_ok_and(|t| t.unit_guid == Some(guid));
-        (
-            same,
-            model.unit_guids.tokens_naming(guid).into_iter().next(),
-        )
+        (same, model.tokens().tokens_naming(guid).into_iter().next())
     };
     if same {
         crate::script::tooltip::hide_tooltip(lua, h);
@@ -705,8 +819,9 @@ pub(super) fn set_unit_link(
 
 /// Register the unit content channel into the GameTooltip kind method table.
 pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
-    // GameTooltip:GetUnit() (`0x61dad0`): the shown unit's name and token, nil token for one no
-    // token names, nothing without a unit.
+    // GameTooltip:GetUnit() (`0x61dad0`): the held guid's token (`0x61db15` -> `0x60b0b0`) and
+    // the token's name (`0x61db33`), which succeeds whenever the token resolves; with no token, the
+    // object's name (`0x61db79`, `0x61db8b`) and nil; nothing with no object.
     m.set(
         "GetUnit",
         lua.create_function(|lua, this: Table| {
@@ -719,18 +834,55 @@ pub(super) fn install_methods(lua: &Lua, m: &Table) -> mlua::Result<()> {
                 else {
                     return Ok(mlua::MultiValue::new());
                 };
-                let token = model.unit_guids.tokens_naming(guid).into_iter().next();
-                let name = token
-                    .as_deref()
-                    .and_then(|t| model.unit(t))
-                    .and_then(|u| u.name.clone());
-                (name, token)
+                match model.tokens().token_from_guid(guid) {
+                    // `0x60a360`: the object's name, UNKNOWNOBJECT uncached (`0x60a3cc`); with no
+                    // object the name cache's record, asked with no callback (`0x60a3f8`), its
+                    // miss a nil name (`0x60a43c`).
+                    Some(token) => {
+                        let name = match crate::script::read_live(|l| l.unit_flags(guid)) {
+                            Some(Some(_)) => Some(
+                                crate::script::read_live(|l| l.unit_name(guid))
+                                    .flatten()
+                                    .flatten()
+                                    .unwrap_or_default(),
+                            ),
+                            Some(None) => crate::script::read_live(|l| l.name_record(guid))
+                                .flatten()
+                                .map(|r| r.name),
+                            None => model
+                                .unit(&token)
+                                .map(|u| u.name.clone().unwrap_or_default()),
+                        };
+                        (name, Some(token))
+                    }
+                    // The object lookup with the unit mask (`0x61db79`).
+                    None => match crate::script::read_live(|l| l.unit_flags(guid)) {
+                        Some(held) => {
+                            let Some(_) = held else {
+                                return Ok(mlua::MultiValue::new());
+                            };
+                            let name = crate::script::read_live(|l| l.unit_name(guid))
+                                .flatten()
+                                .flatten()
+                                .unwrap_or_default();
+                            (Some(name), None)
+                        }
+                        None => {
+                            let Some(u) = model.unit_of_guid(guid) else {
+                                return Ok(mlua::MultiValue::new());
+                            };
+                            (Some(u.name.clone().unwrap_or_default()), None)
+                        }
+                    },
+                }
             };
-            let Some(name) = name else {
-                return Ok(mlua::MultiValue::new());
+            let name = match name {
+                Some(n) if n.is_empty() => mlua::Value::String(super::unit::unknownobject(lua)?),
+                Some(n) => mlua::Value::String(lua.create_string(&n)?),
+                None => mlua::Value::Nil,
             };
             Ok(mlua::MultiValue::from_vec(vec![
-                mlua::Value::String(lua.create_string(&name)?),
+                name,
                 match token {
                     Some(t) => mlua::Value::String(lua.create_string(&t)?),
                     None => mlua::Value::Nil,

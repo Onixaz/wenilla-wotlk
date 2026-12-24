@@ -1,12 +1,9 @@
-//! The companion bindings, over the two lists the app pushes (the spellbook's companion lists,
-//! `0xbe8df4`): critters and mounts, each resolved to creature, name, icon, active flag and
-//! cooldown. `CallCompanion` and `SummonRandomCritter` queue the spell's cast; `DismissCompanion`
-//! queues an intent the app drains ([`CompanionIntent`]).
+//! The companion bindings, over the spellbook's two companion lists (`0xbe8df4`) read through the live view when called: critters and mounts, each resolved to creature, name, icon and active flag at the call. `CallCompanion` and `SummonRandomCritter` queue the spell's cast; `DismissCompanion` queues an intent the app drains ([`CompanionIntent`]).
 
 use mlua::{Lua, MultiValue, Value};
 
 use super::binding_abi::flag;
-use super::cursor::{queue_cursor_update, CursorPayload, CursorSpell};
+use super::cursor::{clear_cursor, set_cursor, CursorPayload, CursorSpell};
 use super::{CastAt, ScriptCall};
 
 /// Which list, in the order of the type tokens the type parse (`0x53b600`) matches.
@@ -38,12 +35,9 @@ pub struct CompanionView {
     pub icon: Option<String>,
     /// The active-spell test (`0x802cb0`): the critter out, or the mount aura up.
     pub active: bool,
-    /// `(start_ms on the GetTime clock, duration_ms, enabled)`, as a book slot carries it.
-    pub cooldown: Option<(i64, u32, bool)>,
 }
 
-/// The two lists, each in the reference's order (by creature name once every name is cached,
-/// `0x53cec0`).
+/// The two lists, each in the reference's order (by creature name once every name is cached, `0x53cec0`): a fixed view's shape, for tests and hosts without the app.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CompanionState {
     pub critters: Vec<CompanionView>,
@@ -60,37 +54,24 @@ impl CompanionState {
             CompanionType::Mount => &self.mounts,
         }
     }
+}
 
-    /// The list and 0-based slot holding `spell_id` (`0x53d990`).
-    pub fn find(&self, spell_id: u32) -> Option<(CompanionType, usize)> {
+/// The live list's slot holding `spell_id` (`0x53d990`); nothing with no view lent.
+pub(crate) fn find(spell_id: u32) -> Option<(CompanionType, usize)> {
+    super::read_live(|l| {
         [CompanionType::Critter, CompanionType::Mount]
             .into_iter()
             .find_map(|ty| {
-                let at = self.list(ty).iter().position(|c| c.spell_id == spell_id)?;
+                let at = l.companion_spells(ty).iter().position(|&s| s == spell_id)?;
                 Some((ty, at))
             })
-    }
+    })
+    .flatten()
 }
 
-/// What a companion verb asks of the app beyond a cast.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CompanionIntent {
-    /// `DismissCompanion`: cancel this active companion's aura (`0x802f80`).
-    Dismiss(u32),
-}
-
-impl super::UiScript {
-    /// Replace the lists; the app fires the `COMPANION_*` events itself.
-    pub fn set_companions(&mut self, state: CompanionState) {
-        if self.model_ref().companions != state {
-            self.model_mut().companions = state;
-        }
-    }
-
-    /// Take the queued dismissals and random summons, in call order.
-    pub fn take_companion_intents(&mut self) -> Vec<CompanionIntent> {
-        drain_field!(self, companion_intents)
-    }
+/// List `ty`'s spell at `slot`, read live.
+fn spell_at(ty: CompanionType, slot: usize) -> Option<u32> {
+    super::read_live(|l| l.companion_spells(ty).get(slot).copied()).flatten()
 }
 
 /// The type parse (`0x53b600`): argument 1 through `lua_tolstring`, matched to a token
@@ -138,8 +119,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let Some(ty) = companion_type(lua, &ty) else {
                 return Err(mlua::Error::runtime("Usage: GetNumCompanions(type)"));
             };
-            let model = crate::script::model_mut_of(lua);
-            Ok(model.companions.list(ty).len() as i64)
+            Ok(super::read_live(|l| l.companion_spells(ty).len()).unwrap_or(0) as i64)
         })?,
     )?;
 
@@ -150,8 +130,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, (ty, index): (Value, Value)| {
             let (ty, slot) =
                 type_and_index(lua, &ty, index, "Usage: GetCompanionInfo(type, index)")?;
-            let model = crate::script::model_mut_of(lua);
-            let Some(c) = model.companions.list(ty).get(slot) else {
+            let Some(c) = super::read_live(|l| l.companion(ty, slot)).flatten() else {
                 return Ok(MultiValue::new());
             };
             let text = |s: &Option<String>| -> mlua::Result<Value> {
@@ -170,19 +149,25 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
 
-    // GetCompanionCooldown(type, index) (`0x53e490`): `start, duration, enable` of the spell's
-    // cooldown; with no player, or past the list, nothing.
+    // GetCompanionCooldown(type, index) (`0x53e490`): `start, duration, enable` of the spell's cooldown, the history asked at the call (`0x53e54c`); with no player, or past the list, nothing.
     g.set(
         "GetCompanionCooldown",
         lua.create_function(|lua, (ty, index): (Value, Value)| {
             let (ty, slot) =
                 type_and_index(lua, &ty, index, "Usage: GetCompanionCooldown(type, index)")?;
             let now = crate::script::clock::now(lua);
-            let model = crate::script::model_mut_of(lua);
-            let Some(c) = model.companions.list(ty).get(slot) else {
+            let Some(spell_id) = spell_at(ty, slot) else {
                 return Ok(MultiValue::new());
             };
-            let (start, duration, enable) = match c.cooldown {
+            let (anchor, ui_now) = {
+                let model = lua
+                    .app_data_ref::<crate::script::ModelCell>()
+                    .expect("model app_data");
+                (model.clock_wall.get(), model.now)
+            };
+            let cooldown =
+                super::read_live(|l| l.spell_cooldown(spell_id, anchor, ui_now)).flatten();
+            let (start, duration, enable) = match cooldown {
                 Some((start_ms, duration_ms, enabled)) => {
                     let (start, duration) =
                         (start_ms as f64 / 1000.0, f64::from(duration_ms) / 1000.0);
@@ -208,70 +193,70 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "CallCompanion",
         lua.create_function(|lua, (ty, index): (Value, Value)| {
             let (ty, slot) = type_and_index(lua, &ty, index, "Usage: CallCompanion(type, index)")?;
-            let mut model = crate::script::model_mut_of(lua);
-            if let Some(spell_id) = model.companions.list(ty).get(slot).map(|c| c.spell_id) {
-                model.script_calls.push(ScriptCall::CastSpell {
-                    spell_id,
-                    at: CastAt::Selection,
-                    via_book: false,
-                });
+            if let Some(spell_id) = spell_at(ty, slot) {
+                super::calls::make(
+                    lua,
+                    ScriptCall::CastSpell {
+                        spell_id,
+                        at: CastAt::Selection,
+                        via_book: false,
+                    },
+                );
             }
             Ok(())
         })?,
     )?;
 
-    // DismissCompanion(type) (`0x53e6b0`): every active companion of the list is cancelled.
+    // DismissCompanion(type) (`0x53e6b0`): each active companion of the list, in list order, goes through the aura cancel inside the call (`0x53e7a9` -> `0x802f80`).
     g.set(
         "DismissCompanion",
         lua.create_function(|lua, ty: Value| {
             let Some(ty) = companion_type(lua, &ty) else {
                 return Err(mlua::Error::runtime("Usage: DismissCompanion(type)"));
             };
-            let mut model = crate::script::model_mut_of(lua);
-            let active: Vec<u32> = model
-                .companions
-                .list(ty)
-                .iter()
-                .filter(|c| c.active)
-                .map(|c| c.spell_id)
-                .collect();
-            model
-                .companion_intents
-                .extend(active.into_iter().map(CompanionIntent::Dismiss));
+            let count = super::read_live(|l| l.companion_spells(ty).len()).unwrap_or(0);
+            for slot in 0..count {
+                // The active test reads after the cancels before it.
+                let active = super::read_live(|l| l.companion(ty, slot))
+                    .flatten()
+                    .filter(|c| c.active);
+                if let Some(c) = active {
+                    super::calls::make(lua, ScriptCall::CancelAura(c.spell_id));
+                }
+            }
             Ok(())
         })?,
     )?;
 
     // PickupCompanion(type, index) (`0x53c310` → `0x53bbc0`): the spell goes on the cursor; the
     // same spell already held drops instead.
-    //
-    // Deviation: a cursor holding anything else refuses, as `PickupSpell` does here, where the
-    // reference clears it first.
+    // The cursor clears whatever it held (`0x53bbf8`): the same spell held just drops, another spell held goes with nothing picked (`0x53bc1d`), else the spell goes up through its setter (`0x53bc20`).
     g.set(
         "PickupCompanion",
         lua.create_function(|lua, (ty, index): (Value, Value)| {
             let (ty, slot) =
                 type_and_index(lua, &ty, index, "Usage: PickupCompanion(type, index)")?;
-            let mut model = crate::script::model_mut_of(lua);
-            let Some(c) = model.companions.list(ty).get(slot).cloned() else {
+            let Some(c) = super::read_live(|l| l.companion(ty, slot)).flatten() else {
                 return Ok(());
             };
-            match &model.cursor {
-                Some(CursorPayload::Spell(held)) if held.spell_id == c.spell_id => {
-                    model.cursor = None;
-                }
-                Some(_) => return Ok(()),
-                None => {
-                    model.cursor = Some(CursorPayload::Spell(CursorSpell {
+            let mut model = crate::script::model_mut_of(lua);
+            let held = match &model.cursor {
+                Some(CursorPayload::Spell(held)) => held.spell_id,
+                _ => 0,
+            };
+            clear_cursor(&mut model);
+            if held == 0 {
+                set_cursor(
+                    &mut model,
+                    CursorPayload::Spell(CursorSpell {
                         book_slot: 0,
                         book_type: "spell".to_string(),
                         spell_id: c.spell_id,
                         texture: c.icon,
                         passive: false,
-                    }));
-                }
+                    }),
+                );
             }
-            queue_cursor_update(&mut model);
             Ok(())
         })?,
     )?;
@@ -282,18 +267,20 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "SummonRandomCritter",
         lua.create_function(|lua, ()| {
             use std::hash::BuildHasher;
-            let mut model = crate::script::model_mut_of(lua);
-            let pool = &model.companions.random_pool;
+            let pool = super::read_live(|l| l.companion_random_pool()).unwrap_or_default();
             if pool.is_empty() {
                 return Ok(());
             }
             let roll = std::collections::hash_map::RandomState::new().hash_one(pool.len());
             let spell_id = pool[(roll % pool.len() as u64) as usize];
-            model.script_calls.push(ScriptCall::CastSpell {
-                spell_id,
-                at: CastAt::Selection,
-                via_book: false,
-            });
+            super::calls::make(
+                lua,
+                ScriptCall::CastSpell {
+                    spell_id,
+                    at: CastAt::Selection,
+                    via_book: false,
+                },
+            );
             Ok(())
         })?,
     )?;
@@ -313,159 +300,174 @@ mod tests {
             spell_id,
             icon: Some(format!("Icon{spell_id}")),
             active,
-            cooldown: None,
         }
     }
 
     fn script() -> UiScript {
-        let mut s = UiScript::new().unwrap();
-        s.set_companions(CompanionState {
-            critters: vec![
-                view(10673, 7385, Some("Bombay Cat"), true),
-                view(4055, 2671, None, false),
-            ],
-            mounts: vec![view(458, 284, Some("Brown Horse"), false)],
-            random_pool: vec![4055],
-        });
-        s
+        UiScript::new().unwrap()
+    }
+
+    /// The lists as the live view answers them.
+    fn lend() -> crate::script::live::TestView {
+        crate::script::live::TestView {
+            companions: CompanionState {
+                critters: vec![
+                    view(10673, 7385, Some("Bombay Cat"), true),
+                    view(4055, 2671, None, false),
+                ],
+                mounts: vec![view(458, 284, Some("Brown Horse"), false)],
+                random_pool: vec![4055],
+            },
+            ..Default::default()
+        }
     }
 
     /// `GetCompanionInfo` (`0x53e2c0`): five values, the uncached name nil, active 1 or nil, and
     /// nothing past the list; the type token is case-insensitive.
     #[test]
     fn companion_info_answers_five_values_and_nothing_past_the_list() {
-        let s = script();
-        assert_eq!(
-            s.eval::<i64>("return GetNumCompanions('critter')").unwrap(),
-            2
-        );
-        assert_eq!(
-            s.eval::<i64>("return GetNumCompanions('MOUNT')").unwrap(),
-            1
-        );
-        assert!(s
-            .eval::<bool>(
-                "local c, n, id, icon, a = GetCompanionInfo('CRITTER', 1) \
+        let mut live_v = lend();
+        crate::script::live::lending(&mut live_v, || {
+            let s = script();
+            assert_eq!(
+                s.eval::<i64>("return GetNumCompanions('critter')").unwrap(),
+                2
+            );
+            assert_eq!(
+                s.eval::<i64>("return GetNumCompanions('MOUNT')").unwrap(),
+                1
+            );
+            assert!(s
+                .eval::<bool>(
+                    "local c, n, id, icon, a = GetCompanionInfo('CRITTER', 1) \
                  return c == 7385 and n == 'Bombay Cat' and id == 10673 and icon == 'Icon10673' \
                  and a == 1"
-            )
-            .unwrap());
-        assert!(s
-            .eval::<bool>(
-                "local c, n, id, icon, a = GetCompanionInfo('CRITTER', 2) \
+                )
+                .unwrap());
+            assert!(s
+                .eval::<bool>(
+                    "local c, n, id, icon, a = GetCompanionInfo('CRITTER', 2) \
                  return c == 2671 and n == nil and a == nil and select('#', \
                  GetCompanionInfo('CRITTER', 2)) == 5"
-            )
-            .unwrap());
-        assert_eq!(
-            s.eval::<i64>("return select('#', GetCompanionInfo('MOUNT', 2))")
-                .unwrap(),
-            0
-        );
+                )
+                .unwrap());
+            assert_eq!(
+                s.eval::<i64>("return select('#', GetCompanionInfo('MOUNT', 2))")
+                    .unwrap(),
+                0
+            );
+        });
     }
 
     /// A bad type, or an index reading 0, raises the verb's `Usage:`.
     #[test]
     fn a_bad_type_or_a_zero_index_raises() {
-        let s = script();
-        for (call, usage) in [
-            ("GetNumCompanions('PET')", "Usage: GetNumCompanions(type)"),
-            (
-                "GetCompanionInfo('MOUNT', 0)",
-                "Usage: GetCompanionInfo(type, index)",
-            ),
-            (
-                "CallCompanion('CRITTER')",
-                "Usage: CallCompanion(type, index)",
-            ),
-            ("DismissCompanion(nil)", "Usage: DismissCompanion(type)"),
-        ] {
-            let err = s.run(call).unwrap_err().to_string();
-            assert!(err.contains(usage), "{call}: {err}");
-        }
+        let mut live_v = lend();
+        crate::script::live::lending(&mut live_v, || {
+            let s = script();
+            for (call, usage) in [
+                ("GetNumCompanions('PET')", "Usage: GetNumCompanions(type)"),
+                (
+                    "GetCompanionInfo('MOUNT', 0)",
+                    "Usage: GetCompanionInfo(type, index)",
+                ),
+                (
+                    "CallCompanion('CRITTER')",
+                    "Usage: CallCompanion(type, index)",
+                ),
+                ("DismissCompanion(nil)", "Usage: DismissCompanion(type)"),
+            ] {
+                let err = s.run(call).unwrap_err().to_string();
+                assert!(err.contains(usage), "{call}: {err}");
+            }
+        });
     }
 
     /// `CallCompanion` casts past the book's forks at the null guid; `DismissCompanion` asks for
     /// every active companion of its list; `PickupCompanion` holds the spell.
     #[test]
     fn call_dismiss_and_pickup_queue_their_effects() {
-        let mut s = script();
-        s.run("CallCompanion('MOUNT', 1) CallCompanion('MOUNT', 5)")
-            .unwrap();
-        assert_eq!(
-            s.take_script_calls(),
-            vec![ScriptCall::CastSpell {
-                spell_id: 458,
-                at: CastAt::Selection,
-                via_book: false,
-            }]
-        );
-        s.run("DismissCompanion('CRITTER') DismissCompanion('MOUNT') SummonRandomCritter()")
-            .unwrap();
-        assert_eq!(
-            s.take_companion_intents(),
-            vec![CompanionIntent::Dismiss(10673)]
-        );
-        assert_eq!(
-            s.take_script_calls(),
-            vec![ScriptCall::CastSpell {
-                spell_id: 4055,
-                at: CastAt::Selection,
-                via_book: false,
-            }],
-            "the pool's one spell"
-        );
-        s.run("PickupCompanion('CRITTER', 2)").unwrap();
-        assert!(s
-            .eval::<bool>(
-                "local kind, index, ty = GetCursorInfo() \
+        let mut live_v = lend();
+        crate::script::live::lending(&mut live_v, || {
+            let mut s = script();
+            s.run("CallCompanion('MOUNT', 1) CallCompanion('MOUNT', 5)")
+                .unwrap();
+            assert_eq!(
+                s.take_script_calls(),
+                vec![ScriptCall::CastSpell {
+                    spell_id: 458,
+                    at: CastAt::Selection,
+                    via_book: false,
+                }]
+            );
+            s.run("DismissCompanion('CRITTER') DismissCompanion('MOUNT') SummonRandomCritter()")
+                .unwrap();
+            assert_eq!(s.take_cancel_aura_requests(), vec![10673]);
+            assert_eq!(
+                s.take_script_calls(),
+                vec![ScriptCall::CastSpell {
+                    spell_id: 4055,
+                    at: CastAt::Selection,
+                    via_book: false,
+                }],
+                "the pool's one spell"
+            );
+            s.run("PickupCompanion('CRITTER', 2)").unwrap();
+            assert!(s
+                .eval::<bool>(
+                    "local kind, index, ty = GetCursorInfo() \
                  return kind == 'companion' and index == 2 and ty == 'CRITTER'"
-            )
-            .unwrap());
-        s.run("PickupCompanion('CRITTER', 2)").unwrap();
-        assert_eq!(
-            s.eval::<i64>("return select('#', GetCursorInfo())")
-                .unwrap(),
-            0,
-            "the same companion again drops it"
-        );
+                )
+                .unwrap());
+            s.run("PickupCompanion('CRITTER', 2)").unwrap();
+            assert_eq!(
+                s.eval::<i64>("return select('#', GetCursorInfo())")
+                    .unwrap(),
+                0,
+                "the same companion again drops it"
+            );
+        });
     }
 
     /// `/cast` reaches a mount by name though no tab lists it (`0x542699`), and `GetActionInfo`
     /// answers a barred companion as `"companion"` (`0x5a8fa8`).
     #[test]
     fn a_mount_casts_by_name_and_answers_as_a_companion_on_the_bar() {
-        let mut s = script();
-        s.set_spellbook(SpellBookState {
-            unlisted: vec![SpellSlotView {
-                spell_id: 458,
-                name: "Brown Horse".into(),
-                ..SpellSlotView::default()
-            }],
-            ..SpellBookState::default()
-        });
-        s.run("CastSpellByName('Brown Horse') CastSpellByID(458)")
-            .unwrap();
-        let calls = s.take_script_calls();
-        assert_eq!(calls.len(), 2, "{calls:?}");
-        assert_eq!(
-            s.eval::<i64>("return GetNumSpellTabs()").unwrap(),
-            0,
-            "no tab lists it"
-        );
-        s.set_action(
-            1,
-            Some(crate::script::ActionSlot {
-                kind: crate::script::action::ACTION_KIND_SPELL,
-                action: 458,
-                ..Default::default()
-            }),
-        );
-        assert!(s
-            .eval::<bool>(
-                "local kind, index, ty, id = GetActionInfo(1) \
+        let mut live_v = lend();
+        crate::script::live::lending(&mut live_v, || {
+            let mut s = script();
+            s.set_spellbook(SpellBookState {
+                unlisted: vec![SpellSlotView {
+                    spell_id: 458,
+                    name: "Brown Horse".into(),
+                    ..SpellSlotView::default()
+                }],
+                ..SpellBookState::default()
+            });
+            s.set_known_spells([458]);
+            s.run("CastSpellByName('Brown Horse') CastSpellByID(458)")
+                .unwrap();
+            let calls = s.take_script_calls();
+            assert_eq!(calls.len(), 2, "{calls:?}");
+            assert_eq!(
+                s.eval::<i64>("return GetNumSpellTabs()").unwrap(),
+                0,
+                "no tab lists it"
+            );
+            s.set_action(
+                1,
+                Some(crate::script::ActionSlot {
+                    kind: crate::script::action::ACTION_KIND_SPELL,
+                    action: 458,
+                    ..Default::default()
+                }),
+            );
+            assert!(s
+                .eval::<bool>(
+                    "local kind, index, ty, id = GetActionInfo(1) \
                  return kind == 'companion' and index == 1 and ty == 'MOUNT' and id == 458"
-            )
-            .unwrap());
+                )
+                .unwrap());
+        });
     }
 }

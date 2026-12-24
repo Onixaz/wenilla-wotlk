@@ -20,7 +20,9 @@ use benilla_formats::{world_to_tile, M2Bounds};
 use bevy::camera::primitives::Aabb;
 use bevy::prelude::*;
 
-use crate::collision::{camera_layers, walk_layers, GroundDecalSurface, PickOccluder};
+use crate::collision::{
+    camera_layers, pick_layers, walk_layers, GroundDecalSurface, PickOccluder, WalkGround,
+};
 use crate::doodad_anim::wants_rig;
 use crate::interact::WorldObject;
 use crate::lighting::SharedLightBuffer;
@@ -29,6 +31,7 @@ use crate::liquid::{spawn_wmo_liquids, LiquidAssets};
 use crate::model_forms::{FormSlices, ModelForms, ModelKey, WANT_SKINNED, WANT_STATIC};
 use crate::model_render::ModelKind;
 use crate::model_render::ShadeSel;
+use crate::scene_list::DoodadOrder;
 use crate::wmo_portal::{WmoGroupVis, WmoPortalInstance, WmoRoom};
 use benilla_assets::m2_url;
 use benilla_assets::materials::WowModelMaterial;
@@ -40,7 +43,8 @@ use super::collider::{
 use super::merge::{MergeSite, StaticMerge};
 use super::weld::{hull_weld_disabled, HullWelds};
 use super::{
-    doodad_ground_shade, ModelHandle, Placements, ShadeResolve, TerrainStreamer, SPAWN_BUDGET,
+    doodad_ground_shade, ModelHandle, Placements, ShadeResolve, TerrainStreamer,
+    COVER_SPAWN_BUDGET, SPAWN_BUDGET,
 };
 use prop_light::{fold_interior_probe, PropLight, PropLobeLight, WmoDoodadInst};
 
@@ -171,11 +175,19 @@ pub(super) fn spawn_loaded_placements(
         pending_spawns,
         spawn_epoch,
         sleeper_epoch,
+        ..
     } = placements;
 
-    // At most `SPAWN_BUDGET` per frame, resumed next frame through the `spawned` flags; the check
-    // follows the work, so every frame spawns at least one.
-    let deadline = Instant::now() + SPAWN_BUDGET;
+    // At most `SPAWN_BUDGET` per frame while live (`COVER_SPAWN_BUDGET` behind the loading cover
+    // so entry and teleports aren't throttled to 4 ms slices per VSync interval), resumed next
+    // frame through the `spawned` flags; the check follows the work, so every frame spawns at
+    // least one.
+    let budget = if focus.paced {
+        SPAWN_BUDGET
+    } else {
+        COVER_SPAWN_BUDGET
+    };
+    let deadline = Instant::now() + budget;
     // 0. Wake the dormant placements the eye nears and put to sleep those it left, on the same
     //    budget as the spawns below.
     if let (true, Some(eye)) = (tend, eye) {
@@ -218,6 +230,7 @@ pub(super) fn spawn_loaded_placements(
                             }
                             let SpawnedModel {
                                 entities: mut ents,
+                                sort_group,
                                 host,
                                 ..
                             } = spawn_model_entities(
@@ -255,6 +268,7 @@ pub(super) fn spawn_loaded_placements(
                                 host.as_ref(),
                                 m,
                                 p.transform,
+                                sort_group,
                                 &s.fade,
                                 &SceneTag::Exterior,
                                 &s.object,
@@ -294,6 +308,7 @@ pub(super) fn spawn_loaded_placements(
                         }
                         let SpawnedModel {
                             entities: mut ents,
+                            sort_group,
                             host,
                             ..
                         } = spawn_model_entities(
@@ -325,12 +340,18 @@ pub(super) fn spawn_loaded_placements(
                             None,
                             SpawnMode::Entities(&s.mask),
                         );
+                        if let Some(h) = host.as_ref() {
+                            commands.entity(h.root()).insert(DoodadOrder {
+                                modr: d.modr.clone(),
+                            });
+                        }
                         entity_tail(
                             &mut commands,
                             &mut ents,
                             host.as_ref(),
                             m,
                             d.transform,
+                            sort_group,
                             &s.fade,
                             &prop_tag(portal_instance, &d.groups),
                             &s.object,
@@ -386,7 +407,11 @@ pub(super) fn spawn_loaded_placements(
                     let (radius, size, center) = m2_fade(&m.bounds, &p.transform);
                     let anim_bound = m2_anim_bound(&m.bounds);
                     // The placement's one draw-set gate; a map doodad has no instance or rooms.
-                    let fade = emitter_fade(p.transform, (radius, size, center), None, None);
+                    let mut fade = emitter_fade(p.transform, (radius, size, center), None, None);
+                    // MDDF flag `0x1` sets the def's flag `0x800` (`0x7beda0`/`0x7beda6`), which
+                    // skips the scene add's feather at alpha 1.0 up to the level's far edge
+                    // (`0x791d65`/`0x791d6a`, `0x791d5a`), where the cull (`0x7999bc`) cuts it.
+                    fade.no_fade = p.mddf_flags & 0x1 != 0;
                     // The pick identity, carried by whichever lane takes a batch.
                     let object = Arc::new(WorldObject {
                         kind: ModelKind::Doodad,
@@ -405,6 +430,7 @@ pub(super) fn spawn_loaded_placements(
                     };
                     let SpawnedModel {
                         entities: mut ents,
+                        sort_group,
                         by_batch,
                         host,
                         entity_batches,
@@ -450,6 +476,7 @@ pub(super) fn spawn_loaded_placements(
                             host.as_ref(),
                             m,
                             p.transform,
+                            sort_group,
                             &fade,
                             &SceneTag::Exterior,
                             &object,
@@ -493,7 +520,15 @@ pub(super) fn spawn_loaded_placements(
                             welds.add_tile(p.owner, verts, tris);
                         }
                     }
-                    spawn_lights_for(&mut commands, &m.lights, p.transform, None, &mut ents);
+                    let root = host.as_ref().map(|h| h.root());
+                    spawn_lights_for(
+                        &mut commands,
+                        &m.lights,
+                        p.transform,
+                        &fade,
+                        root,
+                        &mut ents,
+                    );
                     tag_world_object(&mut commands, &ents[first_kept..], &object);
                     if let Some((target, r)) = fade_near_target() {
                         let pos = p.transform.translation;
@@ -522,7 +557,8 @@ pub(super) fn spawn_loaded_placements(
                     if !forms.require(key, WANT_STATIC, prio) {
                         continue;
                     }
-                    let has_portals = !m.portal_refs.is_empty() && !m.portal_infos.is_empty();
+                    // Portals, or a group only the flood leaves dark from outside.
+                    let has_portals = crate::wmo_portal::floods(m);
                     // No authored bounds, so a WMO never size-fades; the far clip bounds it.
                     let fade = emitter_fade(
                         p.transform,
@@ -548,6 +584,7 @@ pub(super) fn spawn_loaded_placements(
                                 // Fogged only once a flood puts the group on the chain.
                                 interior_fog: vec![false; m.group_nav.len()],
                                 liquid_visited: vec![false; m.group_nav.len()],
+                                views: Vec::new(),
                                 // MOGP `groupLiquid`: a room wholly submerged, with no liquid grid.
                                 flooded: m
                                     .group_nav
@@ -563,6 +600,10 @@ pub(super) fn spawn_loaded_placements(
                                     })
                                     .collect(),
                             })
+                            .insert((
+                                crate::wmo_portal::WmoPlacementId(unique_id),
+                                crate::wmo_portal::WmoPlacementOrder(p.placement_order),
+                            ))
                             .id()
                     });
                     let SpawnedModel {
@@ -640,8 +681,9 @@ pub(super) fn spawn_loaded_placements(
                             .insert(crate::exterior_cull::ExteriorScene);
                     }
                     // Tie each group's submeshes (`by_batch` is index-parallel with them) to the
-                    // instance. A portal-less building keeps every group visible but still gets an
-                    // instance when it has a WMOAreaTable identity, for the interior down-ray.
+                    // instance. A building the flood cannot narrow keeps every group visible but still
+                    // gets an instance when it has a WMOAreaTable identity, for the interior
+                    // down-ray.
                     if let Some(instance) = instance {
                         if has_portals {
                             // One shared key per group, not per submesh (a city has ~100k).
@@ -674,7 +716,8 @@ pub(super) fn spawn_loaded_placements(
                             liquid_assets.as_deref(),
                             &mut meshes,
                             p.transform,
-                            // Interior (`MOGI & 0x48 == 0`): the pool takes the room's fog.
+                            // Interior (`MOGI & 0x48 == 0`): the pool takes the room's fog unless
+                            // its type is an exterior pool (`LiquidPath::wmo`).
                             m.group_bounds.get(gi).is_some_and(|g| g.interior),
                             crate::liquid::WmoPool::new(
                                 p.portal_instance.map(|instance| WmoRoom {
@@ -708,8 +751,11 @@ pub(super) fn spawn_loaded_placements(
                             }
                         }
                     }
-                    // Two colliders, each on its layer: the reference gathers different faces for
-                    // the body (drops DETAIL) and the camera (drops NOCAMCOLLIDE, keeps DETAIL).
+                    // A collider per audience, each on its layer: the reference gathers different
+                    // faces for the body (drops DETAIL), the camera (drops NOCAMCOLLIDE, keeps
+                    // DETAIL), the mouse pick (drops MOPY `0x88` and blended faces, keeps DETAIL)
+                    // and the ground decals (drop MOPY `0x88` alone: the pick's faces and the
+                    // blended rest).
                     if let Some((verts, tris)) =
                         placement_collider_data(m.collision.as_ref(), &p.transform)
                     {
@@ -721,11 +767,8 @@ pub(super) fn spawn_loaded_placements(
                                         Some(walk_layers()),
                                         true,
                                     ),
-                                    // The walk faces take the selection ring (floors, steps).
-                                    GroundDecalSurface,
-                                    // Clamps the mouse pick, standing in for the trace's own
-                                    // face set (the deviation on `PickOccluder`).
-                                    PickOccluder,
+                                    // The body's ground, which the conform tilt reads.
+                                    WalkGround,
                                 ))
                                 .id(),
                         );
@@ -739,6 +782,44 @@ pub(super) fn spawn_loaded_placements(
                                     build_collider_task(verts, tris),
                                     Some(camera_layers()),
                                     true,
+                                ))
+                                .id(),
+                        );
+                    }
+                    // The mouse pick's occluder, on a layer of its own: the world trace passes the
+                    // collision-only and blended faces the body stops on (`PickOccluder`). Its
+                    // faces take the ground decals too, so the reticle drapes where the pick lands.
+                    if let Some((verts, tris)) =
+                        placement_collider_data(m.collision_pick.as_ref(), &p.transform)
+                    {
+                        ents.push(
+                            commands
+                                .spawn((
+                                    PendingCollider::new(
+                                        build_collider_task(verts, tris),
+                                        Some(pick_layers()),
+                                        true,
+                                    ),
+                                    PickOccluder,
+                                    GroundDecalSurface,
+                                ))
+                                .id(),
+                        );
+                    }
+                    // The blended faces the pick passes: a decal receiver alone, on the pick layer,
+                    // which only the pick's trace asks for and its `PickOccluder` test then skips.
+                    if let Some((verts, tris)) =
+                        placement_collider_data(m.collision_decal_blended.as_ref(), &p.transform)
+                    {
+                        ents.push(
+                            commands
+                                .spawn((
+                                    PendingCollider::new(
+                                        build_collider_task(verts, tris),
+                                        Some(pick_layers()),
+                                        true,
+                                    ),
+                                    GroundDecalSurface,
                                 ))
                                 .id(),
                         );
@@ -856,6 +937,7 @@ pub(super) fn spawn_loaded_placements(
             };
             let SpawnedModel {
                 entities: mut ents,
+                sort_group,
                 host,
                 entity_batches,
                 ..
@@ -934,10 +1016,16 @@ pub(super) fn spawn_loaded_placements(
                     host.as_ref(),
                     m,
                     d.transform,
+                    sort_group,
                     &fade,
                     &tag,
                     &object,
                 );
+            }
+            if let Some(h) = host.as_ref() {
+                commands.entity(h.root()).insert(DoodadOrder {
+                    modr: d.modr.clone(),
+                });
             }
             *sleeper_epoch += 1;
             d.sleeper =
@@ -980,7 +1068,9 @@ pub(super) fn spawn_loaded_placements(
                 &mut commands,
                 &m.lights,
                 d.transform,
-                fade.room.as_ref(), // the prop's glow rides its rooms like its mesh
+                &fade,
+                // The prop's glow is in the scene while its model is on the animate list.
+                host.as_ref().map(|h| h.root()),
                 &mut ents,
             );
             tag_world_object(&mut commands, &ents[first_kept..], &object);
@@ -1056,11 +1146,18 @@ fn resolve_wmo_doodads(
                 },
                 _ => PropLight::Exterior,
             };
+            let groups = wmo.doodad_groups.get(di).cloned().unwrap_or_default();
+            let modr: Arc<[u16]> = wmo
+                .doodad_modr
+                .get(di)
+                .cloned()
+                .unwrap_or_else(|| Arc::from(Vec::<u16>::new()));
             out.push(WmoDoodadInst {
                 handle: asset_server.load(m2_url(&d.model)),
                 transform: wmo_world.mul_transform(local),
                 // Every group whose MODR names the prop, inverted at asset load.
-                groups: wmo.doodad_groups.get(di).cloned().unwrap_or_default(),
+                groups,
+                modr,
                 light,
                 spawned: false,
                 sleeper: None,
@@ -1191,6 +1288,8 @@ mod retire_tests {
             spawned: false,
             doodad_set: 0,
             name_set: 0,
+            mddf_flags: 0,
+            placement_order: 0,
             doodads,
             portal_instance: None,
             refs: 1,
@@ -1205,6 +1304,7 @@ mod retire_tests {
             handle,
             transform: Transform::IDENTITY,
             groups: Arc::from([]),
+            modr: Arc::from([]),
             light: PropLight::Exterior,
             spawned: false,
             sleeper: None,

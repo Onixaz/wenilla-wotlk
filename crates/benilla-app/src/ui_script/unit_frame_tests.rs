@@ -377,18 +377,20 @@ fn left_clicking_the_player_frame_targets_self() {
             guid: 0xA11CE,
             online: true,
         }],
-        leader_index: 0, // we lead
-        // The player's own guid, unset; 0 is also the ungrouped sentinel, but there is a member.
-        leader_guid: 0,
-        own_guid: 0,
+        leader_index: 0,
+        // We lead: the leader guid against ours (`0x52ccd4`).
+        leader_guid: 0x5E1F,
+        own_guid: 0x5E1F,
         raid: Vec::new(),
         loot_method: "group".into(),
         master_looter: None,
         loot_threshold: 2,
         real_party_members: 0,
         real_raid_members: 0,
+        real_leader_guid: 0,
         loot_master_guid: 0,
         member_assignments: [0; 4],
+        opt_out_of_loot: false,
     });
     s.mouse_button(cx as f32, cy as f32, "RightButton", true);
     s.mouse_button(cx as f32, cy as f32, "RightButton", false);
@@ -468,17 +470,20 @@ fn raid_mark_clicks_through_the_nested_level() {
             guid: 0xA11CE,
             online: true,
         }],
-        leader_index: 0, // we lead: the mark rows are leader-gated
-        leader_guid: 0,  // the player's own guid; this fixture leaves it unset
-        own_guid: 0,
+        leader_index: 0,
+        // We lead, the mark rows being leader-gated: the leader guid against ours (`0x52ccd4`).
+        leader_guid: 0x5E1F,
+        own_guid: 0x5E1F,
         raid: Vec::new(),
         loot_method: "group".into(),
         master_looter: None,
         loot_threshold: 2,
         real_party_members: 0,
         real_raid_members: 0,
+        real_leader_guid: 0,
         loot_master_guid: 0,
         member_assignments: [0; 4],
+        opt_out_of_loot: false,
     });
     s.resolve();
 
@@ -522,6 +527,11 @@ fn raid_mark_clicks_through_the_nested_level() {
     let (sx, sy) = s
         .eval::<(f64, f64)>("return DropDownList2Button8:GetCenter()")
         .unwrap();
+    // The token the mark resolves at the call (`0x574aee`).
+    s.set_unit_guids(&benilla_ui::script::UnitGuids {
+        player: 0x5E1F,
+        ..Default::default()
+    });
     s.mouse_button(sx as f32, sy as f32, "LeftButton", true);
     s.mouse_button(sx as f32, sy as f32, "LeftButton", false);
     // The row calls stock `SetRaidTargetIcon` (`TargetFrame.lua:703-709`), whose body is the
@@ -529,7 +539,7 @@ fn raid_mark_clicks_through_the_nested_level() {
     assert_eq!(
         s.take_party_requests(),
         vec![benilla_ui::script::PartyRequest::SetRaidTarget {
-            unit: "player".into(),
+            guid: 0x5E1F,
             index: 8
         }],
         "Skull queues the mark intent for the menu's unit"
@@ -896,18 +906,16 @@ fn flagged_friendly_player_plate_is_green() {
 #[test]
 fn an_exalted_npc_target_reads_revered_and_its_plate_is_green() {
     use crate::net::ObjectStore;
-    use crate::target::{stormwind_fixture, HUMAN_WARRIOR};
+    use crate::target::{human_warrior_fields, stormwind_fixture};
     use benilla_protocol::field::FIELD_UNIT_FACTIONTEMPLATE;
     use benilla_protocol::ObjectFields;
 
-    /// `UNIT_FIELD_BYTES_0`, absolute descriptor index.
-    const BYTES_0: u16 = 36;
     let data = benilla_formats::wow_data_or_skip!();
     let mut chain = benilla_formats::open_chain(&data).expect("open chain");
     let mut s = UiScript::new().unwrap();
     s.set_screen_size(1024.0, 768.0);
     load_unit_frames(&mut s);
-    let me = ObjectStore(ObjectFields::from_pairs(&[(BYTES_0, HUMAN_WARRIOR)]));
+    let me = ObjectStore(ObjectFields::from_pairs(&human_warrior_fields()));
 
     for total in [21_000, 42_000] {
         let (factions, template, reps) = stormwind_fixture(&mut chain, total);
@@ -937,6 +945,7 @@ fn an_exalted_npc_target_reads_revered_and_its_plate_is_green() {
                     &reps,
                     &crate::target::NoGroup,
                     Some(&me),
+                    false,
                 ),
                 is_connected: true,
                 ..UnitState::default()
@@ -1198,8 +1207,10 @@ fn the_party_art_paints_over_the_bars() {
         loot_threshold: 2,
         real_party_members: 0,
         real_raid_members: 0,
+        real_leader_guid: 0,
         loot_master_guid: 0,
         member_assignments: [0; 4],
+        opt_out_of_loot: false,
     });
     s.fire_event("PARTY_MEMBERS_CHANGED", vec![]);
     s.resolve();
@@ -1799,17 +1810,19 @@ fn the_player_frame_wears_the_leader_and_master_looter_icons() {
             online: true,
         }],
         leader_index,
-        // Follows `leader_index`: 0 = the player (unset here), else the member who leads.
-        leader_guid: if leader_index == 0 { 0 } else { 0x7A17 },
-        own_guid: 0,
+        // Follows `leader_index`: 0 = the player, else the member who leads (`0x52ccd4`).
+        leader_guid: if leader_index == 0 { 0x5E1F } else { 0x7A17 },
+        own_guid: 0x5E1F,
         raid: Vec::new(),
         loot_method: method.into(),
         master_looter,
         loot_threshold: 2,
         real_party_members: 0,
         real_raid_members: 0,
+        real_leader_guid: 0,
         loot_master_guid: 0,
         member_assignments: [0; 4],
+        opt_out_of_loot: false,
     };
 
     s.set_party(party(0, None, "group"));

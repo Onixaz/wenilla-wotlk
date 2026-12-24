@@ -14,6 +14,7 @@ pub struct WorldReader {
     pub(super) reader: ConnReader,
     pub(super) decrypter: Decrypter,
     pub(super) link: super::session::LinkFacts,
+    pub(super) warden: crate::warden::SharedWarden,
 }
 
 impl WorldReader {
@@ -34,6 +35,24 @@ impl WorldReader {
         futures_lite::future::block_on(self.poll_async())
     }
 
+    /// Warden data off the world stream: its scripts, then [`crate::SessionEvent::WardenReplies`]
+    /// for the writer to send what it queued, as the reference runs a check's script before the
+    /// reply leaves. A module or seed benilla cannot answer ends the stream.
+    fn warden(&mut self, body: &[u8]) -> Result<Vec<crate::SessionEvent>> {
+        let received = self
+            .warden
+            .lock()
+            .map_err(|_| anyhow!("Warden lock"))?
+            .receive(body)?;
+        let mut events: Vec<crate::SessionEvent> = received
+            .scripts
+            .into_iter()
+            .map(|chunk| crate::SessionEvent::WardenScript { chunk })
+            .collect();
+        events.push(crate::SessionEvent::WardenReplies);
+        Ok(events)
+    }
+
     /// Read one packet and decode it into a [`crate::Poll`]; errors only when the socket fails. The
     /// whole body is read before parsing, so an unparseable packet is skipped, the stream aligned.
     pub async fn poll_async(&mut self) -> Result<crate::Poll> {
@@ -43,6 +62,14 @@ impl WorldReader {
         let mut body = vec![0u8; body_len];
         if let Err(e) = self.reader.read_exact_async(&mut body).await {
             return Err(anyhow!("world stream closed: {e}"));
+        }
+        super::received(opcode, body_len);
+        if opcode == crate::messages::opcode::SMSG_WARDEN_DATA {
+            return Ok(crate::Poll::Events {
+                opcode,
+                events: self.warden(&body)?,
+                tail: 0,
+            });
         }
         match messages::parse_server_with_tail(opcode, &body) {
             Ok((packet, tail)) => {

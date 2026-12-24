@@ -241,10 +241,11 @@ fn serve_realmd(
         list.extend_from_slice(&records);
         // AzerothCore's trailer.
         list.extend_from_slice(&0x0010u16.to_le_bytes());
+        // Counted before the write, so a test that has read the list also reads its count.
+        lists.fetch_add(1, Ordering::SeqCst);
         if s.write_all(&list).is_err() {
             return;
         }
-        lists.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -340,7 +341,7 @@ pub(crate) struct World {
     rosters: Arc<Mutex<Vec<Vec<u8>>>>,
     /// How long a `CMSG_CHAR_ENUM` waits before its answer.
     enum_delay: Arc<Mutex<Duration>>,
-    /// Answer `CMSG_CHAR_ENUM` with `SMSG_WARDEN_DATA`, as a server does that wants Warden.
+    /// Answer `CMSG_CHAR_ENUM` with a Warden module benilla cannot answer.
     warden: Arc<AtomicBool>,
     /// Close the socket on `CMSG_CHAR_ENUM` instead of answering.
     cut: Arc<AtomicBool>,
@@ -362,7 +363,8 @@ impl World {
         *self.rosters.lock().unwrap() = per_session.iter().map(|c| char_enum_body(c)).collect();
     }
 
-    /// Have the server demand Warden in place of the roster from now on.
+    /// Have the server send a Warden module benilla cannot answer in place of the roster from now
+    /// on.
     pub(crate) fn demand_warden(&self) {
         self.warden.store(true, Ordering::SeqCst);
     }
@@ -494,6 +496,7 @@ pub(crate) fn world(listener: TcpListener, keys: Receiver<Key>) -> World {
             };
             let sessions = Arc::clone(&sessions);
             sessions.fetch_add(1, Ordering::SeqCst);
+            let mut warden = benilla_protocol::warden::WardenServerStreams::new(&key);
             thread::spawn(move || {
                 while let Some(packet) = recv_packet(&mut s, Some(&mut crypto)) {
                     let op = u16::from_le_bytes([packet[2], packet[3]]);
@@ -512,7 +515,12 @@ pub(crate) fn world(listener: TcpListener, keys: Receiver<Key>) -> World {
                                 break;
                             }
                             if warden_flag.load(Ordering::SeqCst) {
-                                send(&mut s, Some(&mut crypto), opcode::SMSG_WARDEN_DATA, &[]);
+                                // MODULE_USE naming a module benilla has no keys for.
+                                let mut module_use = vec![0u8];
+                                module_use.extend_from_slice(&[0xee; 32]);
+                                module_use.extend_from_slice(&100u32.to_le_bytes());
+                                let body = warden.seal(&module_use);
+                                send(&mut s, Some(&mut crypto), opcode::SMSG_WARDEN_DATA, &body);
                                 continue;
                             }
                             send(&mut s, Some(&mut crypto), opcode::SMSG_CHAR_ENUM, &body);
@@ -589,6 +597,8 @@ pub(crate) struct Cycles {
     pub(crate) realm: ParkSender<RealmRequest>,
     pub(crate) pick: ParkSender<CharRequest>,
     pub(crate) abandon: Arc<AtomicU64>,
+    /// The read thread's ping clock, for `GetNetStats`' connection stamp.
+    pub(crate) clock: Arc<Mutex<PingClock>>,
 }
 
 /// The read thread's cycle loop and the write thread, as [`super::spawn_net`] runs them: the native
@@ -615,17 +625,16 @@ fn spawn_cycles_for(screen_asks_roster: bool) -> Cycles {
         park_rx,
         screen_asks_roster: Arc::new(std::sync::atomic::AtomicBool::new(screen_asks_roster)),
     };
-    let (thread_abandon, clock) = (
-        Arc::clone(&abandon),
-        Arc::new(Mutex::new(PingClock::default())),
-    );
+    let thread_abandon = Arc::clone(&abandon);
+    let clock = Arc::new(Mutex::new(PingClock::default()));
+    let thread_clock = Arc::clone(&clock);
     thread::spawn(move || {
         futures_lite::future::block_on(sequencer(
             events_tx,
             writer_tx,
             parks,
             thread_abandon,
-            clock,
+            thread_clock,
         ))
     });
     Cycles {
@@ -635,6 +644,7 @@ fn spawn_cycles_for(screen_asks_roster: bool) -> Cycles {
         realm: ParkSender::park(park_tx.clone()),
         pick: ParkSender::park(park_tx),
         abandon,
+        clock,
     }
 }
 

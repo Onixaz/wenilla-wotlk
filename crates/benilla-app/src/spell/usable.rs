@@ -4,12 +4,17 @@
 //!
 //! Built: the TRADE_SKILL early-out, dead (leg 1), reagents and totems (3), the equipped item (4),
 //! combo points (5), shapeshift form (6), only-stealthed (7), not-in-combat (8), CasterAuraState
-//! (9), TargetAuraState and its attack-or-assist fork (10/10b, the only legs that read the current
-//! target), the bit-25 cooldown fold (11) and power (12).
+//! (9), the target legs (10: the four target aura fields on the current target or, under
+//! `autoSelfCast`, the active player, then the attack, assist and party checks), the bit-25 cooldown fold (11), the place legs (indoors or outdoors only, then the
+//! flyable zone) and power (12), which the caller runs after the walk (`0x5a8e40`'s
+//! power check).
 //!
 //! Not built, each answering usable: leg 2's caster aura-immunity helpers, leg 4's `AttributesEx3`
-//! sub-conditions. The assist check in leg 10b is a reaction-rank test (friendly or better), not
-//! the reference's.
+//! sub-conditions, and the legs of `0x80b5d0` between the cooldown fold and the place legs (the
+//! pet-actions check, the aura-interrupt pair on client flag `0x200000`) and after them (the
+//! battleground-only `AttributesExC & 0x800` and not-in-raid `AttributesExF & 0x800` map tests).
+//! Nor are `ExcludeCasterAuraState` or the caster's aura-state exemption (aura 262), which every
+//! aura leg of `0x80b5d0` asks.
 
 use benilla_protocol::messages::ItemUseSpell;
 
@@ -22,7 +27,7 @@ use crate::items::Items;
 use crate::net::{NetCommands, ObjectStore, Objects, Reputations};
 use crate::spell::Cooldowns;
 use crate::spell::{SpellModifiers, OP_COST};
-use crate::target::{can_attack, ring_reaction, Factions};
+use crate::target::{can_assist, can_attack, Factions};
 
 use crate::ui_action::Spells;
 
@@ -38,10 +43,94 @@ const UNARMED_COST_SPEED: u32 = 2000;
 /// The item flag that keeps a broken item usable (`0x6d71ab`).
 const ITEM_FLAG_BREAK_IGNORED: u32 = 0x0000_0008;
 
-/// The implicit targets leg 10b forks on: 6, single enemy, asks the attack check; 21, single
-/// friend, asks the assist check.
+/// `Attributes` bits 14 and 15, the place legs' first pair: indoors only and outdoors only, tested
+/// against the caster's outdoors test (`0x71b7f0`).
+pub(crate) const ATTR_INDOORS_ONLY: u32 = 0x0000_4000;
+pub(crate) const ATTR_OUTDOORS_ONLY: u32 = 0x0000_8000;
+/// `AttributesExD` bit 26: only in a flyable zone (the flying mounts and flight forms), tested
+/// against the flyable-zone test, continent leg on (`0x7261b0`).
+pub(crate) const ATTR_EX4_ONLY_FLYABLE_ZONE: u32 = 0x0400_0000;
+/// Cold Weather Flying, which the flyable-zone test's continent leg (`0x7261b0`) asks a player to
+/// know on map 571.
+pub(crate) const COLD_WEATHER_FLYING: u32 = 54197;
+/// Northrend, the one map the continent leg names.
+const NORTHREND: u32 = 571;
+
+/// Where the caster stands, for the walk's place legs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UsablePlace {
+    /// The outdoors test (`0x71b7f0`).
+    pub(crate) outdoors: bool,
+    /// The flyable-zone test, continent leg on (`0x7261b0`).
+    pub(crate) flyable_zone: bool,
+}
+
+/// What the place legs read: the player's place ([`crate::area::PlayerPlace`]) and the map.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct UsablePlaceFeed<'w> {
+    place: Option<bevy::prelude::Res<'w, crate::area::PlayerPlace>>,
+    map: Option<bevy::prelude::Res<'w, benilla_world::world_map::CurrentMap>>,
+}
+
+impl UsablePlace {
+    /// The place of a caster standing at `place` on `map`. `cold_weather_flying` is whether a
+    /// player's book holds it, `None` for a caster that is not a player.
+    ///
+    /// Flyable is the area test (`0x51a1d0`: the area's flag `0x400` without `0x20000000`, and no
+    /// area row is not flyable), then for a player on map 571 Cold Weather Flying. The outdoors
+    /// test (`0x71b7f0`) reads the caster's own world object; for a pet ours stands in the
+    /// player's verdict, the one place the client classifies.
+    pub(crate) fn of(
+        place: Option<&crate::area::PlayerPlace>,
+        map: Option<u32>,
+        cold_weather_flying: Option<bool>,
+    ) -> UsablePlace {
+        let flyable_area = place.is_some_and(|p| p.flyable_area);
+        let continent = map != Some(NORTHREND) || cold_weather_flying.unwrap_or(true);
+        UsablePlace {
+            outdoors: !place.is_some_and(|p| p.indoors),
+            flyable_zone: flyable_area && continent,
+        }
+    }
+}
+
+impl UsablePlaceFeed<'_> {
+    /// The active player's place, `knows_cold_weather_flying` from its book.
+    pub(crate) fn player(&self, knows_cold_weather_flying: bool) -> UsablePlace {
+        UsablePlace::of(
+            self.place.as_deref(),
+            self.map.as_deref().map(|m| m.0),
+            Some(knows_cold_weather_flying),
+        )
+    }
+}
+
+/// The implicit targets (`EffectImplicitTargetA[0]`) leg 10's relation checks read (`0x80b5d0`):
+/// 6 asks the attack check; 21 the assist check; 35, 57 and 61 the assist check and a party test.
+/// The four friendly ones also send an unassistable target to the active player under
+/// `autoSelfCast`.
 const IMPLICIT_TARGET_ENEMY: u32 = 6;
 const IMPLICIT_TARGET_FRIEND: u32 = 21;
+const IMPLICIT_TARGET_PARTY_ONLY: u32 = 35;
+const IMPLICIT_TARGET_PARTY: u32 = 57;
+const IMPLICIT_TARGET_PARTY_CLASS: u32 = 61;
+
+/// `UNIT_FLAG` bit 3, which both sides of the party tests need (`0x718ca0`, `0x718d70`).
+const UNIT_FLAG_PVP_ATTACKABLE: u32 = 0x8;
+/// The creature type flag the party-or-raid test passes outright (`0x718d70`).
+const CREATURE_TYPE_FLAG_PARTY_UNIT: u32 = 0x0400_0000;
+
+/// Resolves a unit's descriptor store by guid for the controller walk (`0x718b70`).
+pub(crate) trait UnitStoreLookup {
+    fn store(&self, guid: u64) -> Option<&ObjectStore>;
+}
+
+/// The active player as leg 10 reads it: `autoSelfCast`'s fallback unit, whoever casts.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ActivePlayer<'a> {
+    pub(crate) store: Option<&'a ObjectStore>,
+    pub(crate) auras: Option<&'a crate::unit_auras::UnitAuras>,
+}
 
 /// Everything the walk reads besides the spell. `target_store` is the current target's (not an
 /// explicit cast target).
@@ -69,18 +158,156 @@ pub(crate) struct UsableCtx<'a> {
     /// a unit with no table passes them.
     pub(crate) self_auras: Option<&'a crate::unit_auras::UnitAuras>,
     pub(crate) target_auras: Option<&'a crate::unit_auras::UnitAuras>,
+    /// Where the caster stands, for the place legs.
+    pub(crate) place: UsablePlace,
+    /// `autoSelfCast`, which sends leg 10 to [`Self::active_player`].
+    pub(crate) auto_self_cast: bool,
+    /// The active player, the caster too unless the pet casts.
+    pub(crate) active_player: ActivePlayer<'a>,
+    /// The creature cache, for the template flags the assist check and the party test read.
+    pub(crate) names: Option<&'a crate::names::NameCache>,
+    /// Unit store lookup by guid, for the controller walk (`0x718b70`).
+    pub(crate) unit_store: Option<&'a dyn UnitStoreLookup>,
 }
 
-/// The aura tables the usable walk's feeds read.
-#[derive(bevy::ecs::system::SystemParam)]
-pub(crate) struct UsableAuras<'w, 's> {
-    pub(crate) me: bevy::prelude::Query<
-        'w,
-        's,
-        &'static crate::unit_auras::UnitAuras,
-        bevy::prelude::With<crate::net::SelfPlayer>,
-    >,
-    pub(crate) all: bevy::prelude::Query<'w, 's, &'static crate::unit_auras::UnitAuras>,
+/// Leg 10 of `0x80b5d0`, entered when the spell names any of `TargetAuraState`,
+/// `ExcludeTargetAuraState`, `TargetAuraSpell` or `ExcludeTargetAuraSpell`: the unit is the
+/// current target; under `autoSelfCast` it becomes the active player when there is none, or when a
+/// friendly implicit target (21, 35, 57, 61) cannot be assisted. On a unit, the four aura tests,
+/// then the relation checks; with none, only a required state or aura fails.
+fn target_legs_met(d: &SpellDisplay, spells: &Spells, ctx: &UsableCtx) -> bool {
+    let wants_aura = spells.for_difficulty(d.target_aura_spell);
+    let bars_aura = spells.for_difficulty(d.exclude_target_aura_spell);
+    if d.target_aura_state == 0
+        && d.exclude_target_aura_state == 0
+        && wants_aura == 0
+        && bars_aura == 0
+    {
+        return true;
+    }
+    let assists = |unit: &ObjectStore| {
+        can_assist(
+            Some(unit),
+            ctx.factions,
+            ctx.reputations,
+            ctx.party,
+            Some(ctx.store),
+            ctx.names,
+        )
+    };
+    let friendly_implicit = matches!(
+        d.implicit_target_a1,
+        IMPLICIT_TARGET_FRIEND
+            | IMPLICIT_TARGET_PARTY_ONLY
+            | IMPLICIT_TARGET_PARTY
+            | IMPLICIT_TARGET_PARTY_CLASS
+    );
+    let mut unit = ctx.target_store.map(|s| (s, ctx.target_auras));
+    if ctx.auto_self_cast && unit.is_none_or(|(t, _)| friendly_implicit && !assists(t)) {
+        unit = ctx
+            .active_player
+            .store
+            .map(|s| (s, ctx.active_player.auras));
+    }
+    let Some((unit, auras)) = unit else {
+        return d.target_aura_state == 0 && wants_aura == 0;
+    };
+    let state = unit.0.unit_aura_state();
+    let holds = |s: u32| state & (1 << (s - 1)) != 0;
+    if d.target_aura_state != 0 && !holds(d.target_aura_state) {
+        return false;
+    }
+    if d.exclude_target_aura_state != 0 && holds(d.exclude_target_aura_state) {
+        return false;
+    }
+    if !target_aura_spells_met(d, spells, auras) {
+        return false;
+    }
+    match d.implicit_target_a1 {
+        IMPLICIT_TARGET_ENEMY => can_attack(
+            Some(unit),
+            ctx.factions,
+            ctx.reputations,
+            ctx.party,
+            Some(ctx.store),
+        ),
+        IMPLICIT_TARGET_FRIEND => assists(unit),
+        IMPLICIT_TARGET_PARTY_ONLY => in_group(ctx, unit, false) && assists(unit),
+        IMPLICIT_TARGET_PARTY | IMPLICIT_TARGET_PARTY_CLASS => {
+            in_group(ctx, unit, true) && assists(unit)
+        }
+        _ => true,
+    }
+}
+
+/// The party-only test (`0x718ca0`, `raid == false`) and party-or-raid test (`0x718d70`,
+/// `raid == true`) from the caster toward `unit`: the same unit, or (for `0x718d70`) a creature
+/// with the party-unit type flag, else both carry `UNIT_FLAG` `0x8` and one side's controlling
+/// player (`0x718b70`) is the active player with the other's in the party (`0x5129f0`) or group
+/// (`0x512a00`).
+fn in_group(ctx: &UsableCtx, unit: &ObjectStore, raid: bool) -> bool {
+    let (me, them) = (ctx.store.0.object_guid(), unit.0.object_guid());
+    if me.is_some() && me == them {
+        return true;
+    }
+    if raid {
+        let type_flags = unit
+            .0
+            .object_entry()
+            .filter(|_| {
+                unit.0.object_type() != Some(benilla_protocol::messages::ObjectType::Player)
+            })
+            .and_then(|e| ctx.names?.creature_record(e))
+            .map_or(0, |r| r.type_flags);
+        if type_flags & CREATURE_TYPE_FLAG_PARTY_UNIT != 0 {
+            return true;
+        }
+    }
+    if ctx.store.0.unit_flags() & UNIT_FLAG_PVP_ATTACKABLE == 0
+        || unit.0.unit_flags() & UNIT_FLAG_PVP_ATTACKABLE == 0
+    {
+        return false;
+    }
+    let (Some(mine), Some(theirs)) = (
+        controller(ctx.store, ctx.unit_store),
+        controller(unit, ctx.unit_store),
+    ) else {
+        return false;
+    };
+    let active = ctx.active_player.store.and_then(|p| p.0.object_guid());
+    // `0x52c680` counts the active player as a member, so our own pet passes even outside a group.
+    let member = |guid: u64| {
+        Some(guid) == active
+            || if raid {
+                ctx.party.is_member(guid)
+            } else {
+                ctx.party.is_party_slot(guid)
+            }
+    };
+    (Some(mine) == active && member(theirs)) || (Some(theirs) == active && member(mine))
+}
+
+/// The controlling player's guid (`0x718b70`): resolves charmer or creator up to two hops and
+/// requires a player (`ObjectType::Player`).
+fn controller(unit: &ObjectStore, lookup: Option<&dyn UnitStoreLookup>) -> Option<u64> {
+    let owner = |s: &ObjectStore| {
+        s.0.unit_charmed_by()
+            .filter(|&g| g != 0)
+            .or_else(|| s.0.unit_created_by().filter(|&g| g != 0))
+    };
+    let is_player =
+        |s: &ObjectStore| s.0.object_type() == Some(benilla_protocol::messages::ObjectType::Player);
+    let mut cur = match owner(unit) {
+        Some(g) => lookup?.store(g)?,
+        None => unit,
+    };
+    if !is_player(cur) {
+        cur = lookup?.store(owner(cur)?)?;
+        if !is_player(cur) {
+            return None;
+        }
+    }
+    cur.0.object_guid().filter(|&g| g != 0)
 }
 
 /// Whether an aura table holds `id` (`0x7282a0`'s walk).
@@ -274,24 +501,6 @@ fn needs_equipped_item(d: &SpellDisplay) -> bool {
         && d.targets & TARGET_FLAG_ITEM == 0
 }
 
-/// The equipment slots [`equipped_item_fits`] reads for `d`, a bit each: none unless it searches,
-/// else the slots its hand restriction leaves and both hands, which the disarm ladder reads
-/// whatever the restriction.
-pub(crate) fn worn_slots_read(d: &SpellDisplay) -> u32 {
-    if needs_equipped_item(d) {
-        (hand_mask(d) | HANDS) & EQUIPMENT_MASK
-    } else {
-        0
-    }
-}
-
-/// The main and off hand, the two slots the disarm ladder tells apart.
-const HANDS: u32 =
-    1 << crate::items::EQUIPMENT_SLOT_MAINHAND | 1 << crate::items::EQUIPMENT_SLOT_OFFHAND;
-
-/// Every equipment index the search covers, as a mask: the 19 worn slots and the four bags.
-pub(crate) const EQUIPMENT_MASK: u32 = (1 << EQUIPMENT_SLOTS) - 1;
-
 /// [`equipped_item_fits`] for the cast ladder's rung 7: the same search, never querying a
 /// missing template; an uncached one counts as a match.
 pub(crate) fn equipped_item_fits_cached(
@@ -381,18 +590,6 @@ impl SlotItem {
             } => c == class && subclass_mask & (1 << sub) != 0,
         }
     }
-}
-
-/// Equipment slot `slot`'s [`SlotItem`] from the cached records, without an ask.
-pub(crate) fn slot_item_cached(
-    store: &ObjectStore,
-    slot: u8,
-    objects: &Objects,
-    items: &Items,
-) -> SlotItem {
-    SlotItem::of(store.0.player_inv_slot(slot).unwrap_or(0), |guid| {
-        worn_item_cached(guid, objects, items)
-    })
 }
 
 /// The equipped-item refusal reason, keyed on `AttributesEx3` alone: main-hand-only `0x1a`,
@@ -590,54 +787,29 @@ pub(crate) fn spell_usable(
     if !caster_aura_spells_met(d, spells, ctx.self_auras) {
         return (false, false);
     }
-    // Legs 10/10b: no current target is unusable while a state or an aura is required; then the
-    // aura-state bit and the aura spells; then the relation fork.
-    let wants_target_aura = spells.for_difficulty(d.target_aura_spell) != 0;
-    let bars_target_aura = spells.for_difficulty(d.exclude_target_aura_spell) != 0;
-    let target_legs = d.target_aura_state != 0 || wants_target_aura || bars_target_aura;
-    if ctx.target_store.is_none() && (d.target_aura_state != 0 || wants_target_aura) {
+    if !target_legs_met(d, spells, ctx) {
         return (false, false);
-    }
-    if let Some(target) = ctx.target_store.filter(|_| target_legs) {
-        if d.target_aura_state != 0
-            && target.0.unit_aura_state() & (1 << (d.target_aura_state - 1)) == 0
-        {
-            return (false, false);
-        }
-        if !target_aura_spells_met(d, spells, ctx.target_auras) {
-            return (false, false);
-        }
-        match d.implicit_target_a1 {
-            // The attack check.
-            IMPLICIT_TARGET_ENEMY
-                if !can_attack(
-                    Some(target),
-                    ctx.factions,
-                    ctx.reputations,
-                    ctx.party,
-                    Some(ctx.store),
-                ) =>
-            {
-                return (false, false);
-            }
-            // Reaction friendly or better, standing in for the assist check.
-            IMPLICIT_TARGET_FRIEND
-                if ring_reaction(
-                    ctx.factions,
-                    ctx.reputations,
-                    ctx.party,
-                    Some(target),
-                    Some(ctx.store),
-                ) < 4 =>
-            {
-                return (false, false);
-            }
-            _ => {}
-        }
     }
     // Leg 11: only a cooldown-on-event spell greys, while its record is on hold; a running cooldown
     // never greys here.
     if d.cooldown_on_event() && ctx.cooldowns.has_on_hold_record(spell_id, 0, d.category) {
+        return (false, false);
+    }
+    // The place legs (`0x80b5d0`'s tail): an indoors-only spell greys outdoors and an
+    // outdoors-only one (every mount) indoors; then a flyable-zone spell (the flying mounts, the
+    // flight forms) greys outside a flyable zone, as Dalaran City is (`AreaTable` flag
+    // `0x20000000`).
+    if d.attributes & (ATTR_INDOORS_ONLY | ATTR_OUTDOORS_ONLY) != 0 {
+        let refused = if ctx.place.outdoors {
+            ATTR_INDOORS_ONLY
+        } else {
+            ATTR_OUTDOORS_ONLY
+        };
+        if d.attributes & refused != 0 {
+            return (false, false);
+        }
+    }
+    if d.attributes_ex4 & ATTR_EX4_ONLY_FLYABLE_ZONE != 0 && !ctx.place.flyable_zone {
         return (false, false);
     }
     // Leg 12: power, the only notEnoughMana writer. A rune spell asks the rune table instead of a
@@ -801,16 +973,6 @@ pub(crate) fn cost_basis(d: &SpellDisplay) -> CostBasis {
     }
 }
 
-/// Whether [`power_cost_at`]'s level term moves the cost: only a spell with a per-level cost.
-pub(crate) fn cost_reads_level(d: &SpellDisplay) -> bool {
-    d.mana_cost_per_level != 0
-}
-
-/// Whether [`power_cost_at`]'s weapon term can move the cost.
-pub(crate) fn cost_reads_weapon(d: &SpellDisplay) -> bool {
-    d.attributes_ex4 & ATTR_EX4_WEAPON_SPEED_COST != 0
-}
-
 /// Whether the caster can afford `d`, for leg 12 and the press-path gate (`0x8017e0`): health
 /// strictly above the cost for `POWER_HEALTH` (`0x801866`), else the cost at most the pool
 /// (`0x80181d`). Runes go to [`RuneCheck`] before this.
@@ -836,7 +998,11 @@ mod tests {
     fn player(pairs: &[(u16, u32)]) -> ObjectStore {
         // `UNIT_FLAG_PVP_ATTACKABLE` (bit 3), which every player carries: the attack check picks
         // its arm on that bit for both parties.
-        let mut base = vec![(22u16, 100u32), (23, 500), (46, 1 << 3)];
+        let mut base = vec![
+            (benilla_protocol::field::FIELD_UNIT_HEALTH, 100u32),
+            (benilla_protocol::field::FIELD_UNIT_POWER1, 500),
+            (benilla_protocol::field::FIELD_UNIT_FLAGS, 1 << 3),
+        ];
         base.extend_from_slice(pairs);
         ObjectStore(ObjectFields::from_pairs(&base))
     }
@@ -847,8 +1013,8 @@ mod tests {
         use crate::items::TestDeps;
 
         // `PLAYER_FIELD_INV_SLOT_HEAD + 2 * slot` for equipment slots 15 and 16.
-        const INV_MAINHAND: u16 = 486 + 2 * 15;
-        const INV_OFFHAND: u16 = 486 + 2 * 16;
+        const INV_MAINHAND: u16 = benilla_protocol::field::FIELD_PLAYER_INV_SLOT_HEAD + 2 * 15;
+        const INV_OFFHAND: u16 = benilla_protocol::field::FIELD_PLAYER_INV_SLOT_HEAD + 2 * 16;
         const DISARMED: u32 = 0x0020_0000;
 
         // A class-2 weapon requirement.
@@ -860,11 +1026,20 @@ mod tests {
         };
         let fits = |disarmed: bool, hands: &[(u16, u64)]| {
             let mut deps = TestDeps::new();
-            let mut pairs = vec![(46u16, (1 << 3) | if disarmed { DISARMED } else { 0 })];
+            let mut pairs = vec![(
+                benilla_protocol::field::FIELD_UNIT_FLAGS,
+                (1 << 3) | if disarmed { DISARMED } else { 0 },
+            )];
             for (i, (field, guid)) in hands.iter().enumerate() {
                 pairs.push((*field, *guid as u32));
                 let entry = 500 + i as u32;
-                deps.spawn_item(*guid, ObjectFields::from_pairs(&[(3, entry)]));
+                deps.spawn_item(
+                    *guid,
+                    ObjectFields::from_pairs(&[(
+                        benilla_protocol::field::FIELD_OBJECT_ENTRY,
+                        entry,
+                    )]),
+                );
                 deps.items.insert_template(
                     entry,
                     Some(benilla_protocol::messages::ItemInfo {
@@ -894,11 +1069,11 @@ mod tests {
     fn the_equipped_item_search_masks_by_hand_and_rejects_broken_gear() {
         use crate::items::TestDeps;
 
-        const INV_MAINHAND: u16 = 486 + 2 * 15;
-        const INV_OFFHAND: u16 = 486 + 2 * 16;
+        const INV_MAINHAND: u16 = benilla_protocol::field::FIELD_PLAYER_INV_SLOT_HEAD + 2 * 15;
+        const INV_OFFHAND: u16 = benilla_protocol::field::FIELD_PLAYER_INV_SLOT_HEAD + 2 * 16;
         // `ITEM_FIELD_DURABILITY` / `_MAXDURABILITY`, instance fields.
-        const ITEM_DURABILITY: u16 = 46;
-        const ITEM_MAX_DURABILITY: u16 = 47;
+        const ITEM_DURABILITY: u16 = benilla_protocol::field::FIELD_ITEM_DURABILITY;
+        const ITEM_MAX_DURABILITY: u16 = benilla_protocol::field::FIELD_ITEM_MAXDURABILITY;
 
         let spell = |ex3: u32| SpellDisplay {
             equipped_item_class: 2,
@@ -909,14 +1084,14 @@ mod tests {
         // `hands`: (inv field, guid, template flags, max durability, durability).
         let fits = |d: &SpellDisplay, hands: &[(u16, u64, u32, u32, u32)]| {
             let mut deps = TestDeps::new();
-            let mut pairs = vec![(46u16, 1u32 << 3)];
+            let mut pairs = vec![(benilla_protocol::field::FIELD_UNIT_FLAGS, 1u32 << 3)];
             for (i, (field, guid, flags, max_dur, dur)) in hands.iter().enumerate() {
                 pairs.push((*field, *guid as u32));
                 let entry = 500 + i as u32;
                 deps.spawn_item(
                     *guid,
                     ObjectFields::from_pairs(&[
-                        (3, entry),
+                        (benilla_protocol::field::FIELD_OBJECT_ENTRY, entry),
                         (ITEM_DURABILITY, *dur),
                         (ITEM_MAX_DURABILITY, *max_dur),
                     ]),
@@ -974,18 +1149,27 @@ mod tests {
     fn a_main_hand_only_ability_is_dead_while_that_hand_is_disarmed() {
         use crate::items::TestDeps;
 
-        const INV_MAINHAND: u16 = 486 + 2 * 15;
-        const INV_OFFHAND: u16 = 486 + 2 * 16;
+        const INV_MAINHAND: u16 = benilla_protocol::field::FIELD_PLAYER_INV_SLOT_HEAD + 2 * 15;
+        const INV_OFFHAND: u16 = benilla_protocol::field::FIELD_PLAYER_INV_SLOT_HEAD + 2 * 16;
         const DISARMED: u32 = 0x0020_0000;
 
         let fits = |ex3: u32, disarmed: bool| {
             let mut deps = TestDeps::new();
-            let mut pairs = vec![(46u16, (1 << 3) | if disarmed { DISARMED } else { 0 })];
+            let mut pairs = vec![(
+                benilla_protocol::field::FIELD_UNIT_FLAGS,
+                (1 << 3) | if disarmed { DISARMED } else { 0 },
+            )];
             for (i, field) in [INV_MAINHAND, INV_OFFHAND].iter().enumerate() {
                 let guid = 0x2a + i as u64;
                 pairs.push((*field, guid as u32));
                 let entry = 500 + i as u32;
-                deps.spawn_item(guid, ObjectFields::from_pairs(&[(3, entry)]));
+                deps.spawn_item(
+                    guid,
+                    ObjectFields::from_pairs(&[(
+                        benilla_protocol::field::FIELD_OBJECT_ENTRY,
+                        entry,
+                    )]),
+                );
                 deps.items.insert_template(
                     entry,
                     Some(benilla_protocol::messages::ItemInfo {
@@ -1075,6 +1259,7 @@ mod tests {
         UsableCtx {
             self_auras: None,
             target_auras: None,
+            place: OPEN_SKY,
             store,
             target_store: None,
             factions: None,
@@ -1086,8 +1271,21 @@ mod tests {
             runes: None,
             combo_points: 0,
             auto_unshift: false,
+            auto_self_cast: true,
+            active_player: ActivePlayer {
+                store: Some(store),
+                auras: None,
+            },
+            names: None,
+            unit_store: None,
         }
     }
+
+    /// Outdoors in a flyable zone: every place leg passes.
+    const OPEN_SKY: UsablePlace = UsablePlace {
+        outdoors: true,
+        flyable_zone: true,
+    };
 
     fn walk(d: &SpellDisplay, store: &ObjectStore) -> (bool, bool) {
         walk_with_combo(d, store, 0)
@@ -1102,6 +1300,16 @@ mod tests {
         store: &ObjectStore,
         combo_points: u8,
         auto_unshift: bool,
+    ) -> (bool, bool) {
+        walk_in(d, store, combo_points, auto_unshift, OPEN_SKY)
+    }
+
+    fn walk_in(
+        d: &SpellDisplay,
+        store: &ObjectStore,
+        combo_points: u8,
+        auto_unshift: bool,
+        place: UsablePlace,
     ) -> (bool, bool) {
         let cooldowns = Cooldowns::default();
         let reputations = Reputations(Vec::new(), Vec::new());
@@ -1120,6 +1328,7 @@ mod tests {
             &UsableCtx {
                 combo_points,
                 auto_unshift,
+                place,
                 ..ctx(store, &cooldowns, &reputations, &carried, &spell_mods)
             },
             &objects,
@@ -1128,13 +1337,100 @@ mod tests {
         )
     }
 
+    /// The place legs (`0x80b5d0`'s tail) on the mounts' own rows: Brown Horse (458) and Golden
+    /// Gryphon (32235) carry `Attributes 0x10158110`, outdoors only; the gryphon also carries
+    /// `AttributesExD 0x04000000`, flyable zone only.
+    #[test]
+    fn mounts_grey_indoors_and_flying_mounts_outside_a_flyable_zone() {
+        let me = player(&[]);
+        let mount = |attributes_ex4, mana_cost| SpellDisplay {
+            attributes: 0x1015_8110,
+            attributes_ex4,
+            mana_cost,
+            ..Default::default()
+        };
+        let (horse, gryphon) = (mount(0, 0), mount(ATTR_EX4_ONLY_FLYABLE_ZONE, 0));
+        let indoors_only = SpellDisplay {
+            attributes: ATTR_INDOORS_ONLY,
+            ..Default::default()
+        };
+        let at = |outdoors, flyable_zone| UsablePlace {
+            outdoors,
+            flyable_zone,
+        };
+        let walk = |d: &SpellDisplay, place| walk_in(d, &me, 0, false, place);
+
+        // Krasus' Landing: outdoors and flyable.
+        assert_eq!(walk(&horse, at(true, true)), (true, false));
+        assert_eq!(walk(&gryphon, at(true, true)), (true, false));
+        assert_eq!(walk(&indoors_only, at(true, true)), (false, false));
+        // Dalaran City: outdoors, not flyable; the ground mount stays lit.
+        assert_eq!(walk(&horse, at(true, false)), (true, false));
+        assert_eq!(walk(&gryphon, at(true, false)), (false, false));
+        // Indoors: every mount greys, the indoors-only spell lights.
+        assert_eq!(walk(&horse, at(false, true)), (false, false));
+        assert_eq!(walk(&gryphon, at(false, true)), (false, false));
+        assert_eq!(walk(&indoors_only, at(false, false)), (true, false));
+        // A spell with neither attribute ignores the place.
+        assert_eq!(
+            walk(&SpellDisplay::default(), at(false, false)),
+            (true, false)
+        );
+        // The place legs run before power, so a gryphon without the mana is grey, not out of mana.
+        let costly = mount(ATTR_EX4_ONLY_FLYABLE_ZONE, 501);
+        assert_eq!(walk(&costly, at(true, false)), (false, false));
+        assert_eq!(walk(&costly, at(true, true)), (false, true));
+    }
+
+    /// The flyable-zone test (`0x7261b0`): the area's verdict, then on map 571 Cold Weather Flying
+    /// for a player alone.
+    #[test]
+    fn the_flyable_zone_asks_a_player_in_northrend_for_cold_weather_flying() {
+        use crate::area::PlayerPlace;
+        let open = PlayerPlace {
+            indoors: false,
+            flyable_area: true,
+        };
+        let city = PlayerPlace {
+            indoors: false,
+            flyable_area: false,
+        };
+        let inside = PlayerPlace {
+            indoors: true,
+            flyable_area: true,
+        };
+        let flyable = |place, map, cwf| UsablePlace::of(place, map, cwf).flyable_zone;
+
+        assert!(
+            flyable(Some(&open), Some(530), Some(false)),
+            "Outland needs no spell"
+        );
+        assert!(!flyable(Some(&open), Some(NORTHREND), Some(false)));
+        assert!(flyable(Some(&open), Some(NORTHREND), Some(true)));
+        assert!(
+            flyable(Some(&open), Some(NORTHREND), None),
+            "a pet skips the leg"
+        );
+        assert!(
+            !flyable(Some(&city), Some(NORTHREND), Some(true)),
+            "Dalaran City"
+        );
+        assert!(
+            !flyable(None, Some(530), Some(true)),
+            "no area resolved yet"
+        );
+        assert!(!UsablePlace::of(Some(&inside), Some(530), Some(true)).outdoors);
+        assert!(UsablePlace::of(Some(&open), Some(530), Some(true)).outdoors);
+        assert!(UsablePlace::of(None, None, Some(true)).outdoors);
+    }
+
     /// The form leg (`0x80b5d0`): a spell its form refuses stays lit when the player can leave it.
     #[test]
     fn a_form_refused_spell_stays_usable_when_the_form_can_be_left() {
         let shifted = ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[
-            (22, 100),
-            (28, 100),
-            (164, 15 << 24),
+            (benilla_protocol::field::FIELD_UNIT_HEALTH, 100),
+            (benilla_protocol::field::FIELD_UNIT_MAXHEALTH, 100),
+            (benilla_protocol::field::FIELD_UNIT_BYTES_2, 15 << 24),
         ]));
         let no_form = SpellDisplay {
             attributes: 0x0001_0000,
@@ -1220,8 +1516,8 @@ mod tests {
     }
 
     // The shared places of the two cost runs, seven schools each.
-    const COST_MODIFIER: u16 = 1262;
-    const COST_MULTIPLIER: u16 = 1269;
+    const COST_MODIFIER: u16 = benilla_protocol::field::FIELD_UNIT_POWER_COST_MODIFIER;
+    const COST_MULTIPLIER: u16 = benilla_protocol::field::FIELD_UNIT_POWER_COST_MULTIPLIER;
 
     fn pct(value: f32) -> u32 {
         value.to_bits()
@@ -1315,10 +1611,17 @@ mod tests {
             ..Default::default()
         };
         let mods = SpellModifiers::default();
-        let store = player(&[(23, 80), (COST_MULTIPLIER + 2, pct(-0.25))]);
+        let store = player(&[
+            (benilla_protocol::field::FIELD_UNIT_POWER1, 80),
+            (COST_MULTIPLIER + 2, pct(-0.25)),
+        ]);
         assert_eq!(power_cost(&d, &store, &mods), 75);
         assert!(can_afford(&d, &store, &mods));
-        assert!(!can_afford(&d, &player(&[(23, 80)]), &mods));
+        assert!(!can_afford(
+            &d,
+            &player(&[(benilla_protocol::field::FIELD_UNIT_POWER1, 80)]),
+            &mods
+        ));
     }
 
     /// A pet spell of level 20 cast at another level; the table's values are the test's own.
@@ -1328,8 +1631,8 @@ mod tests {
         mods
     }
 
-    const OBJECT_TYPE: u16 = 2;
-    const UNIT_LEVEL: u16 = 34;
+    const OBJECT_TYPE: u16 = benilla_protocol::field::FIELD_OBJECT_TYPE;
+    const UNIT_LEVEL: u16 = benilla_protocol::field::FIELD_UNIT_LEVEL;
     const TYPE_UNIT: u32 = 0x9;
     const TYPE_PLAYER: u32 = 0x19;
 
@@ -1378,7 +1681,7 @@ mod tests {
             ObjectStore(ObjectFields::from_pairs(&[
                 (OBJECT_TYPE, TYPE_UNIT),
                 (UNIT_LEVEL, 30),
-                (23, mana),
+                (benilla_protocol::field::FIELD_UNIT_POWER1, mana),
             ]))
         };
         assert!(!can_afford(&spell, &pet(134), &mods));
@@ -1397,12 +1700,12 @@ mod tests {
     }
 
     const MY_GUID: u64 = 0x77;
-    const OBJECT_GUID: u16 = 0;
-    const UNIT_FLAGS: u16 = 46;
-    const UNIT_FLAGS2: u16 = 44;
-    const UNIT_BYTES_2: u16 = 164;
-    const INV_MAINHAND: u16 = 486 + 2 * 15;
-    const INV_OFFHAND: u16 = 486 + 2 * 16;
+    const OBJECT_GUID: u16 = benilla_protocol::field::FIELD_OBJECT_GUID;
+    const UNIT_FLAGS: u16 = benilla_protocol::field::FIELD_UNIT_FLAGS;
+    const UNIT_FLAGS2: u16 = benilla_protocol::field::FIELD_UNIT_FLAGS_2;
+    const UNIT_BYTES_2: u16 = benilla_protocol::field::FIELD_UNIT_BYTES_2;
+    const INV_MAINHAND: u16 = benilla_protocol::field::FIELD_PLAYER_INV_SLOT_HEAD + 2 * 15;
+    const INV_OFFHAND: u16 = benilla_protocol::field::FIELD_PLAYER_INV_SLOT_HEAD + 2 * 16;
     const DISARMED: u32 = 0x0020_0000;
 
     /// The term adds speed / 100 for the active player alone, by the spell's hand.
@@ -1441,10 +1744,10 @@ mod tests {
         use crate::items::TestDeps;
         const MAIN: u64 = 0x100;
         const OFF: u64 = 0x101;
-        const ITEM_ENTRY: u16 = 3;
-        const ITEM_FLAGS: u16 = 21;
-        const ITEM_DURABILITY: u16 = 46;
-        const ITEM_MAX_DURABILITY: u16 = 47;
+        const ITEM_ENTRY: u16 = benilla_protocol::field::FIELD_OBJECT_ENTRY;
+        const ITEM_FLAGS: u16 = benilla_protocol::field::FIELD_ITEM_FLAGS;
+        const ITEM_DURABILITY: u16 = benilla_protocol::field::FIELD_ITEM_DURABILITY;
+        const ITEM_MAX_DURABILITY: u16 = benilla_protocol::field::FIELD_ITEM_MAXDURABILITY;
 
         struct Weapon {
             delay: u32,
@@ -1579,20 +1882,36 @@ mod tests {
             ..Default::default()
         };
         let mods = SpellModifiers::default();
-        let with_gear = player(&[(22, 400), (28, 4_000), (163, 1_689)]);
+        let with_gear = player(&[
+            (benilla_protocol::field::FIELD_UNIT_HEALTH, 400),
+            (benilla_protocol::field::FIELD_UNIT_MAXHEALTH, 4_000),
+            (benilla_protocol::field::FIELD_UNIT_BASE_HEALTH, 1_689),
+        ]);
         assert_eq!(power_cost(&bloodrage, &with_gear, &mods), 337);
         assert!(can_afford(&bloodrage, &with_gear, &mods));
         assert_eq!(walk(&bloodrage, &with_gear), (true, false));
 
-        let below_cost = player(&[(22, 336), (28, 4_000), (163, 1_689)]);
+        let below_cost = player(&[
+            (benilla_protocol::field::FIELD_UNIT_HEALTH, 336),
+            (benilla_protocol::field::FIELD_UNIT_MAXHEALTH, 4_000),
+            (benilla_protocol::field::FIELD_UNIT_BASE_HEALTH, 1_689),
+        ]);
         assert!(!can_afford(&bloodrage, &below_cost, &mods));
         assert_eq!(walk(&bloodrage, &below_cost), (false, true));
 
-        let equal_cost = player(&[(22, 337), (28, 4_000), (163, 1_689)]);
+        let equal_cost = player(&[
+            (benilla_protocol::field::FIELD_UNIT_HEALTH, 337),
+            (benilla_protocol::field::FIELD_UNIT_MAXHEALTH, 4_000),
+            (benilla_protocol::field::FIELD_UNIT_BASE_HEALTH, 1_689),
+        ]);
         assert!(!can_afford(&bloodrage, &equal_cost, &mods));
         assert_eq!(walk(&bloodrage, &equal_cost), (false, true));
 
-        let without_gear = player(&[(22, 400), (28, 1_689), (163, 1_689)]);
+        let without_gear = player(&[
+            (benilla_protocol::field::FIELD_UNIT_HEALTH, 400),
+            (benilla_protocol::field::FIELD_UNIT_MAXHEALTH, 1_689),
+            (benilla_protocol::field::FIELD_UNIT_BASE_HEALTH, 1_689),
+        ]);
         assert_eq!(power_cost(&bloodrage, &without_gear, &mods), 337);
     }
 
@@ -1606,17 +1925,32 @@ mod tests {
             mana_cost: 100,
             ..Default::default()
         };
-        let health = |hp: u32| player(&[(22, hp), (23, 0)]);
+        let health = |hp: u32| {
+            player(&[
+                (benilla_protocol::field::FIELD_UNIT_HEALTH, hp),
+                (benilla_protocol::field::FIELD_UNIT_POWER1, 0),
+            ])
+        };
         assert!(can_afford(&flat(-2), &health(101), &mods));
         assert!(!can_afford(&flat(-2), &health(100), &mods));
         assert!(!can_afford(&flat(-2), &health(99), &mods));
         assert!(can_afford(&flat(-1), &health(101), &mods));
         assert!(can_afford(&flat(-1), &health(100), &mods));
         assert!(!can_afford(&flat(-1), &health(99), &mods));
-        assert!(can_afford(&flat(0), &player(&[(22, 0), (23, 100)]), &mods));
+        assert!(can_afford(
+            &flat(0),
+            &player(&[
+                (benilla_protocol::field::FIELD_UNIT_HEALTH, 0),
+                (benilla_protocol::field::FIELD_UNIT_POWER1, 100)
+            ]),
+            &mods
+        ));
         assert!(!can_afford(
             &flat(0),
-            &player(&[(22, 1_000), (23, 99)]),
+            &player(&[
+                (benilla_protocol::field::FIELD_UNIT_HEALTH, 1_000),
+                (benilla_protocol::field::FIELD_UNIT_POWER1, 99)
+            ]),
             &mods
         ));
     }
@@ -1630,7 +1964,7 @@ mod tests {
             mana_cost: 100,
             ..Default::default()
         };
-        let mut store = player(&[(22, 100)]);
+        let mut store = player(&[(benilla_protocol::field::FIELD_UNIT_HEALTH, 100)]);
         assert!(!can_afford(&spell, &store, &mods));
         assert!(store.0.set_predicted_health(101));
         assert!(can_afford(&spell, &store, &mods));
@@ -1641,14 +1975,14 @@ mod tests {
     #[test]
     fn percentage_cost_bases_follow_power_type() {
         let store = player(&[
-            (28, 4_000), // max health
-            (29, 2_000), // max mana
-            (30, 800),   // max rage
-            (31, 80),    // max focus
-            (32, 120),   // max energy
-            (33, 500),   // max happiness
-            (162, 1_500),
-            (163, 1_689),
+            (benilla_protocol::field::FIELD_UNIT_MAXHEALTH, 4_000), // max health
+            (benilla_protocol::field::FIELD_UNIT_MAXPOWER1, 2_000), // max mana
+            (benilla_protocol::field::FIELD_UNIT_MAXPOWER1 + 1, 800), // max rage
+            (benilla_protocol::field::FIELD_UNIT_MAXPOWER1 + 2, 80), // max focus
+            (benilla_protocol::field::FIELD_UNIT_MAXPOWER1 + 3, 120), // max energy
+            (benilla_protocol::field::FIELD_UNIT_MAXPOWER1 + 4, 500), // max happiness
+            (benilla_protocol::field::FIELD_UNIT_BASE_MANA, 1_500),
+            (benilla_protocol::field::FIELD_UNIT_BASE_HEALTH, 1_689),
         ]);
         let mods = SpellModifiers::default();
         let cases = [
@@ -1682,7 +2016,10 @@ mod tests {
             mana_cost: 100,
             ..Default::default()
         };
-        let store = ObjectStore(ObjectFields::from_pairs(&[(23, 80)]));
+        let store = ObjectStore(ObjectFields::from_pairs(&[(
+            benilla_protocol::field::FIELD_UNIT_POWER1,
+            80,
+        )]));
 
         let mut mods = SpellModifiers::default();
         mods.set_class_family(3);
@@ -1719,9 +2056,16 @@ mod tests {
         assert_eq!(walk(&d, &alive), (true, false));
 
         // Leg 1: dead, or a ghost at health 1 (field 190 bit `0x10`); the attribute waives it.
-        let dead = player(&[(22, 0), (28, 100)]);
+        let dead = player(&[
+            (benilla_protocol::field::FIELD_UNIT_HEALTH, 0),
+            (benilla_protocol::field::FIELD_UNIT_MAXHEALTH, 100),
+        ]);
         assert_eq!(walk(&d, &dead), (false, false));
-        let ghost = player(&[(22, 1), (28, 100), (190, 0x10)]);
+        let ghost = player(&[
+            (benilla_protocol::field::FIELD_UNIT_HEALTH, 1),
+            (benilla_protocol::field::FIELD_UNIT_MAXHEALTH, 100),
+            (benilla_protocol::field::FIELD_PLAYER_FLAGS, 0x10),
+        ]);
         assert_eq!(walk(&d, &ghost), (false, false));
         let while_dead = SpellDisplay {
             attributes: ATTR_CASTABLE_WHILE_DEAD,
@@ -1755,7 +2099,10 @@ mod tests {
         assert_eq!(walk(&overpower, &alive), (false, false));
         assert_eq!(walk_with_combo(&overpower, &alive, 1), (true, false));
         // `PLAYER_FIELD_BYTES` byte 1 is not combo points on 3.3.5a.
-        let ranked = player(&[(1222, 0x05_03_01_01)]);
+        let ranked = player(&[(
+            benilla_protocol::field::FIELD_PLAYER_FIELD_BYTES,
+            0x05_03_01_01,
+        )]);
         assert_eq!(walk(&overpower, &ranked), (false, false));
 
         // Leg 6: a cat-form spell out of form.
@@ -1764,7 +2111,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(walk(&claw, &alive), (false, false));
-        let in_cat = player(&[(164, 1 << 24)]);
+        let in_cat = player(&[(benilla_protocol::field::FIELD_UNIT_BYTES_2, 1 << 24)]);
         assert_eq!(walk(&claw, &in_cat), (true, false));
 
         // Leg 7: only-stealthed vs the CREEP byte.
@@ -1773,7 +2120,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(walk(&ambush, &alive), (false, false));
-        let sneaking = player(&[(138, 0x2 << 24)]);
+        let sneaking = player(&[(benilla_protocol::field::FIELD_UNIT_BYTES_1, 0x2 << 16)]);
         assert_eq!(walk(&ambush, &sneaking), (true, false));
 
         // Leg 8: not-in-combat vs UNIT_FLAG_IN_COMBAT.
@@ -1782,7 +2129,10 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(walk(&mount, &alive), (true, false));
-        let fighting = player(&[(46, UNIT_FLAG_IN_COMBAT)]);
+        let fighting = player(&[(
+            benilla_protocol::field::FIELD_UNIT_FLAGS,
+            UNIT_FLAG_IN_COMBAT,
+        )]);
         assert_eq!(walk(&mount, &fighting), (false, false));
 
         // Leg 9: CasterAuraState (defense = 1 → bit 0).
@@ -1791,7 +2141,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(walk(&revenge, &alive), (false, false));
-        let defended = player(&[(125, 0x1)]);
+        let defended = player(&[(benilla_protocol::field::FIELD_UNIT_AURASTATE, 0x1)]);
         assert_eq!(walk(&revenge, &defended), (true, false));
 
         // Leg 10: TargetAuraState with no current target.
@@ -1836,8 +2186,14 @@ mod tests {
             ..Default::default()
         };
 
-        let healthy = ObjectStore(ObjectFields::from_pairs(&[(22, 100), (125, 0)]));
-        let low = ObjectStore(ObjectFields::from_pairs(&[(22, 10), (125, 0x2)]));
+        let healthy = ObjectStore(ObjectFields::from_pairs(&[
+            (benilla_protocol::field::FIELD_UNIT_HEALTH, 100),
+            (benilla_protocol::field::FIELD_UNIT_AURASTATE, 0),
+        ]));
+        let low = ObjectStore(ObjectFields::from_pairs(&[
+            (benilla_protocol::field::FIELD_UNIT_HEALTH, 10),
+            (benilla_protocol::field::FIELD_UNIT_AURASTATE, 0x2),
+        ]));
         let mut objs = crate::ui_items::TestObjects::new();
         let objects = objs.get();
         let carried = crate::ui_items::carried_counts(&me.0, &objects);
@@ -1845,6 +2201,7 @@ mod tests {
             let ctx = UsableCtx {
                 self_auras: None,
                 target_auras: None,
+                place: OPEN_SKY,
                 store: &me,
                 target_store: Some(target),
                 factions: None,
@@ -1856,11 +2213,234 @@ mod tests {
                 runes: None,
                 combo_points: 0,
                 auto_unshift: false,
+                auto_self_cast: true,
+                active_player: ActivePlayer {
+                    store: Some(&me),
+                    auras: None,
+                },
+                names: None,
+                unit_store: None,
             };
             assert_eq!(
                 spell_usable(5308, &execute, &spells, &ctx, &objects, &items, &commands),
                 (expect, false)
             );
         }
+    }
+
+    /// A player of `guid` on faction template `template` (1 human, 2 orc in
+    /// [`crate::spell::targeting::corpse_fixture`]), carrying `UNIT_FLAG` `0x8`.
+    fn player_of(guid: u64, template: u32) -> ObjectStore {
+        ObjectStore(ObjectFields::from_pairs(&[
+            (0, guid as u32),
+            (1, (guid >> 32) as u32),
+            (2, 0x19),
+            (benilla_protocol::field::FIELD_UNIT_HEALTH, 100),
+            (
+                benilla_protocol::field::FIELD_UNIT_FACTIONTEMPLATE,
+                template,
+            ),
+            (
+                benilla_protocol::field::FIELD_UNIT_FLAGS,
+                UNIT_FLAG_PVP_ATTACKABLE,
+            ),
+        ]))
+    }
+
+    /// A group of one other guid, in party or raid-only.
+    struct GroupOf {
+        guid: u64,
+        in_party: bool,
+    }
+
+    impl crate::target::GroupMembers for GroupOf {
+        fn is_member(&self, guid: u64) -> bool {
+            guid == self.guid
+        }
+
+        fn is_party_slot(&self, guid: u64) -> bool {
+            self.in_party && guid == self.guid
+        }
+    }
+
+    /// A slice of unit stores indexed by guid, for `0x718b70` in tests.
+    struct Stores<'a>(&'a [&'a ObjectStore]);
+
+    impl UnitStoreLookup for Stores<'_> {
+        fn store(&self, guid: u64) -> Option<&ObjectStore> {
+            self.0
+                .iter()
+                .copied()
+                .find(|s| s.0.object_guid() == Some(guid))
+        }
+    }
+
+    /// Leg 10 as `0x80b5d0` walks it, on Power Word: Shield's shape (ExcludeTargetAuraSpell
+    /// Weakened Soul 6788, implicit target 21) and Hand of Protection's (ExcludeTargetAuraSpell
+    /// Forbearance 61988, implicit target 57).
+    #[test]
+    fn the_target_leg_reads_the_target_or_the_player_under_auto_self_cast() {
+        const SHIELD: u32 = 17;
+        let me = player_of(0x10, 1);
+        let ally = player_of(0x20, 1);
+        let enemy = player_of(0x30, 2);
+        let factions = crate::spell::targeting::corpse_fixture::factions();
+        let cooldowns = Cooldowns::default();
+        let reputations = Reputations(Vec::new(), Vec::new());
+        let spells = Spells::empty_for_tests();
+        let items = Items::default();
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let commands = NetCommands(tx);
+        let mut objs = crate::ui_items::TestObjects::new();
+        let objects = objs.get();
+        let carried = crate::ui_items::carried_counts(&me.0, &objects);
+        let spell_mods = SpellModifiers::default();
+        let (_, soul) = crate::unit_auras::aura_unit_for_test(&[6788]);
+        let shield = SpellDisplay {
+            exclude_target_aura_spell: 6788,
+            implicit_target_a1: IMPLICIT_TARGET_FRIEND,
+            ..Default::default()
+        };
+        let base = || UsableCtx {
+            factions: Some(&factions),
+            ..ctx(&me, &cooldowns, &reputations, &carried, &spell_mods)
+        };
+        let walk = |d: &SpellDisplay, c: &UsableCtx| {
+            spell_usable(SHIELD, d, &spells, c, &objects, &items, &commands).0
+        };
+        macro_rules! with {
+            ($target:expr, $auto:expr) => {
+                UsableCtx {
+                    target_store: $target,
+                    auto_self_cast: $auto,
+                    ..base()
+                }
+            };
+        }
+
+        // autoSelfCast on: an enemy target moves the leg to us, so the shield is lit; off, the
+        // enemy stays the unit and the assist check greys it.
+        assert!(walk(&shield, &with!(Some(&enemy), true)));
+        assert!(!walk(&shield, &with!(Some(&enemy), false)));
+        assert!(walk(&shield, &with!(Some(&ally), false)));
+
+        // Our own Weakened Soul greys it with no target and with the enemy, under autoSelfCast.
+        for target in [None, Some(&enemy)] {
+            let c = UsableCtx {
+                active_player: ActivePlayer {
+                    store: Some(&me),
+                    auras: Some(&soul),
+                },
+                ..with!(target, true)
+            };
+            assert!(!walk(&shield, &c), "target {}", target.is_some());
+        }
+        // The enemy's own Weakened Soul does not: the leg reads us.
+        let c = UsableCtx {
+            target_auras: Some(&soul),
+            ..with!(Some(&enemy), true)
+        };
+        assert!(walk(&shield, &c));
+        // An assistable target is read itself: the ally's Weakened Soul greys it.
+        let c = UsableCtx {
+            target_auras: Some(&soul),
+            ..with!(Some(&ally), true)
+        };
+        assert!(!walk(&shield, &c));
+        // No target and autoSelfCast off: no unit, and an excluded aura alone passes.
+        assert!(walk(&shield, &with!(None, false)));
+
+        // Implicit 57 adds the party-or-raid test (`0x718d70`), implicit 35 the party-only test
+        // (`0x718ca0`), both resolving controllers through `0x718b70`.
+        let hand = SpellDisplay {
+            exclude_target_aura_spell: 61988,
+            implicit_target_a1: IMPLICIT_TARGET_PARTY,
+            ..Default::default()
+        };
+        let party_only = SpellDisplay {
+            exclude_target_aura_spell: 61988,
+            implicit_target_a1: IMPLICIT_TARGET_PARTY_ONLY,
+            ..Default::default()
+        };
+        assert!(!walk(&hand, &with!(Some(&ally), true)));
+        let in_party = GroupOf {
+            guid: 0x20,
+            in_party: true,
+        };
+        let in_raid_only = GroupOf {
+            guid: 0x20,
+            in_party: false,
+        };
+        let c = UsableCtx {
+            party: &in_party,
+            ..with!(Some(&ally), true)
+        };
+        assert!(walk(&hand, &c));
+        assert!(walk(&party_only, &c));
+        let c_raid = UsableCtx {
+            party: &in_raid_only,
+            ..with!(Some(&ally), true)
+        };
+        assert!(walk(&hand, &c_raid));
+        assert!(
+            !walk(&party_only, &c_raid),
+            "implicit 35 rejects a raid-only member"
+        );
+        assert!(walk(&hand, &with!(Some(&me), true)));
+        // Our own pet (1 hop) and its minion (2 hops) share our controller (`0x718b70`), so
+        // `0x52c680` passes them even outside a group.
+        let own_pet = ObjectStore(ObjectFields::from_pairs(&[
+            (0, 0x40),
+            (1, 0),
+            (2, 0x9),
+            (benilla_protocol::field::FIELD_UNIT_HEALTH, 100),
+            (benilla_protocol::field::FIELD_UNIT_CREATEDBY, 0x10),
+            (benilla_protocol::field::FIELD_UNIT_CREATEDBY + 1, 0),
+            (benilla_protocol::field::FIELD_UNIT_FACTIONTEMPLATE, 1),
+            (
+                benilla_protocol::field::FIELD_UNIT_FLAGS,
+                UNIT_FLAG_PVP_ATTACKABLE,
+            ),
+        ]));
+        let pet_minion = ObjectStore(ObjectFields::from_pairs(&[
+            (0, 0x41),
+            (1, 0),
+            (2, 0x9),
+            (benilla_protocol::field::FIELD_UNIT_HEALTH, 100),
+            (benilla_protocol::field::FIELD_UNIT_CREATEDBY, 0x40),
+            (benilla_protocol::field::FIELD_UNIT_CREATEDBY + 1, 0),
+            (benilla_protocol::field::FIELD_UNIT_FACTIONTEMPLATE, 1),
+            (
+                benilla_protocol::field::FIELD_UNIT_FLAGS,
+                UNIT_FLAG_PVP_ATTACKABLE,
+            ),
+        ]));
+        let stores = Stores(&[&me, &own_pet, &pet_minion]);
+        for target in [&own_pet, &pet_minion] {
+            let c = UsableCtx {
+                unit_store: Some(&stores),
+                ..with!(Some(target), true)
+            };
+            assert!(
+                walk(&hand, &c),
+                "controller resolve passes own pet / 2-hop minion outside a group"
+            );
+        }
+        assert!(
+            walk(&hand, &with!(Some(&enemy), true)),
+            "the enemy sends it to us"
+        );
+
+        // ExcludeTargetAuraState opens the leg on its own and fails on a unit holding the state.
+        let excluded = SpellDisplay {
+            exclude_target_aura_state: 2,
+            ..Default::default()
+        };
+        let wounded = ObjectStore(ObjectFields::from_pairs(&[
+            (benilla_protocol::field::FIELD_UNIT_HEALTH, 10),
+            (benilla_protocol::field::FIELD_UNIT_AURASTATE, 0x2),
+        ]));
+        assert!(!walk(&excluded, &with!(Some(&wounded), true)));
+        assert!(walk(&excluded, &with!(Some(&ally), true)));
     }
 }

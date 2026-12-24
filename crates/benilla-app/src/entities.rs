@@ -14,7 +14,7 @@ use bevy::prelude::*;
 
 use crate::net::NetEntity;
 use benilla_assets::{AssetSet, LockRecover, WorldAssets};
-use benilla_world::model_fade::apply_render_fade;
+use benilla_world::scene_list::MapLinkOrder;
 use benilla_world::schedule::WorldStage;
 
 /// The per-display model cache: a display id's [`DisplayModel`] and its spawn parts.
@@ -26,7 +26,19 @@ use display::{
 
 /// Attaching a visual to each net entity: skeleton, animation, character geosets and skin, fade.
 mod attach;
+#[cfg(test)]
+pub(crate) use attach::appear_ramps;
 use attach::{attach_entity_visuals, build_dressup_preview, build_glue_pet, build_glue_preview};
+
+/// A static M2 model's loader-idle sequence bounds sphere in Bevy model space, stamped on entities
+/// that carry no `ModelAnimations` (or no clips), so the mouse trace's sphere test (`0x81cff0`)
+/// still checks their sequence 0 radius.
+#[derive(Component, Clone, Copy, Debug)]
+#[component(storage = "SparseSet")]
+pub(crate) struct IdleSeqBounds {
+    pub(crate) center: Vec3,
+    pub(crate) radius: f32,
+}
 
 /// Composited body skins by look, built off the main thread.
 mod skin_composite;
@@ -44,6 +56,8 @@ use equipment::{
     attach_held_items, resolve_corpse_equipment, resolve_equipment, warn_unsettled_equipment,
 };
 
+/// GameObject art kits, hung on the object's own attachment points.
+mod art_kit;
 /// Item and enchant glows, hung on the item's own attachment points.
 mod item_glow;
 pub(crate) use item_glow::ItemGlowAttached;
@@ -53,13 +67,15 @@ mod mirror_image;
 /// Mounts: a second creature visual the rider's model is re-parented onto, never rebuilt.
 pub(crate) mod mount;
 use mount::reseat_mounts;
-pub(crate) use mount::MountDropped;
+pub(crate) use mount::{local_dismount, queue_drop_own_mount, MountDropped};
 
 /// The corpse object, drawn as the dressed body or, once it turns to bones, a skeleton prop.
 pub(crate) mod corpse;
 
+/// Destructible buildings: the damage-state model and its doodad sets.
+pub(crate) mod destructible;
 mod live_display;
-pub(crate) use live_display::DisplaySwapped;
+pub(crate) use live_display::{rebuild_visual, DisplaySwapped};
 use live_display::{refresh_live_display, tick_scale_ease};
 
 /// Terrain conform: a model flagged `GlobalModelFlags & 3 ∈ {1,3}` tilts to the ground.
@@ -72,7 +88,7 @@ use model_scale::stamp_model_scales;
 /// The per-unit collision height, the `h` the swim, wade, splash and foam depths are fractions of.
 mod collision_height;
 use collision_height::stamp_collision_heights;
-pub(crate) use collision_height::CollisionHeight;
+pub(crate) use collision_height::{CollisionHeight, CollisionRadius};
 
 /// Spell missiles: the projectile a cast with a `Spell.dbc` Speed above 0 flies at each target.
 mod missile;
@@ -80,13 +96,14 @@ pub(crate) use missile::{
     aim_launch_pos, AttachPosQuery, MissileMiss, MissileSound, PendingMissiles,
 };
 use missile::{
-    attach_missile_models, mark_forced_missiles, move_missiles, run_missile_motion, spawn_missiles,
-    MissileMotion, MotionScripts,
+    attach_missile_models, latch_release_keys, mark_forced_missiles, move_missiles,
+    release_missiles, run_missile_motion, spawn_missiles, MissileMotion, MotionScripts,
 };
 pub(crate) use missile::{deck_local, deck_place, DeckPoint, ListedUnit, MissileShape, TargetList};
 
 /// A WMO-display GameObject's doodad props (a ship's sails), parented under it to ride a transport.
 mod wmo_props;
+pub(crate) use wmo_props::WmoDoodadProp;
 use wmo_props::{resolve_wmo_gameobject_props, spawn_wmo_gameobject_props};
 pub(crate) mod spell_fx;
 use spell_fx::{attach_spell_fx, resolve_spell_fx};
@@ -101,13 +118,14 @@ use dest_fx::{
 /// Spell chain beams, such as Chain Lightning's arcs.
 mod chain_beam;
 pub(crate) use chain_beam::ChainHops;
-use chain_beam::{simulate_chain_beams, spawn_chain_beams, ChainLocations};
+use chain_beam::{simulate_chain_beams, spawn_chain_beams, ChainHopLists, ChainLocations};
 // `equip_slot` is the one InventoryType → slot table; the dressing room places items by it.
 pub(crate) use attach::{equip_slot, BodyPartsDesc};
-pub(crate) use equipment::{BoneAttach, Equipment};
+pub(crate) use equipment::{BoneAttach, Equipment, LocalWornDisplay};
 pub(crate) use equipment::{ItemDisplays, FALLBACK_ITEM_ICON};
 // For the `WOW_DRESS_CENSUS` instrument: what a body wears against what it resolved.
 pub(crate) use equipment::{attach_id, DressKey, HeldAttached, ATTACH_SLOT_NAMES};
+pub(crate) use equipment::{hide_nocked_ammo, show_nocked_ammo};
 // Only the tests that build a `DressKey` name this type.
 #[cfg(test)]
 pub(crate) use equipment::ItemModelKind;
@@ -150,11 +168,12 @@ pub(crate) struct StandBoxHeight(pub(crate) f32);
 #[component(storage = "SparseSet")]
 pub(crate) struct OverheadFallback(pub(crate) f32);
 
-/// The client's per-attachment z-bias table (ids `0..=0x24`): how far above the unit's position a
-/// sound plays when its model lacks the attachment asked for.
-const ATTACH_Z_BIAS: [f32; 37] = [
+/// The client's per-attachment z-bias table (`0xadb630`, ids `0..=49`, `0x746c8d`): how far above
+/// the unit's position a sound plays when its model lacks the attachment asked for.
+const ATTACH_Z_BIAS: [f32; 50] = [
     1.0, 1.0, 1.0, 1.5, 1.5, 1.8, 1.8, 0.5, 0.5, 1.0, 1.0, 2.0, 1.5, 1.0, 1.0, 1.0, 1.0, 2.0, 2.5,
-    0.0, 2.0, 1.5, 1.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 3.0, 1.5, 1.5, 1.0, 1.0, 1.5, 1.0, 1.0,
+    0.0, 2.0, 1.5, 1.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 3.0, 1.5, 1.5, 1.0, 1.0, 1.5, 1.0, 1.0, 2.5,
+    1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
 ];
 
 /// Where a unit-attached sound plays: the attachment's live world point when the model carries it,
@@ -187,10 +206,9 @@ impl AttachPoints<'_, '_> {
 /// The unit's overhead anchor in world space: the posed PlayerName attachment (29 while a mount
 /// model is attached, else 18), else `feet + scale × bbox_z × 1.25`.
 ///
-/// When the rig root is the unit itself its frame comes from `tf`, not the `GlobalTransform` Bevy
-/// propagates in `PostUpdate`, which an `Update` reader sees a frame late (the chat bubble slid
-/// against the head). That is exact because a streamed unit is a world-root entity; a mounted
-/// rider or a conform-tilted model, rooted elsewhere, still reads the late propagated frame.
+/// When the rig root is the unit itself its frame comes from `tf`, which is exact because a
+/// streamed unit is a world-root entity. A root elsewhere (a conform node, a mounted rider's seat)
+/// keeps its propagated offset from the unit, re-seated on `tf`.
 pub(crate) fn overhead_anchor<F: bevy::ecs::query::QueryFilter>(
     entity: Entity,
     tf: &Transform,
@@ -206,14 +224,16 @@ pub(crate) fn overhead_anchor<F: bevy::ecs::query::QueryFilter>(
         .and_then(|a| {
             let &(bone, offset) = a.points.get(&overhead_slot(a, mounts.contains(entity))?)?;
             let pose = poses.get(entity).ok()?;
-            let own;
+            let root_global = globals.get(pose.joints_root).ok();
             let root = if pose.joints_root == entity {
-                own = GlobalTransform::from(*tf);
-                &own
+                GlobalTransform::from(*tf)
+            } else if let (Some(root), Ok(unit)) = (root_global, globals.get(entity)) {
+                let offset = unit.affine().inverse() * root.affine();
+                GlobalTransform::from(tf.compute_affine() * offset)
             } else {
-                globals.get(pose.joints_root).ok()?
+                *root_global?
             };
-            pose.posed_point(root, bone, offset)
+            pose.posed_point(&root, bone, offset)
         })
         .unwrap_or_else(|| {
             let bbox_z = fallbacks.get(entity).map_or(0.0, |f| f.0);
@@ -298,6 +318,22 @@ impl Creatures {
         self.catalog.collision_height(display_id)
     }
 
+    /// A display's collision width in raw model units; [`CollisionRadius`] is the world value.
+    pub(crate) fn collision_width(&self, display_id: u32) -> Option<f32> {
+        self.catalog.collision_width(display_id)
+    }
+
+    /// A display's stand height in raw model units, before the unit's true scale (`0x717ad0`).
+    pub(crate) fn stand_height(&self, display_id: u32) -> Option<f32> {
+        self.catalog.stand_height(display_id)
+    }
+
+    /// A unit's box from its display's and its mount's model rows, `[min, max]` before scale, in
+    /// WoW model axes (`0x71ed80`).
+    pub(crate) fn unit_box(&self, display: Option<u32>, mount: Option<u32>) -> [[f32; 3]; 2] {
+        self.catalog.unit_box(display, mount)
+    }
+
     /// A display's footprint-decal parameters (yards, pre-scale); `None` leaves no prints.
     pub(crate) fn footprint(&self, display_id: u32) -> Option<benilla_formats::FootprintParams> {
         self.catalog.footprint(display_id)
@@ -352,9 +388,9 @@ impl Creatures {
             .map(|m| (m.blood_display, m.blood_model))
     }
 
-    /// A built display's booth framing (model-local, pre-scale): its authored cameras, index 0 of
-    /// `cameraLookup` for the round portrait and raw index 1 for a `<PlayerModel>` pane, with each
-    /// path's fallback for a model that has none.
+    /// A built display's booth framing (model-local, pre-scale): its authored cameras, `cameraLookup`
+    /// 0 for the round portrait and 1 for a `<PlayerModel>` pane, with each path's fallback for a
+    /// model that has none.
     pub(crate) fn display_anchors(
         &self,
         display_id: u32,
@@ -363,11 +399,10 @@ impl Creatures {
         dm.parts.as_ref()?; // not yet built
         Some(crate::portrait::PortraitAnchors {
             camera: dm.portrait_camera,
+            camera_rejected: dm.portrait_camera_rejected,
             pane_camera: dm.pane_camera,
             bbox_center: dm.bake_center_local,
-            head: crate::portrait::head_anchor(&dm.skeleton, &dm.attachments),
-            pivot_height: dm.pivot_height_local,
-            ground_radius: dm.ground_radius_local,
+            stand_sphere: dm.idle_seq_bounds.unwrap_or_default(),
         })
     }
 
@@ -393,11 +428,23 @@ impl Creatures {
                     seat: crate::portrait::PortraitSeat::Body,
                     kind: info.kind,
                     attach: None,
+                    loops: part.booth_loops(),
+                    sort: part.geometry.sort,
+                    twins: crate::portrait::BoothTwins {
+                        blend: part.fade_blend.clone(),
+                        zfill: part.zfill.clone(),
+                    },
                 }),
                 None => meshes.push(crate::portrait::PortraitPart {
                     static_mesh: part.mesh.clone(),
                     skinned_mesh: part.skinned_mesh.clone(),
                     material: part.material.clone(),
+                    loops: part.booth_loops(),
+                    sort: part.geometry.sort,
+                    twins: crate::portrait::BoothTwins {
+                        blend: part.fade_blend.clone(),
+                        zfill: part.zfill.clone(),
+                    },
                 }),
             }
         }
@@ -415,6 +462,49 @@ impl Creatures {
             animations: dm.animations.as_ref(),
         })
     }
+
+    /// A catalog-less cache of loaded models, each a display id with its own emitters and ribbons.
+    #[cfg(test)]
+    pub(crate) fn with_effects(
+        displays: impl IntoIterator<
+            Item = (
+                u32,
+                Vec<benilla_assets::ModelEmitter>,
+                Vec<benilla_assets::ModelRibbon>,
+            ),
+        >,
+    ) -> Self {
+        let models = displays.into_iter().map(|(id, emitters, ribbons)| {
+            let mut dm = display::empty_shell();
+            dm.parts = Some(Vec::new());
+            dm.emitters = emitters;
+            dm.ribbons = ribbons;
+            (id, dm)
+        });
+        Self {
+            catalog: Default::default(),
+            models: models.collect(),
+        }
+    }
+
+    /// A built display's own emitters and ribbons, for a live pane to run on its own instance;
+    /// empty until the model has landed.
+    pub(crate) fn display_effects(&self, display_id: u32) -> DisplayEffects<'_> {
+        self.models
+            .get(&display_id)
+            .filter(|dm| dm.parts.is_some())
+            .map_or_else(DisplayEffects::default, |dm| DisplayEffects {
+                emitters: &dm.emitters,
+                ribbons: &dm.ribbons,
+            })
+    }
+}
+
+/// A display's own particle emitters and ribbon trails ([`Creatures::display_effects`]).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DisplayEffects<'a> {
+    pub(crate) emitters: &'a [benilla_assets::ModelEmitter],
+    pub(crate) ribbons: &'a [benilla_assets::ModelRibbon],
 }
 
 /// The skeleton/animation surface the portrait booth poses a bake with ([`Creatures::display_rig`]).
@@ -427,9 +517,42 @@ pub(crate) struct DisplayRig<'a> {
 
 /// The `GameObjectDisplayInfo` catalog and per-display [`DisplayModel`] cache.
 #[derive(Resource)]
-struct GameObjects {
+pub(crate) struct GameObjects {
     catalog: GameObjectCatalog,
     models: HashMap<u32, DisplayModel>,
+}
+
+impl GameObjects {
+    /// A display's `GameObjectDisplayInfo` `ModelName`.
+    pub(crate) fn model_path(&self, display_id: u32) -> Option<&str> {
+        self.catalog.model_path(display_id)
+    }
+
+    /// A display's `GameObjectDisplayInfo` `GeoBoxMin` and `GeoBoxMax`, in WoW model axes.
+    pub(crate) fn geo_box(&self, display_id: u32) -> Option<[[f32; 3]; 2]> {
+        self.catalog.geo_boxes().get(&display_id).copied()
+    }
+
+    /// A display's model header box, `[min, max]` in Bevy model space, once its model has loaded
+    /// and its parts are built; `None` before.
+    pub(crate) fn loaded_box(&self, display_id: u32) -> Option<[Vec3; 2]> {
+        self.models
+            .get(&display_id)
+            .filter(|dm| dm.parts.is_some())
+            .map(|dm| dm.bbox_local)
+    }
+
+    /// A WMO display's model, once loaded; `None` for an M2 or model-less display.
+    pub(crate) fn wmo<'a>(
+        &self,
+        display_id: u32,
+        wmos: &'a Assets<benilla_assets::WmoModel>,
+    ) -> Option<&'a benilla_assets::WmoModel> {
+        match &self.models.get(&display_id)?.handle {
+            ModelHandle::Wmo(h) => wmos.get(h),
+            _ => None,
+        }
+    }
 }
 
 /// The customization → visible-geoset tables; without them players render every geoset.
@@ -448,12 +571,71 @@ pub(crate) struct CharCreate(pub(crate) CharCreateCatalog);
 #[component(storage = "SparseSet")]
 pub(crate) struct Arrival(pub(crate) f32);
 
-/// Stamp each net entity's [`Arrival`] the frame it streams in.
-fn stamp_arrivals(
+/// A unit whose map entity was made without the flag `0x800`, which the blob shadow's walk tests
+/// (`0x793a8e`): its template's `type_flags` had `0x2000000` as it was created (`0x743863`).
+#[derive(Component)]
+pub(crate) struct NoBlobShadow;
+
+/// The entities whose [`NetEntity`] was added this frame, in the order they were created: the add
+/// observer pushes them so the map link sequence keeps 12340's create order.
+#[derive(Resource, Default)]
+pub(crate) struct MapLinkQueue(Vec<Entity>);
+
+/// Note each new wire entity as it is created, in order, for [`stamp_arrivals`] to stamp its
+/// [`MapLinkOrder`].
+pub(crate) fn queue_map_link_order(ev: On<Add, NetEntity>, mut queue: ResMut<MapLinkQueue>) {
+    queue.0.push(ev.entity);
+}
+
+/// The map entity list's two ends' keys: head-linked entities take decreasing negative keys,
+/// tail-linked ones increasing positive keys (`0x7c0670`).
+#[derive(Default)]
+pub(crate) struct MapLinkCursor {
+    head: i64,
+    tail: i64,
+}
+
+/// Stamp each net entity's [`Arrival`], [`MapLinkOrder`] and [`NoBlobShadow`] the frame it streams
+/// in, the link order in the order the entities were created.
+pub(crate) fn stamp_arrivals(
     mut commands: Commands,
     time: Res<Time>,
+    mut cursor: Local<MapLinkCursor>,
+    queued: Option<ResMut<MapLinkQueue>>,
+    names: Option<Res<crate::names::NameCache>>,
+    nets: Query<(&NetEntity, Option<&crate::net::ObjectStore>)>,
     arrived: Query<Entity, (Added<NetEntity>, Without<Arrival>)>,
 ) {
+    if let Some(mut queued) = queued {
+        for entity in queued.0.drain(..) {
+            let Ok((net, store)) = nets.get(entity) else {
+                continue;
+            };
+            // Only a creature has a template record (`[unit+0x964]`, `0x72db11`); without one the flags are 0.
+            let type_flags = (net.kind == EntityKind::Unit)
+                .then(|| store.and_then(|s| s.0.object_entry()).zip(names.as_deref()))
+                .flatten()
+                .and_then(|(entry, n)| n.creature_record(entry))
+                .map_or(0, |r| r.type_flags);
+            // GameObjects, dynamic objects and units whose template `type_flags` has `0x400000`
+            // head-link the map entity list; other units and corpses tail-link it (`0x7c0670`,
+            // `0x743760`, `0x715d90`).
+            let heads = matches!(net.kind, EntityKind::GameObject | EntityKind::DynamicObject)
+                || type_flags & crate::names::type_flags::HEADS_MAP_ENTITY_LIST != 0;
+            let order = if heads {
+                cursor.head -= 1;
+                cursor.head
+            } else {
+                cursor.tail += 1;
+                cursor.tail
+            };
+            commands.entity(entity).try_insert(MapLinkOrder(order));
+            // The create's flag 2 (`0x74386c`) leaves the entity without `0x800` (`0x781ac0`).
+            if type_flags & crate::names::type_flags::CASTS_NO_BLOB != 0 {
+                commands.entity(entity).try_insert(NoBlobShadow);
+            }
+        }
+    }
     let now = time.elapsed_secs();
     for entity in &arrived {
         commands.entity(entity).insert(Arrival(now));
@@ -466,6 +648,12 @@ fn stamp_arrivals(
 #[component(storage = "SparseSet")]
 pub(crate) struct VisualAttached;
 
+/// The objects' display legs that read each object as its display left it this frame: after the
+/// units' display, the entity visuals and the GameObjects' model-loaded leg, as one walk of the
+/// objects' display (`0x4f6970`) visits each object's legs in turn.
+#[derive(SystemSet, Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct DisplayReadSet;
+
 /// The per-frame entity-visuals chain as one set; [`crate::creature_anim::VisualSheath`] must land
 /// before it, or a sheath change places the weapon twice in one frame.
 #[derive(SystemSet, Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -474,6 +662,11 @@ pub(crate) struct EntityVisualsSet;
 /// The mount re-seat in [`EntityVisualsSet`], which a vehicle seat follows.
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct MountReseatSet;
+
+/// A unit's display swap, scale ease and rig heal: the display field's change, which 12340 takes
+/// in its packet's handler, ahead of the passengers' walk that seats the rig (`0x74b130`).
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct DisplaySwapSet;
 
 /// [`update_display_models`]' set: a creator of display-cache entries orders before it.
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
@@ -492,6 +685,7 @@ fn evict_display_caches(
     gos: Option<ResMut<GameObjects>>,
     items: Option<ResMut<equipment::ItemDisplays>>,
     glows: Option<ResMut<ItemGlows>>,
+    art_kits: Option<ResMut<art_kit::ArtKits>>,
     mut bones: ResMut<corpse::BonesModels>,
 ) {
     if changes.is_empty() {
@@ -499,12 +693,14 @@ fn evict_display_caches(
     }
     changes.clear();
     info!(
-        "display caches evicted: {} creature / {} go / {} item / {} fx / {} glow models, {} skins",
+        "display caches evicted: {} creature / {} go / {} item / {} fx / {} glow / {} art kit \
+         models, {} skins",
         creatures.as_ref().map_or(0, |c| c.models.len()),
         gos.as_ref().map_or(0, |g| g.models.len()),
         items.as_ref().map_or(0, |i| i.models.len()),
         fx.models.len(),
         glows.as_ref().map_or(0, |g| g.models.len()),
+        art_kits.as_ref().map_or(0, |k| k.models.len()),
         composites.done.len(),
     );
     composites.clear();
@@ -520,6 +716,9 @@ fn evict_display_caches(
     }
     if let Some(mut g) = glows {
         g.models.clear();
+    }
+    if let Some(mut k) = art_kits {
+        k.models.clear();
     }
     bones.0.clear();
 }
@@ -542,12 +741,19 @@ fn scope_entity_art(
 #[component(storage = "SparseSet")]
 pub(crate) struct ModelBound(pub(crate) bevy::camera::primitives::Aabb);
 
+/// A built GameObject's room-link inputs, which [`publish_world_units`] restates as
+/// `WorldUnit::link`; absent on units and until the model resolves.
+#[derive(Component, Clone, Copy)]
+#[component(storage = "SparseSet")]
+pub(crate) struct LinkAnchor(pub(crate) benilla_world::world_unit::ObjectLink);
+
 /// What [`publish_world_units`] reads to restate one body.
 type WireBody = (
     Entity,
     &'static NetEntity,
     Option<&'static collision_height::CollisionHeight>,
     Option<&'static ModelBound>,
+    Option<&'static LinkAnchor>,
     Has<crate::transport::TransportAnchor>,
     Option<&'static benilla_world::world_unit::WorldUnit>,
 );
@@ -568,6 +774,7 @@ type WireBodyMoved = Or<(
     Changed<NetEntity>,
     Changed<collision_height::CollisionHeight>,
     Changed<ModelBound>,
+    Changed<LinkAnchor>,
     Added<crate::transport::TransportAnchor>,
 )>;
 
@@ -587,10 +794,11 @@ fn publish_world_units(
     let due = bodies
         .iter()
         .chain(freed.iter().filter_map(|&e| all_bodies.get(e).ok()));
-    for (entity, net, height, bound, anchored, current) in due {
+    for (entity, net, height, bound, link, anchored, current) in due {
         let want = benilla_world::world_unit::WorldUnit {
             // A live body wades; a GameObject or dynamic object standing in a lake makes no ripple.
             wades: matches!(net.kind, EntityKind::Unit | EntityKind::Player),
+            character_light: matches!(net.kind, EntityKind::Unit | EntityKind::Player),
             scale: net.scale,
             // The client's constructor default until the display resolves, never 0.0, at which
             // every depth line collapses.
@@ -605,13 +813,18 @@ fn publish_world_units(
                     |b| b.0,
                 )
             }),
+            link: link.map(|l| l.0),
+            head_links: net.kind == EntityKind::GameObject,
         };
         // Written only on a real change: its readers are change-detected.
         let same = current.is_some_and(|c| {
             c.wades == want.wades
+                && c.character_light == want.character_light
                 && c.scale == want.scale
                 && c.height == want.height
                 && c.bound == want.bound
+                && c.link == want.link
+                && c.head_links == want.head_links
         });
         if !same {
             commands.entity(entity).insert(want);
@@ -636,23 +849,44 @@ fn publish_world_units(
     }
 }
 
+/// The unit pre-animate's systems (`0x73dab0`): the tint (`0x720db0` at `0x73dc1a`) and the
+/// base-model hide (`0x73e3e1`-`0x73e3fe`) in the sorted models' update.
+pub(crate) struct UnitPreAnimatePlugin;
+
+impl Plugin for UnitPreAnimatePlugin {
+    fn build(&self, app: &mut App) {
+        app.add_systems(
+            PostUpdate,
+            (
+                crate::aura_visual::apply_aura_tint.in_set(crate::creature_anim::UnitPreAnimate),
+                // The unit pre-animate's base-model hide (`0x73dab0` tail), ahead of the scene's
+                // draw walk (`0x821a20`).
+                apply_unit_base_model_hide.in_set(crate::creature_anim::UnitPreAnimate),
+            ),
+        );
+    }
+}
+
 /// Loads the display catalogs at startup and each frame gives every net entity its visual.
 pub(crate) struct EntitiesPlugin;
 
 impl Plugin for EntitiesPlugin {
     fn build(&self, app: &mut App) {
+        app.init_resource::<MapLinkQueue>()
+            .add_observer(queue_map_link_order);
         app.add_message::<mount::MountDropped>();
+        app.add_plugins(UnitPreAnimatePlugin);
         mount::register(app);
         mirror_image::register(app);
         live_display::register(app);
         missile::register(app);
+        // The bodies the packets changed, restated after the stream, with the handlers' data.
         app.add_systems(
             Update,
-            publish_world_units
-                .after(benilla_world::schedule::WorldStage::Net)
-                .before(benilla_world::schedule::WorldStage::Input),
+            publish_world_units.in_set(crate::game_loop::NetStep::Handlers),
         )
         .init_resource::<SkinComposites>()
+        .init_resource::<LocalWornDisplay>()
         .init_resource::<attach::MergedFormsCache>()
         // The 16 bone-pile bodies, keyed by (race, sex): a skeleton has no display row.
         .init_resource::<corpse::BonesModels>()
@@ -660,6 +894,7 @@ impl Plugin for EntitiesPlugin {
         .init_resource::<spell_fx::FxTintAnims>()
         // The per-caster pending-projectile queues (the client's `unit+0xac` lists).
         .init_resource::<missile::PendingMissiles>()
+        .init_resource::<missile::ReleaseLatches>()
         // The missile motion scripts' Lua state, built on the first scripted missile.
         .init_non_send_resource::<MotionScripts>()
         .add_message::<MissileSound>()
@@ -674,37 +909,55 @@ impl Plugin for EntitiesPlugin {
             Update,
             (
                 evict_display_caches.in_set(DisplayEvictSet),
-                scope_entity_art,
+                // Art streaming, no 12340 counterpart: the skins the objects' display (`0x4d4b30`)
+                // reads, kept by distance with the stream around the camera.
+                scope_entity_art
+                    .in_set(crate::game_loop::StreamStep::Interest)
+                    .after(WorldStage::Stream),
             ),
         )
-        // An arrival is stamped the frame it streams in, before its visual is asked for.
+        // An arrival is stamped the frame it streams in, before its visual is asked for: the
+        // object's create, in the poll's packet.
         .add_systems(
             Update,
-            stamp_arrivals
-                .after(WorldStage::Net)
-                .before(EntityVisualsSet),
+            stamp_arrivals.in_set(crate::game_loop::NetStep::Handlers),
         )
         // Finished body composites land before the frame's bodies ask for their atlas.
         .add_systems(
             Update,
             (follow_component_level, land_skin_composites)
                 .chain()
+                // The objects' display (`0x4d4b30` at `0x4faa74`): each body's skin.
+                .in_set(crate::game_loop::WorldStep::Objects)
                 .after(evict_display_caches)
-                .before(EntityVisualsSet)
-                .after(WorldStage::Net),
+                .before(EntityVisualsSet),
         )
-        // After the net stage, whose Commands create the entity; until then its readers take the
-        // constructor default.
+        // After the net stage, whose Commands create the entity (the poll's create packet); until
+        // then its readers take the constructor default. The scale is set in the create's and the
+        // field handlers' calls (`0x73fce9`, `0x73e56e`), so it is the handlers' data, ahead of the
+        // passes that raise.
         // Before attach scales a new visual by it; the collision stamp reads its native leg.
         .add_systems(
             Update,
             (stamp_model_scales, stamp_collision_heights)
                 .chain()
-                .after(WorldStage::Net)
-                .before(EntityVisualsSet),
+                .in_set(crate::game_loop::NetStep::Handlers),
         )
-        // Reads the `Equipment` this frame's resolve wrote.
-        .add_systems(Update, warn_unsettled_equipment.after(resolve_equipment))
+        // Reads the `Equipment` this frame's resolve wrote: an instrument with no 12340
+        // counterpart, beside the objects' display (`0x4d4b30`) it reports on.
+        .add_systems(
+            Update,
+            warn_unsettled_equipment
+                .in_set(crate::game_loop::WorldStep::Objects)
+                .in_set(DisplayReadSet),
+        )
+        .configure_sets(
+            Update,
+            DisplayReadSet
+                .after(crate::creature_anim::UnitDisplaySet)
+                .after(EntityVisualsSet)
+                .after(crate::go_anim::GoLoadedSet),
+        )
         // Display models resolve and build before attach, all after `WorldStage::Net` spawns the
         // entities, or attach would meet an unresolved display and lock in a cube.
         .add_systems(
@@ -718,15 +971,21 @@ impl Plugin for EntitiesPlugin {
                     move_missiles,
                 )
                     .chain(),
-                (spawn_missiles, mark_forced_missiles).chain(),
+                // The wire's queue, then the units' display updates launch it (`0x734390`).
+                (spawn_missiles, release_missiles, mark_forced_missiles).chain(),
                 // Equipment resolution creates the item display entries built the same frame,
                 // after the missiles, whose targeting kits' item swaps it dresses that frame.
                 (resolve_equipment, resolve_corpse_equipment),
-                // The dest-anchored lane's three independent producers also create entries.
+                // The dest-anchored lane's three producers also create entries. The cast's go
+                // (`0x80e1b0`) plays its dest one-shots ahead of the DynamicObject create that
+                // follows it on the wire; the in-transit list (`0x804c10` at `0x4faa9b`) holds that
+                // object's display (`0x704f60`).
                 (
                     (record_spells_in_transit, arm_ground_effects).chain(),
-                    spawn_ground_bursts,
-                    tick_shard_emitters,
+                    spawn_ground_bursts.before(arm_ground_effects),
+                    // A new emitter ticks on the frame it is armed: the kit runs at the object's
+                    // create (`0x704f60` at `0x70532d`), ahead of that frame's paint.
+                    tick_shard_emitters.after(arm_ground_effects),
                 ),
                 update_display_models.in_set(DisplayBuildSet),
                 // The glue screens' character, assembled from the display built just above.
@@ -738,21 +997,42 @@ impl Plugin for EntitiesPlugin {
                 build_dressup_preview,
                 attach_entity_visuals,
                 // A WMO GameObject's doodad props, spawned as each M2 lands.
-                resolve_wmo_gameobject_props,
-                spawn_wmo_gameobject_props,
+                (
+                    resolve_wmo_gameobject_props,
+                    wmo_props::resolve_building_impacts
+                        .run_if(any_with_component::<destructible::BuildingImpact>),
+                )
+                    .chain(),
+                // A destructible building's state sets step through their sequences.
+                (
+                    spawn_wmo_gameobject_props,
+                    destructible::drive_building_doodads
+                        .run_if(any_with_component::<destructible::BuildingDoodad>),
+                    destructible::tend_building_swaps.run_if(
+                        any_with_component::<destructible::BuildingSwap>
+                            .or(any_with_component::<destructible::BuildingGhostOf>),
+                    ),
+                )
+                    .chain(),
                 attach_held_items,
                 // Spell-kit effect models and held-item glows, after the item roots exist.
-                (attach_item_glows, attach_spell_fx),
+                // A GameObject's art kit models, on its built body.
+                // A model's load seats it, then its effects' attachments (`0x7442f7`, then
+                // `0x6f8c50` at `0x744316`).
+                (attach_item_glows, attach_spell_fx, art_kit::apply_art_kits).chain(),
                 (
-                    attach_missile_models,
-                    attach_ground_fx_models,
+                    // The missiles' lists run ahead of the dest casts' (`0x703b00` at `0x4faa88`,
+                    // `0x804d20` at `0x4faa93`).
+                    (attach_missile_models, attach_ground_fx_models).chain(),
                     spell_fx::tend_world_plants,
                 ),
                 // After attach, so a tint clone's first drawn frame is on its own clock.
                 spell_fx::tick_fx_tint,
                 // Event keyframes and completion callbacks, after attach so a just-spawned
                 // instance's first window `[0, cur]` fires this frame.
-                (spell_fx::fire_fx_anim_events, spell_fx::advance_fx_anim),
+                // The scene's time advance runs a model's keys (`0x830fb0` at `0x8323bf`), then its
+                // sequence's completion (`0x82e790` at `0x8323dc`).
+                (spell_fx::fire_fx_anim_events, spell_fx::advance_fx_anim).chain(),
                 // A gear change re-dresses the standing visual in place, every attachment left
                 // alone as in the reference; a new corpse arms its Dead or Drowned pose.
                 (attach::redress_player_looks, corpse::pose_corpses),
@@ -767,23 +1047,39 @@ impl Plugin for EntitiesPlugin {
                 // A display swap rebuilds, a scale change eases over the reference's 2 s, and a
                 // unit denied a palette rig rebuilds once the table has room.
                 (
+                    // A building's state change, before the swap reads its new display.
+                    destructible::track_building_states
+                        .run_if(any_with_component::<destructible::DestructibleBuilding>),
                     refresh_live_display,
                     tick_scale_ease,
                     live_display::heal_rig_starved,
                 )
-                    .chain(),
+                    .chain()
+                    .in_set(DisplaySwapSet),
             )
                 .chain()
-                .in_set(EntityVisualsSet)
-                .after(WorldStage::Net),
+                .in_set(EntityVisualsSet),
+        )
+        // The release keys' latches, in the scene walk's key handlers: with a queue `$BWR` arms the
+        // prop and latches its release point, then un-nocks (`0x732f28`, `0x732f49`, `0x732f66`).
+        .add_systems(
+            PostUpdate,
+            latch_release_keys
+                .run_if(on_message::<crate::creature_anim::AnimSoundEvent>)
+                .in_set(crate::creature_anim::UnitKeyHandlers)
+                .after(crate::ranged_flex::flex_ranged_props)
+                .before(crate::creature_anim::drive_nock_latch),
         )
         .init_resource::<ChainLocations>()
-        // In the visuals set, after the cast router's beam plays and the net stage's hop arrays.
+        .init_resource::<ChainHopLists>()
+        // In the visuals set, after the cast router's beam plays and the net stage's hop arrays, and
+        // after the missiles, whose arrival plays the beams it carries (`0x703b00` at `0x4faa88`).
         .add_systems(
             Update,
             spawn_chain_beams
                 .in_set(EntityVisualsSet)
-                .after(WorldStage::Net),
+                .after(mark_forced_missiles)
+                .after(move_missiles),
         )
         // The beam's endpoints are attachment joints, sampled from the pose the billboard
         // palette and the rig finalizer just wrote. `.after(begin_effect_frame)` is load-bearing:
@@ -791,7 +1087,7 @@ impl Plugin for EntitiesPlugin {
         .add_systems(
             PostUpdate,
             simulate_chain_beams
-                .in_set(benilla_world::billboard::BillboardPlace)
+                .in_set(benilla_world::schedule::SceneStep::Draw)
                 .after(benilla_world::billboard::billboard_joint_palette)
                 .after(benilla_world::rig_anim::finalize_rig_worlds)
                 .after(benilla_world::particles::buffer::begin_effect_frame),
@@ -799,20 +1095,23 @@ impl Plugin for EntitiesPlugin {
         // Terrain conform, before propagation so the globals carry this frame's tilt.
         .add_systems(
             PostUpdate,
-            conform::conform_units.before(bevy::transform::TransformSystems::Propagate),
+            // Each unit's tilt, its world matrix set in its animate (`0x7197d0` at `0x71fed0`) from
+            // the sorted models' update, ahead of the scene's animate (`0x79ac13`).
+            conform::conform_units.in_set(benilla_world::schedule::SceneModels),
         )
-        // After every steady-state writer of the render-alpha field, before the self-avatar
-        // feather that overrides it.
+        // The scene render's animate (`0x821a20` at `0x79ac13`): the unit's batch alpha on the
+        // colour alpha × weight the animate sampled, before the aura layer, the self feather and
+        // the visibility authority's skip of the composed product (`0x821ea3`-`0x821efd`).
         .add_systems(
-            Update,
+            PostUpdate,
             apply_unit_mat_alpha
-                .after(benilla_world::interior::classify_entity_interior)
-                .after(benilla_world::model_render::ModelVisSet)
-                .after(apply_render_fade)
+                .in_set(benilla_world::schedule::ModelAlphaComposeSet)
+                .after(benilla_world::model_fade::apply_render_fade)
                 .before(crate::player::apply_self_model_fade),
         )
-        // The aura CharProc layer (`crate::aura_visual`), after the steady-state alpha writers so
-        // its override lands, before the self feather, which folds the aura factor in itself.
+        // The aura CharProc layer's state (`crate::aura_visual`): in the world update, before the
+        // advance and the sorted models' pre-animate, so a rate freeze holds its clocks, the
+        // proc-15 fade due fires and the ramp's declared alpha publishes this frame.
         .add_systems(
             Update,
             (
@@ -820,19 +1119,28 @@ impl Plugin for EntitiesPlugin {
                 // base.
                 crate::aura_visual::refresh_base_alpha,
                 crate::aura_visual::drain_aura_procs,
-                // The kit plays' flash and fade, then this frame's flash colour and fade returns.
+                // The kit plays' flash and fade, then this frame's flash colour, each due fade
+                // return (`0x73dc1f`-`0x73dc46`, armed by `0x744030` at `0x73dc4e`) and the alpha
+                // application that follows it (`0x743ec0` at `0x73dc63`), off the one node list.
                 crate::aura_visual::play_body_procs,
                 crate::aura_visual::tick_body_procs,
-                // The tint publish needs only the drain ahead of it.
-                (
-                    crate::aura_visual::apply_aura_alpha,
-                    crate::aura_visual::apply_aura_tint,
-                ),
             )
                 .chain()
-                .after(apply_unit_mat_alpha)
+                .in_set(crate::game_loop::WorldStep::World)
+                // The objects' display arms an appear (`0x4d4b30` at `0x4faa74`) before the
+                // pre-animate absorbs it into the one ramp (`0x744030` at `0x73dc4e`).
+                .after(benilla_world::model_fade::arm_appear_fade)
                 // A missile's targeting kit plays and clears its procs in the visuals set.
-                .after(EntityVisualsSet)
+                .after(EntityVisualsSet),
+        )
+        // The scene render's animate: the aura layer's fade (`0x744030` at `0x73dc4e`) composed
+        // with the batch's sampled colour alpha, after the unit lane's tag write and before the
+        // self feather that folds the aura factor in itself and the visibility authority.
+        .add_systems(
+            PostUpdate,
+            crate::aura_visual::apply_aura_alpha
+                .in_set(benilla_world::schedule::ModelAlphaComposeSet)
+                .after(apply_unit_mat_alpha)
                 .before(crate::player::apply_self_model_fade),
         );
     }
@@ -890,6 +1198,21 @@ pub(crate) fn setup_entities(
             });
         }
         Err(e) => warn!("gameobject catalog unavailable, GameObjects stay cubes: {e:#}"),
+    }
+    match benilla_formats::load_gameobject_art_kits(&mut chain) {
+        Ok(table) => {
+            info!("gameobject art kits: {} rows", table.len());
+            commands.insert_resource(art_kit::ArtKits::new(table));
+        }
+        Err(e) => warn!("gameobject art kits unavailable, no GameObject wears its kit: {e:#}"),
+    }
+    match benilla_formats::load_destructible_models(&mut chain) {
+        Ok(table) => {
+            info!("destructible model data: {} rows", table.len());
+            commands.insert_resource(destructible::Destructibles(table));
+        }
+        // Without it a destructible building shows `GAMEOBJECT_DISPLAYID` and is never a mouseover.
+        Err(e) => warn!("destructible model data unavailable, buildings keep one model: {e:#}"),
     }
     match benilla_formats::load_lock_catalog(&mut chain) {
         Ok(catalog) => {
@@ -972,6 +1295,7 @@ pub(crate) fn setup_entities(
                 models: HashMap::new(),
                 helm_prefixes,
                 item_dbc,
+                art: Default::default(),
             });
         }
         Err(e) => warn!("item displays unavailable, units hold nothing: {e:#}"),
@@ -1035,7 +1359,13 @@ pub(crate) fn setup_entities(
         Err(e) => warn!("durability tables unavailable, repair costs show 0: {e:#}"),
     }
     match benilla_formats::load_item_extended_costs(&mut chain) {
-        Ok(costs) => commands.insert_resource(crate::ui_merchant::ExtendedCosts(costs)),
+        Ok(costs) => {
+            let groups = benilla_formats::load_item_purchase_groups(&mut chain).unwrap_or_else(|e| {
+                warn!("item purchase groups unavailable, no purchase-group requirement line: {e:#}");
+                Default::default()
+            });
+            commands.insert_resource(crate::ui_merchant::ExtendedCosts(costs, groups));
+        }
         Err(e) => warn!("item extended costs unavailable, token rows read copper only: {e:#}"),
     }
     match benilla_formats::load_bank_bag_slot_prices(&mut chain) {
@@ -1060,15 +1390,32 @@ pub(crate) fn setup_entities(
     }
 }
 
+/// Whether a wanted display is still to be built; one is until the first run says otherwise.
+struct Waiting(bool);
+
+impl Default for Waiting {
+    fn default() -> Self {
+        Self(true)
+    }
+}
+
 /// Ensure a [`DisplayModel`] for every display id in use and build its parts once the model loads.
+/// The displays are asked for when one changes, as the reference loads a model at the change, and
+/// while one is still loading (its loaded flag, `0x734390`).
+#[allow(clippy::type_complexity)] // one Bevy system's full input set
 fn update_display_models(
     // For corpses: `CORPSE_FLAG_BONES` decides which cache holds the model.
-    entities: Query<(&NetEntity, Option<&crate::net::ObjectStore>)>,
+    (entities, changed, mut waiting): (
+        Query<(&NetEntity, Option<&crate::net::ObjectStore>)>,
+        Query<Ref<NetEntity>, Or<(Changed<NetEntity>, Changed<crate::net::ObjectStore>)>>,
+        Local<Waiting>,
+    ),
     mut creatures: Option<ResMut<Creatures>>,
     mut gameobjects: Option<ResMut<GameObjects>>,
     mut held: Option<ResMut<ItemDisplays>>,
     mut spell_fx: Option<ResMut<spell_fx::SpellFx>>,
-    mut glows: Option<ResMut<ItemGlows>>,
+    // Nested for Bevy's 16-param system limit.
+    (mut glows, mut art_kits): (Option<ResMut<ItemGlows>>, Option<ResMut<art_kit::ArtKits>>),
     model_assets: (Res<Assets<M2Model>>, Res<Assets<WmoModel>>),
     mut forms: ResMut<benilla_world::model_forms::ModelForms>,
     asset_server: Res<AssetServer>,
@@ -1087,7 +1434,8 @@ fn update_display_models(
     ),
 ) {
     if !mats.ready() {
-        return; // no lighting yet → no materials to build
+        waiting.0 = true; // no lighting yet → no materials to build
+        return;
     }
     let (m2s, wmos) = (&model_assets.0, &model_assets.1);
     // Shared per display, so the materials belong to the batch; a GameObject that needs its own
@@ -1098,74 +1446,149 @@ fn update_display_models(
         instance: None,
     };
 
-    let mut actives: Vec<(EntityKind, u32)> = entities
-        .iter()
-        // A bone pile keeps the body's display id, which the client ignores; its own model is
-        // collected below.
-        .filter(|(e, store)| {
-            !matches!(
-                corpse::corpse_model(e, *store),
-                Some(corpse::CorpseModel::Bones(..))
-            )
-        })
-        .filter_map(|(e, _)| e.display_id.map(|d| (e.kind, d)))
-        .collect();
-    // Bone piles want the (race, sex) cache; a flesh corpse's display id is a
-    // `CreatureDisplayInfo` id, resolved below like a unit's.
-    let bones_wanted: Vec<(u8, u8)> = entities
-        .iter()
-        .filter_map(|(e, store)| match corpse::corpse_model(e, store) {
-            Some(corpse::CorpseModel::Bones(race, sex)) => Some((race, sex)),
-            _ => None,
-        })
-        .collect();
-    // The glue stage's character, which nothing streamed in.
-    if let (Some(preview), Some(cc)) = (glue_preview.as_deref(), char_create.as_deref()) {
-        if let Some(look) = preview.look {
-            let (race, sex) = look.body();
-            if let Some(disp) = cc.0.body_display(race, sex) {
-                actives.push((EntityKind::Player, disp));
+    let due = std::mem::take(&mut waiting.0)
+        || changed
+            .iter()
+            .any(|net| net.is_changed() || net.kind == EntityKind::Corpse)
+        // Emptied on a map change.
+        || creatures.as_ref().is_some_and(|c| c.is_changed())
+        || gameobjects.as_ref().is_some_and(|g| g.is_changed())
+        || bones.is_changed()
+        || glue_preview.as_ref().is_some_and(|g| g.is_changed())
+        || char_create.as_ref().is_some_and(|c| c.is_changed())
+        || stable_booth.as_ref().is_some_and(|b| b.is_changed())
+        || companion_booth.as_ref().is_some_and(|b| b.is_changed());
+    if due {
+        let mut actives: Vec<(EntityKind, u32)> = entities
+            .iter()
+            // A bone pile keeps the body's display id, which the client ignores; its own model is
+            // collected below.
+            .filter(|(e, store)| {
+                !matches!(
+                    corpse::corpse_model(e, *store),
+                    Some(corpse::CorpseModel::Bones(..))
+                )
+            })
+            .filter_map(|(e, _)| e.display_id.map(|d| (e.kind, d)))
+            .collect();
+        // Bone piles want the (race, sex) cache; a flesh corpse's display id is a
+        // `CreatureDisplayInfo` id, resolved below like a unit's.
+        let bones_wanted: Vec<(u8, u8)> = entities
+            .iter()
+            .filter_map(|(e, store)| match corpse::corpse_model(e, store) {
+                Some(corpse::CorpseModel::Bones(race, sex)) => Some((race, sex)),
+                _ => None,
+            })
+            .collect();
+        // The glue stage's character, which nothing streamed in.
+        if let (Some(preview), Some(cc)) = (glue_preview.as_deref(), char_create.as_deref()) {
+            if let Some(look) = preview.look {
+                let (race, sex) = look.body();
+                if let Some(disp) = cc.0.body_display(race, sex) {
+                    actives.push((EntityKind::Player, disp));
+                }
             }
         }
-    }
-    // The select screen's pet, a plain creature: its triple carries a `CreatureDisplayInfo` id.
-    if let Some(preview) = glue_preview.as_deref() {
-        if let Some(pet) = preview.look.and_then(|l| l.pet()) {
-            actives.push((EntityKind::Unit, pet.display_id));
+        // The select screen's pet, a plain creature: its triple carries a `CreatureDisplayInfo` id.
+        if let Some(preview) = glue_preview.as_deref() {
+            if let Some(pet) = preview.look.and_then(|l| l.pet()) {
+                actives.push((EntityKind::Unit, pet.display_id));
+            }
         }
-    }
 
-    // The stable window's selected pet, a plain creature display too; a repeat is free.
-    if let Some(display) = stable_booth.as_deref().and_then(|b| b.display_id) {
-        actives.push((EntityKind::Unit, display));
-    }
-    // The companion page's preview, likewise.
-    if let Some(display) = companion_booth.as_deref().and_then(|b| b.display_id) {
-        actives.push((EntityKind::Unit, display));
-    }
+        // The stable window's selected pet, a plain creature display too; a repeat is free.
+        if let Some(display) = stable_booth.as_deref().and_then(|b| b.display_id) {
+            actives.push((EntityKind::Unit, display));
+        }
+        // The companion page's preview, likewise.
+        if let Some(display) = companion_booth.as_deref().and_then(|b| b.display_id) {
+            actives.push((EntityKind::Unit, display));
+        }
 
-    for (kind, disp) in actives {
-        match kind {
-            // A player's body resolves through the creature chain (`CreatureDisplayInfo` →
-            // `CreatureModelData` → a `Character\…` model), as does a flesh corpse's
-            // `CORPSE_FIELD_DISPLAY_ID`.
-            EntityKind::Unit | EntityKind::Player | EntityKind::Corpse => {
-                // Peek through `&` first: `as_deref_mut` marks `Creatures` changed, and
-                // `resolve_equipment`'s skip gate reads that.
-                if creatures
-                    .as_deref()
-                    .is_some_and(|cr| cr.models.get(&disp).is_some_and(|dm| dm.parts.is_some()))
-                {
-                    continue;
+        for (kind, disp) in actives {
+            match kind {
+                // A player's body resolves through the creature chain (`CreatureDisplayInfo` →
+                // `CreatureModelData` → a `Character\…` model), as does a flesh corpse's
+                // `CORPSE_FIELD_DISPLAY_ID`.
+                EntityKind::Unit | EntityKind::Player | EntityKind::Corpse => {
+                    // Peek through `&` first: `as_deref_mut` marks `Creatures` changed, and
+                    // `resolve_equipment`'s skip gate reads that.
+                    if creatures
+                        .as_deref()
+                        .is_some_and(|cr| cr.models.get(&disp).is_some_and(|dm| dm.parts.is_some()))
+                    {
+                        continue;
+                    }
+                    let Some(held) = creatures.as_mut() else {
+                        continue;
+                    };
+                    // Marked only as a model finishes: a load under way changes nothing they read.
+                    let cr = held.bypass_change_detection();
+                    if !cr.models.contains_key(&disp) {
+                        let dm = new_creature_display(&cr.catalog, disp, &asset_server);
+                        cr.models.insert(disp, dm);
+                    }
+                    if let Some(dm) = cr.models.get_mut(&disp) {
+                        if dm.parts.is_none() {
+                            build_parts(
+                                dm,
+                                m2s,
+                                wmos,
+                                &mut forms,
+                                &asset_server,
+                                &mut mats,
+                                &mut uv,
+                                false, // gameobject: no hull collider, no bake variant
+                            );
+                        }
+                        if dm.parts.is_some() {
+                            held.set_changed();
+                        } else {
+                            waiting.0 = true;
+                        }
+                    }
                 }
-                let Some(cr) = creatures.as_deref_mut() else {
-                    continue;
-                };
-                if !cr.models.contains_key(&disp) {
-                    let dm = new_creature_display(&cr.catalog, disp, &asset_server);
-                    cr.models.insert(disp, dm);
+                EntityKind::GameObject => {
+                    // The same peek, though no gate reads this change.
+                    if gameobjects
+                        .as_deref()
+                        .is_some_and(|go| go.models.get(&disp).is_some_and(|dm| dm.parts.is_some()))
+                    {
+                        continue;
+                    }
+                    let Some(go) = gameobjects.as_deref_mut() else {
+                        continue;
+                    };
+                    if !go.models.contains_key(&disp) {
+                        let dm = new_gameobject_display(&go.catalog, disp, &asset_server);
+                        go.models.insert(disp, dm);
+                    }
+                    if let Some(dm) = go.models.get_mut(&disp) {
+                        if dm.parts.is_none() {
+                            build_parts(
+                                dm,
+                                m2s,
+                                wmos,
+                                &mut forms,
+                                &asset_server,
+                                &mut mats,
+                                &mut uv,
+                                true, // gameobject: hull collider and the interior bake variant
+                            );
+                        }
+                        waiting.0 |= dm.parts.is_none();
+                    }
                 }
-                if let Some(dm) = cr.models.get_mut(&disp) {
+                _ => {}
+            }
+        }
+
+        // Each wanted `(race, sex)` skeleton, built as its M2 lands. Its path needs the race's file
+        // string from the char-create data; without it there are no skeletons.
+        if let Some(cc) = char_create.as_deref() {
+            for key in bones_wanted {
+                corpse::ensure_bones_display(&mut bones, &cc.0, key, &asset_server);
+                if let Some(dm) = bones.0.get_mut(&key) {
                     if dm.parts.is_none() {
                         build_parts(
                             dm,
@@ -1175,75 +1598,25 @@ fn update_display_models(
                             &asset_server,
                             &mut mats,
                             &mut uv,
-                            false, // gameobject: no hull collider, no bake variant
+                            false, // gameobject: a prop body, unit lighting, no hull collider
                         );
                     }
-                }
-            }
-            EntityKind::GameObject => {
-                // The same peek, though no gate reads this change.
-                if gameobjects
-                    .as_deref()
-                    .is_some_and(|go| go.models.get(&disp).is_some_and(|dm| dm.parts.is_some()))
-                {
-                    continue;
-                }
-                let Some(go) = gameobjects.as_deref_mut() else {
-                    continue;
-                };
-                if !go.models.contains_key(&disp) {
-                    let dm = new_gameobject_display(&go.catalog, disp, &asset_server);
-                    go.models.insert(disp, dm);
-                }
-                if let Some(dm) = go.models.get_mut(&disp) {
-                    if dm.parts.is_none() {
-                        build_parts(
-                            dm,
-                            m2s,
-                            wmos,
-                            &mut forms,
-                            &asset_server,
-                            &mut mats,
-                            &mut uv,
-                            true, // gameobject: hull collider and the interior bake variant
-                        );
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // Each wanted `(race, sex)` skeleton, built as its M2 lands. Its path needs the race's file
-    // string from the char-create data; without it there are no skeletons.
-    if let Some(cc) = char_create.as_deref() {
-        for key in bones_wanted {
-            corpse::ensure_bones_display(&mut bones, &cc.0, key, &asset_server);
-            if let Some(dm) = bones.0.get_mut(&key) {
-                if dm.parts.is_none() {
-                    build_parts(
-                        dm,
-                        m2s,
-                        wmos,
-                        &mut forms,
-                        &asset_server,
-                        &mut mats,
-                        &mut uv,
-                        false, // gameobject: a prop body, unit lighting, no hull collider
-                    );
+                    waiting.0 |= dm.parts.is_none();
                 }
             }
         }
     }
 
     // Held items, effects and glows: each cache is borrowed `&mut` only while it holds an unbuilt
-    // entry, or it would read as changed every frame.
+    // entry, or it would read as changed every frame, and the items' is marked only as one
+    // finishes, which has every unit's held items looked at again.
     fn unbuilt<K>(models: &HashMap<K, DisplayModel>) -> bool {
         models.values().any(|dm| dm.parts.is_none())
     }
     if held.as_deref().is_some_and(|h| unbuilt(&h.models)) {
-        if let Some(held) = held.as_deref_mut() {
-            for dm in held.models.values_mut() {
+        if let Some(held) = held.as_mut() {
+            let mut built = false;
+            for dm in held.bypass_change_detection().models.values_mut() {
                 if dm.parts.is_none() {
                     build_parts(
                         dm,
@@ -1255,7 +1628,11 @@ fn update_display_models(
                         &mut uv,
                         false, // gameobject: held items, unit lighting, no collider
                     );
+                    built |= dm.parts.is_some();
                 }
+            }
+            if built {
+                held.set_changed();
             }
         }
     }
@@ -1299,12 +1676,116 @@ fn update_display_models(
             }
         }
     }
+
+    // GameObject art kit models, path-keyed like the glows.
+    if art_kits.as_deref().is_some_and(|k| unbuilt(&k.models)) {
+        if let Some(kits) = art_kits.as_deref_mut() {
+            for dm in kits.models.values_mut() {
+                if dm.parts.is_none() {
+                    build_parts(
+                        dm,
+                        m2s,
+                        wmos,
+                        &mut forms,
+                        &asset_server,
+                        &mut mats,
+                        &mut uv,
+                        false, // gameobject: hung on the object as an effect is, no collider
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Copy each unit's `UNIT_FIELD_FLAGS_2` bit `0x2` into its base model's flag `0x4000`
+/// (`0x73e3e1`-`0x73e3fe`), which the scene's draw walk tests to skip the model's batches
+/// (`0x821c7f`-`0x821c86`); attached models draw on their own. The unit visibility check reads
+/// that flag: with no attached model shown it sets hidden (`0x730fa4`-`0x730fd9`), keeping the
+/// unit out of the model list (`0x4f8d57`-`0x4f8e32`) and its base model out of the particle list
+/// (`0x4f8e35`-`0x4f8e8c`, `0x828f05`). With a mount model the handoff writes the world model's
+/// bits from that verdict (`0x731027`-`0x731082`) and clears the unit's hidden verdict
+/// (`0x73106a`, `0x731085`), so the unit stays in the model list while its own emitters stay out.
+///
+/// Every part is a part of a unit whose bit is clear while no unit has it set, so nothing runs
+/// then; the pass after the last one clears its parts.
+#[allow(clippy::type_complexity)] // one Bevy system's full input set
+fn apply_unit_base_model_hide(
+    mut commands: Commands,
+    changed: Query<
+        (Entity, &crate::net::ObjectStore, &NetEntity),
+        Or<(Changed<crate::net::ObjectStore>, Added<NetEntity>)>,
+    >,
+    (mut flagged, mut ran): (Local<bevy::ecs::entity::EntityHashSet>, Local<bool>),
+    units: Query<(&crate::net::ObjectStore, &NetEntity, Has<mount::MountChild>)>,
+    mut parts: Query<&mut benilla_world::model_render::BaseModelPart>,
+    attached: Query<
+        (&benilla_world::model_fade::ParentModel, &Visibility),
+        Without<benilla_world::scene_list::DetachedModel>,
+    >,
+    mut verdicts: Query<&mut benilla_world::model_render::UnitModelHidden>,
+) {
+    for (unit, store, net) in &changed {
+        if matches!(net.kind, EntityKind::Unit | EntityKind::Player)
+            && store.0.unit_flags2() & 0x2 != 0
+        {
+            flagged.insert(unit);
+        } else {
+            flagged.remove(&unit);
+        }
+    }
+    flagged.retain(|&unit| units.contains(unit));
+    if flagged.is_empty() && !std::mem::take(&mut *ran) {
+        return;
+    }
+    *ran = !flagged.is_empty();
+    for mut verdict in &mut verdicts {
+        if verdict.hidden || verdict.particles_off {
+            verdict.hidden = false;
+            verdict.particles_off = false;
+        }
+    }
+    for mut part in &mut parts {
+        let hidden = units.get(part.unit).is_ok_and(|(store, net, _)| {
+            matches!(net.kind, EntityKind::Unit | EntityKind::Player)
+                && store.0.unit_flags2() & 0x2 != 0
+        });
+        if part.hidden != hidden {
+            part.hidden = hidden;
+        }
+        if !hidden || verdicts.get(part.unit).is_ok_and(|v| v.particles_off) {
+            continue;
+        }
+        // `0x730fad`-`0x730fd1` walks the attached models; none shown sets hidden (`0x730fd3`).
+        let shown = attached
+            .iter()
+            .any(|(parent, vis)| parent.0 == part.unit && *vis != Visibility::Hidden);
+        if shown {
+            continue;
+        }
+        let mounted = units.get(part.unit).is_ok_and(|(_, _, mounted)| mounted);
+        let value = benilla_world::model_render::UnitModelHidden {
+            hidden: !mounted,
+            particles_off: true,
+        };
+        match verdicts.get_mut(part.unit) {
+            Ok(mut verdict) => {
+                if *verdict != value {
+                    *verdict = value;
+                }
+            }
+            Err(_) => {
+                commands.entity(part.unit).try_insert(value);
+            }
+        }
+    }
 }
 
 /// Write a unit part's animated colour alpha into its `MeshTag` alpha field, the dimming factor of
-/// the per-batch `A = instanceAlpha × colourAlpha × weight`; the `A ≤ 0` cull is the `Visibility`
-/// authority's. Written verbatim, never multiplied in, after the interior classifier; a part under
-/// an appear or despawn fade is `apply_render_fade`'s, which folds the factor in.
+/// the per-batch `A = instanceAlpha × colourAlpha × weight`; the `Visibility` authority skips the
+/// batch below the reference floor (`0x821ef0`-`0x821efd`) after the writers compose it. Written
+/// verbatim, never multiplied in, after the interior classifier; a part under an appear or despawn
+/// fade is `apply_render_fade`'s, which folds the factor in.
 #[allow(clippy::type_complexity)]
 fn apply_unit_mat_alpha(
     mut parts: Query<
@@ -1339,6 +1820,12 @@ fn apply_unit_mat_alpha(
         info!("unit material alpha: {culled} batch(es) culled at A <= 0 (the first frame any did)");
     }
 }
+
+#[cfg(test)]
+mod alpha_1819_tests;
+
+#[cfg(test)]
+mod scene_alpha_tests;
 
 #[cfg(test)]
 mod world_unit_tests {
@@ -1457,6 +1944,100 @@ mod world_unit_tests {
             "the marker is reconciled off, not left behind"
         );
     }
+
+    /// A unit and a GameObject entering the map take the map entity list's two ends (`0x7c0670`):
+    /// the GameObject head-links (`0x743760`'s flags 11 bit 3) and takes a decreasing key, the unit
+    /// tail-links and takes an increasing one, across frames.
+    #[test]
+    fn new_units_and_game_objects_take_the_map_entity_lists_two_ends() {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<MapLinkQueue>()
+            .add_observer(queue_map_link_order)
+            .add_systems(Update, stamp_arrivals);
+        let order = |app: &App, e: Entity| {
+            app.world()
+                .get::<benilla_world::scene_list::MapLinkOrder>(e)
+                .map(|o| o.0)
+        };
+        let unit1 = app.world_mut().spawn(net(EntityKind::Unit, 1.0)).id();
+        app.update();
+        let go1 = app.world_mut().spawn(net(EntityKind::GameObject, 1.0)).id();
+        app.update();
+        let unit2 = app.world_mut().spawn(net(EntityKind::Unit, 1.0)).id();
+        app.update();
+        assert_eq!(order(&app, unit1), Some(1), "the first tail-linked entity");
+        assert_eq!(
+            order(&app, go1),
+            Some(-1),
+            "the head-linked GameObject goes in front of it"
+        );
+        assert_eq!(
+            order(&app, unit2),
+            Some(2),
+            "the next tail-linked entity goes behind"
+        );
+    }
+
+    /// A unit whose creature template's `type_flags` has bit `0x400000` head-links the map entity
+    /// list (`0x715d90`, `0x743760`'s flag 8 at `0x7c0670`), as a GameObject does; a unit with no
+    /// record or the bit clear tail-links it.
+    #[test]
+    fn a_unit_with_the_template_flag_head_links_the_map_entity_list() {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<MapLinkQueue>()
+            .init_resource::<crate::names::NameCache>()
+            .add_observer(queue_map_link_order)
+            .add_systems(Update, stamp_arrivals);
+        app.world_mut()
+            .resource_mut::<crate::names::NameCache>()
+            .insert_creature(
+                7,
+                Some(crate::names::CreatureRecord {
+                    type_flags: 0x40_0000,
+                    ..Default::default()
+                }),
+            );
+        app.world_mut()
+            .resource_mut::<crate::names::NameCache>()
+            .insert_creature(
+                8,
+                Some(crate::names::CreatureRecord {
+                    type_flags: 0,
+                    ..Default::default()
+                }),
+            );
+        let order = |app: &App, e: Entity| {
+            app.world()
+                .get::<benilla_world::scene_list::MapLinkOrder>(e)
+                .map(|o| o.0)
+        };
+        let store = |entry: u32| {
+            crate::net::ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[(
+                benilla_protocol::field::FIELD_OBJECT_ENTRY,
+                entry,
+            )]))
+        };
+        let plain = app
+            .world_mut()
+            .spawn((net(EntityKind::Unit, 1.0), store(9)))
+            .id();
+        app.update();
+        let head = app
+            .world_mut()
+            .spawn((net(EntityKind::Unit, 1.0), store(7)))
+            .id();
+        app.update();
+        let clear = app
+            .world_mut()
+            .spawn((net(EntityKind::Unit, 1.0), store(8)))
+            .id();
+        app.update();
+        assert_eq!(order(&app, plain), Some(1), "no record: tail-linked");
+        assert_eq!(order(&app, head), Some(-1), "the flagged unit head-links");
+        assert_eq!(order(&app, clear), Some(2), "the bit clear: tail-linked");
+    }
 }
 
 #[cfg(test)]
@@ -1513,7 +2094,29 @@ mod display_mirror_tests {
     #[test]
     fn a_display_mirror_carries_every_batch_and_splits_the_camera_facing_ones() {
         let mut dm = crate::entities::display::empty_shell();
-        dm.parts = Some(vec![part(None), part(Some(17)), part(None)]);
+        let alpha = benilla_formats::AlphaAnim::new(vec![benilla_formats::AlphaSeq {
+            color: None,
+            weight: Some(benilla_formats::ScalarAnim {
+                period: 0.0,
+                step: true,
+                wrap: true,
+                gseq: false,
+                keys: vec![(0.0, 0.2)],
+            }),
+        }])
+        .map(std::sync::Arc::new);
+        let dimmed = |bone| crate::entities::display::EntityPart {
+            alpha_anim: alpha.clone(),
+            geometry: std::sync::Arc::new(benilla_formats::RenderSubmesh {
+                sort: Some(benilla_formats::BatchSort {
+                    priority_plane: 3,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..part(bone)
+        };
+        dm.parts = Some(vec![dimmed(None), dimmed(Some(17)), part(None)]);
         let c = creatures(4449, dm);
 
         let (parts, cards) = c.display_mirror(4449).expect("the model is built");
@@ -1529,6 +2132,13 @@ mod display_mirror_tests {
             PortraitSeat::Body,
             "a creature's own batch is the host model's — its bone's booth joint already bakes the \
              pivot, so it takes no rider offset"
+        );
+        assert!(cards[0].loops.alpha.is_some() && parts[0].loops.alpha.is_some());
+        assert!(parts[1].loops.alpha.is_none(), "an opaque batch has none");
+        let plane = |s: Option<benilla_formats::BatchSort>| s.map(|s| s.priority_plane);
+        assert_eq!(
+            (plane(cards[0].sort), plane(parts[0].sort)),
+            (Some(3), Some(3))
         );
         assert!(
             cards[0].attach.is_none(),
@@ -1598,14 +2208,167 @@ mod attach_bias_tests {
     /// The table, verbatim; animation events reach it by ids 17 and 1.
     #[test]
     fn the_z_bias_table_is_the_reference_row_for_ever_id() {
-        assert_eq!(ATTACH_Z_BIAS.len(), 0x25, "ids 0..=0x24");
+        assert_eq!(ATTACH_Z_BIAS.len(), 50, "ids 0..=49");
         assert_eq!(ATTACH_Z_BIAS[17], 2.0, "$CSD's fallback lift");
         assert_eq!(ATTACH_Z_BIAS[1], 1.0, "a whiffed $CSS's");
         // Values other than 1.0 and 1.5, where a transcription slip shows.
         assert_eq!(ATTACH_Z_BIAS[19], 0.0);
         assert_eq!(ATTACH_Z_BIAS[29], 3.0);
         assert_eq!(ATTACH_Z_BIAS[18], 2.5);
-        // Out of range reads as no lift, matching the reference's `0 ≤ id < 0x25` guard.
-        assert_eq!(ATTACH_Z_BIAS.get(0x25), None);
+        // Out of range reads as no lift, matching the reference's unsigned `id <= 49` (`0x746c90`).
+        assert_eq!(ATTACH_Z_BIAS.get(50), None);
+    }
+
+    /// The ids past 36, up to the last the reference reads (`0x746c8d`).
+    #[test]
+    fn fixed_heights_through_the_last_attachment() {
+        assert_eq!(ATTACH_Z_BIAS.get(37), Some(&2.5));
+        assert_eq!(ATTACH_Z_BIAS.get(38), Some(&1.5));
+        assert_eq!(ATTACH_Z_BIAS.get(39..49), Some([0.0; 10].as_slice()));
+        assert_eq!(ATTACH_Z_BIAS.get(49), Some(&1.0));
+    }
+}
+
+#[cfg(test)]
+mod map_link_walk_tests {
+    use super::*;
+    use crate::creature_anim::AnimSoundEvent;
+    use benilla_assets::coords::wow_to_bevy;
+    use benilla_world::view::{ViewDistance, WorldCamera};
+    use bevy::animation::graph::AnimationNodeIndex;
+
+    /// One looping 1 s clip with a `$TST` key at 0.5 s on graph node 0.
+    fn keyed_clip() -> benilla_assets::ModelAnimations {
+        benilla_assets::ModelAnimations {
+            graph: Handle::default(),
+            clips: vec![benilla_assets::AnimClip {
+                anim_id: 0,
+                seq_index: 0,
+                node: AnimationNodeIndex::new(0),
+                looping: true,
+                duration: 1.0,
+                move_speed: 0.0,
+                blend_time: 0.0,
+                bounds_center: Vec3::ZERO,
+                bounds_radius: 0.0,
+                bounds_min: Vec3::ZERO,
+                bounds_max: Vec3::ZERO,
+                events: vec![benilla_assets::ClipEvent {
+                    time: 0.5,
+                    ident: *b"$TST",
+                    data: 0,
+                    bone: 0,
+                    offset: Vec3::ZERO,
+                    point: Vec3::ZERO,
+                }]
+                .into(),
+                arm_nodes: None,
+                upper_node: None,
+                frequency: 0,
+                replay: (0, 0),
+                poses_bones: false,
+            }],
+            hand_close: [None, None],
+            playable_animation_lookup: Vec::new(),
+            animation_lookup: Vec::new(),
+            global_bones: Vec::new(),
+            first_seq: None,
+            pose: Default::default(),
+        }
+    }
+
+    /// Two animated GameObjects 40 yd ahead of a camera facing WoW +X, in one bucket, whose wire
+    /// creates land `first` then the other; the `$TST` keys the scene walk fires, in order.
+    fn fired_after_creates(first_is_a: bool) -> (Entity, Entity, Vec<Entity>) {
+        use bevy::time::TimeUpdateStrategy;
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()));
+        app.init_asset::<benilla_assets::WmoModel>();
+        app.init_resource::<ViewDistance>()
+            .init_resource::<MapLinkQueue>()
+            .init_resource::<crate::scene_keys::AnimateList>()
+            .init_resource::<benilla_world::scene_list::GroupCulls>()
+            .init_resource::<benilla_world::scene_doodads::SceneDoodads>()
+            .init_resource::<benilla_world::ext_shadow::EntityCasts>()
+            .init_resource::<benilla_world::occlusion::OcclusionQueries>()
+            .init_resource::<benilla_world::wmo_portal::SortPortalView>()
+            .add_message::<AnimSoundEvent>()
+            .insert_resource(TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_millis(200),
+            ))
+            .add_observer(queue_map_link_order)
+            .add_systems(Update, stamp_arrivals)
+            .add_systems(
+                PostUpdate,
+                (
+                    crate::scene_keys::cull_scene_anim_list,
+                    crate::scene_keys::fire_scene_anim_keys,
+                )
+                    .chain(),
+            );
+        app.world_mut().spawn((
+            WorldCamera,
+            GlobalTransform::from(
+                Transform::IDENTITY.looking_to(wow_to_bevy([1.0, 0.0, 0.0]), Vec3::Y),
+            ),
+            Projection::Perspective(bevy::camera::PerspectiveProjection {
+                fov: std::f32::consts::FRAC_PI_2,
+                aspect_ratio: 1.0,
+                near: 0.1,
+                far: 1000.0,
+                ..default()
+            }),
+        ));
+        let node = AnimationNodeIndex::new(0);
+        let mut go = |y: f32| {
+            let mut player = AnimationPlayer::default();
+            player.play(node).repeat();
+            app.world_mut()
+                .spawn((
+                    crate::go_anim::GoAnim::seen_in(crate::go_anim::GO_STATE_READY),
+                    keyed_clip(),
+                    player,
+                    GlobalTransform::from_translation(wow_to_bevy([40.0, y, 0.0])),
+                ))
+                .id()
+        };
+        let a = go(0.0);
+        let b = go(1.0);
+        // The wire creates, in order: each enters the map entity list as it is created.
+        let order = if first_is_a { [a, b] } else { [b, a] };
+        for e in order {
+            app.world_mut().entity_mut(e).insert(NetEntity {
+                kind: EntityKind::GameObject,
+                display_id: None,
+                scale: 1.0,
+            });
+        }
+        let mut cursor = app
+            .world()
+            .resource::<Messages<AnimSoundEvent>>()
+            .get_cursor_current();
+        for t in [0.1_f32, 0.7] {
+            for e in [a, b] {
+                let mut player = app.world_mut().get_mut::<AnimationPlayer>(e).unwrap();
+                player.animation_mut(node).unwrap().pause().seek_to(t);
+            }
+            app.update();
+        }
+        let messages = app.world().resource::<Messages<AnimSoundEvent>>();
+        let fired = cursor
+            .read(messages)
+            .filter(|ev| &ev.ident == b"$TST")
+            .map(|ev| ev.entity)
+            .collect();
+        (a, b, fired)
+    }
+
+    /// Two GameObjects in one bucket fire in the map entity list's order whichever entity is which: each create head-links the list (`0x7c0670` via `0x781a10`'s flag bit 3), the bucket walk takes the list from its head (`0x7b5590`), head-linking each into the bucket (`0x792f46`), and the key walk runs that set order backwards, so the later create fires first.
+    #[test]
+    fn the_later_created_game_object_in_a_bucket_fires_its_keys_first() {
+        let (a, b, fired) = fired_after_creates(true);
+        assert_eq!(fired, [b, a], "b was created last, at the list's head");
+        let (a, b, fired) = fired_after_creates(false);
+        assert_eq!(fired, [a, b], "a was created last, at the list's head");
     }
 }

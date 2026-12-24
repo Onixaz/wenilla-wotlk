@@ -21,6 +21,9 @@ pub struct MapCatalog {
     names: HashMap<u32, String>,
     /// `LoadingScreenID`, for maps with a non-zero one.
     loading_screens: HashMap<u32, u32>,
+    /// `AreaTableID` (column 22), for maps with a non-zero one: a global-WMO map's area
+    /// (`0x77fa35`).
+    area_table_ids: HashMap<u32, u32>,
     /// `InstanceType` (field 2, `+0x8`): 0 none, 1 party, 2 raid, 3 battleground, as `IsInInstance`
     /// spells them (guarded `< 4`).
     instance_types: HashMap<u32, u32>,
@@ -34,6 +37,8 @@ pub struct MapCatalog {
     entrances: HashMap<u32, (u32, f32, f32)>,
     /// `MaxPlayers` (`+0x44`), for maps with a non-zero one.
     max_players: HashMap<u32, u32>,
+    /// `ExpansionID` (`+0x3c`), for maps with a non-zero one: 1 Outland, 2 Northrend.
+    expansions: HashMap<u32, u32>,
 }
 
 /// `Map.dbc` `Flags` bit: the map's difficulty can change inside it, `GetInstanceInfo`'s seventh
@@ -59,6 +64,11 @@ impl MapCatalog {
     /// `LoadingScreenID` for `map_id`, to resolve against [`crate::LoadingScreenCatalog`].
     pub fn loading_screen_id(&self, map_id: u32) -> Option<u32> {
         self.loading_screens.get(&map_id).copied()
+    }
+
+    /// `AreaTableID` for `map_id`, 0 when the row names none (`0x77fa35`).
+    pub fn area_table_id(&self, map_id: u32) -> u32 {
+        self.area_table_ids.get(&map_id).copied().unwrap_or(0)
     }
 
     /// `InstanceType` for `map_id`. The client treats a missing row as type 0 wherever it asks.
@@ -116,6 +126,12 @@ impl MapCatalog {
         self.max_players.get(&map_id).copied().unwrap_or(0)
     }
 
+    /// `ExpansionID` (`+0x3c`): the expansion an account needs for the map, 0 for none or an
+    /// unknown map.
+    pub fn expansion(&self, map_id: u32) -> u32 {
+        self.expansions.get(&map_id).copied().unwrap_or(0)
+    }
+
     pub fn len(&self) -> usize {
         self.dirs.len()
     }
@@ -152,12 +168,14 @@ pub fn load_map_catalog(chain: &mut Chain) -> Result<MapCatalog> {
     let mut dirs = HashMap::with_capacity(rs.records().len());
     let mut names = HashMap::with_capacity(rs.records().len());
     let mut loading_screens = HashMap::new();
+    let mut area_table_ids = HashMap::new();
     let mut instance_types = HashMap::with_capacity(rs.records().len());
     let mut flags = HashMap::new();
     let mut entrances = HashMap::new();
     let mut descriptions = HashMap::new();
     let mut icon_scales = HashMap::new();
     let mut max_players = HashMap::new();
+    let mut expansions = HashMap::new();
     for r in rs.records() {
         let Some(id) = u32_at(r, 0) else { continue };
         if let Some(dir) = str_at(&rs, r, 1) {
@@ -172,6 +190,9 @@ pub fn load_map_catalog(chain: &mut Chain) -> Result<MapCatalog> {
         }
         if let Some(ls) = u32_at(r, l.loading_screen).filter(|&v| v != 0) {
             loading_screens.insert(id, ls);
+        }
+        if let Some(a) = u32_at(r, l.area_table_id).filter(|&v| v != 0) {
+            area_table_ids.insert(id, a);
         }
         if let Some(f) = u32_at(r, FLAGS_FIELD).filter(|&v| v != 0) {
             flags.insert(id, f);
@@ -195,6 +216,10 @@ pub fn load_map_catalog(chain: &mut Chain) -> Result<MapCatalog> {
                 entrances.insert(id, (m, x, y));
             }
         }
+        // `ExpansionID`, six columns past the loading screen (`+0x24` to `+0x3c`).
+        if let Some(e) = at(6).filter(|&e| e != 0) {
+            expansions.insert(id, e);
+        }
         // `MaxPlayers`, eight columns past the loading screen (`+0x24` to `+0x44`).
         if let Some(n) = at(8).filter(|&n| n != 0) {
             max_players.insert(id, n);
@@ -204,12 +229,14 @@ pub fn load_map_catalog(chain: &mut Chain) -> Result<MapCatalog> {
         dirs,
         names,
         loading_screens,
+        area_table_ids,
         instance_types,
         flags,
         entrances,
         descriptions,
         icon_scales,
         max_players,
+        expansions,
     })
 }
 
@@ -237,6 +264,19 @@ mod tests {
         assert_eq!(catalog.name(0), Some("Eastern Kingdoms"));
         assert_eq!(catalog.loading_screen_id(0), Some(4));
         assert_eq!(catalog.directory(571), Some("Northrend"));
+        assert_eq!(catalog.area_table_id(0), 0, "a continent names no Map area");
+        assert_eq!(catalog.area_table_id(13), 3817, "Dire Maul's Map area");
+        assert_eq!(catalog.area_table_id(489), 3277, "Warsong Gulch's Map area");
+        assert_eq!(catalog.area_table_id(571), 0, "Northrend names none");
+        assert_eq!(
+            (
+                catalog.expansion(0),
+                catalog.expansion(530),
+                catalog.expansion(571)
+            ),
+            (0, 1, 2),
+            "ExpansionID: Azeroth, Outland, Northrend"
+        );
         assert_eq!(catalog.directory(489), Some("PVPZone03"));
         assert_eq!(catalog.name(489), Some("Warsong Gulch"));
         assert_eq!(catalog.instance_type(489), Some(3));

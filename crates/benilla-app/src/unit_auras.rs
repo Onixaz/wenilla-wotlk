@@ -70,9 +70,10 @@ pub(crate) enum AuraEdge {
 }
 
 /// A unit's live auras by slot, and the order the aura UI lists them in. A record without an
-/// effect bit is an empty slot to every reader the client has (`0x72f7a5`, `0x72c5e6`), so it is
-/// not kept.
+/// effect bit is an empty slot to every aura reader (`0x72f7a5`, `0x72c5e6`); only its spell and
+/// caster are kept, for the spell-id walks and the display-change re-add.
 #[derive(Component, Debug, Default, Clone, PartialEq)]
+#[require(crate::entities::mount::MountAnim)]
 #[component(storage = "SparseSet")]
 pub(crate) struct UnitAuras {
     by_slot: BTreeMap<u8, UnitAura>,
@@ -83,14 +84,24 @@ pub(crate) struct UnitAuras {
     /// Packets folded in: each signals `UNIT_AURA` for its unit, whether or not a slot moved
     /// (`0x72f5d0`, deduplicated per unit by the queue `0x6143f0`).
     packets: u64,
-    /// Slots holding a spell with no effect bit: no reader sees them but the spell-id walk.
-    inactive: BTreeMap<u8, u32>,
+    /// `ALL` packets folded in: each re-adds every live slot through the applied core
+    /// (`0x72f904`, `0x72f97d`), whatever its previous state.
+    all_packets: u64,
+    /// Slots holding a spell with no effect bit, with the caster guid the display-change re-add
+    /// reads (`0x728e70`, `0x724c77`): no reader of auras sees them, but the spell-id walks and
+    /// the re-add do.
+    inactive: BTreeMap<u8, (u32, u64)>,
 }
 
 impl UnitAuras {
     /// Packets folded in so far, which a `UNIT_AURA` feed compares.
     pub(crate) fn packets(&self) -> u64 {
         self.packets
+    }
+
+    /// `ALL` packets folded in so far, which the applied core compares to re-add every live slot.
+    pub(crate) fn all_packets(&self) -> u64 {
+        self.all_packets
     }
 
     /// Folds one packet in: `ALL` empties every slot first (`0x72f659`-`0x72f69f`), then each
@@ -100,6 +111,7 @@ impl UnitAuras {
     pub(crate) fn apply(&mut self, update: &AuraUpdate, now: f64) {
         self.packets = self.packets.wrapping_add(1);
         if update.all {
+            self.all_packets = self.all_packets.wrapping_add(1);
             self.by_slot.clear();
             self.inactive.clear();
         }
@@ -113,7 +125,8 @@ impl UnitAuras {
                 None => {
                     self.by_slot.remove(slot);
                     if let Some(r) = record.filter(|r| r.spell_id != 0) {
-                        self.inactive.insert(*slot, r.spell_id);
+                        self.inactive
+                            .insert(*slot, (r.spell_id, r.caster.unwrap_or(update.unit)));
                     }
                 }
             }
@@ -169,7 +182,7 @@ impl UnitAuras {
     /// Any slot holds `spell_id`, an effect applied or not (`0x7282a0`).
     pub(crate) fn holds_spell(&self, spell_id: u32) -> bool {
         self.by_slot.values().any(|a| a.spell_id == spell_id)
-            || self.inactive.values().any(|&s| s == spell_id)
+            || self.inactive.values().any(|&(s, _)| s == spell_id)
     }
 
     /// A slot holds `spell_id` with an effect bit set (`0x728300`).
@@ -180,9 +193,40 @@ impl UnitAuras {
             .any(|a| a.spell_id == spell_id && a.flags & AURA_UPDATE_EFF_INDEX_MASK != 0)
     }
 
+    /// Every slot's spell in slot order, an effect applied or not, as the spell-id walks read them
+    /// (`0x7282a0`, `0x7289c0`), each with its real-clock expiry, 0 untimed or unknown.
+    pub(crate) fn slot_spells(&self) -> Vec<(u32, f64)> {
+        let mut slots: Vec<(u8, u32, f64)> = self
+            .by_slot
+            .values()
+            .map(|a| (a.slot, a.spell_id, a.expires_at))
+            .chain(
+                self.inactive
+                    .iter()
+                    .map(|(&slot, &(spell, _))| (slot, spell, 0.0)),
+            )
+            .collect();
+        slots.sort_by_key(|&(slot, ..)| slot);
+        slots
+            .into_iter()
+            .map(|(_, spell, end)| (spell, end))
+            .collect()
+    }
+
     /// Live auras by ascending slot.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &UnitAura> + '_ {
+    pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = &UnitAura> + '_ {
         self.by_slot.values()
+    }
+    /// Slots holding a spell with no effect bit, ascending slot, with their caster guid: the
+    /// display-change re-add applies every one (`0x728e70`).
+    pub(crate) fn inactive(&self) -> impl Iterator<Item = (u8, u32, u64)> + '_ {
+        self.inactive
+            .iter()
+            .map(|(&slot, &(spell, caster))| (slot, spell, caster))
+    }
+    /// The caster guid of the inactive slot `slot`.
+    pub(crate) fn inactive_caster(&self, slot: u8) -> Option<u64> {
+        self.inactive.get(&slot).map(|&(_, caster)| caster)
     }
     /// Live auras in display order, the order `UnitAura`'s index counts (`0x72c9b0`).
     pub(crate) fn listed(&self) -> impl Iterator<Item = &UnitAura> + '_ {
@@ -244,14 +288,32 @@ fn table_for_test(spells: &[u32]) -> UnitAuras {
     UnitAuras::of(0, &slots)
 }
 
-/// Registers the feed's handler.
+/// Registers the feed's handler and the minimap's tracking spell.
 pub(crate) struct UnitAurasPlugin;
 
 impl Plugin for UnitAurasPlugin {
     fn build(&self, app: &mut App) {
-        app.net_handler(SessionEventKind::AuraUpdate, on_aura_update);
+        app.init_resource::<TrackingSpell>()
+            .net_handler(SessionEventKind::AuraUpdate, on_aura_update);
     }
 }
+
+/// The minimap's tracking spell (`0xbeba68`), 0 for none: a session global our tracking aura's
+/// add and removal write whether or not a UI stands, which a reload keeps; zeroed at the session's
+/// start (`0x58383f`) and `SetTracking()` (`0x57f4c2`).
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TrackingSpell(pub(crate) u32);
+
+/// What our own auras' effect watch reads: our guid, the catalog, the stance bar, the book's
+/// tracking spells, the tracking global and the queue it fires into.
+type OwnAuraWatch<'w> = (
+    Option<Res<'w, crate::net::SelfGuid>>,
+    Option<Res<'w, crate::ui_action::Spells>>,
+    Option<Res<'w, crate::ui_action::usable_cache::UsableCaches>>,
+    Option<Res<'w, crate::ui_spellbook::SpellBook>>,
+    Option<ResMut<'w, TrackingSpell>>,
+    Option<ResMut<'w, crate::ui_script::live::UiEvents>>,
+);
 
 /// A packet for a unit not in the object manager is skipped whole (`0x7300f1`); a unit's first
 /// packet gives it the table.
@@ -261,6 +323,7 @@ fn on_aura_update(
     mut units: Query<(&ObjectStore, Option<&mut UnitAuras>)>,
     mut commands: Commands,
     clock: Res<Time<Real>>,
+    own: OwnAuraWatch<'_>,
 ) {
     let SessionEvent::AuraUpdate(update) = ev else {
         return;
@@ -285,14 +348,191 @@ fn on_aura_update(
     if !store.is_unit() {
         return; // the lookup is unit-typed (`0x4d4db0`, mask 8)
     }
+    let (me, spells, caches, book, mut tracking, mut ui) = own;
+    let mine = me.is_some_and(|m| m.0 == Some(update.unit));
+    // Whether the packet adds or removes an aura, the reader's `changed` (`0x72fb6e`).
+    let all_moves = own_aura_moves(auras.as_deref(), &update);
+    let changed = !all_moves.is_empty();
+    let moves = mine.then_some(all_moves);
+    let dump = mine && std::env::var_os("BENILLA_AURA_DUMP").is_some();
+    let catalog = spells.as_deref().map(|s| &s.catalog);
     match auras {
-        Some(mut auras) => auras.apply(&update, now),
+        Some(mut auras) => {
+            auras.apply(&update, now);
+            if dump {
+                dump_auras(&auras, catalog);
+            }
+        }
         None => {
             let mut auras = UnitAuras::default();
             auras.apply(&update, now);
+            if dump {
+                dump_auras(&auras, catalog);
+            }
             commands.entity(entity).insert(auras);
         }
     }
+    // Our own effects that move usability, then the reader's usable update (`0x724a20`,
+    // `0x71ea1e`, `0x72fbfb`), then its not-interruptible re-read for a watched caster
+    // (`0x72fd30`), after the apply.
+    let unit = update.unit;
+    // Each aura of ours that came or went: its effect's usable update, then the removal's
+    // (`0x722090`) or the add's (`0x727760`) bar update, tracking and form; an `ALL` packet runs
+    // the removal for each aura it drops and the bar update and tracking for every live one
+    // (`0x72f9a2`, `0x72f9b5`).
+    let live: Vec<u32> = if update.all && mine {
+        update
+            .slots
+            .iter()
+            .filter_map(|(_, r)| r.map(|r| r.spell_id))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // A known tracking spell (`0x53bd10`), off the book's list.
+    let is_tracking = |spell: u32| {
+        book.as_ref()
+            .is_some_and(|b| b.live.tracking.iter().any(|s| s.spell_id == spell))
+    };
+    for &(spell, removed) in moves.iter().flatten() {
+        let moves_usability = spells
+            .as_ref()
+            .and_then(|s| s.catalog.get(spell))
+            .is_some_and(crate::ui_action::usable_cache::moves_usability);
+        if let (true, Some(ui)) = (moves_usability, ui.as_mut()) {
+            ui.world(crate::ui_action::usable_cache::step(
+                crate::ui_action::usable_cache::Pass::Full,
+            ));
+        }
+        if update.all && !removed {
+            continue;
+        }
+        if let Some(ui) = ui.as_mut() {
+            ui.world(move |world| crate::ui_action::slots::aura_changed(world, spell));
+        }
+        // A tracking aura's removal clears the spell (`0x722113`), one added that is not already
+        // the spell sets it (`0x727804`).
+        if let (true, Some(t)) = (is_tracking(spell), tracking.as_mut()) {
+            let to = if removed {
+                Some(0)
+            } else {
+                (t.0 != spell).then_some(spell)
+            };
+            if let Some(to) = to {
+                t.0 = to;
+                if let Some(ui) = ui.as_mut() {
+                    ui.write(move |script| script.tracking_spell_moved(to));
+                }
+            }
+        }
+        // A stance-bar spell with no shapeshift effect (aura 36): its add or removal moves no
+        // form byte, so it signals the form itself (`0x727835`, `0x722144`).
+        let on_stance_bar = caches
+            .as_ref()
+            .is_some_and(|c| c.stances.iter().any(|s| s.spell == spell));
+        let shapeshifts = spells
+            .as_ref()
+            .and_then(|s| s.catalog.get(spell))
+            .is_some_and(|d| d.effect_apply_aura.contains(&SPELL_AURA_MOD_SHAPESHIFT));
+        if let (true, Some(ui)) = (on_stance_bar && !shapeshifts, ui.as_mut()) {
+            ui.fire("UPDATE_SHAPESHIFT_FORM", Vec::new());
+        }
+    }
+    for spell in live {
+        if let Some(ui) = ui.as_mut() {
+            ui.world(move |world| crate::ui_action::slots::aura_changed(world, spell));
+        }
+        // An `ALL` packet's live tracking aura sets the spell whatever it was (`0x72f9b5`).
+        if let (true, Some(t)) = (is_tracking(spell), tracking.as_mut()) {
+            t.0 = spell;
+            if let Some(ui) = ui.as_mut() {
+                ui.write(move |script| script.tracking_spell_moved(spell));
+            }
+        }
+    }
+    if let Some(ui) = ui.as_mut() {
+        ui.world(move |world| crate::ui_action::usable_cache::aura_read(world, unit, changed));
+        ui.world(move |world| crate::ui_cast::auras_changed(world, unit, changed));
+    }
+    // Our own auras' effects come and go with the packet (`0x71e930`, `0x724820`).
+    if let (Some(moves), Some(spells), Some(ui)) = (moves, spells, ui.as_mut()) {
+        for (spell_id, removed) in moves {
+            crate::ui_companion::mount_updates(spell_id, &spells.catalog, ui);
+            // An open-stable effect's removal closes the stable, forced (`0x71ea25`).
+            let opens_stable = || {
+                spells.catalog.get(spell_id).is_some_and(|rec| {
+                    rec.effect_apply_aura
+                        .contains(&crate::ui_stable::SPELL_AURA_OPEN_STABLE)
+                })
+            };
+            if removed && opens_stable() {
+                ui.world(crate::ui_stable::close_forced);
+            }
+        }
+    }
+    // `UNIT_AURA` for the unit, once however many packets reach it this frame, fired at the
+    // frame's flush (`0x72fde8` -> `0x6143f0`).
+    if let Some(ui) = ui.as_mut() {
+        ui.world(move |world| {
+            crate::ui_script::live::queue_unit_signal(world, unit, "UNIT_AURA");
+        });
+    }
+}
+
+/// `SPELL_AURA_MOD_SHAPESHIFT`, the effect `0x7fde50` tests for (`0x727822`, `0x722131`).
+const SPELL_AURA_MOD_SHAPESHIFT: u32 = 36;
+
+/// `BENILLA_AURA_DUMP`: our table after each of our aura packets, slot by slot.
+fn dump_auras(table: &UnitAuras, catalog: Option<&benilla_formats::SpellCatalog>) {
+    info!("aura dump: {} aura(s) on the player", table.iter().count());
+    for a in table.iter() {
+        let name = catalog
+            .and_then(|c| c.get(a.spell_id))
+            .map_or("<unknown spell>", |d| d.name.as_str());
+        info!(
+            "  slot {:>3}  spell {:>5}  {:<26}  {:<6}  flags {:#04x}  caster {:#x}",
+            a.slot,
+            a.spell_id,
+            name,
+            if a.is_harmful() { "debuff" } else { "buff" },
+            a.flags,
+            a.caster,
+        );
+    }
+}
+
+/// One packet's removed then applied spells, flagged removed, read off the table before it applies (`0x72f803`, `0x72f904`, `0x72f9dc`).
+fn own_aura_moves(held: Option<&UnitAuras>, update: &AuraUpdate) -> Vec<(u32, bool)> {
+    let old = |slot: &u8| held.and_then(|h| h.by_slot.get(slot)).map(|a| a.spell_id);
+    let mut new: BTreeMap<u8, Option<u32>> = BTreeMap::new();
+    if update.all {
+        new.extend(
+            held.into_iter()
+                .flat_map(|h| h.by_slot.keys())
+                .map(|&s| (s, None)),
+        );
+    }
+    for (slot, record) in &update.slots {
+        new.insert(
+            *slot,
+            record.filter(AuraRecord::is_live).map(|r| r.spell_id),
+        );
+    }
+    let moved =
+        |(slot, spell): (&u8, &Option<u32>)| (old(slot) != *spell).then_some((old(slot), *spell));
+    let removed = new.iter().filter_map(moved).filter_map(|(o, _)| o);
+    let added: Vec<u32> = if update.all {
+        new.values().flatten().copied().collect()
+    } else {
+        new.iter()
+            .filter_map(moved)
+            .filter_map(|(_, n)| n)
+            .collect()
+    };
+    removed
+        .map(|s| (s, true))
+        .chain(added.into_iter().map(|s| (s, false)))
+        .collect()
 }
 
 #[cfg(test)]
@@ -321,6 +561,39 @@ mod tests {
             all,
             slots,
         }
+    }
+
+    /// The effect walk: a delta removes then adds only the slots that moved; an `ALL` packet adds every live aura it carries, one we already hold too (`0x72f904`), after the removals.
+    #[test]
+    fn an_all_packet_reapplies_every_aura_it_carries() {
+        let mut held = UnitAuras::default();
+        held.apply(
+            &update(
+                false,
+                vec![
+                    (0, Some(rec(458, 0x01, None))),
+                    (1, Some(rec(7, 0x01, None))),
+                ],
+            ),
+            0.0,
+        );
+        let moves = |all, slots| own_aura_moves(Some(&held), &update(all, slots));
+        assert_eq!(moves(false, vec![(0, Some(rec(458, 0x01, None)))]), vec![]);
+        let all = vec![
+            (0, Some(rec(458, 0x01, None))),
+            (2, Some(rec(9, 0x01, None))),
+        ];
+        assert_eq!(moves(true, all), vec![(7, true), (458, false), (9, false)]);
+        assert_eq!(
+            moves(false, vec![(1, Some(rec(8, 0x01, None)))]),
+            vec![(7, true), (8, false)]
+        );
+        // A removal record, and a unit's first packet with nothing held.
+        assert_eq!(moves(false, vec![(0, None)]), vec![(458, true)]);
+        assert_eq!(
+            own_aura_moves(None, &update(false, vec![(3, Some(rec(5, 0x01, None)))])),
+            vec![(5, false)]
+        );
     }
 
     /// `0x72f5d0`'s log diff: removals first, then arrivals, a stack change, a new expiry; an
@@ -393,6 +666,22 @@ mod tests {
         assert!((a.expires_at - 40.0).abs() < 1e-9);
     }
 
+    /// A record with no effect bit is an inactive slot with its caster guid, not a live aura, for
+    /// the display-change re-add (`0x728e70`, `0x724c77`).
+    #[test]
+    fn an_inactive_slot_keeps_its_caster_for_the_display_change_re_add() {
+        let mut t = UnitAuras::default();
+        t.apply(
+            &update(false, vec![(2, Some(rec(61451, 0, Some(0x99))))]),
+            0.0,
+        );
+        assert_eq!(t.iter().count(), 0);
+        assert!(t.holds_spell(61451));
+        assert_eq!(t.inactive().collect::<Vec<_>>(), vec![(2, 61451, 0x99)]);
+        assert_eq!(t.inactive_caster(2), Some(0x99));
+        assert!(!t.has_applied(61451));
+    }
+
     #[test]
     fn a_cleared_slot_drops_and_others_stay() {
         let mut t = UnitAuras::default();
@@ -457,7 +746,10 @@ mod tests {
 
     fn unit_store() -> ObjectStore {
         // `OBJECT_FIELD_TYPE` (index 2) with the unit bit.
-        ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[(2, 0x9)]))
+        ObjectStore(benilla_protocol::ObjectFields::from_pairs(&[(
+            benilla_protocol::field::FIELD_OBJECT_TYPE,
+            0x9,
+        )]))
     }
 
     #[test]

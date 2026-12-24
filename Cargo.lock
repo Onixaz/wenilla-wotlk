@@ -574,6 +574,7 @@ version = "0.1.0"
 dependencies = [
  "benilla-app",
  "benilla-buildstamp",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -593,13 +594,17 @@ dependencies = [
  "async-channel",
  "avian3d",
  "benilla-assets",
+ "benilla-cinematics",
  "benilla-formats",
+ "benilla-movement",
  "benilla-protocol",
  "benilla-srp",
  "benilla-ui",
  "benilla-world",
  "bevy",
  "bevy_egui",
+ "bevy_picking",
+ "bevy_winit",
  "bytemuck",
  "coreaudio-rs 0.13.0",
  "cosmic-text",
@@ -610,6 +615,7 @@ dependencies = [
  "half",
  "image",
  "include_dir",
+ "indexmap",
  "js-sys",
  "kira",
  "libc",
@@ -631,7 +637,9 @@ dependencies = [
  "sha1 0.10.6",
  "smithay-clipboard",
  "symphonia",
+ "sysinfo",
  "toml",
+ "ttf-parser",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
@@ -647,6 +655,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "benilla-formats",
+ "benilla-movement",
+ "benilla-wmo",
  "bevy",
  "image",
  "js-sys",
@@ -672,6 +682,13 @@ version = "0.1.0"
 [[package]]
 name = "benilla-bytes"
 version = "0.1.0"
+
+[[package]]
+name = "benilla-cinematics"
+version = "0.1.0"
+dependencies = [
+ "benilla-formats",
+]
 
 [[package]]
 name = "benilla-dbc"
@@ -711,6 +728,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "benilla-movement"
+version = "0.1.0"
+
+[[package]]
 name = "benilla-mpq"
 version = "0.1.0"
 dependencies = [
@@ -726,6 +747,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "benilla-srp",
+ "benilla-warden",
  "clap",
  "flate2",
  "futures-lite",
@@ -769,6 +791,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "benilla-warden"
+version = "0.1.0"
+dependencies = [
+ "benilla-srp",
+ "md-5",
+ "sha1 0.10.6",
+ "web-time",
+]
+
+[[package]]
 name = "benilla-wdt"
 version = "0.1.0"
 
@@ -784,8 +816,10 @@ name = "benilla-world"
 version = "0.1.0"
 dependencies = [
  "avian3d",
+ "benilla-adt",
  "benilla-assets",
  "benilla-formats",
+ "benilla-movement",
  "benilla-wmo",
  "bevy",
  "bytemuck",
@@ -794,6 +828,7 @@ dependencies = [
  "objc2-app-kit 0.2.2",
  "objc2-foundation 0.2.2",
  "obvhs",
+ "wgpu",
 ]
 
 [[package]]
@@ -843,8 +878,6 @@ dependencies = [
 [[package]]
 name = "bevy_animation"
 version = "0.18.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be5bf5b285f0d3fab983b4505e62e195e06930a29007ffc95bdabde834e163a2"
 dependencies = [
  "bevy_animation_macros",
  "bevy_app",
@@ -933,8 +966,6 @@ dependencies = [
 [[package]]
 name = "bevy_asset"
 version = "0.18.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29f86fed15972b9fb1a3f7b092cf0390e67131caaedab15a2707c043e3a3c886"
 dependencies = [
  "async-broadcast",
  "async-channel",
@@ -1198,7 +1229,6 @@ dependencies = [
  "bevy_shader",
  "bevy_time",
  "bevy_transform",
- "bevy_ui_render",
  "bevy_utils",
  "bevy_window",
  "bevy_winit",
@@ -1489,8 +1519,6 @@ dependencies = [
  "bevy_text",
  "bevy_time",
  "bevy_transform",
- "bevy_ui",
- "bevy_ui_render",
  "bevy_utils",
  "bevy_window",
  "bevy_winit",
@@ -1499,8 +1527,6 @@ dependencies = [
 [[package]]
 name = "bevy_light"
 version = "0.18.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d9d2ac64390a9baacb3c0fa0f5456ac1553959d5a387874c102a09aab8b92cc"
 dependencies = [
  "bevy_app",
  "bevy_asset",
@@ -1877,7 +1903,6 @@ dependencies = [
  "bevy_image",
  "bevy_math",
  "bevy_mesh",
- "bevy_picking",
  "bevy_reflect",
  "bevy_text",
  "bevy_transform",

@@ -32,8 +32,8 @@ pub(super) fn register(app: &mut App) {
 
 /// `SMSG_DISMOUNT` (`0x741a40`): the unit's own mount copy (`[unit+0x9c0]`) goes to 0 now, so
 /// [`reseat_mounts`] tears the mount down this frame, ahead of the descriptor. A unit with no
-/// mount is left alone (`0x741a76`), and a mount carrying passengers stays until they are off
-/// (`0x741a7f`).
+/// mount is left alone (`0x741a76`), and a mount carrying passengers stays, held, the unit reading
+/// unmounted (`0x741a7f`).
 fn on_dismount(
     In(ev): In<benilla_protocol::SessionEvent>,
     index: Res<crate::net::GuidIndex>,
@@ -47,20 +47,96 @@ fn on_dismount(
     let Some(&entity) = index.0.get(&guid) else {
         return;
     };
-    if riders.iter().any(|p| p.vehicle == guid) {
-        return;
-    }
     let Ok(mut store) = stores.get_mut(entity) else {
         return;
     };
-    let mount = store.0.unit_mount_display_id();
-    if store.bypass_change_detection().0.drop_mount() {
-        store.set_changed();
+    let carries = riders.iter().any(|p| p.vehicle == guid);
+    if let Some(mount) = drop_or_hold(&mut store, carries) {
         debug!("net: dismount {guid:#x} ahead of its field (mount {mount})");
         dropped.write(MountDropped {
             entity,
             display: mount,
         });
+    }
+}
+
+/// The dismount body `SMSG_DISMOUNT` (`0x741a76`-`0x741ae9`) and the local dismount
+/// (`0x741357`-`0x7413bd`) share: a mount carrying passengers is held, else the copy drops; the
+/// dropped display, if one dropped.
+fn drop_or_hold(store: &mut Mut<ObjectStore>, carries: bool) -> Option<u32> {
+    if carries {
+        let mount = store.0.unit_mount_copy();
+        store.0.hold_mount(mount);
+        return None;
+    }
+    let mount = store.0.unit_mount_display_id();
+    if !store.bypass_change_detection().0.drop_mount() {
+        return None;
+    }
+    store.set_changed();
+    Some(mount)
+}
+
+/// The local dismount (`0x7412e0`): for our player off a taxi (`0x741314`), `CMSG_CANCEL_MOUNT_AURA`
+/// (`0x74134f`), then the copy dropped or held in the same call.
+pub(crate) fn local_dismount(world: &mut World) {
+    let mut me = world.query_filtered::<(Entity, &ObjectStore), With<crate::net::SelfPlayer>>();
+    let Ok((entity, store)) = me.single(world) else {
+        return;
+    };
+    if store.0.unit_flags() & crate::player::UNIT_FLAG_TAXI_FLIGHT != 0 {
+        return;
+    }
+    if let Some(net) = world.get_resource::<crate::net::NetCommands>() {
+        debug!("dismounts (CMSG_CANCEL_MOUNT_AURA)");
+        let _ = net.0.send(crate::net::ClientCommand::CancelMountAura);
+    }
+    drop_own_mount(world, entity);
+}
+
+/// The local dismount's tail past its send (`0x741357`): our copy dropped or held, as
+/// `SMSG_DISMOUNT` does.
+fn drop_own_mount(world: &mut World, entity: Entity) {
+    let guid = world
+        .get_resource::<crate::net::SelfGuid>()
+        .and_then(|g| g.0);
+    let carries = guid.is_some_and(|guid| {
+        world
+            .query::<&crate::vehicle::Passenger>()
+            .iter(world)
+            .any(|p| p.vehicle == guid)
+    });
+    let Some(mut store) = world.get_mut::<ObjectStore>(entity) else {
+        return;
+    };
+    if let Some(display) = drop_or_hold(&mut store, carries) {
+        if let Some(mut dropped) = world.get_resource_mut::<Messages<MountDropped>>() {
+            dropped.write(MountDropped { entity, display });
+        }
+    }
+}
+
+/// The local dismount's tail as a deferred step, for a sender holding no `World`; it runs with the
+/// sender's commands, ahead of the frame's next reader.
+pub(crate) fn queue_drop_own_mount(ecs: &mut Commands) {
+    ecs.queue(|world: &mut World| {
+        let mut me = world.query_filtered::<Entity, With<crate::net::SelfPlayer>>();
+        if let Ok(entity) = me.single(world) {
+            drop_own_mount(world, entity);
+        }
+    });
+}
+
+/// The animation a mounted rider holds (the unit's mount animation at `unit+0xb7c`):
+/// `Mount` (91) from the constructor (`0x73f660`), a mount aura's state kit `AnimID` while that
+/// aura lives (`0x724820`), and 91 again for our own player when it leaves (`0x71e930`).
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+#[component(storage = "SparseSet")]
+pub(crate) struct MountAnim(pub(crate) u16);
+
+impl Default for MountAnim {
+    fn default() -> Self {
+        Self(crate::creature_anim::select::MOUNT)
     }
 }
 
@@ -226,7 +302,7 @@ pub(super) fn seat_or_spawn_mount(
 }
 
 /// The rider's ground frame: its own entity, or a fresh conform node under it for a model the
-/// reference tilts to the terrain (`GlobalModelFlags & 3` of 1 or 3). Mounted, the composite
+/// reference can tilt to the terrain (its header or a sequence's flags). Mounted, the composite
 /// tilts through the mount's node instead.
 pub(crate) fn ground_frame(
     commands: &mut Commands,
@@ -234,22 +310,23 @@ pub(crate) fn ground_frame(
     net: &NetEntity,
     creatures: Option<&super::Creatures>,
 ) -> Entity {
-    let tilt = net
+    let Some(spec) = net
         .display_id
         .and_then(|d| creatures?.models.get(&d))
-        .map_or(0, |dm| dm.terrain_tilt);
-    if tilt == 0 {
+        .and_then(|dm| dm.conform_spec())
+    else {
         return unit;
-    }
-    let node = commands
-        .spawn((
-            super::conform::ConformNode { unit, mode: tilt },
-            Transform::default(),
-            Visibility::default(),
-        ))
-        .id();
-    commands.entity(unit).add_child(node);
-    node
+    };
+    super::conform::spawn_node(
+        commands,
+        unit,
+        super::conform::ConformNode {
+            unit,
+            model: unit,
+            spec,
+            corpse_box: None,
+        },
+    )
 }
 
 /// Move a rig's consumer anchors onto `frame` and make it the model frame, as the reference's model

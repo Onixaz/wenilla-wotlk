@@ -1,20 +1,20 @@
-//! The guid-tail channel notices through [`super::feed::feed_chat`] to the stock chat frame: the
+//! The guid-tail channel notices through [`super::feed::add`] to the stock chat frame: the
 //! reference hands every notice's channel name to its composer, which numbers it off the joined
 //! channels and fills arg7-arg9 from that record. Without that stamp the stock filter
 //! (`ChatFrame.lua:1373-1392`) prints nothing.
 
-use bevy::ecs::system::RunSystemOnce;
 use bevy::prelude::*;
 
 use benilla_protocol::messages::{channel_notice as n, ChannelNoticeTail};
 use benilla_ui::script::UiScript;
 
 use super::tests::{chat_vm, lines_in_window, SPY};
+use super::ChatSink as _;
 
 const ANN: u64 = 0x11;
 const BOB: u64 = 0x12;
 
-/// A world holding everything [`super::feed::feed_chat`] reads, the stock chat stack in its VM,
+/// A world holding everything [`super::feed::add`] reads, the stock chat stack in its VM,
 /// `ChatFrame1` carrying `Mychan`, and our slots `World`, `Trade - City` and `Mychan` (3).
 struct Feed {
     world: World,
@@ -53,10 +53,11 @@ impl Feed {
         let mut world = World::new();
         world.insert_non_send_resource(s);
         world.insert_resource(super::ChatLog::default());
+        world.init_resource::<crate::ui_script::live::UiEvents>();
         world.insert_resource(super::frames::ChatWindows::default());
         world.insert_resource(channels);
         world.insert_resource(crate::names::NameCache::default());
-        world.insert_resource(crate::chat_bubble::BubbleQueue::default());
+        world.init_resource::<crate::names::NameWaits>();
         world.insert_resource(crate::chat_bubble::BubbleConfig::default());
         world.insert_resource(crate::creature_anim::GestureQueue::default());
         world.insert_resource(crate::net::NetCommands(tx));
@@ -79,13 +80,13 @@ impl Feed {
 
     fn push(&mut self, notice: u8, channel: &str, tail: ChannelNoticeTail) {
         self.world
-            .resource_mut::<super::ChatLog>()
+            .resource_mut::<crate::ui_script::live::UiEvents>()
             .push_channel_notice(notice, channel.into(), &tail);
     }
 
     /// One frame of the drain.
     fn drain(&mut self) {
-        self.world.run_system_once(super::feed::feed_chat).unwrap();
+        super::feed::drain_for_test(&mut self.world);
     }
 
     fn script(&self) -> &UiScript {
@@ -245,6 +246,7 @@ fn our_own_join_notice_is_unchanged() {
         "Mychan",
         ChannelNoticeTail::YouJoined {
             flags: 0,
+            instance: 0,
             text: None,
         },
     );
@@ -395,23 +397,81 @@ fn the_wotlk_notice_arms_fire_their_requests_lines_and_suspension() {
     assert_eq!(channels(&f), None, "our own leave frees the slot");
 }
 
+/// A notice the stock strings have no line for (`NOT_IN_LFG`: no `CHAT_NOT_IN_LFG_NOTICE`, so
+/// `ChatFrame.lua:2802` formats nil) fires its event and prints nothing, and the layer's filter
+/// keeps the stock handler from raising on it. Without the filter the same notice raises.
+#[test]
+fn a_notice_without_a_stock_string_prints_nothing_and_does_not_raise() {
+    let _data = benilla_formats::wow_data_or_skip!();
+    let mut f = Feed::new();
+    let before = f.lines();
+    let raised = |f: &Feed| {
+        f.script()
+            .errors()
+            .iter()
+            .filter(|e| e.contains("bad argument #1 to 'format'"))
+            .count()
+    };
+
+    f.push(n::NOT_IN_LFG, "Mychan", ChannelNoticeTail::Empty);
+    f.drain();
+    assert_eq!(
+        f.spy(),
+        (
+            "CHAT_MSG_CHANNEL_NOTICE".to_string(),
+            "NOT_IN_LFG|||3. Mychan|||0|3|Mychan|0".to_string()
+        )
+    );
+    assert_eq!(f.lines(), before);
+    assert_eq!(raised(&f), 0, "{:?}", f.script().errors());
+
+    // A notice with a string still prints through the filter.
+    f.world
+        .resource_mut::<super::edit::ChannelState>()
+        .claim_slot("Mychan");
+    f.push(n::NOT_IN_AREA, "Mychan", ChannelNoticeTail::Empty);
+    f.drain();
+    assert_eq!(f.lines(), before + 1);
+    assert_eq!(
+        f.last_added(),
+        "[3] You are not in the correct area for this channel."
+    );
+
+    // The control: the stock handler alone raises on the stringless notice.
+    f.script()
+        .run(
+            r#"for _, filter in ipairs({ unpack(ChatFrame_GetMessageEventFilters("CHAT_MSG_CHANNEL_NOTICE")) }) do
+                   ChatFrame_RemoveMessageEventFilter("CHAT_MSG_CHANNEL_NOTICE", filter)
+               end"#,
+        )
+        .unwrap();
+    f.world
+        .resource_mut::<super::edit::ChannelState>()
+        .claim_slot("Mychan");
+    f.push(n::NOT_IN_LFG, "Mychan", ChannelNoticeTail::Empty);
+    f.drain();
+    assert_eq!(f.lines(), before + 1);
+    assert_eq!(raised(&f), 1, "{:?}", f.script().errors());
+}
+
 /// A join's trailing text queues a second notice line; the voice flag's set queues nothing.
 #[test]
 fn the_join_text_queues_a_second_line_and_the_voice_flag_nothing() {
-    let mut log = super::ChatLog::default();
+    let mut log = crate::ui_script::live::UiEvents::default();
     log.push_channel_notice(
         n::YOU_JOINED,
         "Mychan".into(),
         &ChannelNoticeTail::YouJoined {
             flags: 0,
+            instance: 0,
             text: Some("Welcome".into()),
         },
     );
-    assert_eq!(log.pending_len(), 2);
+    assert_eq!(log.take_chat().len(), 2);
     log.push_channel_notice(
         n::VOICE_ENABLED,
         "Mychan".into(),
         &ChannelNoticeTail::Actor(ANN),
     );
-    assert_eq!(log.pending_len(), 2, "the voice flag prints nothing");
+    assert!(log.take_chat().is_empty(), "the voice flag prints nothing");
 }

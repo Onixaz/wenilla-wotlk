@@ -36,7 +36,7 @@
 //! reference waits for its chunk rect to move.
 
 use bevy::camera::primitives::{Aabb, CascadesFrusta, Frustum, HalfSpace};
-use bevy::camera::visibility::CascadesVisibleEntities;
+use bevy::camera::visibility::{CascadesVisibleEntities, RenderLayers};
 use bevy::light::cascade::{build_directional_light_cascades, Cascade};
 use bevy::light::{
     CascadeShadowConfig, Cascades, DirectionalLightShadowMap, NotShadowCaster,
@@ -193,6 +193,68 @@ pub(crate) fn inside_map(clip_from_world: &Mat4, center: Vec3, half: Vec3) -> bo
     c.x.abs() + reach(0) <= 1.0 && c.y.abs() + reach(1) <= 1.0
 }
 
+/// Where this frame's maps take a map entity from (`0x7bb9d0`): no map at mode 0, the dynamic one
+/// alone while the bands leave map entities out (query flags 8), the bands too at mode 5. The scene
+/// cull reads it, ahead of the maps' placing ([`place_cascades`]), so it reaches as far as a map's
+/// centre may still snap.
+#[derive(Resource, Clone, Copy, Default, PartialEq, Debug)]
+pub struct EntityCasts {
+    mode: u8,
+    dir: Vec3,
+    /// The viewer the maps are about; without one, the camera.
+    at: Option<Vec3>,
+}
+
+impl EntityCasts {
+    /// The casts of `mode` under the shadow sun `dir`, about `at`.
+    pub fn new(mode: u8, dir: Vec3, at: Option<Vec3>) -> Self {
+        Self { mode, dir, at }
+    }
+
+    /// Whether any map draws.
+    pub(crate) fn any(&self) -> bool {
+        self.mode > 0
+    }
+
+    /// Whether the bands draw, which gather the doodads and the map objects.
+    pub(crate) fn bands(&self) -> bool {
+        has_bands(self.mode)
+    }
+
+    /// Whether a map entity's sphere reaches a map's box across the light, past its radius floor;
+    /// `eye` is the camera.
+    pub fn takes(&self, eye: Vec3, centre: Vec3, radius: f32) -> bool {
+        if !self.any() {
+            return false;
+        }
+        let off = centre - self.at.unwrap_or(eye);
+        let across = (off - self.dir * off.dot(self.dir)).length();
+        // The box is square, turned about the light: its corners bound it.
+        let reaches = |half: f32, snap: f32, floor: f32| {
+            radius >= floor && across <= std::f32::consts::SQRT_2 * half + radius + snap
+        };
+        reaches(DYN_RADIUS, 1.0, DYN_MIN_RADIUS)
+            || (self.mode >= SHADOW_MODE_MAX
+                && (0..3).any(|b| {
+                    let snap = BAND_CELL[b] * 3f32.sqrt();
+                    reaches(BAND_RADIUS[b], snap, BAND_MIN_RADIUS[b])
+                }))
+    }
+}
+
+/// Sets where the maps take map entities from, for the scene cull.
+fn place_entity_casts(
+    quality: Res<ExtShadowQuality>,
+    lighting: Res<crate::lighting::WowLighting>,
+    viewer: Res<Viewer>,
+    mut casts: ResMut<EntityCasts>,
+) {
+    casts.set_if_neq(match quality.0.min(SHADOW_MODE_MAX) {
+        0 => EntityCasts::default(),
+        mode => EntityCasts::new(mode, shadow_light_dir(lighting.sun_dir), viewer.at),
+    });
+}
+
 /// The light carrying the maps, while a mode past 0 is set.
 #[derive(Component)]
 struct ShadowLight;
@@ -239,6 +301,7 @@ impl ShadowPlan {
 
 pub(crate) fn plugin(app: &mut App) {
     app.init_resource::<ExtShadowQuality>()
+        .init_resource::<EntityCasts>()
         .init_resource::<HeldBands>()
         .init_resource::<ShadowPlan>()
         .add_plugins(ExtractResourcePlugin::<ShadowPlan>::default())
@@ -249,13 +312,22 @@ pub(crate) fn plugin(app: &mut App) {
                 mute_blended_parts,
                 mute_world_casters.run_if(caster_set_due),
                 aim_shadow_light.run_if(light_exists),
+                place_entity_casts,
             )
                 .chain()
+                // The shadow's light aimed along day and night's sun (`0x7816f0` at `0x783394`), in
+                // the world update ahead of the transform pass the render's cascades read and the
+                // scene render's animate (`0x821a20` at `0x79ac13`).
+                .in_set(crate::schedule::WorldWork::Update)
+                .before(bevy::app::AnimationSystems)
                 .before(bevy::transform::TransformSystems::Propagate),
         )
+        // After every `PostUpdate` camera switch, before the extract.
+        .add_systems(Last, cover_late_views.run_if(light_exists))
         .add_systems(
             PostUpdate,
             place_cascades
+                .in_set(crate::schedule::WorldWork::Render)
                 .run_if(light_exists)
                 .in_set(SimulationLightSystems::UpdateDirectionalLightCascades)
                 .after(build_directional_light_cascades),
@@ -263,6 +335,7 @@ pub(crate) fn plugin(app: &mut App) {
         .add_systems(
             PostUpdate,
             narrow_cascade_frusta
+                .in_set(crate::schedule::WorldWork::Render)
                 .run_if(light_exists)
                 .after(SimulationLightSystems::UpdateLightFrusta)
                 .before(SimulationLightSystems::CheckLightVisibility),
@@ -270,9 +343,12 @@ pub(crate) fn plugin(app: &mut App) {
         .add_systems(
             PostUpdate,
             trim_band_casters
+                .in_set(crate::schedule::WorldWork::Render)
                 .run_if(light_exists)
                 .after(SimulationLightSystems::CheckLightVisibility),
-        );
+        )
+        .add_systems(Last, check_no_cascade_layers)
+        .add_observer(drop_gone_view);
     if let Some(render_app) = app.get_sub_app_mut(bevy::render::RenderApp) {
         render_app.add_systems(
             bevy::render::Render,
@@ -303,6 +379,30 @@ fn keep_held_maps(
 
 fn light_exists(lights: Query<(), With<ShadowLight>>) -> bool {
     !lights.is_empty()
+}
+
+/// An opted-out view must share no render layer with a shadow-casting directional light:
+/// `bevy_pbr` 0.18.1 `prepare_lights` unwraps the view's cascade for every view the light's
+/// layers intersect. Cheap, and debug-only: our crates keep debug assertions on in dev tests.
+fn check_no_cascade_layers(
+    views: Query<(Entity, Option<&RenderLayers>), With<bevy::light::NoDirectionalLightCascades>>,
+    lights: Query<(&DirectionalLight, Option<&RenderLayers>)>,
+) {
+    for (view, view_layers) in &views {
+        let view_layers = view_layers.cloned().unwrap_or_default();
+        for (light, light_layers) in &lights {
+            if !light.shadows_enabled {
+                continue;
+            }
+            let light_layers = light_layers.cloned().unwrap_or_default();
+            debug_assert!(
+                !view_layers.intersects(&light_layers),
+                "view {view} opts out of directional-light shadow cascades but shares a render \
+                 layer with a shadow-casting DirectionalLight: bevy_pbr prepare_lights unwraps \
+                 the cascade for every view the light's layers intersect"
+            );
+        }
+    }
 }
 
 /// Spawn, reshape or drop the light on a mode change; a fresh mode re-centres every band.
@@ -347,11 +447,62 @@ fn sync_shadow_light(
     ));
 }
 
+/// Keep the shadow light's per-view maps extractable. Bevy builds the cascades in `PostUpdate`
+/// (`build_directional_light_cascades`) for the cameras active then, and its light prepare unwraps
+/// each view's entry; a booth camera the UI render turns on later in `PostUpdate`
+/// (`gate_booth_cameras`) would reach the render world with none. Its extract also stops at the
+/// first key it cannot map to a render entity, losing every entry after it, so a key left by a
+/// despawned camera drops live views'. Before the extract: drop keys of entities gone from the
+/// render world, and give each active camera without an entry an empty one (it casts no sun
+/// shadow that frame; the next build covers it).
+#[allow(clippy::type_complexity)] // one Bevy system's full input set
+fn cover_late_views(
+    cameras: Query<(Entity, &Camera)>,
+    synced: Query<(), With<bevy::render::sync_world::RenderEntity>>,
+    mut lights: Query<
+        (
+            &mut Cascades,
+            &mut CascadesFrusta,
+            &mut CascadesVisibleEntities,
+        ),
+        With<ShadowLight>,
+    >,
+) {
+    for (mut cascades, mut frusta, mut visible) in &mut lights {
+        // A camera spawned this frame syncs at the extract's start, so it counts as live.
+        let live = |k: &Entity| synced.contains(*k) || cameras.contains(*k);
+        if cascades.cascades.keys().any(|k| !live(k)) {
+            cascades.cascades.retain(|k, _| live(k));
+        }
+        if frusta.frusta.keys().any(|k| !live(k)) {
+            frusta.frusta.retain(|k, _| live(k));
+        }
+        if visible.entities.keys().any(|k| !live(k)) {
+            visible.entities.retain(|k, _| live(k));
+        }
+        for (view, camera) in &cameras {
+            if !camera.is_active {
+                continue;
+            }
+            if !cascades.cascades.contains_key(&view) {
+                cascades.cascades.insert(view, Vec::new());
+            }
+            if !frusta.frusta.contains_key(&view) {
+                frusta.frusta.insert(view, Vec::new());
+            }
+            if !visible.entities.contains_key(&view) {
+                visible.entities.insert(view, Vec::new());
+            }
+        }
+    }
+}
+
 /// Turn the light down the shadow sun each frame the lighting moves.
 fn aim_shadow_light(
     lighting: Res<crate::lighting::WowLighting>,
     fresh: Query<(), Added<ShadowLight>>,
-    mut lights: Query<&mut Transform, With<ShadowLight>>,
+    // A light, which no unit's tilt node is.
+    mut lights: Query<&mut Transform, (With<ShadowLight>, With<DirectionalLight>)>,
 ) {
     if !lighting.is_changed() && fresh.is_empty() {
         return;
@@ -364,13 +515,17 @@ fn aim_shadow_light(
 
 /// Replace Bevy's frustum-fitted cascades with the reference's maps about the viewer, and decide
 /// which maps draw this frame.
+///
+/// The world camera holds the maps switched off too: they sit about the viewer, not the camera,
+/// and its gate switches it on in the render, after Bevy's light passes (`gate_world_camera`), so
+/// the frame it comes on draws with its maps, their casters gathered.
 #[allow(clippy::too_many_arguments)]
 fn place_cascades(
     quality: Res<ExtShadowQuality>,
     lighting: Res<crate::lighting::WowLighting>,
     viewer: Res<Viewer>,
     time: Res<Time<Real>>,
-    camera: Query<&GlobalTransform, With<WorldCamera>>,
+    camera: Query<(Entity, &GlobalTransform), With<WorldCamera>>,
     mut held: ResMut<HeldBands>,
     mut plan: ResMut<ShadowPlan>,
     mut lights: Query<&mut Cascades, With<ShadowLight>>,
@@ -378,7 +533,7 @@ fn place_cascades(
     let mode = quality.0.min(SHADOW_MODE_MAX);
     let Some(at) = viewer
         .at
-        .or_else(|| camera.iter().next().map(GlobalTransform::translation))
+        .or_else(|| camera.iter().next().map(|(_, t)| t.translation()))
     else {
         return;
     };
@@ -422,6 +577,30 @@ fn place_cascades(
         for view in cascades.cascades.values_mut() {
             view.clone_from(&maps);
         }
+        for (view, _) in &camera {
+            cascades
+                .cascades
+                .entry(view)
+                .or_insert_with(|| maps.clone());
+        }
+    }
+}
+
+/// A view that goes leaves every light's maps with it. The render's steps spawn and despawn their
+/// booths' cameras after Bevy's light passes have keyed them, and Bevy's light extract stops at the
+/// first key with no render entity, dropping the keys after it, the world camera's among them.
+fn drop_gone_view(
+    gone: On<Remove, Camera>,
+    mut lights: Query<(
+        &mut Cascades,
+        &mut CascadesFrusta,
+        &mut CascadesVisibleEntities,
+    )>,
+) {
+    for (mut cascades, mut frusta, mut visible) in &mut lights {
+        cascades.cascades.remove(&gone.entity);
+        frusta.frusta.remove(&gone.entity);
+        visible.entities.remove(&gone.entity);
     }
 }
 
@@ -529,12 +708,14 @@ fn narrowed_cull(
 
 /// Drop from each band the casters the reference's gather leaves out of it (`0x7bb9d0`): every one
 /// in a held band; a map entity's part under the band's radius floor (the dynamic map's too) or,
-/// at modes 3 and 4, any; at mode 5 one wholly inside the next-inner map's box.
+/// at modes 3 and 4, any; at mode 5 one wholly inside the next-inner map's box. A skinned part
+/// carries no `Aabb` (`NoFrustumCulling`), and the caster fill admits it to every cascade, so the owner test
+/// must not need one: a held band would otherwise keep the body where it stood when drawn.
 #[allow(clippy::type_complexity)]
 fn trim_band_casters(
     plan: Res<ShadowPlan>,
     mut lights: Query<(&Cascades, &mut CascadesVisibleEntities), With<ShadowLight>>,
-    parts: Query<(&Aabb, &GlobalTransform, Option<&ModelPart>)>,
+    parts: Query<(Option<&Aabb>, &GlobalTransform, Option<&ModelPart>)>,
     parents: Query<&ChildOf>,
     units: Query<(&WorldUnit, &GlobalTransform)>,
 ) {
@@ -578,7 +759,7 @@ fn trim_band_casters(
                             return false;
                         }
                     }
-                    let Some(inner) = inner else {
+                    let (Some(inner), Some(aabb)) = (inner, aabb) else {
                         return true;
                     };
                     let m = t.affine().matrix3;
@@ -686,6 +867,39 @@ fn owned_by_body(mut e: Entity, parents: &Query<&ChildOf>, units: &Query<&WorldU
 mod tests {
     use super::*;
 
+    /// An opted-out view on its own layer is clean.
+    #[test]
+    fn an_opted_out_view_on_its_own_layer_is_clean() {
+        use bevy::ecs::system::RunSystemOnce;
+        use bevy::light::NoDirectionalLightCascades;
+        let mut world = World::new();
+        world.spawn((NoDirectionalLightCascades, RenderLayers::layer(5)));
+        world.spawn(DirectionalLight {
+            shadows_enabled: true,
+            ..default()
+        });
+        world
+            .run_system_once(check_no_cascade_layers)
+            .expect("the check runs");
+    }
+
+    /// An opted-out view sharing a shadow-casting light's layer trips the check.
+    #[test]
+    #[should_panic(expected = "opts out of directional-light shadow cascades")]
+    fn an_opted_out_view_sharing_a_shadow_lights_layers_is_rejected() {
+        use bevy::ecs::system::RunSystemOnce;
+        use bevy::light::NoDirectionalLightCascades;
+        let mut world = World::new();
+        world.spawn(NoDirectionalLightCascades);
+        world.spawn(DirectionalLight {
+            shadows_enabled: true,
+            ..default()
+        });
+        world
+            .run_system_once(check_no_cascade_layers)
+            .expect("the check runs");
+    }
+
     #[test]
     fn map_sizes_follow_the_mode() {
         let sizes: Vec<usize> = (1..=5).map(shadow_map_size).collect();
@@ -782,6 +996,304 @@ mod tests {
         assert!(inside_map(&m, center + side * 30.0, Vec3::splat(2.0)));
         assert!(!inside_map(&m, center + side * 39.0, Vec3::splat(2.0)));
         assert!(!inside_map(&m, center, Vec3::splat(45.0)));
+    }
+
+    /// Switches the world camera on after Bevy's light passes, as its gate does in the render.
+    #[derive(Resource)]
+    struct SwitchOn(bool);
+
+    fn switch_on_late(on: Res<SwitchOn>, mut cams: Query<&mut Camera, With<WorldCamera>>) {
+        for mut cam in &mut cams {
+            cam.is_active = on.0;
+        }
+    }
+
+    /// The scene's view fills in the places of Bevy's passes, as the client runs them.
+    fn fill_views(app: &mut App) {
+        app.init_asset::<benilla_assets::WmoModel>()
+            .init_resource::<crate::wmo_portal::CameraInteriorClaim>();
+        crate::scene_draw::plugin(app);
+        crate::scene_draw::drop_bevy_passes(app);
+    }
+
+    /// The draw's light prepare unwraps a shadow light's cascades and frusta for every active
+    /// view: a world camera switched on after the light passes finds its maps there, and the
+    /// caster under the viewer in its dynamic map.
+    #[test]
+    fn a_world_camera_switched_on_after_the_light_passes_has_its_maps() {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            bevy::transform::TransformPlugin,
+            bevy::camera::visibility::VisibilityPlugin,
+            bevy::light::LightPlugin,
+        ))
+        .init_asset::<Mesh>()
+        .insert_resource(ExtShadowQuality(5))
+        .insert_resource(crate::lighting::WowLighting {
+            sun_dir: Vec3::new(0.3, -0.8, 0.2).normalize(),
+            ..default()
+        })
+        .insert_resource(Viewer {
+            at: Some(Vec3::ZERO),
+            ..default()
+        })
+        .insert_resource(SwitchOn(false))
+        .add_systems(
+            PostUpdate,
+            switch_on_late.after(SimulationLightSystems::CheckLightVisibility),
+        );
+        plugin(&mut app);
+        fill_views(&mut app);
+        let cam = app
+            .world_mut()
+            .spawn((
+                WorldCamera,
+                Camera3d::default(),
+                Camera {
+                    is_active: false,
+                    ..default()
+                },
+                Transform::from_xyz(0.0, 2.0, 8.0),
+            ))
+            .id();
+        let caster = app
+            .world_mut()
+            .spawn((
+                Mesh3d(Handle::default()),
+                Aabb::from_min_max(Vec3::splat(-0.5), Vec3::splat(0.5)),
+                Transform::default(),
+                Visibility::Visible,
+            ))
+            .id();
+        // The light comes up behind the glue screens, the world camera off.
+        app.update();
+        app.update();
+        app.world_mut().resource_mut::<SwitchOn>().0 = true;
+        app.update();
+
+        let world = app.world_mut();
+        assert!(world.get::<Camera>(cam).unwrap().is_active);
+        let mut lights = world.query_filtered::<(
+            &Cascades,
+            &CascadesFrusta,
+            &CascadesVisibleEntities,
+        ), With<ShadowLight>>();
+        let (cascades, frusta, visible) = lights.single(world).expect("one shadow light");
+        let maps = cascades.cascades.get(&cam).expect("the camera's cascades");
+        assert_eq!(maps.len(), cascade_count(5));
+        assert_eq!(frusta.frusta.get(&cam).map(Vec::len), Some(maps.len()));
+        let dyn_map = &visible.entities.get(&cam).expect("the camera's casters")[0];
+        assert!(dyn_map.entities.contains(&caster), "{:?}", dyn_map.entities);
+    }
+
+    /// Switches every booth camera on after Bevy's light passes, as the UI render's gate does.
+    fn switch_booths_on_late(
+        on: Res<SwitchOn>,
+        mut cams: Query<&mut Camera, Without<WorldCamera>>,
+    ) {
+        for mut cam in &mut cams {
+            cam.is_active = on.0;
+        }
+    }
+
+    /// The draw's light prepare unwraps a shadow light's cascades and frusta for every active
+    /// view: a booth camera switched on after the light passes finds an empty entry in each map.
+    #[test]
+    fn a_booth_camera_switched_on_after_the_light_passes_has_empty_maps() {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            bevy::transform::TransformPlugin,
+            bevy::camera::visibility::VisibilityPlugin,
+            bevy::light::LightPlugin,
+        ))
+        .init_asset::<Mesh>()
+        .insert_resource(ExtShadowQuality(5))
+        .insert_resource(crate::lighting::WowLighting {
+            sun_dir: Vec3::new(0.3, -0.8, 0.2).normalize(),
+            ..default()
+        })
+        .insert_resource(Viewer {
+            at: Some(Vec3::ZERO),
+            ..default()
+        })
+        .insert_resource(SwitchOn(false))
+        .add_systems(
+            PostUpdate,
+            switch_booths_on_late.after(SimulationLightSystems::CheckLightVisibility),
+        );
+        plugin(&mut app);
+        let booth = app
+            .world_mut()
+            .spawn((
+                Camera3d::default(),
+                Camera {
+                    is_active: false,
+                    ..default()
+                },
+                Transform::from_xyz(4.0, 2.0, 8.0),
+            ))
+            .id();
+        app.update();
+        app.update();
+        app.world_mut().resource_mut::<SwitchOn>().0 = true;
+        app.update();
+
+        let world = app.world_mut();
+        assert!(world.get::<Camera>(booth).unwrap().is_active);
+        let mut lights = world.query_filtered::<(
+            &Cascades,
+            &CascadesFrusta,
+            &CascadesVisibleEntities,
+        ), With<ShadowLight>>();
+        let (cascades, frusta, visible) = lights.single(world).expect("one shadow light");
+        assert_eq!(cascades.cascades.get(&booth).map(Vec::len), Some(0));
+        assert_eq!(frusta.frusta.get(&booth).map(Vec::len), Some(0));
+        assert_eq!(visible.entities.get(&booth).map(Vec::len), Some(0));
+    }
+
+    /// At modes 3 and 4 a unit's skinned part, which carries no `Aabb` and which Bevy admits to
+    /// every cascade, casts into the dynamic map alone: a band it reached would hold the body
+    /// where it stood when the band drew, a second shadow trailing the moving one.
+    #[test]
+    fn a_skinned_unit_part_stays_out_of_the_held_bands() {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            bevy::transform::TransformPlugin,
+            bevy::camera::visibility::VisibilityPlugin,
+            bevy::light::LightPlugin,
+        ))
+        .init_asset::<Mesh>()
+        .insert_resource(ExtShadowQuality(4))
+        .insert_resource(crate::lighting::WowLighting {
+            sun_dir: Vec3::new(0.3, -0.8, 0.2).normalize(),
+            ..default()
+        })
+        .insert_resource(Viewer {
+            at: Some(Vec3::ZERO),
+            ..default()
+        });
+        plugin(&mut app);
+        fill_views(&mut app);
+        let cam = app
+            .world_mut()
+            .spawn((
+                WorldCamera,
+                Camera3d::default(),
+                Transform::from_xyz(0.0, 2.0, 8.0),
+            ))
+            .id();
+        let unit = app
+            .world_mut()
+            .spawn((
+                WorldUnit {
+                    wades: true,
+                    character_light: true,
+                    scale: 1.0,
+                    height: 2.0,
+                    bound: Some(Aabb::from_min_max(Vec3::splat(-1.0), Vec3::splat(1.0))),
+                    link: None,
+                    head_links: false,
+                },
+                Transform::default(),
+                Visibility::Visible,
+            ))
+            .id();
+        let part = app
+            .world_mut()
+            .spawn((
+                Mesh3d(Handle::default()),
+                bevy::camera::visibility::NoFrustumCulling,
+                Transform::default(),
+                Visibility::Visible,
+                ChildOf(unit),
+            ))
+            .id();
+        app.update();
+        app.update();
+        // Past band 0's update distance: band 0 redraws this frame.
+        app.world_mut().resource_mut::<Viewer>().at = Some(Vec3::X * 3.0);
+        app.update();
+
+        let world = app.world_mut();
+        assert!(world.resource::<ShadowPlan>().draws(1), "band 0 draws");
+        let mut lights = world.query_filtered::<&CascadesVisibleEntities, With<ShadowLight>>();
+        let visible = lights.single(world).expect("one shadow light");
+        let maps = visible.entities.get(&cam).expect("the camera's casters");
+        assert_eq!(maps.len(), cascade_count(4));
+        assert!(maps[0].entities.contains(&part), "{:?}", maps[0].entities);
+        for band in &maps[1..] {
+            assert!(!band.entities.contains(&part), "{:?}", band.entities);
+        }
+    }
+
+    #[derive(Resource)]
+    struct Booth(Entity);
+
+    fn drop_booth(booth: Res<Booth>, mut commands: Commands) {
+        commands.entity(booth.0).despawn();
+    }
+
+    /// A booth's camera despawned after the light passes leaves no key in the light's maps, which
+    /// would stop the render's light extract ahead of the world camera's.
+    #[test]
+    fn a_view_despawned_after_the_light_passes_leaves_the_light_maps() {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            bevy::transform::TransformPlugin,
+            bevy::camera::visibility::VisibilityPlugin,
+            bevy::light::LightPlugin,
+        ))
+        .init_asset::<Mesh>()
+        .insert_resource(ExtShadowQuality(5))
+        .insert_resource(crate::lighting::WowLighting {
+            sun_dir: Vec3::new(0.3, -0.8, 0.2).normalize(),
+            ..default()
+        })
+        .insert_resource(Viewer {
+            at: Some(Vec3::ZERO),
+            ..default()
+        });
+        plugin(&mut app);
+        fill_views(&mut app);
+        let world_cam = app
+            .world_mut()
+            .spawn((
+                WorldCamera,
+                Camera3d::default(),
+                Transform::from_xyz(0.0, 2.0, 8.0),
+            ))
+            .id();
+        app.update();
+        let booth = app
+            .world_mut()
+            .spawn((Camera3d::default(), Transform::from_xyz(4.0, 2.0, 8.0)))
+            .id();
+        app.insert_resource(Booth(booth)).add_systems(
+            PostUpdate,
+            drop_booth.after(SimulationLightSystems::CheckLightVisibility),
+        );
+        app.update();
+
+        let world = app.world_mut();
+        assert!(world.get_entity(booth).is_err());
+        let mut lights = world.query_filtered::<(
+            &Cascades,
+            &CascadesFrusta,
+            &CascadesVisibleEntities,
+        ), With<ShadowLight>>();
+        let (cascades, frusta, visible) = lights.single(world).expect("one shadow light");
+        assert!(!cascades.cascades.contains_key(&booth));
+        assert!(!frusta.frusta.contains_key(&booth));
+        assert!(!visible.entities.contains_key(&booth));
+        assert!(cascades.cascades.contains_key(&world_cam));
     }
 
     #[test]

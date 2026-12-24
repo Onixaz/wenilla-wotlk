@@ -111,8 +111,9 @@ pub(crate) const SLOTS: [SlotDef; 8] = [
 /// The checksums' file in each scope folder (`0xa31394`).
 const CHECKSUMS: &str = "cache.md5";
 
-/// A save's upload waits this long for the next edit (`0x6b9440`).
-pub(crate) const SAVE_DELAY_SECS: f32 = 30.0;
+/// A save's upload waits this long for the next edit: its client timer killed and armed again
+/// 30000 ms out (`0x6b9480`-`0x6b9497`, `0x6b94a1`-`0x6b94b4`).
+pub(crate) const SAVE_DELAY_SECS: f64 = 30.0;
 
 /// A slot's live state (`+0x15`..`+0x3c`).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -126,8 +127,11 @@ struct SlotState {
     changed: bool,
     time: i32,
     server_time: i32,
-    /// Seconds until the save's upload check.
-    timer: Option<f32>,
+    /// When the save's upload check comes due on the client timers' clock.
+    due: Option<f64>,
+    /// A load asked while the slot waited, owed when it stops waiting (the stored callback,
+    /// `0xad94f8`, which `0x6b9050` keeps and the times and bytes handlers run).
+    load_owed: bool,
 }
 
 /// What goes to the server.
@@ -218,7 +222,8 @@ impl AccountData {
                 changed,
                 time,
                 server_time: 0,
-                timer: None,
+                due: None,
+                load_owed: false,
             };
             if let (Some(cache), Some(old)) = (self.cache_file(slot), SLOTS[slot].old) {
                 let old = cache.with_file_name(old);
@@ -300,16 +305,19 @@ impl AccountData {
 
     /// Whether the slot's file may be read: live, and not waiting on the server (the load at
     /// `0x6b9050` defers until then).
+    #[cfg(test)]
     pub(crate) fn ready(&self, slot: usize) -> bool {
         self.slots[slot].active && !self.slots[slot].downloading
     }
 
     /// No live slot of the scope still waits for the server; a scope never opened waits for nothing.
+    #[cfg(test)]
     pub(crate) fn scope_ready(&self, global: bool) -> bool {
         Self::scope(global).all(|s| !self.slots[s].active || !self.slots[s].downloading)
     }
 
     /// The slot's file, once ready; empty when there is none.
+    #[cfg(test)]
     pub(crate) fn read(&self, slot: usize) -> Option<Vec<u8>> {
         if !self.ready(slot) {
             return None;
@@ -321,10 +329,42 @@ impl AccountData {
         )
     }
 
+    /// The slot load (`0x6b9050`): the file's bytes now, empty when there is none or the slot is
+    /// not live; `None` while the slot waits for the server (`0x6b905a`), the load then owed until
+    /// [`Self::on_times`] or [`Self::on_update`] frees it and names it due.
+    pub(crate) fn load(&mut self, slot: usize) -> Option<Vec<u8>> {
+        if self.slots[slot].active && self.slots[slot].downloading {
+            self.slots[slot].load_owed = true;
+            return None;
+        }
+        Some(
+            self.file(slot)
+                .filter(|_| self.slots[slot].active)
+                .and_then(|p| std::fs::read(p).ok())
+                .unwrap_or_default(),
+        )
+    }
+
+    /// The owed load of `slot` if it no longer waits, taken: the handlers' callback run
+    /// (`0x6b962a`-`0x6b963d`, `0x6b98c5`-`0x6b98df`).
+    fn take_due(&mut self, slot: usize, due: &mut Vec<usize>) {
+        let s = &mut self.slots[slot];
+        if s.load_owed && !s.downloading {
+            s.load_owed = false;
+            due.push(slot);
+        }
+    }
+
     /// The slot save (`0x6b9be0`) then its upload scheduled (`0x6b9440`): refused while the server
     /// has not answered; else the file is rewritten whole and, where sync is on, the upload check
-    /// runs in 30 seconds. Whether it wrote.
-    pub(crate) fn save(&mut self, slot: usize, bytes: &[u8], gate: &impl SyncGate) -> bool {
+    /// runs 30 seconds after `now`, the timer clock. Whether it wrote.
+    pub(crate) fn save(
+        &mut self,
+        slot: usize,
+        bytes: &[u8],
+        gate: &impl SyncGate,
+        now: f64,
+    ) -> bool {
         if !self.slots[slot].active || self.slots[slot].downloading {
             return false;
         }
@@ -338,14 +378,20 @@ impl AccountData {
         let s = &mut self.slots[slot];
         s.changed = true;
         if gate.allows(&SLOTS[slot]) && !SLOTS[slot].local_only() {
-            s.timer = Some(SAVE_DELAY_SECS);
+            s.due = Some(now + SAVE_DELAY_SECS);
         }
         true
     }
 
     /// `SMSG_ACCOUNT_DATA_TIMES` (`0x6b94c0`): the server's times; each live slot stops waiting and
-    /// goes up if it changed or is newer here, down if the server's is newer.
-    pub(crate) fn on_times(&mut self, times: &AccountDataTimes, gate: &impl SyncGate) {
+    /// goes up if it changed or is newer here, down if the server's is newer. The slots whose owed
+    /// load is now due, in slot order: one whose download was just asked stays owed.
+    pub(crate) fn on_times(
+        &mut self,
+        times: &AccountDataTimes,
+        gate: &impl SyncGate,
+    ) -> Vec<usize> {
+        let mut due = Vec::new();
         self.clock = times.server_time;
         for (slot, def) in SLOTS.iter().enumerate() {
             let sent = times.times[slot];
@@ -364,28 +410,30 @@ impl AccountData {
                 s.server_time = s.time;
             }
             s.downloading = false;
-            if def.local_only() || !gate.allows(def) {
-                continue;
+            if !def.local_only() && gate.allows(def) {
+                if s.changed || s.time > s.server_time {
+                    self.upload(slot);
+                } else if s.time < s.server_time {
+                    self.slots[slot].downloading = true;
+                    self.outbox.push(Wire::Request { slot: slot as u32 });
+                }
             }
-            if s.changed || s.time > s.server_time {
-                self.upload(slot);
-            } else if s.time < s.server_time {
-                self.slots[slot].downloading = true;
-                self.outbox.push(Wire::Request { slot: slot as u32 });
-            }
+            self.take_due(slot, &mut due);
         }
+        due
     }
 
     /// `SMSG_UPDATE_ACCOUNT_DATA` (`0x6b9730`): the server's bytes for a slot this side asked for,
     /// a global one or the active character's, written over the file unless it was edited here
-    /// since and is not older.
-    pub(crate) fn on_update(&mut self, update: &AccountDataUpdate, active_guid: u64) {
+    /// since and is not older; the slot's owed load is then due.
+    pub(crate) fn on_update(&mut self, update: &AccountDataUpdate, active_guid: u64) -> Vec<usize> {
+        let mut due = Vec::new();
         let slot = update.slot as usize;
         let Some(def) = SLOTS.get(slot) else {
-            return;
+            return due;
         };
         if !(update.guid == active_guid || def.global) || !self.slots[slot].downloading {
-            return;
+            return due;
         }
         // An unedited file at least as new as the server's stays (`0x6b97c4`-`0x6b97d6`); a body
         // that does not inflate leaves the file empty.
@@ -401,6 +449,8 @@ impl AccountData {
             }
         }
         self.slots[slot].downloading = false;
+        self.take_due(slot, &mut due);
+        due
     }
 
     /// The upload (`0x6b9100`): the file's bytes under the next clock step.
@@ -422,7 +472,7 @@ impl AccountData {
     /// The save timer (`0x6b9340`): an unchanged file only refreshes the checksums; a changed one
     /// goes up.
     fn fire(&mut self, slot: usize) {
-        self.slots[slot].timer = None;
+        self.slots[slot].due = None;
         let md5 = md5_of(self.cache_file(slot).as_deref());
         if md5 == self.slots[slot].md5 {
             let s = &mut self.slots[slot];
@@ -434,23 +484,55 @@ impl AccountData {
         }
     }
 
-    /// The save timers, `dt` seconds on.
-    pub(crate) fn tick(&mut self, dt: f32) {
-        for slot in 0..SLOTS.len() {
-            if let Some(t) = self.slots[slot].timer.as_mut() {
-                *t -= dt;
-                if *t <= 0.0 {
-                    self.fire(slot);
-                }
-            }
+    /// The earliest save timer's slot and when it comes due, the lower slot first on a tie.
+    fn next_save(&self) -> Option<(usize, f64)> {
+        (0..SLOTS.len())
+            .filter_map(|slot| self.slots[slot].due.map(|due| (slot, due)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+    }
+
+    /// When the earliest save timer comes due, `None` with none armed.
+    pub(crate) fn save_due(&self) -> Option<f64> {
+        self.next_save().map(|(_, due)| due)
+    }
+
+    /// The earliest save timer's callback (`0x6b9340`).
+    pub(crate) fn run_save_timer(&mut self) {
+        if let Some((slot, _)) = self.next_save() {
+            self.fire(slot);
         }
     }
 
     /// The flush (`0x6b9b90`): every pending save's check now, at the UI shutdown.
     pub(crate) fn flush(&mut self) {
         for slot in 0..SLOTS.len() {
-            if self.slots[slot].timer.is_some() {
+            if self.slots[slot].due.is_some() {
                 self.fire(slot);
+            }
+        }
+    }
+
+    /// `UploadSettings()` (`0x6b9c60`): flushes pending saves, clears every slot's downloading
+    /// flag, and uploads every slot that changed or whose local time differs from the server's.
+    pub(crate) fn upload_all(&mut self) {
+        self.flush();
+        for slot in 0..SLOTS.len() {
+            self.slots[slot].downloading = false;
+            if self.slots[slot].changed || self.slots[slot].time != self.slots[slot].server_time {
+                self.upload(slot);
+            }
+        }
+    }
+
+    /// `DownloadSettings()` (`0x6b9ca0`): flushes pending saves and requests every slot that
+    /// changed or whose local time differs from the server's while not already downloading.
+    pub(crate) fn download_all(&mut self) {
+        self.flush();
+        for slot in 0..SLOTS.len() {
+            let s = &mut self.slots[slot];
+            if (s.changed || s.time != s.server_time) && !s.downloading {
+                s.downloading = true;
+                self.outbox.push(Wire::Request { slot: slot as u32 });
             }
         }
     }
@@ -500,6 +582,31 @@ mod tests {
         assert_eq!(SLOTS[CHAT].gate, None);
     }
 
+    /// A second save inside the 30 s kills the slot's timer and arms it again from the new save
+    /// (`0x6b9480`-`0x6b94b4`), so the upload waits for the last edit; the earliest slot runs first.
+    #[test]
+    fn a_second_save_pushes_its_upload_out_and_the_earliest_slot_runs_first() {
+        let dir = tmp("rearm");
+        let mut ad = AccountData::default();
+        ad.initialize(true, Some(dir.clone()));
+        ad.on_times(&times(5000, 0x15, &[(0, 0), (2, 0), (4, 0)]), &always);
+        assert!(ad.save(CONFIG_ACCOUNT, b"SET a \"1\"\n", &always, 0.0));
+        assert!(ad.save(BINDINGS_ACCOUNT, b"bind A NONE\r\n", &always, 10.0));
+        assert!(ad.save(CONFIG_ACCOUNT, b"SET a \"2\"\n", &always, 20.0));
+        assert_eq!(
+            ad.save_due(),
+            Some(40.0),
+            "the bindings' timer is now the earliest"
+        );
+        ad.run_save_timer();
+        assert!(matches!(
+            &ad.take_outbox()[..],
+            [Wire::Upload { slot: 2, .. }]
+        ));
+        assert_eq!(ad.save_due(), Some(50.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_slot_waits_for_the_server_and_a_fresh_one_neither_sends_nor_fetches() {
         let dir = tmp("fresh");
@@ -507,7 +614,7 @@ mod tests {
         ad.initialize(true, Some(dir.clone()));
         assert!(!ad.ready(CONFIG_ACCOUNT));
         assert!(
-            !ad.save(CONFIG_ACCOUNT, b"SET a \"1\"\n", &always),
+            !ad.save(CONFIG_ACCOUNT, b"SET a \"1\"\n", &always, 0.0),
             "no save while waiting"
         );
         ad.on_times(&times(1000, 0x15, &[(0, 0), (2, 0), (4, 0)]), &always);
@@ -523,10 +630,11 @@ mod tests {
         let mut ad = AccountData::default();
         ad.initialize(true, Some(dir.clone()));
         ad.on_times(&times(5000, 0x15, &[(0, 0), (2, 0), (4, 0)]), &always);
-        assert!(ad.save(CONFIG_ACCOUNT, b"SET a \"1\"\n", &always));
-        ad.tick(29.0);
+        assert!(ad.save(CONFIG_ACCOUNT, b"SET a \"1\"\n", &always, 0.0));
+        assert_eq!(ad.save_due(), Some(30.0));
         assert!(!ad.has_outbox());
-        ad.tick(1.5);
+        ad.run_save_timer();
+        assert_eq!(ad.save_due(), None);
         let sent = ad.take_outbox();
         assert_eq!(
             sent,
@@ -543,10 +651,10 @@ mod tests {
         assert_eq!(&sums[16..20], &5000i32.to_le_bytes());
 
         // An unchanged rewrite only refreshes the sums; a changed one goes up at the flush.
-        assert!(ad.save(CONFIG_ACCOUNT, b"SET a \"1\"\n", &always));
+        assert!(ad.save(CONFIG_ACCOUNT, b"SET a \"1\"\n", &always, 0.0));
         ad.flush();
         assert!(!ad.has_outbox());
-        assert!(ad.save(CONFIG_ACCOUNT, b"SET a \"2\"\n", &always));
+        assert!(ad.save(CONFIG_ACCOUNT, b"SET a \"2\"\n", &always, 0.0));
         ad.flush();
         assert!(matches!(
             &ad.take_outbox()[..],
@@ -600,6 +708,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A load while the slot waits is owed (`0x6b905a`, `0x6b9069`), and runs when the times free
+    /// it (`0x6b962a`), in slot order; a slot whose download the times ask stays owed until its
+    /// bytes land (`0x6b98c5`-`0x6b98df`). A ready slot loads at once.
+    #[test]
+    fn a_load_while_waiting_is_owed_until_the_server_frees_it() {
+        let dir = tmp("owed");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("chat-cache.txt"), b"WINDOW 1\n").unwrap();
+        let mut ad = AccountData::default();
+        ad.initialize(false, Some(dir.clone()));
+        // Mark the chat file as synced at time 5, so the server's 9 asks for a download.
+        ad.slots[CHAT].changed = false;
+        ad.slots[CHAT].time = 5;
+        for slot in [CONFIG_CHARACTER, BINDINGS_CHARACTER, CHAT] {
+            assert_eq!(ad.load(slot), None, "slot {slot} waits");
+        }
+        let due = ad.on_times(&times(9, 0xea, &[(1, 0), (3, 0), (5, 0), (7, 9)]), &always);
+        assert_eq!(due, vec![CONFIG_CHARACTER, BINDINGS_CHARACTER]);
+        assert_eq!(ad.take_outbox(), [Wire::Request { slot: 7 }]);
+        assert_eq!(
+            ad.load(CONFIG_CHARACTER),
+            Some(Vec::new()),
+            "ready: at once"
+        );
+
+        let body = benilla_protocol::messages::update_account_data(7, 9, b"WINDOW 2\n");
+        let mut wire = 42u64.to_le_bytes().to_vec();
+        wire.extend_from_slice(&body);
+        let update =
+            benilla_protocol::messages::read_update_account_data(&mut wire.as_slice()).unwrap();
+        assert_eq!(ad.on_update(&update, 42), vec![CHAT]);
+        assert_eq!(ad.load(CHAT).unwrap(), b"WINDOW 2\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn sync_off_writes_locally_and_sends_nothing() {
         let dir = tmp("off");
@@ -608,7 +751,7 @@ mod tests {
         let off = |_: &SlotDef| false;
         ad.on_times(&times(1, 0x15, &[(0, 0), (2, 5), (4, 0)]), &off);
         assert!(ad.ready(BINDINGS_ACCOUNT));
-        assert!(ad.save(BINDINGS_ACCOUNT, b"bind A NONE\r\n", &off));
+        assert!(ad.save(BINDINGS_ACCOUNT, b"bind A NONE\r\n", &off, 0.0));
         ad.flush();
         assert!(!ad.has_outbox());
         assert_eq!(
@@ -636,6 +779,41 @@ mod tests {
             b"SET a \"1\"\n",
             "never refreshed"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upload_all_and_download_all_act_on_changed_or_mismatched_slots() {
+        let dir = tmp("updown");
+        let mut ad = AccountData::default();
+        ad.initialize(true, Some(dir.clone()));
+        let off = |_: &SlotDef| false;
+        // Account slots: 0 unchanged/equal, 2 server newer (time 0 != server_time 5), 4 saved/changed.
+        ad.on_times(&times(100, 0x15, &[(0, 0), (2, 5), (4, 0)]), &off);
+        assert!(ad.save(MACROS_ACCOUNT, b"MACRO 1 \"A\" x\nEND\n", &off, 0.0));
+        assert!(!ad.has_outbox());
+
+        // DownloadSettings (`0x6b9ca0`): requests slots 2 (mismatched) and 4 (changed).
+        ad.download_all();
+        assert_eq!(
+            ad.take_outbox(),
+            vec![Wire::Request { slot: 2 }, Wire::Request { slot: 4 }]
+        );
+        // Second call skips slots already downloading.
+        ad.download_all();
+        assert!(!ad.has_outbox());
+
+        // UploadSettings (`0x6b9c60`): clears downloading and uploads slots 2 and 4.
+        ad.upload_all();
+        let uploads: Vec<u32> = ad
+            .take_outbox()
+            .into_iter()
+            .filter_map(|w| match w {
+                Wire::Upload { slot, .. } => Some(slot),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(uploads, vec![2, 4]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

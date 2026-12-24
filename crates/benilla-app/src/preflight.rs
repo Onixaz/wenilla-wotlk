@@ -88,10 +88,10 @@ impl Plugin for PreflightPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Preflight>()
             .add_systems(Startup, offline_notice)
-            .add_systems(Update, camera_2d_msaa_agrees)
+            // Instruments with no 12340 counterpart, read after the frame's packets, with the render.
             .add_systems(
-                Update,
-                report_session.after(benilla_world::schedule::WorldStage::Net),
+                PostUpdate,
+                (camera_2d_msaa_agrees, report_session).in_set(crate::game_loop::RenderStep::Read),
             );
     }
 }
@@ -391,10 +391,10 @@ mod tests {
         ObjectFields::from_pairs(fields)
     }
 
-    const HEALTH: u16 = 22;
-    const MAXHEALTH: u16 = 28;
-    const UNIT_FLAGS: u16 = 46;
-    const PLAYER_FLAGS: u16 = 190;
+    const HEALTH: u16 = benilla_protocol::field::FIELD_UNIT_HEALTH;
+    const MAXHEALTH: u16 = benilla_protocol::field::FIELD_UNIT_MAXHEALTH;
+    const UNIT_FLAGS: u16 = benilla_protocol::field::FIELD_UNIT_FLAGS;
+    const PLAYER_FLAGS: u16 = benilla_protocol::field::FIELD_PLAYER_FLAGS;
 
     /// A `WOW_GM=off` run is not warned about GM mode while its `.gm off` is in flight.
     #[test]
