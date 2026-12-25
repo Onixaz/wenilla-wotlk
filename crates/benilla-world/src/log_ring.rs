@@ -42,6 +42,14 @@ impl<S: Subscriber> Layer<S> for LogRing {
     }
 }
 
+/// The ring, with every span refused for the whole subscriber: a layer's `enabled` speaks for all of
+/// them, and a refused span costs its call site one check. Log lines pass.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn events_only<S: Subscriber>() -> impl Layer<S> {
+    use bevy::log::tracing_subscriber::filter::filter_fn;
+    LogRing.and_then(filter_fn(|meta| !meta.is_span()))
+}
+
 /// Renders an event's fields as the stderr formatter does: `message` bare, the rest as
 /// ` name=value`.
 struct MessageVisitor<'a>(&'a mut String);
@@ -103,5 +111,19 @@ mod tests {
             "newest last: {}",
             lines.last().unwrap()
         );
+    }
+
+    /// What the page's log layer never sees costs it nothing: spans are refused, log lines are not.
+    #[test]
+    fn events_only_refuses_spans_and_passes_lines() {
+        use bevy::log::tracing::{enabled, info_span, subscriber::with_default, Level};
+        use bevy::log::tracing_subscriber::registry;
+        with_default(registry().with(LogRing), || {
+            assert!(!info_span!("frame").is_disabled());
+        });
+        with_default(registry().with(events_only()), || {
+            assert!(info_span!("frame").is_disabled());
+            assert!(enabled!(Level::INFO));
+        });
     }
 }

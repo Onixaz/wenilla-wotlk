@@ -4,7 +4,7 @@
 #
 #   scripts/web-build.sh            # WebGPU backend (the world needs it: storage buffers)
 #   WEB_BACKEND=webgl2 scripts/web-build.sh   # WebGL2: every browser, glue screens only
-#   WEB_PROFILE=release scripts/web-build.sh # fat LTO, one codegen unit: slow to link, for measuring
+#   WEB_PROFILE=release scripts/web-build.sh # fat LTO, one codegen unit: 4-6 % less CPU a frame, ~2.5x the build
 #   WEB_DEBUG=1 scripts/web-build.sh          # keep the wasm name section (symbolic stack traces)
 #
 # Then serve web/dist with wenilla-host:

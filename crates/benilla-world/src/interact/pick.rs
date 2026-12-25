@@ -446,22 +446,15 @@ pub(crate) fn ray_triangle(origin: Vec3, dir: Vec3, tri: &[Vec3; 3]) -> Option<f
     (t >= 0.0).then_some(t)
 }
 
-/// A model-local [`Aabb`] as the world-space box `(min, max)` of its 8 transformed corners.
+/// A model-local [`Aabb`] as the world-space box `(min, max)` around its 8 transformed corners. Each
+/// corner is the transformed centre plus or minus the three scaled axes, so the box reaches the sum
+/// of their magnitudes either way.
 pub(crate) fn world_aabb(aabb: &Aabb, gt: &GlobalTransform) -> (Vec3, Vec3) {
-    let center = Vec3::from(aabb.center);
-    let he = Vec3::from(aabb.half_extents);
-    let mut min = Vec3::splat(f32::INFINITY);
-    let mut max = Vec3::splat(f32::NEG_INFINITY);
-    for sx in [-1.0, 1.0] {
-        for sy in [-1.0, 1.0] {
-            for sz in [-1.0, 1.0] {
-                let world = gt.transform_point(center + he * Vec3::new(sx, sy, sz));
-                min = min.min(world);
-                max = max.max(world);
-            }
-        }
-    }
-    (min, max)
+    let affine = gt.affine();
+    let center = affine.transform_point3a(aabb.center);
+    let (m, he) = (affine.matrix3, aabb.half_extents);
+    let reach = (m.x_axis * he.x).abs() + (m.y_axis * he.y).abs() + (m.z_axis * he.z).abs();
+    (Vec3::from(center - reach), Vec3::from(center + reach))
 }
 
 /// The slab test's entry distance along `dir`; a zero component works through `recip`'s infinities.
@@ -496,6 +489,29 @@ pub fn ray_mesh_bounds(origin: Vec3, dir: Vec3, aabb: &Aabb, gt: &GlobalTransfor
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_world_box_bounds_the_eight_corners() {
+        let aabb = Aabb {
+            center: Vec3A::new(1.0, -2.0, 0.5),
+            half_extents: Vec3A::new(0.5, 3.0, 1.25),
+        };
+        let gt = GlobalTransform::from(Transform {
+            translation: Vec3::new(-9522.0, 59.0, 79.0),
+            rotation: Quat::from_euler(EulerRot::XYZ, 0.7, -1.9, 2.4),
+            scale: Vec3::new(1.5, 0.25, -2.0),
+        });
+        let corners = (0..8).map(|i| {
+            let sign = |bit: u8| if i & bit == 0 { -1.0 } else { 1.0 };
+            let offset = aabb.half_extents * Vec3A::new(sign(1), sign(2), sign(4));
+            gt.transform_point(Vec3::from(aabb.center + offset))
+        });
+        let (lo, hi) = corners.fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), c| {
+            (lo.min(c), hi.max(c))
+        });
+        let (min, max) = world_aabb(&aabb, &gt);
+        assert!(min.abs_diff_eq(lo, 2e-3) && max.abs_diff_eq(hi, 2e-3));
+    }
 
     const POSED_TRI: [Vec3; 3] = [
         Vec3::new(-1.0, 0.0, -1.0),

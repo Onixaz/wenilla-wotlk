@@ -38,7 +38,12 @@ pub fn tuned_default_plugins(mut primary_window: Window) -> PluginGroupBuilder {
         // Quiet wgpu/naga; the ring keeps the last stderr lines for the crash report (`log_ring`).
         .set(bevy::log::LogPlugin {
             filter: "wgpu=error,naga=warn".into(),
+            #[cfg(not(target_arch = "wasm32"))]
             custom_layer: |_| Some(Box::new(crate::log_ring::LogRing)),
+            // Bevy's browser log layer writes a `performance` mark and measure for every span
+            // entered, dozens a frame, and never clears them.
+            #[cfg(target_arch = "wasm32")]
+            custom_layer: |_| Some(Box::new(crate::log_ring::events_only())),
             ..default()
         })
         // Asset loads parse synchronously on the IO pool, so a dense teleport waits on its width:

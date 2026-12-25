@@ -81,6 +81,11 @@ impl MatAnimTable {
         self.rows.get(slot as usize).copied().unwrap_or([0.0; 4])
     }
 
+    /// The rows up to the highest slot ever handed out; the rest are zero, as the buffers start.
+    fn handed_out(&self) -> &[[f32; 4]] {
+        &self.rows[..self.next as usize]
+    }
+
     /// Free a slot, zeroing its row so the next owner never inherits a dead batch's delta.
     pub fn free(&mut self, slot: u16) {
         self.set(slot, [0.0; 4]);
@@ -118,8 +123,8 @@ pub fn affine_row(q: [f32; 4], scale: [f32; 2]) -> [f32; 4] {
     [c - 1.0, s, scale[0] - 1.0, scale[1] - 1.0]
 }
 
-/// Render world (`PrepareResources`): write the whole region to every carrying buffer when the
-/// generation moved.
+/// Render world (`PrepareResources`): write the rows handed out so far to every carrying buffer when
+/// the generation moved.
 fn upload_mat_anim(
     queue: Res<RenderQueue>,
     shared: Option<Res<crate::lighting::SharedLightBuffer>>,
@@ -137,7 +142,7 @@ fn upload_mat_anim(
         return;
     }
     *last = Some(gate);
-    let rows = bytemuck::cast_slice(table.rows.as_slice());
+    let rows = bytemuck::cast_slice(table.handed_out());
     for buffer in shared.iter().map(|s| &s.0).chain(mirrors.iter()) {
         queue.write_buffer(buffer, region_offset(), rows);
     }
@@ -204,6 +209,21 @@ mod tests {
         assert_eq!(t.generation, 1);
         t.set(s, [0.1, 0.2, 0.0, 0.0]);
         assert_eq!(t.generation, 1, "same row, no upload");
+    }
+
+    #[test]
+    fn an_upload_covers_every_slot_ever_handed_out() {
+        let mut t = MatAnimTable::default();
+        assert_eq!(t.handed_out().len(), 1, "slot 0 alone");
+        let (a, b) = (t.alloc().unwrap(), t.alloc().unwrap());
+        t.set(b, [0.1, 0.2, 0.0, 0.0]);
+        t.free(a);
+        t.free(b);
+        assert_eq!(
+            t.handed_out().len(),
+            3,
+            "a freed row's zero is uploaded too"
+        );
     }
 
     #[test]
