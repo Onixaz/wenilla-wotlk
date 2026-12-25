@@ -157,6 +157,7 @@ mod frame_marks;
 pub mod frame_pace;
 pub mod ground_fx;
 pub mod held_state;
+mod idle_views;
 pub mod inline_view;
 pub mod instance_tint;
 pub mod interact;

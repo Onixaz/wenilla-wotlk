@@ -101,6 +101,9 @@ The recurring ones and the rule for each:
 | `benilla-app/src/ui_movie/player.rs`, `ui_script/lifecycle.rs` (`boot_screen`) | no movies in the browser: no movie host is seated on wasm32 and the page boots to `"login"` | take upstream's, re-add the two early returns and the `cfg` around the decode thread |
 | `benilla-app/src/ui_script/glue_mgr.rs` | `join_only_realm`: the page joins a server's only realm without the realm wizard or list | take upstream's, re-add the call in the realm list news |
 | `benilla-ui/src/script/{addon,saved,model}.rs` | `set_saved_file_reader`: an on-demand addon's saved variables read through `local_state::read` | take upstream's, re-add the reader |
+| `benilla-world/src/boot.rs`, `log_ring.rs` | `events_only`: no tracing spans on the page, whose log layer writes a timeline entry for each and never clears them | take upstream's, re-add the wasm32 `custom_layer` |
+| `benilla-world/src/idle_views.rs` (`lib.rs`, `world_plugins.rs`) | a camera gone inactive loses its bind groups; for every target, worth offering upstream | drop when upstream or Bevy does it |
+| `benilla-world/src/mat_anim_table.rs`, `interact/pick.rs` | the table's used rows alone are uploaded; `world_aabb` from the axes, not eight corners; for every target, worth offering upstream | take upstream's, re-apply if absent |
 | `benilla-app/src/entities/spell_fx/mod.rs` | `mod web_ahead`: the known spells' effect models loaded ahead, registered in `lib.rs`'s page block | take upstream's, re-add the line |
 | `benilla-app/src/cursor.rs` | four small hooks into our `cursor_web.rs`: preload, `mode_key`, `icon`, and `other::drive` in the cursor drain | take upstream's, re-add the hooks |
 | `benilla-app/src/ui_chat/{frames,feed}.rs` | `ChatWindows::{observe, routed, copy_to_observer}`, called after a line's raise | take upstream's, re-add the calls |

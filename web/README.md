@@ -176,7 +176,9 @@ public deployment belongs behind a login (`wenilla-realm`), not this host.
   first visit; regenerate them from a `?boottrace=1` run when the read set drifts.
 - **Performance** — the client is CPU-bound on its single wasm thread (Bevy's task pools are
   single-threaded on `wasm32`): ~11 ms/frame in an outdoor scene on a laptop iGPU, scaling
-  with visible objects, not pixels. `scripts/web-build.sh` runs `wasm-opt -O3` (+6 %). Any CVar
+  with visible objects, not pixels. `scripts/web-build.sh` runs `wasm-opt -O3` (+6 %), and
+  `WEB_PROFILE=release` takes 4-6 % off a frame's CPU time for a longer build. `simd128` measured
+  no gain. Any CVar
   can be pinned from the URL for that session (`?renderScale=0.75&farclip=200&worlddetail=0`) —
   `renderScale` helps a weak GPU, the others a weak CPU. On a high-refresh display an 11 ms
   frame alternates between 2 and 3 refresh intervals, which reads as judder; a 60 Hz mode is

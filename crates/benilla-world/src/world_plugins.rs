@@ -58,6 +58,7 @@ impl PluginGroup for WorldPlugins {
             // The ground-fx decal lane, which orders itself on the billboard place set.
             .add(crate::ground_fx::plugin)
             .add(crate::frame_pace::plugin)
+            .add(crate::idle_views::plugin)
             // The skin palette: every rig's joint matrices, skinned in `wow_model.wgsl` in place of
             // Bevy's `SkinnedMesh`.
             .add(crate::rig_palette::plugin)
